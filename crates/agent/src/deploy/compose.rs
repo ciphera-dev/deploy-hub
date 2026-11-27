@@ -391,8 +391,7 @@ fn mount_repo_files(
             .and_then(repo_files::parse_marker)
             .ok_or_else(|| format!("service {name} : montage d'un chemin de l'hote refuse"))?;
         let copy = repo_files::build_dir(files_dir, built_by).join(n.to_string());
-        let present =
-            std::fs::symlink_metadata(&copy).is_ok_and(|m| m.is_dir() || m.is_file());
+        let present = std::fs::symlink_metadata(&copy).is_ok_and(|m| m.is_dir() || m.is_file());
         if !present {
             return Err(format!(
                 "service {name} : copie des fichiers du depot absente (build {built_by}) : refaites le build"
@@ -563,10 +562,7 @@ impl ComposePlan {
                     .as_object_mut()
                     .ok_or_else(|| format!("volume {key} invalide"))?;
                 // Toujours ce nom, meme si l'ensemble en porte un autre.
-                v.insert(
-                    "name".into(),
-                    Value::String(format!("{stable_name}_{key}")),
-                );
+                v.insert("name".into(), Value::String(format!("{stable_name}_{key}")));
             }
         }
         doc.insert(

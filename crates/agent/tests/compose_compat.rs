@@ -112,12 +112,18 @@ fn normalize(text: &str) -> Value {
 
 #[test]
 fn user_file_passes_without_dac_read_search_and_names_exactly_both_otherwise() {
-    let expected = ["services.db-grants.cap_add[0]", "services.db-init.cap_add[0]"];
+    let expected = [
+        "services.db-grants.cap_add[0]",
+        "services.db-init.cap_add[0]",
+    ];
     // Avec les deux DAC_READ_SEARCH : refuse, ces deux emplacements seuls.
     let err = compose_policy::check(&repo(USER_FILE)).unwrap_err();
     assert_eq!(sorted(&err), expected, "{err}");
     let message = err.to_string();
-    assert!(message.starts_with("Fichier Compose refusé (2 points à corriger) : "), "{message}");
+    assert!(
+        message.starts_with("Fichier Compose refusé (2 points à corriger) : "),
+        "{message}"
+    );
     for at in expected {
         assert!(message.contains(at), "{message}");
     }
@@ -134,10 +140,16 @@ fn user_file_passes_without_dac_read_search_and_names_exactly_both_otherwise() {
     // Avertissements : nom du projet, reseau et noms de volumes ignores.
     let notices = compose_policy::notices(&repo(&text)).join("\n");
     assert!(notices.contains("name « shop » ignoré"), "{notices}");
-    assert!(notices.contains("réseaux déclarés neutralisés"), "{notices}");
+    assert!(
+        notices.contains("réseaux déclarés neutralisés"),
+        "{notices}"
+    );
     assert!(notices.contains(": shop."), "{notices}");
     for key in ["postgres-data", "redis-data", "minio-data", "clamav-db"] {
-        assert!(notices.contains(&format!("volumes.{key}.name")), "{notices}");
+        assert!(
+            notices.contains(&format!("volumes.{key}.name")),
+            "{notices}"
+        );
     }
 }
 
@@ -163,7 +175,8 @@ struct Dir(PathBuf);
 
 impl Dir {
     fn new() -> Self {
-        let d = std::path::absolute(format!("target/compose-compat/{}", DeploymentId::new())).unwrap();
+        let d =
+            std::path::absolute(format!("target/compose-compat/{}", DeploymentId::new())).unwrap();
         std::fs::create_dir_all(&d).unwrap();
         Self(d)
     }
@@ -221,7 +234,10 @@ fn user_bundle_is_neutralized_then_deployed_on_the_project_network_only() {
         json!({"default": {"name": project_network(project), "external": true}})
     );
     let text = f.to_string();
-    assert!(!text.contains("\"name\":\"shop\""), "reseau declare rejoint : {text}");
+    assert!(
+        !text.contains("\"name\":\"shop\""),
+        "reseau declare rejoint : {text}"
+    );
     for (name, svc) in f["services"].as_object().unwrap() {
         assert_eq!(
             svc["networks"],
@@ -236,7 +252,10 @@ fn user_bundle_is_neutralized_then_deployed_on_the_project_network_only() {
         );
         let drop = svc["cap_drop"].as_array().unwrap();
         for cap in ciphera_agent::docker::APP_CAP_DROP {
-            assert!(drop.iter().any(|c| c == "ALL" || c == cap), "{name} {drop:?}");
+            assert!(
+                drop.iter().any(|c| c == "ALL" || c == cap),
+                "{name} {drop:?}"
+            );
         }
     }
     assert_eq!(
@@ -247,7 +266,10 @@ fn user_bundle_is_neutralized_then_deployed_on_the_project_network_only() {
     assert_eq!(mount["source"], copy.to_str().unwrap());
     assert_eq!(mount["target"], "/rls");
     assert_eq!(mount["read_only"], true);
-    assert_eq!(f["volumes"]["postgres-data"]["name"], format!("{PROJECT}_postgres-data"));
+    assert_eq!(
+        f["volumes"]["postgres-data"]["name"],
+        format!("{PROJECT}_postgres-data")
+    );
 
     // Copie absente (supprimee) : deploiement refuse.
     std::fs::remove_dir_all(&copy).unwrap();
@@ -292,7 +314,10 @@ networks:
     compose_policy::check(&repo(text)).unwrap_or_else(|e| panic!("{e}"));
     let notices = compose_policy::notices(&repo(text)).join("\n");
     assert!(notices.contains("front, hijack"), "{notices}");
-    assert!(notices.contains("services.api.networks.front.ipv4_address"), "{notices}");
+    assert!(
+        notices.contains("services.api.networks.front.ipv4_address"),
+        "{notices}"
+    );
 
     let norm = json!({
         "name": PROJECT,
@@ -309,7 +334,8 @@ networks:
         }
     });
     compose_policy::check(&normalized(&norm)).unwrap_or_else(|e| panic!("{e}"));
-    let out: Value = serde_json::from_str(&bundle(&normalized(&norm), &[], &BTreeMap::new())).unwrap();
+    let out: Value =
+        serde_json::from_str(&bundle(&normalized(&norm), &[], &BTreeMap::new())).unwrap();
     assert!(out.get("networks").is_none());
     assert_eq!(
         out["services"]["api"]["networks"],
@@ -325,7 +351,10 @@ networks:
         json!({"default": {"aliases": ["api.internal", "api-v1", "api.local"]}})
     );
     let text = plan.file.to_string();
-    assert!(!text.contains("ciphera-internal") && !text.contains("hijack") && !text.contains("front"), "{text}");
+    assert!(
+        !text.contains("ciphera-internal") && !text.contains("hijack") && !text.contains("front"),
+        "{text}"
+    );
     assert_eq!(
         plan.file["networks"],
         json!({"default": {"name": project_network(project), "external": true}})
@@ -340,7 +369,11 @@ networks:
             "services:\n  api:\n    image: nginx\n    networks:\n      front:\n        aliases: ['{alias}']\n"
         );
         let err = compose_policy::check(&repo(&text)).unwrap_err();
-        assert_eq!(err.paths(), ["services.api.networks.front.aliases[0]"], "{alias}");
+        assert_eq!(
+            err.paths(),
+            ["services.api.networks.front.aliases[0]"],
+            "{alias}"
+        );
     }
 }
 
@@ -357,24 +390,35 @@ fn volume_name_is_ignored_and_the_project_name_is_forced() {
         "volumes": {"data": {"name": "other-project_data"}}
     });
     compose_policy::check(&normalized(&norm)).unwrap();
-    let out: Value = serde_json::from_str(&bundle(&normalized(&norm), &[], &BTreeMap::new())).unwrap();
+    let out: Value =
+        serde_json::from_str(&bundle(&normalized(&norm), &[], &BTreeMap::new())).unwrap();
     assert_eq!(out["volumes"]["data"]["name"], format!("{PROJECT}_data"));
     let b = DeploymentId::new();
     let plan = ComposePlan::new(&out, "db", ProjectId::new(), DeploymentId::new(), b).unwrap();
-    assert_eq!(plan.file["volumes"]["data"]["name"], format!("{PROJECT}_data"));
+    assert_eq!(
+        plan.file["volumes"]["data"]["name"],
+        format!("{PROJECT}_data")
+    );
     // Ensemble modifie : nom d'un autre projet refuse au deploiement.
     let mut forged = out.clone();
     forged["volumes"]["data"]["name"] = json!("other-project_data");
-    let err = ComposePlan::new(&forged, "db", ProjectId::new(), DeploymentId::new(), b).unwrap_err();
+    let err =
+        ComposePlan::new(&forged, "db", ProjectId::new(), DeploymentId::new(), b).unwrap_err();
     assert!(err.contains("volumes.data.name"), "{err}");
     // external, driver, driver_opts : toujours refuses.
     for (extra, at) in [
         ("    external: true\n", "volumes.data.external"),
         ("    driver: local\n", "volumes.data.driver"),
-        ("    driver_opts: {o: bind, device: /etc}\n", "volumes.data.driver_opts"),
+        (
+            "    driver_opts: {o: bind, device: /etc}\n",
+            "volumes.data.driver_opts",
+        ),
     ] {
         let text = format!("services: {{}}\nvolumes:\n  data:\n{extra}");
-        assert_eq!(compose_policy::check(&repo(&text)).unwrap_err().paths(), [at]);
+        assert_eq!(
+            compose_policy::check(&repo(&text)).unwrap_err().paths(),
+            [at]
+        );
     }
 }
 
@@ -383,14 +427,31 @@ fn volume_name_is_ignored_and_the_project_name_is_forced() {
 #[test]
 fn cap_add_only_from_the_docker_default_profile() {
     for cap in compose_policy::ALLOWED_CAP_ADD {
-        for spelled in [cap.to_string(), format!("CAP_{cap}"), cap.to_ascii_lowercase()] {
+        for spelled in [
+            cap.to_string(),
+            format!("CAP_{cap}"),
+            cap.to_ascii_lowercase(),
+        ] {
             let text = format!("services:\n  web:\n    image: nginx\n    cap_add: ['{spelled}']\n");
             compose_policy::check(&repo(&text)).unwrap_or_else(|e| panic!("{spelled} : {e}"));
         }
     }
     for cap in [
-        "DAC_READ_SEARCH", "SYS_ADMIN", "NET_ADMIN", "NET_RAW", "MKNOD", "SYS_PTRACE", "ALL",
-        "cap_sys_admin", "AUDIT_WRITE", "SETPCAP", "SYS_MODULE", "BPF", "SYS_RAWIO", "", "$X",
+        "DAC_READ_SEARCH",
+        "SYS_ADMIN",
+        "NET_ADMIN",
+        "NET_RAW",
+        "MKNOD",
+        "SYS_PTRACE",
+        "ALL",
+        "cap_sys_admin",
+        "AUDIT_WRITE",
+        "SETPCAP",
+        "SYS_MODULE",
+        "BPF",
+        "SYS_RAWIO",
+        "",
+        "$X",
     ] {
         let text = format!("services:\n  web:\n    image: nginx\n    cap_add: [CHOWN, '{cap}']\n");
         let err = compose_policy::check(&repo(&text)).unwrap_err();
@@ -400,14 +461,24 @@ fn cap_add_only_from_the_docker_default_profile() {
     let norm = json!({"name": PROJECT, "services": {"web": {"image": "nginx",
         "networks": {"default": null}, "cap_add": ["SYS_ADMIN"]}}});
     assert!(compose_policy::check(&normalized(&norm)).is_err());
-    assert!(ComposePlan::new(&norm, "web", ProjectId::new(), DeploymentId::new(), DeploymentId::new()).is_err());
+    assert!(
+        ComposePlan::new(
+            &norm,
+            "web",
+            ProjectId::new(),
+            DeploymentId::new(),
+            DeploymentId::new()
+        )
+        .is_err()
+    );
 }
 
 // --- journaux ----------------------------------------------------------------
 
 #[test]
 fn logging_only_local_drivers_with_bounded_rotation() {
-    let svc = |logging: &str| format!("services:\n  web:\n    image: nginx\n    logging: {logging}\n");
+    let svc =
+        |logging: &str| format!("services:\n  web:\n    image: nginx\n    logging: {logging}\n");
     for ok in [
         "{driver: json-file, options: {max-size: 10m, max-file: '3'}}",
         "{driver: local, options: {max-size: 100m, max-file: 10, compress: 'true'}}",
@@ -422,13 +493,31 @@ fn logging_only_local_drivers_with_bounded_rotation() {
         ("{driver: fluentd}", "services.web.logging.driver"),
         ("{driver: awslogs}", "services.web.logging.driver"),
         ("{driver: journald}", "services.web.logging.driver"),
-        ("{options: {syslog-address: 'udp://1.2.3.4:514'}}", "services.web.logging.options.syslog-address"),
+        (
+            "{options: {syslog-address: 'udp://1.2.3.4:514'}}",
+            "services.web.logging.options.syslog-address",
+        ),
         ("{options: {tag: x}}", "services.web.logging.options.tag"),
-        ("{options: {max-size: 101m}}", "services.web.logging.options.max-size"),
-        ("{options: {max-size: 1g}}", "services.web.logging.options.max-size"),
-        ("{options: {max-file: '11'}}", "services.web.logging.options.max-file"),
-        ("{options: {max-file: 0}}", "services.web.logging.options.max-file"),
-        ("{options: {compress: yes-please}}", "services.web.logging.options.compress"),
+        (
+            "{options: {max-size: 101m}}",
+            "services.web.logging.options.max-size",
+        ),
+        (
+            "{options: {max-size: 1g}}",
+            "services.web.logging.options.max-size",
+        ),
+        (
+            "{options: {max-file: '11'}}",
+            "services.web.logging.options.max-file",
+        ),
+        (
+            "{options: {max-file: 0}}",
+            "services.web.logging.options.max-file",
+        ),
+        (
+            "{options: {compress: yes-please}}",
+            "services.web.logging.options.compress",
+        ),
     ] {
         let err = compose_policy::check(&repo(&svc(bad))).unwrap_err();
         assert_eq!(err.paths(), [at], "{bad}");
@@ -437,7 +526,14 @@ fn logging_only_local_drivers_with_bounded_rotation() {
     let norm = json!({"name": PROJECT, "services": {"web": {"image": "nginx",
         "networks": {"default": null},
         "logging": {"driver": "local", "options": {"max-size": "20m", "max-file": 5, "compress": true}}}}});
-    let plan = ComposePlan::new(&norm, "web", ProjectId::new(), DeploymentId::new(), DeploymentId::new()).unwrap();
+    let plan = ComposePlan::new(
+        &norm,
+        "web",
+        ProjectId::new(),
+        DeploymentId::new(),
+        DeploymentId::new(),
+    )
+    .unwrap();
     assert_eq!(
         plan.file["services"]["web"]["logging"],
         json!({"driver": "local", "options": {"max-size": "20m", "max-file": "5", "compress": "true"}})
@@ -448,7 +544,8 @@ fn logging_only_local_drivers_with_bounded_rotation() {
 
 #[test]
 fn repo_mounts_read_only_inside_the_repo_only() {
-    let svc = |vol: &str| format!("services:\n  web:\n    image: nginx\n    volumes:\n      - {vol}\n");
+    let svc =
+        |vol: &str| format!("services:\n  web:\n    image: nginx\n    volumes:\n      - {vol}\n");
     for ok in [
         "./prisma/rls:/rls:ro",
         "./config.toml:/etc/app.toml:readonly",
@@ -478,24 +575,45 @@ fn repo_mounts_read_only_inside_the_repo_only() {
     ] {
         let err = compose_policy::check(&repo(&svc(bad))).expect_err(bad);
         assert!(
-            err.paths().iter().all(|p| p.starts_with("services.web.volumes[0]")),
+            err.paths()
+                .iter()
+                .all(|p| p.starts_with("services.web.volumes[0]")),
             "{bad} : {err}"
         );
     }
     // Forme normalisee : chemin absolu dans le depot seulement.
-    let norm = |source: &str| json!({"name": PROJECT, "services": {"web": {"image": "nginx",
+    let norm = |source: &str| {
+        json!({"name": PROJECT, "services": {"web": {"image": "nginx",
         "networks": {"default": null},
         "volumes": [{"type": "bind", "source": source, "target": "/x", "read_only": true,
-                     "bind": {"create_host_path": true}}]}}});
+                     "bind": {"create_host_path": true}}]}}})
+    };
     compose_policy::check(&normalized(&norm("/repo/prisma/rls"))).unwrap();
-    for bad in ["/etc", "/repo/../etc", "/var/run/docker.sock", "prisma/rls", "ciphera-files/0"] {
-        assert!(compose_policy::check(&normalized(&norm(bad))).is_err(), "{bad}");
+    for bad in [
+        "/etc",
+        "/repo/../etc",
+        "/var/run/docker.sock",
+        "prisma/rls",
+        "ciphera-files/0",
+    ] {
+        assert!(
+            compose_policy::check(&normalized(&norm(bad))).is_err(),
+            "{bad}"
+        );
     }
     // Ensemble : seulement le repere d'une copie du build.
     let b = DeploymentId::new();
     compose_policy::check_bundle(&normalized(&norm("ciphera-files/0")), b).unwrap();
-    for bad in ["/repo/prisma/rls", "/etc", "ciphera-files/../../etc", "ciphera-files/01"] {
-        assert!(compose_policy::check_bundle(&normalized(&norm(bad)), b).is_err(), "{bad}");
+    for bad in [
+        "/repo/prisma/rls",
+        "/etc",
+        "ciphera-files/../../etc",
+        "ciphera-files/01",
+    ] {
+        assert!(
+            compose_policy::check_bundle(&normalized(&norm(bad)), b).is_err(),
+            "{bad}"
+        );
     }
 }
 
@@ -530,20 +648,40 @@ volumes:
     );
     for v in &err.violations {
         assert!(
-            ["retirez", "utilisez", "remplacez", "ajoutez", "montez", "gardez"]
-                .iter()
-                .any(|a| v.reason.contains(a)),
+            [
+                "retirez",
+                "utilisez",
+                "remplacez",
+                "ajoutez",
+                "montez",
+                "gardez"
+            ]
+            .iter()
+            .any(|a| v.reason.contains(a)),
             "{v}"
         );
     }
     let message = err.to_string();
-    assert!(message.starts_with("Fichier Compose refusé (6 points à corriger) : "), "{message}");
+    assert!(
+        message.starts_with("Fichier Compose refusé (6 points à corriger) : "),
+        "{message}"
+    );
     // Message borne : les premiers points, puis le nombre des autres.
-    assert!(message.len() <= proto::AgentState::MAX_OUTCOME_MESSAGE, "{message}");
-    let shown = err.paths().into_iter().filter(|p| message.contains(p)).count();
+    assert!(
+        message.len() <= proto::AgentState::MAX_OUTCOME_MESSAGE,
+        "{message}"
+    );
+    let shown = err
+        .paths()
+        .into_iter()
+        .filter(|p| message.contains(p))
+        .count();
     assert!(shown >= 2, "{message}");
     if shown < 6 {
-        assert!(message.contains(&format!("et {} autre(s)", 6 - shown)), "{message}");
+        assert!(
+            message.contains(&format!("et {} autre(s)", 6 - shown)),
+            "{message}"
+        );
     }
 
     // Beaucoup de violations : message borne, la suite renvoie au journal.
@@ -553,8 +691,15 @@ volumes:
     let err = compose_policy::check(&repo(&format!("services:\n{many}"))).unwrap_err();
     assert_eq!(err.violations.len(), 40);
     let message = err.to_string();
-    assert!(message.len() <= proto::AgentState::MAX_OUTCOME_MESSAGE, "{}", message.len());
-    assert!(message.contains("autre(s), liste complète dans le journal du déploiement"), "{message}");
+    assert!(
+        message.len() <= proto::AgentState::MAX_OUTCOME_MESSAGE,
+        "{}",
+        message.len()
+    );
+    assert!(
+        message.contains("autre(s), liste complète dans le journal du déploiement"),
+        "{message}"
+    );
 }
 
 // --- copies ------------------------------------------------------------------------
@@ -567,7 +712,11 @@ fn repo_copies_are_readable_never_follow_links_and_are_bounded() {
     let src = tmp.path().join("rls");
     std::fs::create_dir_all(src.join("sub")).unwrap();
     std::fs::write(src.join("docker-init.sh"), "#!/bin/sh\ntrue\n").unwrap();
-    std::fs::set_permissions(src.join("docker-init.sh"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        src.join("docker-init.sh"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
     std::fs::write(src.join("sub/policy.sql"), "select 1;\n").unwrap();
     std::os::unix::fs::symlink("/etc/passwd", src.join("passwd")).unwrap();
     std::os::unix::fs::symlink("sub", src.join("loop")).unwrap();
@@ -581,7 +730,10 @@ fn repo_copies_are_readable_never_follow_links_and_are_bounded() {
     assert_eq!(mode(&dst), 0o755);
     assert_eq!(mode(&dst.join("sub")), 0o755);
     assert_eq!(mode(&dst.join("docker-init.sh")), 0o644);
-    assert_eq!(std::fs::read_to_string(dst.join("sub/policy.sql")).unwrap(), "select 1;\n");
+    assert_eq!(
+        std::fs::read_to_string(dst.join("sub/policy.sql")).unwrap(),
+        "select 1;\n"
+    );
 
     // Taille bornee (fichier creux de 64 Mio + 1).
     let big = tmp.path().join("big");
@@ -590,8 +742,12 @@ fn repo_copies_are_readable_never_follow_links_and_are_bounded() {
         .unwrap()
         .set_len(repo_files::MAX_BYTES + 1)
         .unwrap();
-    let err = repo_files::copy(&big, &tmp.path().join("big-copy"), &mut repo_files::Budget::default())
-        .unwrap_err();
+    let err = repo_files::copy(
+        &big,
+        &tmp.path().join("big-copy"),
+        &mut repo_files::Budget::default(),
+    )
+    .unwrap_err();
     assert!(err.contains("Mio"), "{err}");
 
     // Nombre de fichiers borne.
@@ -600,7 +756,11 @@ fn repo_copies_are_readable_never_follow_links_and_are_bounded() {
     for i in 0..repo_files::MAX_ENTRIES {
         std::fs::write(many.join(format!("f{i}")), "").unwrap();
     }
-    let err = repo_files::copy(&many, &tmp.path().join("many-copy"), &mut repo_files::Budget::default())
-        .unwrap_err();
+    let err = repo_files::copy(
+        &many,
+        &tmp.path().join("many-copy"),
+        &mut repo_files::Budget::default(),
+    )
+    .unwrap_err();
     assert!(err.contains("fichiers"), "{err}");
 }

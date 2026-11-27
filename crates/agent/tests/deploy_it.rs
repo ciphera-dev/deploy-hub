@@ -478,10 +478,18 @@ async fn real_compose_neutralized_networks_project_volumes_and_read_only_repo_fi
         .compose_projects
         .push(format!("ciphera-d-{deployment}"));
     // Copie faite par le build (ici a la main).
-    let copy = bench.dir.join("files").join(deployment.to_string()).join("0");
+    let copy = bench
+        .dir
+        .join("files")
+        .join(deployment.to_string())
+        .join("0");
     std::fs::create_dir_all(&copy).unwrap();
-    std::fs::write(copy.join("index.html"), "r61
-").unwrap();
+    std::fs::write(
+        copy.join("index.html"),
+        "r61
+",
+    )
+    .unwrap();
     let bundle = json!({
         "name": stable,
         "services": {
@@ -555,7 +563,12 @@ async fn real_compose_neutralized_networks_project_volumes_and_read_only_repo_fi
             vec![docker::project_network(project)]
         );
     }
-    let cache_net = cache_info.network_settings.clone().unwrap().networks.unwrap();
+    let cache_net = cache_info
+        .network_settings
+        .clone()
+        .unwrap()
+        .networks
+        .unwrap();
     let aliases = cache_net[&docker::project_network(project)]
         .aliases
         .clone()
@@ -565,7 +578,9 @@ async fn real_compose_neutralized_networks_project_volumes_and_read_only_repo_fi
     // Volume du projet.
     let mounts = cache_info.mounts.clone().unwrap_or_default();
     assert!(
-        mounts.iter().any(|m| m.name.as_deref() == Some(format!("{stable}_data").as_str())),
+        mounts
+            .iter()
+            .any(|m| m.name.as_deref() == Some(format!("{stable}_data").as_str())),
         "{mounts:?}"
     );
     // Copie du depot en lecture seule.
@@ -576,11 +591,26 @@ async fn real_compose_neutralized_networks_project_volumes_and_read_only_repo_fi
         .expect("montage du depot");
     assert_eq!(repo.rw, Some(false));
     assert_eq!(repo.source.as_deref(), copy.to_str());
-    let caps = cache_info.host_config.clone().unwrap().cap_add.unwrap_or_default();
-    assert!(caps.iter().all(|c| c.ends_with("SETGID") || c.ends_with("SETUID")), "{caps:?}");
+    let caps = cache_info
+        .host_config
+        .clone()
+        .unwrap()
+        .cap_add
+        .unwrap_or_default();
+    assert!(
+        caps.iter()
+            .all(|c| c.ends_with("SETGID") || c.ends_with("SETUID")),
+        "{caps:?}"
+    );
 
     bench.deployer.remove(deployment).await;
-    assert!(!bench.dir.join("files").join(deployment.to_string()).exists());
+    assert!(
+        !bench
+            .dir
+            .join("files")
+            .join(deployment.to_string())
+            .exists()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

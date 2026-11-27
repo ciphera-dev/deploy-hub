@@ -210,7 +210,10 @@ const SERVICE_DENIED: &[(&str, &str)] = &[
     ("userns_mode", "privilège de l'hôte : retirez userns_mode"),
     ("uts", "privilège de l'hôte : retirez uts"),
     ("cgroup", "privilège de l'hôte : retirez cgroup"),
-    ("cgroup_parent", "privilège de l'hôte : retirez cgroup_parent"),
+    (
+        "cgroup_parent",
+        "privilège de l'hôte : retirez cgroup_parent",
+    ),
     ("sysctls", "réglage du noyau : retirez sysctls"),
     (
         "runtime",
@@ -259,7 +262,10 @@ const BUILD_DENIED: &[(&str, &str)] = &[
         "contexte hors du dépôt : retirez additional_contexts",
     ),
     ("ssh", "agent SSH de l'hôte : retirez ssh"),
-    ("secrets", "fichier lu sur l'hôte : retirez secrets du build"),
+    (
+        "secrets",
+        "fichier lu sur l'hôte : retirez secrets du build",
+    ),
     ("cache_from", "cache hors de BuildKit : retirez cache_from"),
     ("cache_to", "cache hors de BuildKit : retirez cache_to"),
     (
@@ -356,9 +362,8 @@ const NETWORK_DECLARATION_KEYS: &[&str] = &[
 pub fn valid_alias(alias: &str) -> bool {
     let b = alias.as_bytes();
     (1..=63).contains(&b.len())
-        && b.iter().all(|c| {
-            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'.')
-        })
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'.'))
         && b[0].is_ascii_alphanumeric()
         && b[b.len() - 1].is_ascii_alphanumeric()
         && !alias.ends_with(INTERNAL_SUFFIX)
@@ -727,10 +732,7 @@ impl Policy<'_> {
             .and_then(Value::as_str)
             .is_none_or(|t| !t.starts_with('/'))
         {
-            self.deny(
-                format!("{at}.target"),
-                "chemin absolu du conteneur attendu",
-            );
+            self.deny(format!("{at}.target"), "chemin absolu du conteneur attendu");
         }
         let source = long.get("source").and_then(Value::as_str);
         let ok = match (self.mode, source) {

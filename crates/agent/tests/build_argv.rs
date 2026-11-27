@@ -1731,13 +1731,22 @@ async fn compose_repo_mount_is_copied_read_only_and_removed_on_failure() {
     let json = r#"{"name":"cp-x","services":{"web":{"build":{"context":"@DIR@","dockerfile":"Dockerfile"},"networks":{"default":null}},"db-init":{"image":"postgres:17","networks":{"default":null},"volumes":[{"type":"bind","source":"@DIR@/prisma/rls","target":"/rls","read_only":true,"bind":{"create_host_path":true}}]}},"networks":{"default":{"name":"cp-x_default"}}}"#;
     let repo = vec![
         ("compose.yaml", compose),
-        ("Dockerfile", "FROM busybox
-"),
-        ("prisma/rls/docker-init.sh", "#!/bin/sh
+        (
+            "Dockerfile",
+            "FROM busybox
+",
+        ),
+        (
+            "prisma/rls/docker-init.sh",
+            "#!/bin/sh
 true
-"),
-        ("prisma/rls/sql/grants.sql", "select 1;
-"),
+",
+        ),
+        (
+            "prisma/rls/sql/grants.sql",
+            "select 1;
+",
+        ),
     ];
     let method = BuildMethod::Compose {
         path: "compose.yaml".into(),
@@ -1763,7 +1772,8 @@ true
     let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&copy), 0o755);
     assert_eq!(mode(&copy.join("docker-init.sh")), 0o644);
-    let bundle: serde_json::Value = serde_json::from_str(built.compose.as_deref().unwrap()).unwrap();
+    let bundle: serde_json::Value =
+        serde_json::from_str(built.compose.as_deref().unwrap()).unwrap();
     let mount = &bundle["services"]["db-init"]["volumes"][0];
     assert_eq!(mount["source"], "ciphera-files/0");
     assert_eq!(mount["read_only"], true);
@@ -1776,7 +1786,8 @@ true
         })
         .collect();
     assert!(
-        logs.iter().any(|l| l.contains("prisma/rls") && l.contains("1 lien")),
+        logs.iter()
+            .any(|l| l.contains("prisma/rls") && l.contains("1 lien")),
         "{logs:?}"
     );
 
@@ -1802,8 +1813,14 @@ async fn compose_policy_violations_are_all_logged_and_reported() {
     privileged: true
 ";
     let backend = FakeBackend {
-        repo: vec![("compose.yaml", compose), ("Dockerfile", "FROM busybox
-")],
+        repo: vec![
+            ("compose.yaml", compose),
+            (
+                "Dockerfile",
+                "FROM busybox
+",
+            ),
+        ],
         ..Default::default()
     };
     let dir = BuildsDir::new();
@@ -1819,7 +1836,10 @@ async fn compose_policy_violations_are_all_logged_and_reported() {
     let Err(BuildError::Policy(e)) = result else {
         panic!("{result:?}");
     };
-    assert_eq!(e.paths(), ["services.web.cap_add[0]", "services.web.privileged"]);
+    assert_eq!(
+        e.paths(),
+        ["services.web.cap_add[0]", "services.web.privileged"]
+    );
     let logs: Vec<String> = messages
         .iter()
         .filter_map(|m| match m {
@@ -1828,7 +1848,10 @@ async fn compose_policy_violations_are_all_logged_and_reported() {
         })
         .collect();
     for at in e.paths() {
-        assert!(logs.iter().any(|l| l.starts_with("- ") && l.contains(at)), "{logs:?}");
+        assert!(
+            logs.iter().any(|l| l.starts_with("- ") && l.contains(at)),
+            "{logs:?}"
+        );
     }
     let failed = messages.iter().find_map(|m| match m {
         AgentToControl::DeployProgress {

@@ -113,7 +113,9 @@ impl Default for Budget {
 impl Budget {
     fn entry(&mut self) -> Result<(), String> {
         self.entries = self.entries.checked_sub(1).ok_or_else(|| {
-            format!("plus de {MAX_ENTRIES} fichiers et dossiers à copier : montez un dossier plus petit")
+            format!(
+                "plus de {MAX_ENTRIES} fichiers et dossiers à copier : montez un dossier plus petit"
+            )
         })?;
         Ok(())
     }
@@ -195,9 +197,19 @@ fn copy_dir(
     Ok(())
 }
 
-fn copy_file(src: &Path, dst: &Path, budget: &mut Budget, copied: &mut Copied) -> Result<(), String> {
+fn copy_file(
+    src: &Path,
+    dst: &Path,
+    budget: &mut Budget,
+    copied: &mut Copied,
+) -> Result<(), String> {
     budget.entry()?;
-    let too_big = || format!("plus de {} Mio à copier : montez moins de fichiers", MAX_BYTES >> 20);
+    let too_big = || {
+        format!(
+            "plus de {} Mio à copier : montez moins de fichiers",
+            MAX_BYTES >> 20
+        )
+    };
     let meta = std::fs::symlink_metadata(src).map_err(|e| e.to_string())?;
     if !meta.is_file() {
         copied.skipped += 1;
