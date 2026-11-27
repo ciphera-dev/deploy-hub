@@ -114,6 +114,7 @@ Les raisons de ces choix sont dans [docs/architecture/stack.md](docs/architectur
 |---|---|
 | Installation et exposition d'une instance | [docs/operations/installation.md](docs/operations/installation.md) |
 | Règles et limites des builds | [docs/operations/builds.md](docs/operations/builds.md) |
+| Fichiers Compose : accepté, neutralisé, refusé | [docs/operations/compose.md](docs/operations/compose.md) |
 | Certificats de l'instance | [docs/operations/certificats.md](docs/operations/certificats.md) |
 | Publier une release | [docs/operations/release.md](docs/operations/release.md) |
 | Signature et vérification des releases | [docs/security/release-signing.md](docs/security/release-signing.md) |

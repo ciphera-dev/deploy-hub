@@ -1,6 +1,6 @@
 # Builds : règles et limites
 
-Les builds sont exécutés par l'agent du nœud avec BuildKit (`buildkitd`) : Railpack par défaut, Dockerfile ou Compose. Ce document reprend les règles et les limites qui s'appliquent à chaque build.
+Les builds sont exécutés par l'agent du nœud avec BuildKit (`buildkitd`) : Railpack par défaut, Dockerfile ou Compose. Ce document reprend les règles et les limites qui s'appliquent à chaque build. Ce qu'un fichier Compose peut contenir est décrit dans [compose.md](compose.md).
 
 ## Directive `# syntax=` des Dockerfile
 
