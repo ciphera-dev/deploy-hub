@@ -1,0 +1,271 @@
+name: shop
+
+x-app-image: &app-image
+  build:
+    context: .
+    dockerfile: Dockerfile
+    target: runner
+  image: shop_app:local
+
+x-app-env: &app-env
+  NODE_ENV: ${NODE_ENV:-production}
+  APP_URL: ${APP_URL:-http://localhost:3000}
+  PORT: '3000'
+  DATABASE_URL: ${DATABASE_URL:-postgresql://shop_app@pgbouncer:6432/shop}
+  DIRECT_DATABASE_URL: ${DIRECT_DATABASE_URL:-postgresql://shop_migrate@postgres:5432/shop}
+  REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+  BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:-}
+  S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}
+  S3_ACCESS_KEY: ${S3_ACCESS_KEY:-}
+  S3_SECRET_KEY: ${S3_SECRET_KEY:-}
+  CLAMAV_HOST: ${CLAMAV_HOST:-clamav}
+
+x-hardening: &hardening
+  security_opt:
+    - no-new-privileges:true
+  cap_drop: [ALL]
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: '10m'
+      max-file: '3'
+
+services:
+  app:
+    <<: [*app-image, *hardening]
+    environment: *app-env
+    env_file:
+      - path: .env
+        required: false
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+      - /app/.next/cache:size=256m
+    expose:
+      - '3000'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      db-grants:
+        condition: service_completed_successfully
+      pgbouncer:
+        condition: service_started
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -qO- http://127.0.0.1:3000/api/health || exit 1']
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks: [shop]
+
+  worker:
+    <<: [*app-image, *hardening]
+    command: ['node', 'worker/index.js']
+    environment:
+      <<: *app-env
+      WORKER_ROLE: 'watcher,queue'
+    env_file:
+      - path: .env
+        required: false
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      db-grants:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      app:
+        condition: service_started
+    networks: [shop]
+
+  postgres:
+    image: postgres:16.11-alpine
+    <<: *hardening
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-shop}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+      POSTGRES_DB: ${POSTGRES_DB:-shop}
+      POSTGRES_INITDB_ARGS: '--data-checksums'
+    command:
+      - postgres
+      - -c
+      - log_statement=ddl
+      - -c
+      - log_connections=on
+      - -c
+      - log_disconnections=on
+      - -c
+      - log_line_prefix=%m [%p] %u@%d %a %h
+      - -c
+      - shared_preload_libraries=
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          'CMD-SHELL',
+          'pg_isready -U ${POSTGRES_USER:-shop} -d ${POSTGRES_DB:-shop}',
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    networks: [shop]
+
+  db-init:
+    image: postgres:16.11-alpine
+    <<: *hardening
+    restart: 'no'
+    cap_add: [DAC_READ_SEARCH]
+    environment:
+      PGHOST: postgres
+      PGPORT: '5432'
+      PGUSER: ${POSTGRES_USER:-shop}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-}
+      PGDATABASE: ${POSTGRES_DB:-shop}
+      CIPHERA_MIGRATE_PASSWORD: ${CIPHERA_MIGRATE_PASSWORD:-}
+      CIPHERA_APP_PASSWORD: ${CIPHERA_APP_PASSWORD:-}
+      CIPHERA_READONLY_PASSWORD: ${CIPHERA_READONLY_PASSWORD:-}
+    volumes:
+      - ./prisma/rls:/rls:ro
+    entrypoint: ['/bin/sh', '/rls/docker-init.sh']
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [shop]
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: builder
+    <<: *hardening
+    restart: 'no'
+    environment:
+      DATABASE_URL: ${DIRECT_DATABASE_URL:-}
+      DIRECT_DATABASE_URL: ${DIRECT_DATABASE_URL:-}
+    command: ['npx', 'prisma', 'migrate', 'deploy']
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    networks: [shop]
+
+  db-grants:
+    image: postgres:16.11-alpine
+    <<: *hardening
+    restart: 'no'
+    cap_add: [DAC_READ_SEARCH]
+    environment:
+      PGHOST: postgres
+      PGPORT: '5432'
+      PGUSER: ${POSTGRES_USER:-shop}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-}
+      PGDATABASE: ${POSTGRES_DB:-shop}
+    volumes:
+      - ./prisma/rls:/rls:ro
+    entrypoint: ['/bin/sh', '/rls/docker-init.sh']
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    networks: [shop]
+
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.24.1-p1
+    <<: *hardening
+    environment:
+      DB_HOST: postgres
+      DB_PORT: '5432'
+      DB_USER: ${POSTGRES_USER:-shop}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-}
+      DB_NAME: ${POSTGRES_DB:-shop}
+      POOL_MODE: transaction
+      AUTH_TYPE: scram-sha-256
+      LISTEN_PORT: '6432'
+    depends_on:
+      postgres:
+        condition: service_healthy
+    expose:
+      - '6432'
+    networks: [shop]
+
+  redis:
+    image: redis:7.4-alpine
+    <<: *hardening
+    user: redis
+    command: [redis-server, --appendonly, 'yes', --maxmemory-policy, noeviction]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+    networks: [shop]
+
+  minio:
+    image: minio/minio:RELEASE.2025-09-07T16-13-09Z
+    <<: *hardening
+    command: ['server', '/data', '--console-address', ':9001']
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-}
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ['CMD-SHELL', 'mc ready local || exit 1']
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    networks: [shop]
+
+  clamav:
+    image: clamav/clamav:1.4.3
+    <<: *hardening
+    cap_add: [CHOWN, SETGID, SETUID]
+    environment:
+      CLAMAV_NO_MILTERD: 'true'
+      FRESHCLAM_CHECKS: '1'
+    volumes:
+      - clamav-db:/var/lib/clamav
+    healthcheck:
+      test: ['CMD-SHELL', 'clamdcheck.sh || exit 1']
+      interval: 30s
+      timeout: 20s
+      retries: 6
+      start_period: 180s
+    networks: [shop]
+
+  mailhog:
+    image: mailhog/mailhog:v1.0.1
+    <<: *hardening
+    user: '1001:1001'
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m
+    networks: [shop]
+
+volumes:
+  postgres-data:
+    name: shop_postgres_data
+  redis-data:
+    name: shop_redis_data
+  minio-data:
+    name: shop_minio_data
+  clamav-db:
+    name: shop_clamav_db
+
+networks:
+  shop:
+    name: shop
+    driver: bridge

@@ -1,15 +1,35 @@
 //! Politique des fichiers Compose, appliquee avant tout `docker compose`
 //! (sur le fichier du depot) puis sur sa forme normalisee
-//! (`docker compose config`). Liste blanche : une cle inconnue est refusee.
+//! (`docker compose config`), et de nouveau au deploiement sur l'ensemble
+//! enregistre (`check_bundle`). Liste blanche : une cle inconnue est
+//! refusee. Toutes les violations sont collectees (`PolicyError`), chacune
+//! avec son emplacement et une phrase d'action.
 //!
 //! Refuses (une app deployee n'a aucun privilege de l'hote) : `privileged`,
-//! `network_mode`, `pid`, `ipc`, `cap_add`, `devices`, `security_opt` autre
-//! que `no-new-privileges`, volumes `bind` (seuls les volumes nommes et
-//! `tmpfs` sont acceptes, donc jamais le socket Docker), `ports` publies
-//! (c'est le proxy qui expose), reseaux declares (Ciphera place chaque
-//! service sur le reseau du projet), volumes externes ou avec pilote,
-//! `include`, `extends` vers un autre fichier, `env_file` et contexte ou
-//! Dockerfile de build hors du depot, entitlements et reseau du build.
+//! `network_mode`, `pid`, `ipc`, `devices`, `security_opt` autre que
+//! `no-new-privileges`, `ports` publies (c'est le proxy qui expose),
+//! volumes externes ou avec pilote, montage d'un chemin de l'hote, montage
+//! du depot en ecriture, `include`, `extends` vers un autre fichier,
+//! `env_file` et contexte ou Dockerfile de build hors du depot,
+//! entitlements et reseau du build.
+//!
+//! Acceptes sous condition :
+//! - `cap_add` : seulement `ALLOWED_CAP_ADD` (profil par defaut de Docker,
+//!   moins les capacites sensibles et celles que Ciphera retire a tout
+//!   conteneur, `docker::APP_CAP_DROP`) ;
+//! - `logging` : pilote `json-file` ou `local`, options `max-size`
+//!   (`MAX_LOG_SIZE` au plus), `max-file` (`MAX_LOG_FILES` au plus) et
+//!   `compress` seulement ;
+//! - dossier ou fichier du depot monte en lecture seule
+//!   (`./chemin:/cible:ro`) : le build en copie le contenu
+//!   (`repo_files`), l'ensemble enregistre ne designe que cette copie
+//!   (`repo_files::MARKER`).
+//!
+//! Acceptes et neutralises (avertissement au journal, `notices`) :
+//! reseaux declares (jamais crees ni rejoints : chaque service reste sur le
+//! reseau du projet, seuls ses `aliases` sont gardes), `name` d'un volume
+//! (le volume reste `<projet Compose>_<cle>`), `name` racine (Ciphera garde
+//! son nom de projet Compose).
 //!
 //! Les chemins sont verifies ici sans toucher au disque (forme lexicale) ;
 //! les liens symboliques sont verifies par `compose` (`confine`).
@@ -21,34 +41,100 @@ use serde_json::{Map, Value};
 use shared::ids::DeploymentId;
 
 use super::compose::ComposeFile;
+use super::repo_files;
 
-/// Cle refusee, avec son emplacement (`services.web.privileged`).
+/// Cle refusee, avec son emplacement (`services.web.privileged`) et une
+/// phrase d'action.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PolicyViolation {
     pub path: String,
-    pub reason: &'static str,
+    pub reason: String,
 }
 
 impl fmt::Display for PolicyViolation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Compose : {} refuse ({})", self.path, self.reason)
+        write!(f, "{} : {}", self.path, self.reason)
     }
 }
 
 impl std::error::Error for PolicyViolation {}
 
-type Checked = Result<(), PolicyViolation>;
+/// Toutes les violations d'un fichier (une au moins).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyError {
+    pub violations: Vec<PolicyViolation>,
+}
 
-fn deny(path: impl Into<String>, reason: &'static str) -> PolicyViolation {
-    PolicyViolation {
-        path: path.into(),
-        reason,
+impl PolicyError {
+    /// Emplacements des violations, dans l'ordre du fichier.
+    pub fn paths(&self) -> Vec<&str> {
+        self.violations.iter().map(|v| v.path.as_str()).collect()
     }
 }
 
-const HOST_PRIVILEGE: &str = "privilege de l'hote";
-const UNSUPPORTED: &str = "cle non prise en charge";
-const OUTSIDE: &str = "chemin hors du depot ou invalide";
+impl From<PolicyViolation> for PolicyError {
+    fn from(v: PolicyViolation) -> Self {
+        Self {
+            violations: vec![v],
+        }
+    }
+}
+
+/// Debut du message d'un fichier refuse (lu par le panneau pour l'afficher
+/// en liste : `web/src/features/deployments/format.ts`).
+pub const REFUSED: &str = "Fichier Compose refusé";
+/// Separateur des violations dans le message.
+pub const SEPARATOR: &str = " ; ";
+/// Taille au plus du message (octets) : la cause d'echec gardee par l'agent
+/// et le plan de controle est bornee a 512 ; la liste complete est au
+/// journal du deploiement.
+pub const MAX_SUMMARY_BYTES: usize = 500;
+
+impl fmt::Display for PolicyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let n = self.violations.len();
+        let mut out = if n > 1 {
+            format!("{REFUSED} ({n} points à corriger) : ")
+        } else {
+            format!("{REFUSED} : ")
+        };
+        let mut shown = 0;
+        for v in &self.violations {
+            let item = v.to_string();
+            let sep = if shown == 0 { "" } else { SEPARATOR };
+            // Place gardee pour la mention des violations non affichees.
+            let reserve = if shown + 1 < n { 80 } else { 0 };
+            if shown > 0 && out.len() + sep.len() + item.len() + reserve > MAX_SUMMARY_BYTES {
+                break;
+            }
+            out.push_str(sep);
+            out.push_str(&item);
+            shown += 1;
+        }
+        if shown < n {
+            out.push_str(SEPARATOR);
+            out.push_str(&format!(
+                "et {} autre(s), liste complète dans le journal du déploiement",
+                n - shown
+            ));
+        }
+        f.write_str(&out)
+    }
+}
+
+impl std::error::Error for PolicyError {}
+
+type Checked = Result<(), PolicyError>;
+
+fn violation(path: impl Into<String>, reason: impl Into<String>) -> PolicyViolation {
+    PolicyViolation {
+        path: path.into(),
+        reason: reason.into(),
+    }
+}
+
+const UNSUPPORTED: &str = "clé non prise en charge par Ciphera : retirez-la";
+const OUTSIDE: &str = "chemin hors du dépôt ou invalide : utilisez un chemin relatif du dépôt";
 
 /// Cles acceptees d'un service (avec leurs regles propres plus bas).
 const SERVICE_KEYS: &[&str] = &[
@@ -92,63 +178,227 @@ const SERVICE_KEYS: &[&str] = &[
     "dns",
     "dns_search",
     "links",
+    "cap_add",
     "cap_drop",
     "security_opt",
     "networks",
     "extends",
     "annotations",
     "attach",
+    "logging",
 ];
 
-/// Cles refusees d'un service, avec leur raison.
+/// Cles refusees d'un service, avec la phrase d'action.
 const SERVICE_DENIED: &[(&str, &str)] = &[
-    ("privileged", HOST_PRIVILEGE),
-    ("network_mode", "reseau de l'hote ou d'un autre conteneur"),
-    ("pid", "espace de noms PID de l'hote"),
-    ("ipc", "espace de noms IPC de l'hote"),
-    ("cap_add", "capacites ajoutees"),
-    ("devices", "peripheriques de l'hote"),
-    ("device_cgroup_rules", "peripheriques de l'hote"),
-    ("gpus", "peripheriques de l'hote"),
+    ("privileged", "privilège de l'hôte : retirez privileged"),
+    (
+        "network_mode",
+        "réseau de l'hôte ou d'un autre conteneur : retirez network_mode (chaque service est placé sur le réseau du projet)",
+    ),
+    ("pid", "espace de noms PID de l'hôte : retirez pid"),
+    ("ipc", "espace de noms IPC de l'hôte : retirez ipc"),
+    ("devices", "périphérique de l'hôte : retirez devices"),
+    (
+        "device_cgroup_rules",
+        "périphérique de l'hôte : retirez device_cgroup_rules",
+    ),
+    ("gpus", "périphérique de l'hôte : retirez gpus"),
     (
         "ports",
-        "port publie sur l'hote (le proxy expose le service)",
+        "port publié sur l'hôte : remplacez ports par expose (le proxy publie le service exposé)",
     ),
-    ("userns_mode", HOST_PRIVILEGE),
-    ("uts", HOST_PRIVILEGE),
-    ("cgroup", HOST_PRIVILEGE),
-    ("cgroup_parent", HOST_PRIVILEGE),
-    ("sysctls", HOST_PRIVILEGE),
-    ("runtime", HOST_PRIVILEGE),
-    ("isolation", HOST_PRIVILEGE),
-    ("volumes_from", "volumes d'un autre conteneur"),
-    ("external_links", "conteneur hors du projet"),
-    ("container_name", "nom de conteneur fixe"),
-    ("use_api_socket", "socket Docker"),
-    ("provider", "programme de l'hote"),
-    ("post_start", "commande privilegiee"),
-    ("pre_stop", "commande privilegiee"),
-    ("label_file", "fichier lu sur l'hote"),
-    ("configs", "fichier lu sur l'hote"),
-    ("secrets", "fichier lu sur l'hote"),
-    ("logging", "pilote de journaux de l'hote"),
+    ("userns_mode", "privilège de l'hôte : retirez userns_mode"),
+    ("uts", "privilège de l'hôte : retirez uts"),
+    ("cgroup", "privilège de l'hôte : retirez cgroup"),
+    ("cgroup_parent", "privilège de l'hôte : retirez cgroup_parent"),
+    ("sysctls", "réglage du noyau : retirez sysctls"),
+    (
+        "runtime",
+        "environnement d'exécution de l'hôte : retirez runtime",
+    ),
+    ("isolation", "privilège de l'hôte : retirez isolation"),
+    (
+        "volumes_from",
+        "volumes d'un autre conteneur : partagez plutôt un volume nommé",
+    ),
+    (
+        "external_links",
+        "conteneur hors du projet : retirez external_links",
+    ),
+    (
+        "container_name",
+        "nom de conteneur fixe : retirez container_name (Ciphera nomme les conteneurs)",
+    ),
+    ("use_api_socket", "socket Docker : retirez use_api_socket"),
+    ("provider", "programme de l'hôte : retirez provider"),
+    ("post_start", "commande privilégiée : retirez post_start"),
+    ("pre_stop", "commande privilégiée : retirez pre_stop"),
+    (
+        "label_file",
+        "fichier lu sur l'hôte : retirez label_file et écrivez les étiquettes dans labels",
+    ),
+    (
+        "configs",
+        "fichier lu sur l'hôte : retirez configs et montez un fichier du dépôt en lecture seule (./fichier:/cible:ro)",
+    ),
+    (
+        "secrets",
+        "fichier lu sur l'hôte : retirez secrets et passez la valeur par les variables du projet dans Ciphera",
+    ),
 ];
 
 const BUILD_DENIED: &[(&str, &str)] = &[
     (
         "entitlements",
-        "entitlement BuildKit (security.insecure, network.host)",
+        "entitlement BuildKit (security.insecure, network.host) : retirez entitlements",
     ),
-    ("network", "reseau du build"),
-    ("privileged", HOST_PRIVILEGE),
-    ("additional_contexts", "contexte hors du depot"),
-    ("ssh", "agent SSH de l'hote"),
-    ("secrets", "fichier lu sur l'hote"),
-    ("cache_from", "cache hors de BuildKit"),
-    ("cache_to", "cache hors de BuildKit"),
-    ("extra_hosts", "reseau du build"),
-    ("args", "arguments de build non pris en charge en v0.1"),
+    ("network", "réseau du build : retirez network"),
+    ("privileged", "privilège de l'hôte : retirez privileged"),
+    (
+        "additional_contexts",
+        "contexte hors du dépôt : retirez additional_contexts",
+    ),
+    ("ssh", "agent SSH de l'hôte : retirez ssh"),
+    ("secrets", "fichier lu sur l'hôte : retirez secrets du build"),
+    ("cache_from", "cache hors de BuildKit : retirez cache_from"),
+    ("cache_to", "cache hors de BuildKit : retirez cache_to"),
+    (
+        "extra_hosts",
+        "réseau du build : retirez extra_hosts du build",
+    ),
+    (
+        "args",
+        "arguments de build non pris en charge en v0.1 : retirez args (valeurs par défaut dans le Dockerfile)",
+    ),
 ];
+
+/// Capacites qu'un service peut ajouter (`cap_add`, avec ou sans prefixe
+/// `CAP_`, casse indifferente) : celles du profil par defaut de Docker,
+/// moins celles que Ciphera retire a tout conteneur d'application
+/// (`docker::APP_CAP_DROP` : `NET_RAW`, `MKNOD`, `AUDIT_WRITE`, `SETPCAP`).
+/// Les capacites hors de ce profil (`DAC_READ_SEARCH`, `SYS_ADMIN`,
+/// `NET_ADMIN`, `SYS_PTRACE`, `ALL`...) n'y sont jamais. Docker applique
+/// `cap_add` apres `cap_drop` : une capacite ajoutee ici l'emporte meme sur
+/// un `cap_drop: [ALL]`, jamais au-dela de ce profil.
+pub const ALLOWED_CAP_ADD: &[&str] = &[
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "FOWNER",
+    "FSETID",
+    "KILL",
+    "SETGID",
+    "SETUID",
+    "NET_BIND_SERVICE",
+    "SYS_CHROOT",
+    "SETFCAP",
+];
+
+/// Nom d'une capacite sans prefixe `CAP_`, en majuscules ; `None` si ce
+/// n'est pas un nom de capacite (`[A-Z0-9_]`).
+pub fn normalize_cap(cap: &str) -> Option<String> {
+    let upper = cap.trim().to_ascii_uppercase();
+    let name = upper.strip_prefix("CAP_").unwrap_or(&upper).to_string();
+    let ok = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    ok.then_some(name)
+}
+
+/// Capacite acceptee dans `cap_add`.
+pub fn allowed_cap(cap: &str) -> bool {
+    normalize_cap(cap).is_some_and(|c| ALLOWED_CAP_ADD.contains(&c.as_str()))
+}
+
+/// Taille au plus d'un fichier de journal (`logging.options.max-size`).
+pub const MAX_LOG_SIZE: u64 = 100 << 20;
+/// Fichiers de journal au plus (`logging.options.max-file`).
+pub const MAX_LOG_FILES: u64 = 10;
+/// Pilotes de journaux acceptes : locaux, lus par `docker logs`. Un pilote
+/// reseau (syslog, gelf, fluentd, awslogs...) enverrait les journaux hors du
+/// noeud, sans le filtrage de sortie des applications.
+pub const LOG_DRIVERS: &[&str] = &["json-file", "local"];
+
+/// Alias au plus d'un service sur le reseau du projet.
+pub const MAX_ALIASES: usize = 16;
+/// Suffixe des alias poses par Ciphera (`<service>.internal`).
+const INTERNAL_SUFFIX: &str = ".internal";
+
+/// Reglages d'un reseau d'un service ignores (le service est rattache au
+/// reseau du projet par Ciphera ; Docker attribue les adresses).
+pub const IGNORED_NETWORK_KEYS: &[&str] = &[
+    "ipv4_address",
+    "ipv6_address",
+    "mac_address",
+    "link_local_ips",
+    "priority",
+    "gw_priority",
+    "driver_opts",
+    "interface_name",
+];
+
+/// Cles d'un reseau declare, acceptees puisque le reseau n'est jamais cree.
+const NETWORK_DECLARATION_KEYS: &[&str] = &[
+    "name",
+    "driver",
+    "driver_opts",
+    "external",
+    "internal",
+    "attachable",
+    "ipam",
+    "labels",
+    "enable_ipv6",
+    "enable_ipv4",
+];
+
+/// Alias DNS d'un service : `[a-z0-9]`, `-` et `.` a l'interieur, 63
+/// caracteres au plus, jamais dans l'espace `.internal` de Ciphera.
+pub fn valid_alias(alias: &str) -> bool {
+    let b = alias.as_bytes();
+    (1..=63).contains(&b.len())
+        && b.iter().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'.')
+        })
+        && b[0].is_ascii_alphanumeric()
+        && b[b.len() - 1].is_ascii_alphanumeric()
+        && !alias.ends_with(INTERNAL_SUFFIX)
+}
+
+/// Octets d'une taille Compose ou Docker : entier, ou texte
+/// `<n>[b|k|m|g][b|ib]` (multiples de 1024).
+pub(crate) fn parse_size(v: &Value) -> Option<u64> {
+    match v {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => {
+            let s = s.trim().to_ascii_lowercase();
+            let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+            let n: u64 = s[..digits].parse().ok()?;
+            let unit = s[digits..].trim_start();
+            let unit = unit
+                .strip_suffix("ib")
+                .or_else(|| unit.strip_suffix('b'))
+                .unwrap_or(unit);
+            let shift = match unit {
+                "" => 0,
+                "k" => 10,
+                "m" => 20,
+                "g" => 30,
+                _ => return None,
+            };
+            n.checked_mul(1 << shift)
+        }
+        _ => None,
+    }
+}
+
+/// Entier positif (nombre ou texte).
+fn parse_count(v: &Value) -> Option<u64> {
+    match v {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
 
 /// Applique la politique a `file` (forme du depot ou normalisee). Aucune
 /// image interne de Ciphera (`shared::images::is_internal_ref`).
@@ -156,10 +406,12 @@ pub fn check(file: &ComposeFile) -> Checked {
     check_with(file, None)
 }
 
-/// Politique de l'ensemble a deployer (forme normalisee, images construites
-/// a la place des sections `build`) : une image interne n'y est acceptee que
-/// si c'est l'image construite du service lui-meme par le build du
-/// deploiement `built_by` (`built_image_of`).
+/// Politique de l'ensemble a deployer (forme normalisee reecrite par
+/// `compose::bundle` : images construites a la place des sections `build`,
+/// reseaux neutralises, noms de volumes du projet, copies des fichiers du
+/// depot) : une image interne n'y est acceptee que si c'est l'image
+/// construite du service lui-meme par le build du deploiement `built_by`
+/// (`built_image_of`).
 pub fn check_bundle(file: &ComposeFile, built_by: DeploymentId) -> Checked {
     check_with(file, Some(built_by))
 }
@@ -188,34 +440,40 @@ pub fn built_image_of(image: &str, service: &str, built_by: DeploymentId) -> boo
     !repo.is_empty() && repo != "staging" && name == service && tag == built_by.to_string()
 }
 
-fn check_with(file: &ComposeFile, bundle: Option<DeploymentId>) -> Checked {
-    let doc = file
-        .doc
-        .as_object()
-        .ok_or_else(|| deny("(racine)", "document Compose attendu"))?;
-    let project = doc.get("name").and_then(Value::as_str);
-    for (key, value) in doc {
-        match key.as_str() {
-            "name" | "version" => {}
-            k if k.starts_with("x-") => {}
-            "services" => services(file, value, bundle)?,
-            "volumes" => top_volumes(file, project, value)?,
-            "networks" if file.normalized => top_networks(project, value)?,
-            "networks" => {
-                return Err(deny(
-                    "networks",
-                    "reseau declare (chaque service est place sur le reseau du projet)",
-                ));
-            }
-            "include" => return Err(deny("include", "fichier inclus")),
-            other => return Err(deny(other, UNSUPPORTED)),
-        }
-    }
-    Ok(())
+/// Forme verifiee.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// Fichier du depot (YAML).
+    Repo,
+    /// Sortie de `docker compose config` au build.
+    Normalized,
+    /// Ensemble enregistre, reverifie au deploiement.
+    Bundle(DeploymentId),
 }
 
-fn object<'a>(value: &'a Value, path: &str) -> Result<&'a Map<String, Value>, PolicyViolation> {
-    value.as_object().ok_or_else(|| deny(path, "objet attendu"))
+struct Policy<'a> {
+    file: &'a ComposeFile,
+    mode: Mode,
+    out: Vec<PolicyViolation>,
+}
+
+fn check_with(file: &ComposeFile, bundle: Option<DeploymentId>) -> Checked {
+    let mode = match (bundle, file.normalized) {
+        (Some(d), _) => Mode::Bundle(d),
+        (None, true) => Mode::Normalized,
+        (None, false) => Mode::Repo,
+    };
+    let mut p = Policy {
+        file,
+        mode,
+        out: Vec::new(),
+    };
+    p.document();
+    if p.out.is_empty() {
+        Ok(())
+    } else {
+        Err(PolicyError { violations: p.out })
+    }
 }
 
 /// Valeur neutre : absente, `false`, liste ou objet vides.
@@ -228,56 +486,670 @@ fn is_empty(value: &Value) -> bool {
     }
 }
 
-fn services(file: &ComposeFile, value: &Value, bundle: Option<DeploymentId>) -> Checked {
-    for (name, svc) in object(value, "services")? {
-        let at = format!("services.{name}");
-        let svc = object(svc, &at)?;
-        for (key, v) in svc {
-            let path = format!("{at}.{key}");
-            if let Some((_, reason)) = SERVICE_DENIED.iter().find(|(k, _)| k == key) {
-                if is_empty(v) {
+impl Policy<'_> {
+    fn deny(&mut self, path: impl Into<String>, reason: impl Into<String>) {
+        self.out.push(violation(path, reason));
+    }
+
+    /// Table attendue ; sinon violation et `None`.
+    fn table<'v>(&mut self, value: &'v Value, path: &str) -> Option<&'v Map<String, Value>> {
+        let t = value.as_object();
+        if t.is_none() {
+            self.deny(path, "table attendue");
+        }
+        t
+    }
+
+    fn document(&mut self) {
+        let Some(doc) = self.file.doc.as_object() else {
+            self.deny("(racine)", "document Compose attendu (table YAML)");
+            return;
+        };
+        let project = doc.get("name").and_then(Value::as_str);
+        for (key, value) in doc {
+            match key.as_str() {
+                "name" | "version" => {}
+                k if k.starts_with("x-") => {}
+                "services" => self.services(value),
+                "volumes" => self.top_volumes(project, value),
+                "networks" => self.top_networks(project, value),
+                "include" => self.deny(
+                    "include",
+                    "fichier inclus : copiez ses services dans ce fichier",
+                ),
+                other => self.deny(other, UNSUPPORTED),
+            }
+        }
+    }
+
+    fn services(&mut self, value: &Value) {
+        let Some(services) = self.table(value, "services") else {
+            return;
+        };
+        for (name, svc) in services {
+            let at = format!("services.{name}");
+            let Some(svc) = self.table(svc, &at) else {
+                continue;
+            };
+            for (key, v) in svc {
+                let path = format!("{at}.{key}");
+                if let Some((_, reason)) = SERVICE_DENIED.iter().find(|(k, _)| k == key) {
+                    if !is_empty(v) {
+                        self.deny(path, *reason);
+                    }
                     continue;
                 }
-                return Err(deny(path, reason));
+                if key.starts_with("x-") {
+                    continue;
+                }
+                if !SERVICE_KEYS.contains(&key.as_str()) {
+                    self.deny(path, UNSUPPORTED);
+                    continue;
+                }
+                match key.as_str() {
+                    "image" => self.image(v, &path, name),
+                    "build" => self.build(v, &path),
+                    "volumes" => self.service_volumes(v, &path),
+                    "env_file" => self.env_file(v, &path),
+                    "security_opt" => self.security_opt(v, &path),
+                    "networks" => self.service_networks(v, &path),
+                    "extends" => self.extends(v, &path),
+                    "deploy" => self.deploy(v, &path),
+                    "scale" => self.replicas(v, &path),
+                    "labels" => self.labels(v, &path),
+                    "cap_add" => self.cap_add(v, &path),
+                    "logging" => self.logging(v, &path),
+                    _ => {}
+                }
             }
-            if key.starts_with("x-") {
+        }
+    }
+
+    /// Reference d'image d'un service : jamais une image interne de Ciphera
+    /// (normalisee : `docker.io/`, `index.docker.io/`,
+    /// `registry-1.docker.io/` retires ; voir `shared::validate::image`),
+    /// sauf, dans l'ensemble a deployer, l'image construite du service.
+    fn image(&mut self, value: &Value, path: &str, service: &str) {
+        let built_by = match self.mode {
+            Mode::Bundle(d) => Some(d),
+            _ => None,
+        };
+        match value.as_str() {
+            Some(i) if built_by.is_some_and(|d| built_image_of(i, service, d)) => {}
+            Some(i) if shared::validate::image(i).is_ok() => {}
+            Some(i) if shared::images::is_internal_ref(i) => self.deny(
+                path,
+                "image interne de Ciphera (réservée) : utilisez une image publique ou une section build",
+            ),
+            _ => self.deny(
+                path,
+                "référence d'image invalide : utilisez registre/dépôt:étiquette",
+            ),
+        }
+    }
+
+    fn build(&mut self, value: &Value, path: &str) {
+        let (context, dockerfile) = match value {
+            Value::String(ctx) => (Some(ctx.as_str()), None),
+            Value::Object(b) => {
+                for (key, v) in b {
+                    let at = format!("{path}.{key}");
+                    if let Some((_, reason)) = BUILD_DENIED.iter().find(|(k, _)| k == key) {
+                        if !is_empty(v) {
+                            self.deny(at, *reason);
+                        }
+                        continue;
+                    }
+                    if !matches!(key.as_str(), "context" | "dockerfile" | "target") {
+                        self.deny(at, UNSUPPORTED);
+                    } else if !v.is_string() {
+                        self.deny(at, "texte attendu");
+                    }
+                }
+                (
+                    b.get("context").and_then(Value::as_str),
+                    b.get("dockerfile").and_then(Value::as_str),
+                )
+            }
+            _ => {
+                self.deny(path, "table attendue");
+                return;
+            }
+        };
+        let file = self.file;
+        let Some(ctx) = inside(file, &file.base, context.unwrap_or(".")) else {
+            self.deny(format!("{path}.context"), OUTSIDE);
+            return;
+        };
+        if let Some(df) = dockerfile
+            && inside(file, &ctx, df).is_none()
+        {
+            self.deny(format!("{path}.dockerfile"), OUTSIDE);
+        }
+    }
+
+    fn service_volumes(&mut self, value: &Value, path: &str) {
+        let Some(items) = value.as_array() else {
+            self.deny(path, "liste attendue");
+            return;
+        };
+        for (i, item) in items.iter().enumerate() {
+            let at = format!("{path}[{i}]");
+            match item {
+                Value::String(short) => self.short_volume(short, &at),
+                Value::Object(long) => self.long_volume(long, &at),
+                _ => self.deny(at, "volume invalide"),
+            }
+        }
+    }
+
+    /// `source:cible[:options]` (fichier du depot seulement : la forme
+    /// normalisee est toujours longue).
+    fn short_volume(&mut self, short: &str, at: &str) {
+        let parts: Vec<&str> = short.split(':').collect();
+        // Une seule partie : volume anonyme (chemin du conteneur).
+        if parts.len() < 2 || named_volume(parts[0]) {
+            return;
+        }
+        let source = parts[0];
+        if self.mode != Mode::Repo || !relative_source(source) {
+            self.deny(at, BIND_HOST);
+            return;
+        }
+        if inside(self.file, &self.file.base, source).is_none() {
+            self.deny(at, BIND_OUTSIDE);
+            return;
+        }
+        if parts.len() > 3 || !parts[1].starts_with('/') {
+            self.deny(at, "montage invalide : écrivez ./chemin:/cible:ro");
+            return;
+        }
+        let opts: Vec<&str> = parts
+            .get(2)
+            .map(|o| o.split(',').collect())
+            .unwrap_or_default();
+        if let Some(bad) = opts.iter().find(|o| !matches!(**o, "ro" | "readonly")) {
+            self.deny(
+                at,
+                format!("option de montage {bad} refusée : gardez seulement :ro"),
+            );
+            return;
+        }
+        if opts.is_empty() {
+            self.deny(at, BIND_WRITE);
+        }
+    }
+
+    fn long_volume(&mut self, long: &Map<String, Value>, at: &str) {
+        match long.get("type").and_then(Value::as_str) {
+            Some("volume") => {
+                if let Some(source) = long.get("source") {
+                    match source.as_str() {
+                        Some(s) if named_volume(s) => {}
+                        _ => self.deny(at, BIND_HOST),
+                    }
+                }
+            }
+            Some("tmpfs") => {}
+            Some("bind") => self.bind(long, at),
+            _ => self.deny(at, BIND_HOST),
+        }
+    }
+
+    /// Montage `bind` (forme longue) : lecture seule, d'un chemin du depot
+    /// (fichier du depot : relatif ; normalise : absolu, dans le depot) ou,
+    /// dans l'ensemble enregistre, de la copie faite au build
+    /// (`repo_files::MARKER<n>`).
+    fn bind(&mut self, long: &Map<String, Value>, at: &str) {
+        for (key, v) in long {
+            match key.as_str() {
+                "type" | "source" | "target" | "read_only" => {}
+                "bind" => {
+                    let Some(opts) = v.as_object() else {
+                        self.deny(format!("{at}.bind"), "table attendue");
+                        continue;
+                    };
+                    for (k, o) in opts {
+                        match k.as_str() {
+                            "create_host_path" if o.is_boolean() => {}
+                            _ => self.deny(
+                                format!("{at}.bind.{k}"),
+                                "option de montage refusée (propagation, SELinux...) : retirez-la",
+                            ),
+                        }
+                    }
+                }
+                _ => self.deny(format!("{at}.{key}"), UNSUPPORTED),
+            }
+        }
+        if long
+            .get("target")
+            .and_then(Value::as_str)
+            .is_none_or(|t| !t.starts_with('/'))
+        {
+            self.deny(
+                format!("{at}.target"),
+                "chemin absolu du conteneur attendu",
+            );
+        }
+        let source = long.get("source").and_then(Value::as_str);
+        let ok = match (self.mode, source) {
+            (_, None) => false,
+            (Mode::Bundle(_), Some(s)) => repo_files::parse_marker(s).is_some(),
+            (Mode::Repo, Some(s)) => {
+                if !relative_source(s) && !s.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+                    self.deny(at, BIND_HOST);
+                    return;
+                }
+                inside(self.file, &self.file.base, s).is_some()
+            }
+            (Mode::Normalized, Some(s)) => {
+                Path::new(s).has_root() && inside(self.file, &self.file.base, s).is_some()
+            }
+        };
+        if !ok {
+            let reason = if matches!(self.mode, Mode::Bundle(_)) {
+                BIND_HOST
+            } else {
+                BIND_OUTSIDE
+            };
+            self.deny(at, reason);
+            return;
+        }
+        if long.get("read_only") != Some(&Value::Bool(true)) {
+            self.deny(at, BIND_WRITE);
+        }
+    }
+
+    fn env_file(&mut self, value: &Value, path: &str) {
+        let Some(paths) = env_file_paths(value) else {
+            self.deny(path, "liste de fichiers attendue");
+            return;
+        };
+        for (i, p) in paths.into_iter().enumerate() {
+            if inside(self.file, &self.file.base, p).is_none() {
+                self.deny(format!("{path}[{i}]"), OUTSIDE);
+            }
+        }
+    }
+
+    /// Etiquettes d'un service, en table ou en liste `cle=valeur`.
+    fn labels(&mut self, value: &Value, path: &str) {
+        let reserved = match value {
+            Value::Object(map) => map.keys().any(|k| reserved_label(k)),
+            Value::Array(items) => {
+                let mut reserved = false;
+                for item in items {
+                    let Some(entry) = item.as_str() else {
+                        self.deny(path, "texte attendu");
+                        return;
+                    };
+                    reserved |= reserved_label(entry.split('=').next().unwrap_or(entry));
+                }
+                reserved
+            }
+            Value::Null => false,
+            _ => {
+                self.deny(path, "table ou liste attendue");
+                return;
+            }
+        };
+        if reserved {
+            self.deny(
+                path,
+                "étiquette réservée à Ciphera (dev.ciphera.*) : renommez-la",
+            );
+        }
+    }
+
+    fn security_opt(&mut self, value: &Value, path: &str) {
+        let Some(items) = value.as_array() else {
+            self.deny(path, "liste attendue");
+            return;
+        };
+        if items.iter().any(|item| {
+            !matches!(
+                item.as_str(),
+                Some("no-new-privileges" | "no-new-privileges:true" | "no-new-privileges=true")
+            )
+        }) {
+            self.deny(
+                path,
+                "option de sécurité assouplie : gardez seulement no-new-privileges:true",
+            );
+        }
+    }
+
+    /// Reseaux d'un service. Fichier du depot et forme normalisee : tout
+    /// reseau nomme est accepte puis neutralise (le service reste sur le
+    /// reseau du projet) ; seuls ses `aliases` sont gardes. Ensemble
+    /// enregistre : le seul reseau `default`, avec au plus des alias.
+    fn service_networks(&mut self, value: &Value, path: &str) {
+        let bundle = matches!(self.mode, Mode::Bundle(_));
+        let mut aliases = 0;
+        match value {
+            Value::Null => {}
+            Value::Array(names) => {
+                for (i, n) in names.iter().enumerate() {
+                    let ok = n.as_str().is_some_and(|name| !bundle || name == "default");
+                    if !ok {
+                        self.deny(format!("{path}[{i}]"), NETWORK_IN_BUNDLE);
+                    }
+                }
+            }
+            Value::Object(nets) => {
+                for (net, cfg) in nets {
+                    let at = format!("{path}.{net}");
+                    if bundle && net != "default" {
+                        self.deny(at, NETWORK_IN_BUNDLE);
+                        continue;
+                    }
+                    if cfg.is_null() {
+                        continue;
+                    }
+                    let Some(cfg) = self.table(cfg, &at) else {
+                        continue;
+                    };
+                    for (k, v) in cfg {
+                        let at = format!("{at}.{k}");
+                        match k.as_str() {
+                            "aliases" => aliases += self.aliases(v, &at),
+                            k if !bundle && IGNORED_NETWORK_KEYS.contains(&k) => {}
+                            _ => self.deny(at, UNSUPPORTED),
+                        }
+                    }
+                }
+            }
+            _ => self.deny(path, "liste ou table attendue"),
+        }
+        if aliases > MAX_ALIASES {
+            self.deny(
+                path,
+                format!("trop d'alias ({MAX_ALIASES} au plus par service) : retirez-en"),
+            );
+        }
+    }
+
+    /// Alias d'un service ; renvoie leur nombre.
+    fn aliases(&mut self, value: &Value, path: &str) -> usize {
+        let Some(items) = value.as_array() else {
+            if !value.is_null() {
+                self.deny(path, "liste attendue");
+            }
+            return 0;
+        };
+        for (i, a) in items.iter().enumerate() {
+            if !a.as_str().is_some_and(valid_alias) {
+                self.deny(
+                    format!("{path}[{i}]"),
+                    "alias invalide : lettres minuscules, chiffres, - et . (63 caractères au plus, suffixe .internal réservé à Ciphera)",
+                );
+            }
+        }
+        items.len()
+    }
+
+    fn extends(&mut self, value: &Value, path: &str) {
+        match value {
+            Value::String(_) => {}
+            Value::Object(o) if o.keys().all(|k| k == "service") => {}
+            Value::Object(o) if o.contains_key("file") => self.deny(
+                format!("{path}.file"),
+                "service d'un autre fichier : copiez-le dans ce fichier",
+            ),
+            _ => self.deny(path, UNSUPPORTED),
+        }
+    }
+
+    fn replicas(&mut self, value: &Value, path: &str) {
+        if value.is_null() {
+            return;
+        }
+        match replica_count(value) {
+            Some(n) if n <= MAX_REPLICAS => {}
+            Some(_) => self.deny(path, "trop de répliques : 4 au plus par service"),
+            None => self.deny(path, "nombre de répliques invalide"),
+        }
+    }
+
+    /// Cles de `value` (table) dans `keys` ; sinon violations. Faux si ce
+    /// n'est pas une table.
+    fn only_keys(&mut self, value: &Value, at: &str, keys: &[&str]) -> bool {
+        let Some(t) = self.table(value, at) else {
+            return false;
+        };
+        for k in t.keys() {
+            if !keys.contains(&k.as_str()) {
+                self.deny(format!("{at}.{k}"), UNSUPPORTED);
+            }
+        }
+        true
+    }
+
+    fn deploy(&mut self, value: &Value, path: &str) {
+        if !self.only_keys(value, path, &["resources", "replicas", "restart_policy"]) {
+            return;
+        }
+        let Some(d) = value.as_object() else { return };
+        if let Some(r) = d.get("resources") {
+            let at = format!("{path}.resources");
+            if self.only_keys(r, &at, &["limits", "reservations"])
+                && let Some(r) = r.as_object()
+            {
+                if let Some(l) = r.get("limits") {
+                    self.only_keys(l, &format!("{at}.limits"), &["cpus", "memory", "pids"]);
+                }
+                if let Some(l) = r.get("reservations") {
+                    self.only_keys(l, &format!("{at}.reservations"), &["cpus", "memory"]);
+                }
+            }
+        }
+        if let Some(n) = d.get("replicas") {
+            self.replicas(n, &format!("{path}.replicas"));
+        }
+        if let Some(p) = d.get("restart_policy") {
+            self.only_keys(
+                p,
+                &format!("{path}.restart_policy"),
+                &["condition", "delay", "max_attempts", "window"],
+            );
+        }
+    }
+
+    fn cap_add(&mut self, value: &Value, path: &str) {
+        let items = match value {
+            Value::Null => return,
+            Value::Array(items) => items,
+            _ => {
+                self.deny(path, "liste attendue");
+                return;
+            }
+        };
+        for (i, item) in items.iter().enumerate() {
+            let at = format!("{path}[{i}]");
+            let Some(cap) = item.as_str().and_then(normalize_cap) else {
+                self.deny(at, "nom de capacité invalide : retirez-le");
+                continue;
+            };
+            if ALLOWED_CAP_ADD.contains(&cap.as_str()) {
                 continue;
             }
-            if !SERVICE_KEYS.contains(&key.as_str()) {
-                return Err(deny(path, UNSUPPORTED));
-            }
+            let reason = if crate::docker::APP_CAP_DROP.contains(&cap.as_str()) {
+                format!("capacité {cap} retirée par Ciphera à tous les conteneurs : retirez-la")
+            } else {
+                format!(
+                    "capacité {cap} refusée (sensible ou hors du profil par défaut de Docker) : retirez-la"
+                )
+            };
+            self.deny(at, reason);
+        }
+    }
+
+    fn logging(&mut self, value: &Value, path: &str) {
+        if value.is_null() {
+            return;
+        }
+        let Some(cfg) = self.table(value, path) else {
+            return;
+        };
+        for (key, v) in cfg {
+            let at = format!("{path}.{key}");
             match key.as_str() {
-                "image" => image(v, &path, bundle.map(|d| (name.as_str(), d)))?,
-                "build" => build(file, v, &path)?,
-                "volumes" => service_volumes(v, &path)?,
-                "env_file" => env_file(file, v, &path)?,
-                "security_opt" => security_opt(v, &path)?,
-                "networks" => service_networks(file, v, &path)?,
-                "extends" => extends(v, &path)?,
-                "deploy" => deploy(v, &path)?,
-                "scale" => replicas(v, &path)?,
-                "labels" => labels(v, &path)?,
-                _ => {}
+                "driver" => match v {
+                    Value::Null => {}
+                    Value::String(d) if LOG_DRIVERS.contains(&d.as_str()) => {}
+                    _ => self.deny(
+                        at,
+                        "pilote de journaux refusé : utilisez json-file ou local (un pilote réseau enverrait les journaux hors du nœud)",
+                    ),
+                },
+                "options" => {
+                    if v.is_null() {
+                        continue;
+                    }
+                    let Some(opts) = self.table(v, &at) else {
+                        continue;
+                    };
+                    for (k, o) in opts {
+                        let at = format!("{at}.{k}");
+                        let ok = match k.as_str() {
+                            "max-size" => {
+                                parse_size(o).is_some_and(|b| b > 0 && b <= MAX_LOG_SIZE)
+                            }
+                            "max-file" => {
+                                parse_count(o).is_some_and(|n| (1..=MAX_LOG_FILES).contains(&n))
+                            }
+                            "compress" => {
+                                o.is_boolean() || matches!(o.as_str(), Some("true" | "false"))
+                            }
+                            _ => {
+                                self.deny(
+                                    at,
+                                    "option de journaux refusée : gardez max-size, max-file ou compress",
+                                );
+                                continue;
+                            }
+                        };
+                        if !ok {
+                            self.deny(
+                                at,
+                                "valeur hors bornes : max-size jusqu'à 100m, max-file de 1 à 10, compress true ou false",
+                            );
+                        }
+                    }
+                }
+                _ => self.deny(at, UNSUPPORTED),
             }
         }
     }
-    Ok(())
+
+    /// Volumes du projet : nommes, sans pilote ni options (un pilote `local`
+    /// avec `o: bind` monterait un chemin de l'hote), jamais externes. Un
+    /// `name` est accepte puis ignore (le volume reste `<projet>_<cle>`,
+    /// propre au projet) ; dans l'ensemble enregistre, il vaut exactement
+    /// `<projet>_<cle>`.
+    fn top_volumes(&mut self, project: Option<&str>, value: &Value) {
+        let Some(volumes) = self.table(value, "volumes") else {
+            return;
+        };
+        for (key, v) in volumes {
+            let at = format!("volumes.{key}");
+            if !named_volume(key) {
+                self.deny(at, "nom de volume invalide : lettres, chiffres, _ . -");
+                continue;
+            }
+            if v.is_null() {
+                continue;
+            }
+            let Some(cfg) = self.table(v, &at) else {
+                continue;
+            };
+            for (k, val) in cfg {
+                let at = format!("{at}.{k}");
+                match k.as_str() {
+                    "labels" => {}
+                    "external" if is_empty(val) => {}
+                    "external" => self.deny(
+                        at,
+                        "volume externe : retirez external (Ciphera crée le volume, propre au projet)",
+                    ),
+                    "driver" | "driver_opts" => self.deny(
+                        at,
+                        "pilote de volume (chemin de l'hôte) : retirez driver et driver_opts",
+                    ),
+                    "name" => {
+                        let ok = match self.mode {
+                            Mode::Bundle(_) => project
+                                .is_some_and(|p| val.as_str() == Some(&format!("{p}_{key}"))),
+                            _ => val.is_string(),
+                        };
+                        if !ok {
+                            self.deny(at, "nom de volume hors du projet : retirez name");
+                        }
+                    }
+                    _ => self.deny(at, UNSUPPORTED),
+                }
+            }
+        }
+    }
+
+    /// Reseaux declares. Fichier du depot et forme normalisee : acceptes,
+    /// jamais crees ni rejoints (`compose::bundle` les retire). Ensemble
+    /// enregistre : seulement le reseau `default` pose par Compose (ancien
+    /// ensemble), remplace au deploiement par le reseau du projet.
+    fn top_networks(&mut self, project: Option<&str>, value: &Value) {
+        let Some(nets) = self.table(value, "networks") else {
+            return;
+        };
+        let bundle = matches!(self.mode, Mode::Bundle(_));
+        for (key, v) in nets {
+            let at = format!("networks.{key}");
+            if bundle && key != "default" {
+                self.deny(at, NETWORK_IN_BUNDLE);
+                continue;
+            }
+            if v.is_null() {
+                continue;
+            }
+            let Some(cfg) = self.table(v, &at) else {
+                continue;
+            };
+            for (k, val) in cfg {
+                let ok = if bundle {
+                    match k.as_str() {
+                        "name" => {
+                            project.is_some_and(|p| val.as_str() == Some(&format!("{p}_default")))
+                        }
+                        "ipam" | "external" => is_empty(val),
+                        "labels" => true,
+                        "driver" => val.as_str() == Some("bridge"),
+                        _ => false,
+                    }
+                } else {
+                    NETWORK_DECLARATION_KEYS.contains(&k.as_str())
+                };
+                if !ok {
+                    let reason = if bundle {
+                        NETWORK_IN_BUNDLE
+                    } else {
+                        UNSUPPORTED
+                    };
+                    self.deny(format!("{at}.{k}"), reason);
+                }
+            }
+        }
+    }
 }
 
-/// Reference d'image d'un service : jamais une image interne de Ciphera
-/// (normalisee : `docker.io/`, `index.docker.io/`, `registry-1.docker.io/`
-/// retires ; voir `shared::validate::image`), sauf, dans l'ensemble a
-/// deployer (`built_for` = nom du service et deploiement du build), l'image
-/// construite du service.
-fn image(value: &Value, path: &str, built_for: Option<(&str, DeploymentId)>) -> Checked {
-    match value.as_str() {
-        Some(i) if built_for.is_some_and(|(s, d)| built_image_of(i, s, d)) => Ok(()),
-        Some(i) if shared::validate::image(i).is_ok() => Ok(()),
-        Some(i) if shared::images::is_internal_ref(i) => {
-            Err(deny(path, "image interne de Ciphera (reservee)"))
-        }
-        _ => Err(deny(path, "reference d'image invalide")),
-    }
+const NETWORK_IN_BUNDLE: &str = "réseau déclaré dans l'ensemble enregistré : refaites le build (les réseaux sont neutralisés au build)";
+const BIND_HOST: &str = "chemin de l'hôte : utilisez un volume nommé, ou un chemin relatif du dépôt en lecture seule (./dossier:/cible:ro)";
+const BIND_OUTSIDE: &str =
+    "chemin hors du dépôt : montez un fichier ou un dossier du dépôt (./chemin:/cible:ro)";
+const BIND_WRITE: &str = "montage du dépôt en écriture : ajoutez :ro (read_only: true), ou utilisez un volume nommé pour les données écrites";
+
+/// Source relative d'un montage du depot (`.`, `./...`, `../...`).
+fn relative_source(s: &str) -> bool {
+    s == "." || s == ".." || s.starts_with("./") || s.starts_with("../")
 }
 
 /// Chemin d'un fichier ou dossier du depot : sans `$` ni caractere de shell,
@@ -314,90 +1186,10 @@ pub(crate) fn lexical(base: &Path, value: &str) -> PathBuf {
     out
 }
 
-fn build(file: &ComposeFile, value: &Value, path: &str) -> Checked {
-    let (context, dockerfile) = match value {
-        Value::String(ctx) => (Some(ctx.as_str()), None),
-        Value::Object(b) => {
-            for (key, v) in b {
-                let at = format!("{path}.{key}");
-                if let Some((_, reason)) = BUILD_DENIED.iter().find(|(k, _)| k == key) {
-                    if is_empty(v) {
-                        continue;
-                    }
-                    return Err(deny(at, reason));
-                }
-                if !matches!(key.as_str(), "context" | "dockerfile" | "target") {
-                    return Err(deny(at, UNSUPPORTED));
-                }
-                if !v.is_string() {
-                    return Err(deny(at, "texte attendu"));
-                }
-            }
-            (
-                b.get("context").and_then(Value::as_str),
-                b.get("dockerfile").and_then(Value::as_str),
-            )
-        }
-        _ => return Err(deny(path, "objet attendu")),
-    };
-    let ctx = inside(file, &file.base, context.unwrap_or("."))
-        .ok_or_else(|| deny(format!("{path}.context"), OUTSIDE))?;
-    if let Some(df) = dockerfile {
-        inside(file, &ctx, df).ok_or_else(|| deny(format!("{path}.dockerfile"), OUTSIDE))?;
-    }
-    Ok(())
-}
-
 fn named_volume(name: &str) -> bool {
     let mut b = name.bytes();
     b.next().is_some_and(|c| c.is_ascii_alphanumeric())
         && b.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
-}
-
-const BIND: &str = "montage d'un chemin de l'hote (seuls les volumes nommes sont acceptes)";
-
-fn service_volumes(value: &Value, path: &str) -> Checked {
-    let items = value
-        .as_array()
-        .ok_or_else(|| deny(path, "liste attendue"))?;
-    for (i, item) in items.iter().enumerate() {
-        let at = format!("{path}[{i}]");
-        match item {
-            Value::String(short) => {
-                let parts: Vec<&str> = short.split(':').collect();
-                // Une seule partie : volume anonyme (chemin du conteneur).
-                if parts.len() >= 2 && !named_volume(parts[0]) {
-                    return Err(deny(at, BIND));
-                }
-            }
-            Value::Object(long) => {
-                match long.get("type").and_then(Value::as_str) {
-                    Some("volume") => {}
-                    Some("tmpfs") => continue,
-                    _ => return Err(deny(at, BIND)),
-                }
-                if let Some(source) = long.get("source") {
-                    match source.as_str() {
-                        Some(s) if named_volume(s) => {}
-                        _ => return Err(deny(at, BIND)),
-                    }
-                }
-            }
-            _ => return Err(deny(at, "volume invalide")),
-        }
-    }
-    Ok(())
-}
-
-fn env_file(file: &ComposeFile, value: &Value, path: &str) -> Checked {
-    for (i, p) in env_file_paths(value)
-        .ok_or_else(|| deny(path, "liste de fichiers attendue"))?
-        .into_iter()
-        .enumerate()
-    {
-        inside(file, &file.base, p).ok_or_else(|| deny(format!("{path}[{i}]"), OUTSIDE))?;
-    }
-    Ok(())
 }
 
 /// Chemins d'un `env_file` (texte, liste de textes ou de `{path, ...}`).
@@ -426,69 +1218,6 @@ fn reserved_label(key: &str) -> bool {
         .starts_with(RESERVED_LABEL_PREFIX)
 }
 
-/// Etiquettes d'un service, en table ou en liste `cle=valeur`.
-fn labels(value: &Value, path: &str) -> Checked {
-    const RESERVED: &str = "etiquette reservee a Ciphera (dev.ciphera.*)";
-    let reserved = match value {
-        Value::Object(map) => map.keys().any(|k| reserved_label(k)),
-        Value::Array(items) => {
-            let mut reserved = false;
-            for item in items {
-                let entry = item.as_str().ok_or_else(|| deny(path, "texte attendu"))?;
-                reserved |= reserved_label(entry.split('=').next().unwrap_or(entry));
-            }
-            reserved
-        }
-        Value::Null => false,
-        _ => return Err(deny(path, "table ou liste attendue")),
-    };
-    if reserved {
-        return Err(deny(path, RESERVED));
-    }
-    Ok(())
-}
-
-fn security_opt(value: &Value, path: &str) -> Checked {
-    let items = value
-        .as_array()
-        .ok_or_else(|| deny(path, "liste attendue"))?;
-    for item in items {
-        match item.as_str() {
-            Some("no-new-privileges" | "no-new-privileges:true" | "no-new-privileges=true") => {}
-            _ => return Err(deny(path, "option de securite assouplie")),
-        }
-    }
-    Ok(())
-}
-
-fn service_networks(file: &ComposeFile, value: &Value, path: &str) -> Checked {
-    // Forme normalisee : le seul reseau `default` cree par Compose (Ciphera
-    // le remplace par le reseau du projet au deploiement).
-    let only_default = match value {
-        Value::Object(o) => o.len() == 1 && o.get("default").is_some_and(is_empty),
-        Value::Array(a) => a.len() == 1 && a[0] == "default",
-        _ => false,
-    };
-    if file.normalized && only_default {
-        return Ok(());
-    }
-    Err(deny(
-        path,
-        "reseau declare (chaque service est place sur le reseau du projet)",
-    ))
-}
-
-fn extends(value: &Value, path: &str) -> Checked {
-    match value {
-        Value::String(_) => Ok(()),
-        Value::Object(o) if o.keys().all(|k| k == "service") => Ok(()),
-        Value::Object(o) if o.contains_key("file") => {
-            Err(deny(format!("{path}.file"), "service d'un autre fichier"))
-        }
-        _ => Err(deny(path, UNSUPPORTED)),
-    }
-}
-
 /// Repliques au plus par service (`scale`, `deploy.replicas`) ; le service
 /// expose en a exactement une (verifie au plan de deploiement).
 pub const MAX_REPLICAS: u64 = 4;
@@ -496,115 +1225,71 @@ pub const MAX_REPLICAS: u64 = 4;
 /// Nombre de repliques d'un service : entier ou texte entier, au plus
 /// `MAX_REPLICAS`.
 pub(crate) fn replica_count(value: &Value) -> Option<u64> {
-    match value {
-        Value::Number(n) => n.as_u64(),
-        Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    }
+    parse_count(value)
 }
 
-fn replicas(value: &Value, path: &str) -> Checked {
-    if value.is_null() {
-        return Ok(());
-    }
-    match replica_count(value) {
-        Some(n) if n <= MAX_REPLICAS => Ok(()),
-        Some(_) => Err(deny(path, "trop de repliques (4 au plus par service)")),
-        None => Err(deny(path, "nombre de repliques invalide")),
-    }
-}
-
-fn deploy(value: &Value, path: &str) -> Checked {
-    let allowed = |v: &Value, at: &str, keys: &[&str]| -> Checked {
-        for k in object(v, at)?.keys() {
-            if !keys.contains(&k.as_str()) {
-                return Err(deny(format!("{at}.{k}"), UNSUPPORTED));
-            }
-        }
-        Ok(())
+/// Avertissements du journal du deploiement pour un fichier accepte
+/// (forme du depot) : ce qui est accepte mais neutralise ou ignore.
+pub fn notices(file: &ComposeFile) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(doc) = file.doc.as_object() else {
+        return out;
     };
-    allowed(value, path, &["resources", "replicas", "restart_policy"])?;
-    let d = object(value, path)?;
-    if let Some(r) = d.get("resources") {
-        let at = format!("{path}.resources");
-        allowed(r, &at, &["limits", "reservations"])?;
-        let r = object(r, &at)?;
-        if let Some(l) = r.get("limits") {
-            allowed(l, &format!("{at}.limits"), &["cpus", "memory", "pids"])?;
-        }
-        if let Some(l) = r.get("reservations") {
-            allowed(l, &format!("{at}.reservations"), &["cpus", "memory"])?;
-        }
+    if let Some(name) = doc.get("name").and_then(Value::as_str) {
+        out.push(format!(
+            "avertissement : name « {name} » ignoré, Ciphera garde son propre nom de projet Compose"
+        ));
     }
-    if let Some(n) = d.get("replicas") {
-        replicas(n, &format!("{path}.replicas"))?;
-    }
-    if let Some(p) = d.get("restart_policy") {
-        allowed(
-            p,
-            &format!("{path}.restart_policy"),
-            &["condition", "delay", "max_attempts", "window"],
-        )?;
-    }
-    Ok(())
-}
-
-/// Volumes du projet : nommes, sans pilote ni options (un pilote `local`
-/// avec `o: bind` monterait un chemin de l'hote), jamais externes. Forme
-/// normalisee : `name` vaut `<projet>_<cle>` (pose par Compose).
-fn top_volumes(file: &ComposeFile, project: Option<&str>, value: &Value) -> Checked {
-    for (key, v) in object(value, "volumes")? {
-        let at = format!("volumes.{key}");
-        if !named_volume(key) {
-            return Err(deny(at, "nom de volume invalide"));
-        }
-        if v.is_null() {
-            continue;
-        }
-        for (k, val) in object(v, &at)? {
-            match k.as_str() {
-                "labels" => {}
-                "external" if is_empty(val) => {}
-                "name"
-                    if file.normalized
-                        && project.is_some_and(|p| val.as_str() == Some(&format!("{p}_{key}"))) => {
-                }
-                "external" => return Err(deny(format!("{at}.external"), "volume externe")),
-                "driver" | "driver_opts" => {
-                    return Err(deny(
-                        format!("{at}.{k}"),
-                        "pilote de volume (chemin de l'hote)",
-                    ));
-                }
-                "name" => return Err(deny(format!("{at}.name"), "volume hors du projet")),
-                other => return Err(deny(format!("{at}.{other}"), UNSUPPORTED)),
+    let mut networks: Vec<String> = doc
+        .get("networks")
+        .and_then(Value::as_object)
+        .map(|n| n.keys().cloned().collect())
+        .unwrap_or_default();
+    let mut ignored = Vec::new();
+    let services = doc.get("services").and_then(Value::as_object);
+    for (svc, cfg) in services.into_iter().flatten() {
+        match cfg.get("networks") {
+            Some(Value::Array(names)) => {
+                networks.extend(names.iter().filter_map(Value::as_str).map(String::from));
             }
-        }
-    }
-    Ok(())
-}
-
-/// Forme normalisee : seulement le reseau `default` cree par Compose.
-fn top_networks(project: Option<&str>, value: &Value) -> Checked {
-    for (key, v) in object(value, "networks")? {
-        let at = format!("networks.{key}");
-        if key != "default" {
-            return Err(deny(at, "reseau declare"));
-        }
-        if v.is_null() {
-            continue;
-        }
-        for (k, val) in object(v, &at)? {
-            let ok = match k.as_str() {
-                "name" => project.is_some_and(|p| val.as_str() == Some(&format!("{p}_default"))),
-                "ipam" | "external" | "labels" => is_empty(val) || k == "labels",
-                "driver" => val.as_str() == Some("bridge"),
-                _ => false,
-            };
-            if !ok {
-                return Err(deny(format!("{at}.{k}"), "reseau modifie"));
+            Some(Value::Object(nets)) => {
+                for (net, c) in nets {
+                    networks.push(net.clone());
+                    for k in c.as_object().into_iter().flat_map(Map::keys) {
+                        if IGNORED_NETWORK_KEYS.contains(&k.as_str()) {
+                            ignored.push(format!("services.{svc}.networks.{net}.{k}"));
+                        }
+                    }
+                }
             }
+            _ => {}
         }
     }
-    Ok(())
+    networks.sort();
+    networks.dedup();
+    if !networks.is_empty() {
+        out.push(format!(
+            "avertissement : réseaux déclarés neutralisés (jamais créés ni rejoints) : {}. Chaque service reste sur le réseau du projet, ses alias sont gardés",
+            networks.join(", ")
+        ));
+    }
+    if !ignored.is_empty() {
+        out.push(format!(
+            "avertissement : réglages réseau ignorés (adresses attribuées par Docker sur le réseau du projet) : {}",
+            ignored.join(", ")
+        ));
+    }
+    for (key, v) in doc
+        .get("volumes")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(name) = v.get("name").and_then(Value::as_str) {
+            out.push(format!(
+                "avertissement : volumes.{key}.name « {name} » ignoré, le volume reste propre au projet (<projet Compose>_{key})"
+            ));
+        }
+    }
+    out
 }

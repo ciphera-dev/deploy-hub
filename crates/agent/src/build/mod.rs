@@ -22,6 +22,7 @@ pub mod compose_policy;
 pub mod dockerfile;
 pub mod local;
 pub mod railpack;
+pub mod repo_files;
 pub mod sandbox;
 
 use std::fmt;
@@ -38,11 +39,15 @@ use shared::ids::{DeploymentId, EnvironmentId, ProjectId};
 use tokio::sync::mpsc;
 
 use self::argv::{AllowedBin, InvalidArg, ValidatedArg};
-pub use self::compose_policy::PolicyViolation;
+pub use self::compose_policy::{PolicyError, PolicyViolation};
 pub use crate::buildkit::BuildkitLease;
 
 /// Dossier des builds (sous le StateDirectory 0700 de l'agent).
 pub const DEFAULT_BUILDS_DIR: &str = "/var/lib/ciphera-agent/builds";
+/// Copies des fichiers du depot montes en lecture seule par les services
+/// Compose (`repo_files`), par deploiement du build ; gardees avec
+/// l'ensemble Compose.
+pub const DEFAULT_FILES_DIR: &str = "/var/lib/ciphera-agent/files";
 /// Socket de `ciphera-buildkitd` sur l'hote (voir `infra`).
 pub const DEFAULT_BUILDKIT_SOCKET: &str = "/run/ciphera-agent/buildkit/buildkitd.sock";
 /// Message d'un build demande sans buildkitd (agent en mode degrade).
@@ -91,6 +96,9 @@ pub struct BuildConfig {
     /// Bac a sable de `railpack prepare` ; `None` (compte `ciphera-build`
     /// absent) : les builds Railpack echouent.
     pub prepare: Option<sandbox::PrepareConfig>,
+    /// Dossier des copies des fichiers du depot montes par Compose
+    /// (`repo_files`).
+    pub files_dir: String,
 }
 
 impl BuildConfig {
@@ -101,6 +109,7 @@ impl BuildConfig {
             buildkit_socket: DEFAULT_BUILDKIT_SOCKET.to_string(),
             askpass: std::env::current_exe()?,
             prepare,
+            files_dir: DEFAULT_FILES_DIR.to_string(),
         })
     }
 }
@@ -123,8 +132,8 @@ pub enum BuildError {
     Workdir(String),
     /// Un outil a echoue (code de sortie, delai, lancement impossible).
     Tool { tool: &'static str, message: String },
-    /// Fichier Compose refuse par la politique.
-    Policy(PolicyViolation),
+    /// Fichier Compose refuse par la politique (toutes ses violations).
+    Policy(PolicyError),
     /// Chemin de build absent ou hors du depot.
     Path(String),
     /// Fichier Compose illisible.
@@ -165,9 +174,15 @@ impl From<InvalidArg> for BuildError {
     }
 }
 
+impl From<PolicyError> for BuildError {
+    fn from(e: PolicyError) -> Self {
+        Self::Policy(e)
+    }
+}
+
 impl From<PolicyViolation> for BuildError {
     fn from(v: PolicyViolation) -> Self {
-        Self::Policy(v)
+        Self::Policy(v.into())
     }
 }
 
@@ -919,6 +934,18 @@ async fn run_stages<B: BuildBackend>(
     }
 }
 
+/// Copies des fichiers du depot d'un build en cours : supprimees a la
+/// liberation, sauf si le build a abouti (chemin retire).
+struct FilesGuard(Option<PathBuf>);
+
+impl Drop for FilesGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            repo_files::remove_dir(&dir);
+        }
+    }
+}
+
 /// Resultat d'un build une fois son dossier supprime : un echec de
 /// suppression apres un succes (images deja etiquetees) n'est qu'un
 /// avertissement (le prochain build du deploiement supprime ce reste).
@@ -1009,6 +1036,10 @@ async fn build_stages<B: BuildBackend>(
     let mut staged = Vec::new();
     let mut tagged = Vec::new();
     let mut bundle = None;
+    // Copies des fichiers du depot (Compose) : retirees si le build echoue
+    // ou est annule (`FilesGuard`), gardees avec l'ensemble sinon.
+    let files = repo_files::build_dir(Path::new(&cfg.files_dir), workdir.deployment());
+    let mut guard = FilesGuard(Some(files.clone()));
     let result = async {
         // buildkitd du projet, tenu jusqu'a la fin du build.
         let project = targets.project_uuid.ok_or(BuildError::Invalid(InvalidArg {
@@ -1062,6 +1093,7 @@ async fn build_stages<B: BuildBackend>(
                         path,
                         service,
                         &mut staged,
+                        &files,
                     )
                     .await?,
                 )
@@ -1087,6 +1119,7 @@ async fn build_stages<B: BuildBackend>(
         }
         return Err(e);
     }
+    guard.0 = None;
     // Etape `Image` encore ouverte : reussite rapportee par l'appelant.
     Ok(BuiltImages {
         images: tagged,

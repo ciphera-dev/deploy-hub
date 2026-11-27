@@ -148,6 +148,9 @@ pub struct DeployConfig {
     pub builds_dir: String,
     /// Dossier des deploiements Compose.
     pub deploys_dir: String,
+    /// Copies des fichiers du depot montes par Compose
+    /// (`build::repo_files`), gardees avec l'ensemble Compose du build.
+    pub files_dir: String,
     pub drain: Duration,
     /// Ecoute locale du panneau (`AgentConfig::panel_upstream`), seul amont
     /// admis pour la route du panneau.
@@ -159,6 +162,7 @@ impl DeployConfig {
         Self {
             builds_dir: build::DEFAULT_BUILDS_DIR.to_string(),
             deploys_dir: DEFAULT_DEPLOYS_DIR.to_string(),
+            files_dir: build::DEFAULT_FILES_DIR.to_string(),
             drain: DRAIN,
             panel_upstream: None,
         }
@@ -784,9 +788,16 @@ where
         })?;
         let value = serde_json::from_str(&text)
             .map_err(|_| DeployError::Compose("ensemble illisible".into()))?;
-        let mut plan =
-            ComposePlan::new(&value, service, spec.project_id, spec.deployment_id, bundle)
-                .map_err(DeployError::Compose)?;
+        let mut plan = ComposePlan::with_files(
+            &value,
+            service,
+            spec.project_id,
+            spec.deployment_id,
+            bundle,
+            crate::docker::AppLimits::node(),
+            Path::new(&self.cfg.files_dir),
+        )
+        .map_err(DeployError::Compose)?;
         plan.secure_exposed(spec.run_as.as_deref(), spec.read_only_rootfs)
             .map_err(DeployError::Compose)?;
         // Cles seules dans le fichier ; valeurs dans l'environnement de
@@ -1585,6 +1596,13 @@ where
         remove_path(Path::new(&format!("{}/{id}", self.cfg.builds_dir)));
         remove_path(Path::new(&self.deploy_dir(id)));
         let _ = self.db.remove_bundle(id);
+        self.remove_files(id);
+    }
+
+    /// Copies des fichiers du depot du build `id` (avec son ensemble
+    /// Compose).
+    fn remove_files(&self, id: DeploymentId) {
+        build::repo_files::remove(Path::new(&self.cfg.files_dir), id);
     }
 
     /// `ControlToAgent::RemoveDeployment` : operation en cours interrompue,
@@ -1653,6 +1671,7 @@ where
             }
             remove_path(Path::new(&format!("{}/{id}", self.cfg.builds_dir)));
             remove_path(Path::new(&self.deploy_dir(id)));
+            self.remove_files(id);
         } else {
             tracing::warn!("deploiement {id} : suppression incomplete, etat local garde");
         }
@@ -1821,6 +1840,34 @@ where
                 tracing::warn!("deploiement {id} : images : {e}");
             }
         }
+        if project.is_none() {
+            self.sweep_files();
+        }
+    }
+
+    /// Copies des fichiers du depot dont l'ensemble Compose n'existe plus
+    /// (suppression perdue, build interrompu entre la copie et
+    /// l'enregistrement) : supprimees, sauf pendant une operation du
+    /// deploiement. Etat local illisible : rien n'est supprime. Ordre des
+    /// lectures : dossiers, operations, puis ensembles (un build qui finit
+    /// entre-temps a deja enregistre son ensemble).
+    fn sweep_files(&self) {
+        let files = Path::new(&self.cfg.files_dir);
+        let candidates = build::repo_files::build_ids(files);
+        if candidates.is_empty() {
+            return;
+        }
+        let in_progress = self.ops.in_progress();
+        let Ok(bundles) = self.db.bundle_ids() else {
+            return;
+        };
+        for id in candidates {
+            if bundles.contains(&id) || in_progress.contains(&id) || self.ops.is_running(id) {
+                continue;
+            }
+            tracing::info!("fichiers du depot du build {id} sans ensemble Compose : supprimes");
+            build::repo_files::remove(files, id);
+        }
     }
 
     /// `ControlToAgent::RemoveProject` : plus aucune operation du projet
@@ -1901,7 +1948,9 @@ where
                 tracing::warn!("deploiement {id} : images : {e}");
             }
             self.db.remove_deployment(id)?;
-            let _ = self.db.remove_bundle(id);
+            if self.db.remove_bundle(id).is_ok() {
+                self.remove_files(id);
+            }
             let _ = self.db.remove_compose_updated(id, None);
         }
         if serving && let Err(e) = self.router.refresh(self.docker.as_ref(), &self.db).await {

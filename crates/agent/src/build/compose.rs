@@ -13,18 +13,26 @@
 //!    l'environnement> config --format json` (environnement vide et `.env`
 //!    du depot jamais lu : aucune variable `COMPOSE_*` ni interpolation
 //!    venue du depot ; volumes nommes d'apres ce projet Compose) ;
-//! 4. `compose_policy::check` sur la forme normalisee ; contextes et
+//! 4. `compose_policy::check` sur la forme normalisee ; fichiers du depot
+//!    montes en lecture seule copies (`repo_files`) ; contextes et
 //!    Dockerfiles resolus dans le depot ; build de chaque service.
+//!
+//! Une violation de la politique est journalisee (une ligne par point a
+//! corriger) puis rapportee en une seule erreur ; ce qui est accepte mais
+//! neutralise (reseaux declares, nom d'un volume...) est signale au journal
+//! (`compose_policy::notices`).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use proto::ImageRef;
-use serde_json::Value;
+use proto::{ImageRef, LogStream};
+use serde_json::{Map, Value, json};
 
 use super::argv::{self, AllowedBin, ValidatedArg};
-use super::compose_policy::{self, PolicyViolation, env_file_paths, lexical};
+use super::compose_policy::{self, PolicyError, PolicyViolation, env_file_paths, lexical};
 use super::dockerfile::{self, DockerfileTarget, split_file};
+use super::repo_files;
 use super::{BuildBackend, BuildError, ProgressSink, Staged, Targets, Workdir, confine};
 
 /// Taille maximale du fichier Compose lu.
@@ -45,7 +53,7 @@ pub struct ComposeFile {
 fn parse_error(reason: &'static str) -> PolicyViolation {
     PolicyViolation {
         path: "(fichier)".into(),
-        reason,
+        reason: reason.into(),
     }
 }
 
@@ -205,6 +213,114 @@ fn service_builds(file: &ComposeFile, src: &str) -> Result<Vec<ServiceBuild>, Bu
     Ok(out)
 }
 
+/// Politique appliquee a `file` ; chaque violation est d'abord ecrite au
+/// journal du deploiement (la cause d'echec, bornee, n'en garde que le
+/// debut).
+async fn checked(sink: &ProgressSink, file: &ComposeFile) -> Result<(), BuildError> {
+    if let Err(e) = compose_policy::check(file) {
+        log_violations(sink, &e).await;
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+async fn log_violations(sink: &ProgressSink, e: &PolicyError) {
+    sink.log(
+        LogStream::Stderr,
+        &format!(
+            "{} : {} point(s) à corriger",
+            compose_policy::REFUSED,
+            e.violations.len()
+        ),
+    )
+    .await;
+    for v in &e.violations {
+        sink.log(LogStream::Stderr, &format!("- {v}")).await;
+    }
+}
+
+/// Montages `bind` de la forme normalisee (tous en lecture seule, dans le
+/// depot : verifie par la politique) : chemin source de chacun, dans
+/// l'ordre des services puis des volumes.
+fn bind_sources(file: &ComposeFile) -> Vec<String> {
+    let mut out = Vec::new();
+    for (_, svc) in file.services() {
+        for v in svc
+            .get("volumes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if v.get("type").and_then(Value::as_str) == Some("bind")
+                && let Some(source) = v.get("source").and_then(Value::as_str)
+            {
+                out.push(source.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Copie les chemins du depot montes par les services (`bind_sources`)
+/// dans `files` (`repo_files`, dossier du build, recree) ; renvoie le
+/// numero de copie de chaque source. Une source qui sort du depot (lien
+/// symbolique) ou absente : refusee.
+async fn copy_mounts(
+    sink: &ProgressSink,
+    file: &ComposeFile,
+    src: &str,
+    files: &Path,
+) -> Result<BTreeMap<String, usize>, BuildError> {
+    let mut numbers: BTreeMap<String, usize> = BTreeMap::new();
+    let mut copies: Vec<PathBuf> = Vec::new();
+    for source in bind_sources(file) {
+        if numbers.contains_key(&source) {
+            continue;
+        }
+        let shown = Path::new(&source)
+            .strip_prefix(&file.root)
+            .unwrap_or(Path::new(&source))
+            .display()
+            .to_string();
+        let (_, canon) = confine(src, &file.root, Path::new(&source))
+            .map_err(|e| BuildError::Path(format!("montage {shown} : {e}")))?;
+        // Meme chemin resolu par deux sources : une seule copie.
+        let n = match copies.iter().position(|c| *c == canon) {
+            Some(n) => n,
+            None => {
+                copies.push(canon);
+                copies.len() - 1
+            }
+        };
+        numbers.insert(source, n);
+    }
+    repo_files::remove_dir(files);
+    if copies.is_empty() {
+        return Ok(numbers);
+    }
+    repo_files::private_dir(files).map_err(|e| BuildError::Workdir(e.to_string()))?;
+    let mut budget = repo_files::Budget::default();
+    for (n, canon) in copies.iter().enumerate() {
+        let rel = canon.strip_prefix(&file.root).unwrap_or(canon);
+        let copied = repo_files::copy(canon, &files.join(n.to_string()), &mut budget)
+            .map_err(|e| BuildError::Path(format!("montage {} : {e}", rel.display())))?;
+        let mut line = format!(
+            "fichiers du dépôt copiés pour un montage en lecture seule : {} ({} fichier(s), {} octets)",
+            rel.display(),
+            copied.files,
+            copied.bytes
+        );
+        if copied.skipped > 0 {
+            line.push_str(&format!(
+                ", {} lien(s) symbolique(s) ou fichier(s) spécial(aux) non copié(s)",
+                copied.skipped
+            ));
+        }
+        sink.log(LogStream::Stdout, &line).await;
+    }
+    Ok(numbers)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn build<B: BuildBackend>(
     backend: &B,
@@ -216,6 +332,7 @@ pub(crate) async fn build<B: BuildBackend>(
     user_path: &ValidatedArg,
     service: &str,
     staged: &mut Vec<Staged>,
+    files: &Path,
 ) -> Result<String, BuildError> {
     let src = src.as_str();
     let home = ValidatedArg::path(&workdir.home())?;
@@ -237,7 +354,10 @@ pub(crate) async fn build<B: BuildBackend>(
         std::fs::read_to_string(&file_canon).map_err(|e| BuildError::Compose(e.to_string()))?;
 
     let raw = ComposeFile::from_yaml(&text, &root, &base)?;
-    compose_policy::check(&raw)?;
+    checked(sink, &raw).await?;
+    for notice in compose_policy::notices(&raw) {
+        sink.log(LogStream::Stderr, &notice).await;
+    }
     check_read_files(&raw, src)?;
 
     let project = targets.compose_project()?;
@@ -251,12 +371,13 @@ pub(crate) async fn build<B: BuildBackend>(
         )
         .await?;
     let normalized = ComposeFile::from_normalized_json(&json, &root, &base)?;
-    compose_policy::check(&normalized)?;
+    checked(sink, &normalized).await?;
     if !normalized.services().any(|(name, _)| name == service) {
         return Err(BuildError::Compose(format!(
             "service expose {service:?} absent du fichier"
         )));
     }
+    let mounts = copy_mounts(sink, &normalized, src, files).await?;
     let mut built = Vec::new();
     for s in service_builds(&normalized, src)? {
         let staging = targets.staging(Some(&s.name));
@@ -267,15 +388,46 @@ pub(crate) async fn build<B: BuildBackend>(
         built.push((s.name.as_str().to_string(), target.clone()));
         staged.push(Staged { staging, target });
     }
-    Ok(bundle(&normalized, &built))
+    Ok(bundle(&normalized, &built, &mounts))
 }
 
-/// Ensemble a deployer : forme normalisee, chaque section `build` remplacee
-/// par l'image construite du service, `env_file` retire (deja fusionne dans
-/// `environment` ; le depot n'existera plus au deploiement).
-pub fn bundle(normalized: &ComposeFile, built: &[(String, ImageRef)]) -> String {
+/// Ensemble a deployer, depuis la forme normalisee :
+/// - chaque section `build` remplacee par l'image construite du service ;
+/// - `env_file` retire (deja fusionne dans `environment` ; le depot
+///   n'existera plus au deploiement) ;
+/// - reseaux neutralises : aucun reseau declare (section `networks` racine
+///   retiree), chaque service sur le seul reseau `default` (remplace au
+///   deploiement par le reseau du projet), avec ses alias ;
+/// - volumes du projet nommes `<projet Compose>_<cle>`, quel que soit leur
+///   `name` ;
+/// - montages du depot (`mounts` : source -> numero de copie) remplaces par
+///   le repere de leur copie (`repo_files::marker`), en lecture seule, sans
+///   creation du chemin.
+pub fn bundle(
+    normalized: &ComposeFile,
+    built: &[(String, ImageRef)],
+    mounts: &BTreeMap<String, usize>,
+) -> String {
     let mut doc = normalized.doc.clone();
-    if let Some(services) = doc.get_mut("services").and_then(Value::as_object_mut) {
+    let project = doc.get("name").and_then(Value::as_str).map(String::from);
+    let Some(root) = doc.as_object_mut() else {
+        return doc.to_string();
+    };
+    root.remove("networks");
+    if let (Some(project), Some(volumes)) = (
+        project.as_deref(),
+        root.get_mut("volumes").and_then(Value::as_object_mut),
+    ) {
+        for (key, v) in volumes.iter_mut() {
+            if v.is_null() {
+                *v = Value::Object(Map::new());
+            }
+            if let Some(v) = v.as_object_mut() {
+                v.insert("name".into(), Value::String(format!("{project}_{key}")));
+            }
+        }
+    }
+    if let Some(services) = root.get_mut("services").and_then(Value::as_object_mut) {
         for (name, svc) in services.iter_mut() {
             let Some(svc) = svc.as_object_mut() else {
                 continue;
@@ -286,7 +438,63 @@ pub fn bundle(normalized: &ComposeFile, built: &[(String, ImageRef)]) -> String 
             {
                 svc.insert("image".into(), Value::String(image.0.clone()));
             }
+            let aliases = service_aliases(svc.get("networks"));
+            let default = if aliases.is_empty() {
+                Value::Null
+            } else {
+                json!({ "aliases": aliases })
+            };
+            svc.insert("networks".into(), json!({ "default": default }));
+            for v in svc
+                .get_mut("volumes")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                let Some(v) = v.as_object_mut() else {
+                    continue;
+                };
+                if v.get("type").and_then(Value::as_str) != Some("bind") {
+                    continue;
+                }
+                let n = v
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .and_then(|s| mounts.get(s))
+                    .copied();
+                // Source sans copie : laissee telle quelle, refusee par
+                // `check_bundle` au deploiement.
+                if let Some(n) = n {
+                    v.insert("source".into(), Value::String(repo_files::marker(n)));
+                    v.insert("read_only".into(), Value::Bool(true));
+                    v.insert("bind".into(), json!({ "create_host_path": false }));
+                }
+            }
         }
     }
     doc.to_string()
+}
+
+/// Alias d'un service sur tous ses reseaux (`networks.<reseau>.aliases`),
+/// sans doublon, dans l'ordre.
+pub fn service_aliases(networks: Option<&Value>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for cfg in networks
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(Map::values)
+    {
+        for a in cfg
+            .get("aliases")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if !out.iter().any(|x| x == a) {
+                out.push(a.to_string());
+            }
+        }
+    }
+    out
 }

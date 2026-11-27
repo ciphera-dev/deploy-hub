@@ -252,6 +252,7 @@ impl Bench {
         let cfg = DeployConfig {
             builds_dir: format!("{dir}/builds"),
             deploys_dir: format!("{dir}/deploys"),
+            files_dir: format!("{dir}/files"),
             drain: DRAIN,
             panel_upstream: None,
         };
@@ -296,6 +297,7 @@ impl Bench {
             DeployConfig {
                 builds_dir: format!("{}/builds", self.dir),
                 deploys_dir: format!("{}/deploys", self.dir),
+                files_dir: format!("{}/files", self.dir),
                 drain: DRAIN,
                 panel_upstream: None,
             },
@@ -882,6 +884,7 @@ async fn cancel_during_build_cleans_up() {
         buildkit_socket: "/run/ciphera-agent/buildkit/buildkitd.sock".into(),
         askpass: PathBuf::from("/usr/local/bin/ciphera-agent"),
         prepare: None,
+        files_dir: format!("{}/files", bench.dir),
     };
     let backend = Arc::new(HangingBuild::default());
     let (tx, mut rx) = mpsc::channel(1024);
@@ -1106,6 +1109,7 @@ async fn switch_without_proxy_table_fails_safely_and_keeps_the_old_one() {
         DeployConfig {
             builds_dir: format!("{}/builds", bench.dir),
             deploys_dir: format!("{}/deploys", bench.dir),
+            files_dir: format!("{}/files", bench.dir),
             drain: DRAIN,
             panel_upstream: None,
         },
@@ -1223,6 +1227,7 @@ fn build_cfg(bench: &Bench) -> BuildConfig {
         buildkit_socket: "/run/ciphera-agent/buildkit/buildkitd.sock".into(),
         askpass: PathBuf::from("/usr/local/bin/ciphera-agent"),
         prepare: None,
+        files_dir: format!("{}/files", bench.dir),
     }
 }
 
@@ -2472,7 +2477,7 @@ fn replicas_over_cap_refused() {
     let mut bundle = compose_bundle();
     bundle["services"]["api"]["scale"] = json!(5);
     let err = limited_plan(&bundle).unwrap_err();
-    assert!(err.contains("repliques"), "{err}");
+    assert!(err.contains("répliques"), "{err}");
     let mut bundle = compose_bundle();
     bundle["services"]["api"]["deploy"] = json!({"replicas": 100});
     assert!(limited_plan(&bundle).is_err());
@@ -2573,6 +2578,7 @@ fn build_bundle_replaces_build_sections_with_built_images() {
             "web".into(),
             ImageRef("ciphera.invalid/shop-production/web:d".into()),
         )],
+        &Default::default(),
     ))
     .unwrap();
     assert_eq!(
@@ -4306,4 +4312,62 @@ async fn project_network_with_a_stopped_container_is_not_swept() {
 
     assert_eq!(bench.deployer.sweep_networks().await, 0);
     assert!(bench.docker.has_network(&net));
+}
+
+/// Fichiers du depot montes en lecture seule : la copie du build sert a
+/// chaque deploiement de son ensemble (rollback compris), part avec lui, et
+/// le balayage retire celle dont l'ensemble n'existe plus.
+#[tokio::test(start_paused = true)]
+async fn compose_repo_files_follow_the_bundle_lifecycle() {
+    let bench = Bench::new();
+    let (project, web) = (ProjectId::new(), ServiceId::new());
+    bench
+        .deployer
+        .apply_routes(vec![route("shop.example.com", Some(web))])
+        .await
+        .unwrap();
+    for n in 100..120 {
+        bench.probe.answer(format!("172.18.1.{n}").parse().unwrap());
+    }
+    let build = DeploymentId::new();
+    let mut with_mount = built_as(&compose_bundle(), build);
+    with_mount["services"]["api"]["volumes"] = json!([{
+        "type": "bind", "source": "ciphera-files/0", "target": "/rls",
+        "read_only": true, "bind": {"create_host_path": false}
+    }]);
+    bench.db.put_bundle(build, &with_mount.to_string()).unwrap();
+    let files = PathBuf::from(format!("{}/files", bench.dir));
+    let copy = files.join(build.to_string()).join("0");
+    std::fs::create_dir_all(&copy).unwrap();
+    std::fs::write(copy.join("init.sh"), "true\n").unwrap();
+    // Copie d'un build sans ensemble (build interrompu) : balayee.
+    let orphan = files.join(DeploymentId::new().to_string());
+    std::fs::create_dir_all(&orphan).unwrap();
+
+    let mount_source = |bench: &Bench| {
+        let file = bench.compose.file.lock().unwrap().clone().unwrap();
+        file["services"]["api"]["volumes"][0].clone()
+    };
+    bench
+        .deploy(&compose_deploy_spec(project, web, build))
+        .await
+        .0
+        .unwrap();
+    let mount = mount_source(&bench);
+    assert_eq!(mount["source"], copy.to_str().unwrap());
+    assert_eq!(mount["read_only"], true);
+    // Rollback : autre deploiement, meme ensemble, meme copie.
+    let mut rollback = compose_deploy_spec(project, web, DeploymentId::new());
+    rollback.compose.as_mut().unwrap().bundle = build;
+    bench.deploy(&rollback).await.0.unwrap();
+    assert_eq!(mount_source(&bench)["source"], copy.to_str().unwrap());
+
+    bench.deployer.sweep_orphans().await;
+    assert!(copy.join("init.sh").exists(), "copie d'un ensemble garde");
+    assert!(!orphan.exists(), "copie sans ensemble balayee");
+
+    // Deploiement du build supprime (retention) : ensemble et copie partent.
+    assert!(bench.deployer.remove(build).await);
+    assert!(bench.db.bundle(build).unwrap().is_none());
+    assert!(!files.join(build.to_string()).exists());
 }

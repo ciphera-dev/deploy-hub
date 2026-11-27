@@ -8,11 +8,19 @@
 //! - chaque service est force sur le reseau du projet : le reseau `default`
 //!   devient `ciphera-p-<project_id>` (externe, cree par l'agent) et toute
 //!   section `networks` d'un service est remplacee par `default` seul, avec
-//!   l'alias `<service>.internal` (la politique refuse deja les reseaux
-//!   declares) ;
+//!   l'alias `<service>.internal` et les alias du fichier (les reseaux
+//!   declares sont neutralises des le build, `build::compose::bundle`) ;
+//! - volumes du projet nommes `<projet Compose stable>_<cle>`, quel que soit
+//!   leur `name` ;
+//! - fichiers du depot montes en lecture seule : le repere de l'ensemble
+//!   (`repo_files::MARKER<n>`) devient la copie faite par le build
+//!   `built_by` (`<files_dir>/<built_by>/<n>`), qui doit exister ;
 //! - etiquettes de Ciphera (gere, projet, projet Compose ; deploiement pour
 //!   le service expose), `no-new-privileges` partout ;
-//! - journaux bornes (`logging` : meme rotation que les autres conteneurs,
+//! - capacites ajoutees limitees a `compose_policy::ALLOWED_CAP_ADD` (deja
+//!   verifie), capacites `docker::APP_CAP_DROP` toujours retirees ;
+//! - journaux bornes : `json-file` ou `local` avec rotation (`max-size` et
+//!   `max-file` du fichier dans les bornes de la politique, sinon
 //!   `docker::LOG_*`) ;
 //! - `env_file` retire (deja fusionne dans `environment` par la
 //!   normalisation ; le depot n'existe plus) ;
@@ -41,7 +49,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
@@ -50,8 +58,8 @@ use serde_json::{Map, Value, json};
 use shared::ids::{DeploymentId, ProjectId};
 
 use crate::build::argv::{self, AllowedBin, ValidatedArg};
-use crate::build::compose::ComposeFile;
-use crate::build::{BuildBackend, ProgressSink, compose_policy};
+use crate::build::compose::{ComposeFile, service_aliases};
+use crate::build::{BuildBackend, ProgressSink, compose_policy, repo_files};
 use crate::docker::{
     APP_CAP_DROP, APP_PIDS_LIMIT, APP_TMP_TMPFS, AppLimits, LOG_DRIVER, LOG_MAX_FILE, LOG_MAX_SIZE,
     MANAGED_LABEL, SPEC_LABEL, internal_alias, project_network, scope_labels,
@@ -90,25 +98,9 @@ fn err(m: impl Into<String>) -> String {
 /// Taille maximale d'un `tmpfs` et de `shm_size`, en octets.
 const MAX_TMPFS_BYTES: u64 = 256 << 20;
 
-/// Octets d'une taille Compose : entier, ou texte `<n>[b|k|m|g][b]`.
+/// Octets d'une taille Compose : entier, ou texte `<n>[b|k|m|g][b|ib]`.
 fn parse_bytes(v: &Value) -> Option<u64> {
-    match v {
-        Value::Number(n) => n.as_u64(),
-        Value::String(s) => {
-            let s = s.trim().to_ascii_lowercase();
-            let digits = s.bytes().take_while(u8::is_ascii_digit).count();
-            let n: u64 = s[..digits].parse().ok()?;
-            let shift = match s[digits..].trim_end_matches('b') {
-                "" => 0,
-                "k" => 10,
-                "m" => 20,
-                "g" => 30,
-                _ => return None,
-            };
-            n.checked_mul(1 << shift)
-        }
-        _ => None,
-    }
+    compose_policy::parse_size(v)
 }
 
 /// Taille bornee a `MAX_TMPFS_BYTES` ; absente, nulle ou illisible : le
@@ -263,6 +255,21 @@ fn bound_service(
             drop.push(cap.into());
         }
     }
+    // Capacites ajoutees : la liste de la politique seule (deja verifiee ;
+    // Docker applique `cap_add` apres `cap_drop`, une capacite de
+    // `APP_CAP_DROP` ajoutee reviendrait).
+    match svc.get_mut("cap_add") {
+        None => {}
+        Some(Value::Array(caps)) => {
+            caps.retain(|c| c.as_str().is_some_and(compose_policy::allowed_cap));
+            if caps.is_empty() {
+                svc.remove("cap_add");
+            }
+        }
+        Some(_) => {
+            svc.remove("cap_add");
+        }
+    }
 
     if let Some(shm) = svc.get("shm_size") {
         let bytes = bounded_size(Some(shm));
@@ -307,6 +314,96 @@ fn bound_service(
             let size = bounded_size(tmpfs.get("size"));
             tmpfs.insert("size".into(), json!(size));
         }
+    }
+    Ok(())
+}
+
+/// Journaux d'un service : pilote `json-file` ou `local` (celui du
+/// fichier s'il est l'un des deux, deja verifie par la politique), avec
+/// rotation : `max-size` et `max-file` du fichier dans les bornes de la
+/// politique, sinon ceux de Ciphera (`docker::LOG_*`) ; `compress` garde.
+/// Les options sont des textes (format attendu par Docker).
+fn rotated_logging(file: Option<&Value>) -> Value {
+    let driver = file
+        .and_then(|l| l.get("driver"))
+        .and_then(Value::as_str)
+        .filter(|d| compose_policy::LOG_DRIVERS.contains(d))
+        .unwrap_or(LOG_DRIVER);
+    let opts = file.and_then(|l| l.get("options"));
+    let text = |v: &Value| match v {
+        Value::String(s) => Some(s.trim().to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    };
+    let max_size = opts
+        .and_then(|o| o.get("max-size"))
+        .filter(|v| {
+            compose_policy::parse_size(v)
+                .is_some_and(|b| b > 0 && b <= compose_policy::MAX_LOG_SIZE)
+        })
+        .and_then(text)
+        .unwrap_or_else(|| LOG_MAX_SIZE.to_string());
+    let max_file = opts
+        .and_then(|o| o.get("max-file"))
+        .and_then(text)
+        .filter(|v| {
+            v.parse::<u64>()
+                .is_ok_and(|n| (1..=compose_policy::MAX_LOG_FILES).contains(&n))
+        })
+        .unwrap_or_else(|| LOG_MAX_FILE.to_string());
+    let mut options = Map::new();
+    options.insert("max-size".into(), Value::String(max_size));
+    options.insert("max-file".into(), Value::String(max_file));
+    if let Some(c) = opts
+        .and_then(|o| o.get("compress"))
+        .and_then(text)
+        .filter(|c| c == "true" || c == "false")
+    {
+        options.insert("compress".into(), Value::String(c));
+    }
+    json!({ "driver": driver, "options": options })
+}
+
+/// Montages du depot d'un service : le repere `repo_files::MARKER<n>`
+/// devient la copie `<files_dir>/<built_by>/<n>`, qui doit exister (ni
+/// lien symbolique, ni absente), montee en lecture seule sans creation du
+/// chemin. Tout autre montage `bind` est refuse (deja par la politique).
+fn mount_repo_files(
+    name: &str,
+    svc: &mut Map<String, Value>,
+    files_dir: &Path,
+    built_by: DeploymentId,
+) -> Result<(), String> {
+    let Some(Value::Array(volumes)) = svc.get_mut("volumes") else {
+        return Ok(());
+    };
+    for v in volumes {
+        let Some(vol) = v.as_object_mut() else {
+            continue;
+        };
+        if vol.get("type").and_then(Value::as_str) != Some("bind") {
+            continue;
+        }
+        let n = vol
+            .get("source")
+            .and_then(Value::as_str)
+            .and_then(repo_files::parse_marker)
+            .ok_or_else(|| format!("service {name} : montage d'un chemin de l'hote refuse"))?;
+        let copy = repo_files::build_dir(files_dir, built_by).join(n.to_string());
+        let present =
+            std::fs::symlink_metadata(&copy).is_ok_and(|m| m.is_dir() || m.is_file());
+        if !present {
+            return Err(format!(
+                "service {name} : copie des fichiers du depot absente (build {built_by}) : refaites le build"
+            ));
+        }
+        let source = copy
+            .to_str()
+            .ok_or_else(|| format!("service {name} : chemin de copie non UTF-8"))?;
+        vol.insert("source".into(), Value::String(source.to_string()));
+        vol.insert("read_only".into(), Value::Bool(true));
+        vol.insert("bind".into(), json!({ "create_host_path": false }));
     }
     Ok(())
 }
@@ -409,6 +506,28 @@ impl ComposePlan {
         built_by: DeploymentId,
         limits: AppLimits,
     ) -> Result<Self, String> {
+        Self::with_files(
+            bundle,
+            exposed,
+            project,
+            deployment,
+            built_by,
+            limits,
+            Path::new(crate::build::DEFAULT_FILES_DIR),
+        )
+    }
+
+    /// Comme `with_limits`, copies des fichiers du depot cherchees sous
+    /// `files_dir` (`repo_files`).
+    pub fn with_files(
+        bundle: &Value,
+        exposed: &str,
+        project: ProjectId,
+        deployment: DeploymentId,
+        built_by: DeploymentId,
+        limits: AppLimits,
+        files_dir: &Path,
+    ) -> Result<Self, String> {
         let stable_name = bundle
             .get("name")
             .and_then(Value::as_str)
@@ -443,8 +562,11 @@ impl ComposePlan {
                 let v = v
                     .as_object_mut()
                     .ok_or_else(|| format!("volume {key} invalide"))?;
-                v.entry("name")
-                    .or_insert_with(|| Value::String(format!("{stable_name}_{key}")));
+                // Toujours ce nom, meme si l'ensemble en porte un autre.
+                v.insert(
+                    "name".into(),
+                    Value::String(format!("{stable_name}_{key}")),
+                );
             }
         }
         doc.insert(
@@ -477,23 +599,24 @@ impl ComposePlan {
                 svc.insert("pull_policy".into(), json!("never"));
             }
             // Reseau `default` seul, avec l'alias `<service>.internal` (le
-            // nom nu reste l'alias pose par Compose).
+            // nom nu reste l'alias pose par Compose) et ceux du fichier.
+            let mut aliases: Vec<String> = internal_alias(name).into_iter().collect();
+            for a in service_aliases(svc.get("networks")) {
+                if compose_policy::valid_alias(&a) && !aliases.contains(&a) {
+                    aliases.push(a);
+                }
+            }
             svc.remove("networks");
-            if let Some(alias) = internal_alias(name) {
+            if !aliases.is_empty() {
                 svc.insert(
                     "networks".into(),
-                    json!({ "default": { "aliases": [alias] } }),
+                    json!({ "default": { "aliases": aliases } }),
                 );
             }
             svc.remove("env_file");
-            // Rotation des journaux (la politique refuse `logging`).
-            svc.insert(
-                "logging".into(),
-                json!({
-                    "driver": LOG_DRIVER,
-                    "options": { "max-size": LOG_MAX_SIZE, "max-file": LOG_MAX_FILE },
-                }),
-            );
+            let logging = rotated_logging(svc.get("logging"));
+            svc.insert("logging".into(), logging);
+            mount_repo_files(name, svc, files_dir, built_by)?;
             let labels = svc
                 .entry("labels")
                 .or_insert_with(|| Value::Object(Map::new()));

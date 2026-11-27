@@ -261,6 +261,7 @@ async fn start_buildkit_with_config(
         buildkit_socket: unused.to_str().unwrap().to_string(),
         askpass: std::env::current_exe().unwrap(),
         prepare: Some(prepare_config()),
+        files_dir: builds.with_file_name("files").to_str().unwrap().to_string(),
     };
     let backend = LocalBackend::connect(&unused)
         .unwrap()

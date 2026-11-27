@@ -114,7 +114,16 @@ impl BuildBackend for FakeBackend {
             return Ok(format!("{SHA}\n").into_bytes());
         }
         if call.args.iter().any(|a| a == "config") {
-            return Ok(self.compose_json.clone().unwrap_or_default().into_bytes());
+            // `@DIR@` : dossier du projet Compose, absolu (comme Compose).
+            let dir = call
+                .args
+                .iter()
+                .position(|a| a == "--project-directory")
+                .and_then(|i| std::fs::canonicalize(&call.args[i + 1]).ok())
+                .map(|d| d.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let json = self.compose_json.clone().unwrap_or_default();
+            return Ok(json.replace("@DIR@", &dir).into_bytes());
         }
         Ok(Vec::new())
     }
@@ -194,6 +203,7 @@ impl BuildsDir {
                 railpack: self.tools().join("railpack"),
                 mise: self.tools().join(format!("mise-{MISE_VERSION}")),
             }),
+            files_dir: format!("{}-files", self.0),
         }
     }
 }
@@ -202,6 +212,7 @@ impl Drop for BuildsDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
         let _ = std::fs::remove_dir_all(self.tools());
+        let _ = std::fs::remove_dir_all(format!("{}-files", self.0));
     }
 }
 
@@ -643,11 +654,19 @@ async fn symlinked_build_paths_outside_the_repo_are_refused() {
     );
 }
 
-/// Fichier Compose du depot, a la racine `/repo`.
-fn compose(text: &str) -> Result<(), compose_policy::PolicyViolation> {
+/// Fichier Compose du depot, a la racine `/repo` : toutes ses violations.
+fn compose_all(text: &str) -> Result<(), compose_policy::PolicyError> {
     let root = Path::new("/repo");
     let file = ComposeFile::from_yaml(text, root, root).expect("YAML valide");
     compose_policy::check(&file)
+}
+
+/// Fichier Compose du depot : sa violation, unique.
+fn compose(text: &str) -> Result<(), compose_policy::PolicyViolation> {
+    compose_all(text).map_err(|e| {
+        assert_eq!(e.violations.len(), 1, "une seule violation attendue : {e}");
+        e.violations.into_iter().next().unwrap()
+    })
 }
 
 #[test]
@@ -699,7 +718,8 @@ volumes:
         (svc("    network_mode: host\n"), "services.web.network_mode"),
         (svc("    pid: host\n"), "services.web.pid"),
         (svc("    ipc: host\n"), "services.web.ipc"),
-        (svc("    cap_add: [SYS_ADMIN]\n"), "services.web.cap_add"),
+        (svc("    cap_add: [SYS_ADMIN]\n"), "services.web.cap_add[0]"),
+        (svc("    logging: {driver: syslog}\n"), "services.web.logging.driver"),
         (svc("    devices: ['/dev/kvm:/dev/kvm']\n"), "services.web.devices"),
         (
             svc("    security_opt: ['seccomp:unconfined']\n"),
@@ -719,6 +739,7 @@ volumes:
         ),
         (svc("    volumes: ['/etc:/host-etc:ro']\n"), "services.web.volumes[0]"),
         (svc("    volumes: ['./data:/data']\n"), "services.web.volumes[0]"),
+        (svc("    volumes: ['../data:/data:ro']\n"), "services.web.volumes[0]"),
         (svc("    volumes: ['~/x:/data']\n"), "services.web.volumes[0]"),
         (
             svc("    volumes:\n      - type: bind\n        source: /\n        target: /host\n"),
@@ -734,7 +755,6 @@ volumes:
         ),
         (svc("    container_name: ciphera-postgres\n"), "services.web.container_name"),
         (svc("    sysctls: {net.ipv4.ip_forward: 1}\n"), "services.web.sysctls"),
-        (svc("    networks: [ciphera-internal]\n"), "services.web.networks"),
         (svc("    unknown_key: 1\n"), "services.web.unknown_key"),
         (svc("    env_file: ../../etc/shadow\n"), "services.web.env_file[0]"),
         (svc("    env_file: /etc/shadow\n"), "services.web.env_file[0]"),
@@ -768,17 +788,8 @@ volumes:
             "include",
         ),
         (
-            "services: {}\nnetworks:\n  host-net:\n    external: true\n    name: host\n"
-                .to_string(),
-            "networks",
-        ),
-        (
             "services: {}\nvolumes:\n  data:\n    external: true\n".to_string(),
             "volumes.data.external",
-        ),
-        (
-            "services: {}\nvolumes:\n  data:\n    name: ciphera-postgres-data\n".to_string(),
-            "volumes.data.name",
         ),
         (
             "services: {}\nvolumes:\n  data:\n    driver_opts: {type: none, o: bind, device: /etc}\n"
@@ -802,14 +813,23 @@ volumes:
     let normalized = br#"{"name":"shop","services":{"web":{"image":"nginx","networks":{"default":null}}},"networks":{"default":{"name":"shop_default","ipam":{}}},"volumes":{"data":{"name":"shop_data"}}}"#;
     let file = ComposeFile::from_normalized_json(normalized, root, root).unwrap();
     compose_policy::check(&file).unwrap();
+    // Reseau detourne (`ciphera-internal`) : accepte au build mais
+    // neutralise (voir `declared_networks_are_neutralized`), refuse dans
+    // l'ensemble enregistre.
     let hijack = br#"{"name":"shop","services":{"web":{"image":"nginx"}},"networks":{"default":{"name":"ciphera-internal","external":true}}}"#;
     let file = ComposeFile::from_normalized_json(hijack, root, root).unwrap();
-    assert!(compose_policy::check(&file).is_err());
+    compose_policy::check(&file).unwrap();
+    assert_eq!(
+        compose_policy::check_bundle(&file, DeploymentId::new())
+            .unwrap_err()
+            .paths(),
+        ["networks.default.external", "networks.default.name"]
+    );
     let bind = br#"{"name":"shop","services":{"web":{"image":"nginx","volumes":[{"type":"bind","source":"/var/run/docker.sock","target":"/var/run/docker.sock"}]}}}"#;
     let file = ComposeFile::from_normalized_json(bind, root, root).unwrap();
     assert_eq!(
-        compose_policy::check(&file).unwrap_err().path,
-        "services.web.volumes[0]"
+        compose_policy::check(&file).unwrap_err().paths(),
+        ["services.web.volumes[0]"]
     );
 }
 
@@ -1692,4 +1712,131 @@ async fn compose_project_named_after_the_uuids_not_the_names() {
         names.push(name);
     }
     assert_ne!(names[0], names[1], "meme nom de projet, autre UUID");
+}
+
+/// Montage du depot en lecture seule : copie du chemin monte (liens
+/// symboliques non suivis) dans le dossier des copies du build, ensemble qui
+/// ne designe que cette copie ; build en echec : copie retiree.
+#[cfg(unix)]
+#[tokio::test]
+async fn compose_repo_mount_is_copied_read_only_and_removed_on_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    let compose = "services:
+  web:
+    build: .
+  db-init:
+    image: postgres:17
+    volumes: ['./prisma/rls:/rls:ro']
+";
+    let json = r#"{"name":"cp-x","services":{"web":{"build":{"context":"@DIR@","dockerfile":"Dockerfile"},"networks":{"default":null}},"db-init":{"image":"postgres:17","networks":{"default":null},"volumes":[{"type":"bind","source":"@DIR@/prisma/rls","target":"/rls","read_only":true,"bind":{"create_host_path":true}}]}},"networks":{"default":{"name":"cp-x_default"}}}"#;
+    let repo = vec![
+        ("compose.yaml", compose),
+        ("Dockerfile", "FROM busybox
+"),
+        ("prisma/rls/docker-init.sh", "#!/bin/sh
+true
+"),
+        ("prisma/rls/sql/grants.sql", "select 1;
+"),
+    ];
+    let method = BuildMethod::Compose {
+        path: "compose.yaml".into(),
+        service: "web".into(),
+    };
+    let dir = BuildsDir::new();
+    let backend = FakeBackend {
+        repo: repo.clone(),
+        links: vec![("prisma/rls/compose-link", "../../compose.yaml")],
+        compose_json: Some(json.into()),
+        ..Default::default()
+    };
+    let spec = spec(method.clone());
+    let (result, messages) = run(&spec, &backend, &dir).await;
+    let built = result.unwrap_or_else(|e| panic!("{e}"));
+    let copy = PathBuf::from(format!("{}-files/{}/0", dir.0, spec.deployment_id));
+    assert_eq!(
+        std::fs::read_to_string(copy.join("sql/grants.sql")).unwrap(),
+        "select 1;
+"
+    );
+    assert!(std::fs::symlink_metadata(copy.join("compose-link")).is_err());
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&copy), 0o755);
+    assert_eq!(mode(&copy.join("docker-init.sh")), 0o644);
+    let bundle: serde_json::Value = serde_json::from_str(built.compose.as_deref().unwrap()).unwrap();
+    let mount = &bundle["services"]["db-init"]["volumes"][0];
+    assert_eq!(mount["source"], "ciphera-files/0");
+    assert_eq!(mount["read_only"], true);
+    assert!(!bundle.to_string().contains("prisma"), "{bundle}");
+    let logs: Vec<String> = messages
+        .iter()
+        .filter_map(|m| match m {
+            AgentToControl::LogLine(l) => Some(l.line.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        logs.iter().any(|l| l.contains("prisma/rls") && l.contains("1 lien")),
+        "{logs:?}"
+    );
+
+    // Build en echec apres la copie : copie retiree.
+    let backend = FakeBackend {
+        repo,
+        compose_json: Some(json.into()),
+        fail_build: true,
+        ..Default::default()
+    };
+    let spec = self::spec(method);
+    run(&spec, &backend, &dir).await.0.unwrap_err();
+    assert!(!Path::new(&format!("{}-files/{}", dir.0, spec.deployment_id)).exists());
+}
+
+/// Fichier refuse : chaque violation au journal, toutes dans l'erreur.
+#[tokio::test]
+async fn compose_policy_violations_are_all_logged_and_reported() {
+    let compose = "services:
+  web:
+    build: .
+    cap_add: [SYS_ADMIN]
+    privileged: true
+";
+    let backend = FakeBackend {
+        repo: vec![("compose.yaml", compose), ("Dockerfile", "FROM busybox
+")],
+        ..Default::default()
+    };
+    let dir = BuildsDir::new();
+    let (result, messages) = run(
+        &spec(BuildMethod::Compose {
+            path: "compose.yaml".into(),
+            service: "web".into(),
+        }),
+        &backend,
+        &dir,
+    )
+    .await;
+    let Err(BuildError::Policy(e)) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(e.paths(), ["services.web.cap_add[0]", "services.web.privileged"]);
+    let logs: Vec<String> = messages
+        .iter()
+        .filter_map(|m| match m {
+            AgentToControl::LogLine(l) => Some(l.line.clone()),
+            _ => None,
+        })
+        .collect();
+    for at in e.paths() {
+        assert!(logs.iter().any(|l| l.starts_with("- ") && l.contains(at)), "{logs:?}");
+    }
+    let failed = messages.iter().find_map(|m| match m {
+        AgentToControl::DeployProgress {
+            status: StageStatus::Failed { message },
+            ..
+        } => Some(message.clone()),
+        _ => None,
+    });
+    let failed = failed.expect("echec rapporte");
+    assert!(failed.contains("2 points à corriger"), "{failed}");
 }

@@ -82,6 +82,7 @@ impl Bench {
         let cfg = DeployConfig {
             builds_dir: dir.join("builds").to_str().unwrap().into(),
             deploys_dir: dir.join("deploys").to_str().unwrap().into(),
+            files_dir: dir.join("files").to_str().unwrap().into(),
             drain: Duration::from_secs(2),
             panel_upstream: None,
         };
@@ -449,6 +450,137 @@ async fn real_compose_deploy_forces_every_service_onto_the_project_network() {
         );
     }
     assert!(bench.routes.upstreams("shop.example.test").is_empty());
+}
+
+/// R61 : ensemble issu d'un fichier avec reseau declare, volume `name` et
+/// montage du depot en lecture seule (forme produite par
+/// `build::compose::bundle`) : reseau du projet seul, alias gardes, volume
+/// du projet, copie montee en lecture seule.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "Docker reel et docker compose : job agent-docker de la CI"]
+async fn real_compose_neutralized_networks_project_volumes_and_read_only_repo_files() {
+    for image in [APP_IMAGE, CACHE_IMAGE] {
+        pull(image).await;
+    }
+    let mut bench = Bench::new();
+    let (project, web) = (ProjectId::new(), ServiceId::new());
+    let stable = format!("it{}-production", &DeploymentId::new().to_string()[..8]);
+    bench.networks.push(docker::project_network(project));
+    bench.compose_projects.push(stable.clone());
+    bench.volumes.push(format!("{stable}_data"));
+    bench
+        .deployer
+        .apply_routes(vec![route("files.example.test", web)])
+        .await
+        .unwrap();
+    let deployment = DeploymentId::new();
+    bench
+        .compose_projects
+        .push(format!("ciphera-d-{deployment}"));
+    // Copie faite par le build (ici a la main).
+    let copy = bench.dir.join("files").join(deployment.to_string()).join("0");
+    std::fs::create_dir_all(&copy).unwrap();
+    std::fs::write(copy.join("index.html"), "r61
+").unwrap();
+    let bundle = json!({
+        "name": stable,
+        "services": {
+            "web": {
+                "image": APP_IMAGE,
+                "depends_on": {"cache": {"condition": "service_started", "required": true}},
+                "networks": {"default": null},
+                "volumes": [{"type": "bind", "source": "ciphera-files/0",
+                             "target": "/usr/share/nginx/html/r61", "read_only": true,
+                             "bind": {"create_host_path": false}}]
+            },
+            "cache": {
+                "image": CACHE_IMAGE,
+                "networks": {"default": {"aliases": ["kv"]}},
+                "cap_drop": ["ALL"],
+                "cap_add": ["SETGID", "SETUID"],
+                "volumes": [{"type": "volume", "source": "data", "target": "/data"}]
+            }
+        },
+        "volumes": {"data": {"name": format!("{stable}_data")}}
+    });
+    bench
+        .db
+        .put_bundle(deployment, &bundle.to_string())
+        .unwrap();
+    let spec = DeploySpec {
+        deployment_id: deployment,
+        service_id: web,
+        image: ImageRef(APP_IMAGE.into()),
+        internal_port: Some(80),
+        project_id: project,
+        healthcheck: Healthcheck {
+            path: "/r61/index.html".into(),
+            tries: 30,
+            interval_secs: 1,
+        },
+        compose: Some(ComposeDeploy {
+            service: "web".into(),
+            bundle: deployment,
+        }),
+        service_name: Some("web".into()),
+        env: Vec::new(),
+        environment_id: None,
+        run_as: None,
+        read_only_rootfs: false,
+    };
+    let (result, stages) = bench.deploy(&spec).await;
+    result.unwrap_or_else(|e| panic!("compose : {e} ({stages:?})"));
+
+    let api = Docker::connect_with_socket_defaults().unwrap();
+    let inspect = |project_name: String| {
+        let api = api.clone();
+        let docker = bench.docker.clone();
+        async move {
+            let c = docker
+                .list_managed(&[(COMPOSE_PROJECT_LABEL, project_name.as_str())])
+                .await
+                .unwrap()
+                .into_iter()
+                .next()
+                .expect("conteneur");
+            api.inspect_container(&c.id.0, None).await.unwrap()
+        }
+    };
+    let web_info = inspect(format!("ciphera-d-{deployment}")).await;
+    let cache_info = inspect(stable.clone()).await;
+    for info in [&web_info, &cache_info] {
+        let networks = info.network_settings.clone().unwrap().networks.unwrap();
+        assert_eq!(
+            networks.keys().cloned().collect::<Vec<_>>(),
+            vec![docker::project_network(project)]
+        );
+    }
+    let cache_net = cache_info.network_settings.clone().unwrap().networks.unwrap();
+    let aliases = cache_net[&docker::project_network(project)]
+        .aliases
+        .clone()
+        .unwrap_or_default();
+    assert!(aliases.iter().any(|a| a == "kv"), "{aliases:?}");
+    assert!(aliases.iter().any(|a| a == "cache.internal"), "{aliases:?}");
+    // Volume du projet.
+    let mounts = cache_info.mounts.clone().unwrap_or_default();
+    assert!(
+        mounts.iter().any(|m| m.name.as_deref() == Some(format!("{stable}_data").as_str())),
+        "{mounts:?}"
+    );
+    // Copie du depot en lecture seule.
+    let mounts = web_info.mounts.clone().unwrap_or_default();
+    let repo = mounts
+        .iter()
+        .find(|m| m.destination.as_deref() == Some("/usr/share/nginx/html/r61"))
+        .expect("montage du depot");
+    assert_eq!(repo.rw, Some(false));
+    assert_eq!(repo.source.as_deref(), copy.to_str());
+    let caps = cache_info.host_config.clone().unwrap().cap_add.unwrap_or_default();
+    assert!(caps.iter().all(|c| c.ends_with("SETGID") || c.ends_with("SETUID")), "{caps:?}");
+
+    bench.deployer.remove(deployment).await;
+    assert!(!bench.dir.join("files").join(deployment.to_string()).exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]
