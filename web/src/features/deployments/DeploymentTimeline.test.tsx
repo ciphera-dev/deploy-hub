@@ -48,3 +48,26 @@ it("annulé : l'étape interrompue est marquée annulée", () => {
   // Un rollback commence à « Démarrage » : Clonage, Build et Image ne sont pas passées.
   expect(stages().map((i) => i.state)).toEqual(["pending", "pending", "pending", "cancelled", "pending", "pending"]);
 });
+
+const COMPOSE_CAUSE =
+  "Fichier Compose refusé (2 points à corriger) : services.db-grants.cap_add[0] : capacité DAC_READ_SEARCH refusée (sensible ou hors du profil par défaut de Docker) : retirez-la ; services.db-init.cap_add[0] : capacité DAC_READ_SEARCH refusée (sensible ou hors du profil par défaut de Docker) : retirez-la";
+
+it("fichier Compose refusé sur plusieurs points : la cause liste chaque point à corriger", () => {
+  const d = byNumber(4807);
+  const refused = { ...d, error: COMPOSE_CAUSE, steps: d.steps.map((s) => (s.status === "failed" ? { ...s, message: COMPOSE_CAUSE } : s)) };
+  render(<DeploymentTimeline deployment={refused} />);
+  const alert = screen.getByRole("alert");
+  expect(alert).toHaveTextContent("Build : Fichier Compose refusé (2 points à corriger) :");
+  const items = within(within(alert).getByRole("list", { name: "Points à corriger" })).getAllByRole("listitem");
+  expect(items.map((li) => li.textContent)).toEqual([
+    "services.db-grants.cap_add[0] : capacité DAC_READ_SEARCH refusée (sensible ou hors du profil par défaut de Docker) : retirez-la",
+    "services.db-init.cap_add[0] : capacité DAC_READ_SEARCH refusée (sensible ou hors du profil par défaut de Docker) : retirez-la",
+  ]);
+});
+
+it("fichier Compose refusé sur un seul point : cause en une ligne, sans liste", () => {
+  const one = "Fichier Compose refusé : services.web.privileged : privilège de l'hôte : retirez privileged";
+  render(<DeploymentTimeline deployment={{ ...byNumber(4807), error: one, steps: byNumber(4807).steps.map((s) => (s.status === "failed" ? { ...s, message: one } : s)) }} />);
+  expect(screen.getByRole("alert")).toHaveTextContent(`Build : ${one}`);
+  expect(screen.queryByRole("list", { name: "Points à corriger" })).not.toBeInTheDocument();
+});

@@ -4,6 +4,7 @@ import { Icon, type IconName } from "@/design-system";
 
 import type { Deployment, DeploymentStatus } from "./api";
 import "./deployments.css";
+import { FailureCause } from "./FailureCause";
 import { formatStepSeconds, stageState, STAGES, type StageState } from "./format";
 
 // ProjectDeployments.jsx#StatusIcon et #Pipeline : pastille de statut et frise
@@ -66,7 +67,9 @@ export function DeploymentTimeline({ deployment: d }: { deployment: Deployment }
       {cause && (
         <div role="alert" style={{ display: "flex", alignItems: "center", gap: 12, padding: "14px 18px", borderRadius: 12, background: "rgba(239,68,68,.05)", border: "1px solid rgba(239,68,68,.18)" }}>
           <Icon name="CircleX" size={15} color="#f87171" />
-          <span style={{ flex: 1, font: "400 12px/1.4 var(--font-sans)", color: "var(--text-body)" }}>{failedStage ? `${failedStage.label} : ${cause}` : cause}</span>
+          <div style={{ flex: 1, font: "400 12px/1.4 var(--font-sans)", color: "var(--text-body)" }}>
+            <FailureCause message={cause} prefix={failedStage?.label} />
+          </div>
         </div>
       )}
     </div>

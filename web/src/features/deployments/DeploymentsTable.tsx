@@ -7,6 +7,7 @@ import { copyText } from "@/lib/clipboard";
 
 import { isActive, type Deployment, type DeploymentStatus } from "./api";
 import { Author, RollbackModal } from "./DeploymentDetail";
+import { FailureCause } from "./FailureCause";
 import { deploymentTitle, formatDuration, formatStepSeconds, shortSha, stageLabel, STATUS_VIEW } from "./format";
 import type { useDeploymentActions } from "./useDeploymentActions";
 
@@ -146,7 +147,9 @@ export function DeployRow({ deployment: d, open, onToggle, actions }: { deployme
           {d.status === "failed" && d.error && (
             <div style={{ display: "flex", alignItems: "center", gap: 12, padding: "14px 18px", borderRadius: 12, background: "rgba(239,68,68,.05)", border: "1px solid rgba(239,68,68,.18)", marginBottom: 10 }}>
               <Icon name="CircleX" size={15} color="#f87171" />
-              <span style={{ flex: 1, font: "400 12px/1.4 var(--font-sans)", color: "var(--text-body)" }}>{d.error}</span>
+              <div style={{ flex: 1, font: "400 12px/1.4 var(--font-sans)", color: "var(--text-body)" }}>
+                <FailureCause message={d.error} />
+              </div>
               {actions.canDeploy && (
                 <Button size="sm" disabled={actions.busy || !actions.canRedeploy} onClick={() => void actions.redeploy(d.project_id)}>
                   Relancer

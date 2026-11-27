@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
@@ -209,6 +209,24 @@ it("échec du premier déploiement : la cause est affichée", async () => {
   expect(await screen.findByText("Échec du déploiement", {}, { timeout: 6000 })).toBeInTheDocument();
   expect(screen.getByRole("alert")).toHaveTextContent("pnpm install a échoué (ERR_PNPM_LOCKFILE)");
   expect(screen.getAllByRole("listitem").map((li) => li.getAttribute("data-state"))).toEqual(["done", "failed", "pending", "pending"]);
+}, 15000);
+
+it("échec du premier déploiement sur un fichier Compose refusé : chaque point à corriger est listé", async () => {
+  const failed = DEPLOYMENTS.find((d) => d.number === 4807)!;
+  const cause = "Fichier Compose refusé (2 points à corriger) : services.db-grants.cap_add[0] : capacité DAC_READ_SEARCH refusée : retirez-la ; services.db-init.cap_add[0] : capacité DAC_READ_SEARCH refusée : retirez-la";
+  deployReply = () => HttpResponse.json({ ...failed, status: "queued", steps: [], error: null }, { status: 201 });
+  polled = () => HttpResponse.json({ ...failed, error: cause });
+  renderModal();
+  pickRepository();
+  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  expect(await screen.findByText("Échec du déploiement", {}, { timeout: 6000 })).toBeInTheDocument();
+  const alert = screen.getByRole("alert");
+  expect(alert).toHaveTextContent("Fichier Compose refusé (2 points à corriger) :");
+  const items = within(within(alert).getByRole("list", { name: "Points à corriger" })).getAllByRole("listitem");
+  expect(items.map((li) => li.textContent)).toEqual([
+    "services.db-grants.cap_add[0] : capacité DAC_READ_SEARCH refusée : retirez-la",
+    "services.db-init.cap_add[0] : capacité DAC_READ_SEARCH refusée : retirez-la",
+  ]);
 }, 15000);
 
 it("déploiement refusé : le projet reste créé, le message s'affiche", async () => {

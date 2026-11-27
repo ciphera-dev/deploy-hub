@@ -1,6 +1,7 @@
 import { Icon, StatusDot } from "@/design-system";
 import "@/features/deployments/deployments.css";
 import { isActive, type Deployment, type DeploymentStage } from "@/features/deployments/api";
+import { FailureCause } from "@/features/deployments/FailureCause";
 import { formatStepSeconds } from "@/features/deployments/format";
 
 // Projects.jsx#DeployAnim + étape 3 de NewProjectModal : progression du premier
@@ -75,7 +76,7 @@ export function DeployProgress({ deployment: d, subtitle }: { deployment: Deploy
       </div>
       {d?.status === "failed" && d.error && (
         <div role="alert" style={{ padding: "10px 14px", borderRadius: "var(--radius-lg)", background: "rgba(239,68,68,.05)", border: "1px solid rgba(239,68,68,.18)", font: "400 12px/1.4 var(--font-sans)", color: "var(--text-body)" }}>
-          {d.error}
+          <FailureCause message={d.error} />
         </div>
       )}
       <section aria-label="Logs de build" style={{ padding: "18px 16px", borderRadius: "var(--radius-lg)", background: "var(--gray-0)", border: "1px solid var(--border-default)", font: "400 12px/1.5 var(--font-sans)", color: "var(--text-subtle)" }}>
