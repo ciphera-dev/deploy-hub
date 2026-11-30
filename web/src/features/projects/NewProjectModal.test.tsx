@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
@@ -433,4 +433,55 @@ it("détection : chargement annoncé pendant la lecture du dépôt", async () =>
   filesReply = () => new Promise<Response>(() => {}) as unknown as Response;
   await importAndCompose();
   expect(await screen.findByText("Recherche des fichiers Compose…")).toBeInTheDocument();
+});
+
+it("détection : branche tapée à la main, fichiers cherchés après une pause de frappe", async () => {
+  await importAndCompose();
+  await screen.findByRole("combobox", { name: "Fichier Compose" });
+  await choose("Branche", "Autre…");
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    const input = screen.getByLabelText("Branche");
+    for (const value of ["f", "fe", "fea", "feat"]) fireEvent.change(input, { target: { value } });
+    // Aucune recherche pendant la frappe.
+    expect(scans.filter((s) => s.startsWith("compose-files") && !s.endsWith("branch=main"))).toEqual([]);
+    expect(screen.getByText("Recherche des fichiers Compose…")).toBeInTheDocument();
+    await act(() => vi.advanceTimersByTimeAsync(500));
+    await waitFor(() => expect(scans).toContain("compose-files?repo=acme%2Fweb&branch=feat"));
+    // Sortie du champ : recherche sans attendre.
+    fireEvent.change(input, { target: { value: "hotfix" } });
+    fireEvent.focusOut(input);
+    await waitFor(() => expect(scans).toContain("compose-files?repo=acme%2Fweb&branch=hotfix"));
+    expect(scans.filter((s) => s.startsWith("compose-files"))).toEqual([
+      "compose-files?repo=acme%2Fweb&branch=main",
+      "compose-files?repo=acme%2Fweb&branch=feat",
+      "compose-files?repo=acme%2Fweb&branch=hotfix",
+    ]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("détection : une valeur tapée pendant le chargement n'est jamais remplacée", async () => {
+  let release: (r: Response) => void = () => {};
+  branchesReply = () => new Promise<Response>((resolve) => (release = resolve)) as unknown as Response;
+  await importAndCompose();
+  expect(await screen.findByText("Lecture des branches…")).toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText("Branche"), { target: { value: "release-2" } });
+  release(HttpResponse.json(GITHUB_BRANCHES));
+  // La liste arrive : la saisie reste, en champ libre, avec retour possible à la liste.
+  expect(await screen.findByRole("button", { name: "Choisir dans la liste" })).toBeInTheDocument();
+  expect((screen.getByLabelText("Branche") as HTMLInputElement).value).toBe("release-2");
+  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0].body).toMatchObject({ source: { branch: "release-2" } });
+});
+
+it("détection : la liste est nommée par son libellé et décrite par sa note", async () => {
+  branchesReply = () => HttpResponse.json({ ...GITHUB_BRANCHES, truncated: true });
+  await importAndCompose();
+  const branch = await screen.findByRole("combobox", { name: "Branche" });
+  const note = screen.getByText(/Liste partielle/);
+  expect(branch.getAttribute("aria-describedby")).toBe(note.id);
+  expect(document.getElementById(branch.getAttribute("aria-labelledby") ?? "")).toHaveTextContent("Branche");
 });

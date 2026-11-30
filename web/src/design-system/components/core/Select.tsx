@@ -32,10 +32,14 @@ export interface SelectProps {
   mono?: boolean;
   /** nom accessible du declencheur */
   ariaLabel?: string;
+  /** id de l'element qui nomme le declencheur (prioritaire sur `ariaLabel`) */
+  ariaLabelledBy?: string;
+  /** ids des elements qui decrivent le declencheur (note, message) */
+  ariaDescribedBy?: string;
   style?: CSSProperties;
 }
 
-export function Select({ options = [], items, value, onChange, icon, bare = false, placeholder, mono = false, ariaLabel, style }: SelectProps) {
+export function Select({ options = [], items, value, onChange, icon, bare = false, placeholder, mono = false, ariaLabel, ariaLabelledBy, ariaDescribedBy, style }: SelectProps) {
   const list: SelectOption[] = items ?? options.map((o) => ({ value: o }));
   const cur = items ? (value ?? "") : (value ?? options[0] ?? "");
   const badge = list.find((o) => o.value === cur)?.badge;
@@ -48,7 +52,9 @@ export function Select({ options = [], items, value, onChange, icon, bare = fals
     <div style={{ position: "relative", display: "inline-flex", ...style }}>
       <UiSelect value={cur} onValueChange={(v) => onChange?.(v)}>
         <SelectTrigger
-          aria-label={ariaLabel}
+          aria-label={ariaLabelledBy ? undefined : ariaLabel}
+          aria-labelledby={ariaLabelledBy}
+          aria-describedby={ariaDescribedBy}
           className="hover:!bg-[var(--surface-control-hover)] [&>svg:last-child]:!size-[13px] [&>svg:last-child]:!opacity-100 [&>svg:last-child]:!text-[color:var(--text-muted)]"
           style={{
             display: "inline-flex",
@@ -77,7 +83,7 @@ export function Select({ options = [], items, value, onChange, icon, bare = fals
         <SelectContent
           position="popper"
           sideOffset={4}
-          style={{ zIndex: 1000, maxHeight: 280, padding: 4, background: "var(--surface-tooltip)", border: 0, borderRadius: "var(--radius-lg)", boxShadow: "var(--shadow-tooltip)", color: "var(--text-body)" }}
+          style={{ zIndex: 1000, maxHeight: 280, maxWidth: "calc(100vw - 32px)", padding: 4, background: "var(--surface-tooltip)", border: 0, borderRadius: "var(--radius-lg)", boxShadow: "var(--shadow-tooltip)", color: "var(--text-body)" }}
         >
           {list.map((o) => (
             <SelectItem
@@ -86,9 +92,13 @@ export function Select({ options = [], items, value, onChange, icon, bare = fals
               className="data-[highlighted]:!bg-[var(--surface-control-hover)]"
               aside={
                 o.hint || o.badge ? (
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 8, marginLeft: "auto", paddingLeft: 16 }}>
-                    {o.hint && <span style={{ font: "400 12px/1.2 var(--font-sans)", color: "var(--text-subtle)" }}>{o.hint}</span>}
-                    {badgeColumn && <span style={{ display: "inline-flex", justifyContent: "flex-end", minWidth: 88 }}>{o.badge && <Badge style={{ height: 18 }}>{o.badge}</Badge>}</span>}
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 8, marginLeft: "auto", paddingLeft: 16, minWidth: 0, overflow: "hidden" }}>
+                    {o.hint && (
+                      <span title={o.hint} style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", font: "400 12px/1.2 var(--font-sans)", color: "var(--text-subtle)" }}>
+                        {o.hint}
+                      </span>
+                    )}
+                    {badgeColumn && <span style={{ display: "inline-flex", justifyContent: "flex-end", minWidth: 88, flexShrink: 0 }}>{o.badge && <Badge style={{ height: 18 }}>{o.badge}</Badge>}</span>}
                   </span>
                 ) : undefined
               }

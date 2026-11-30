@@ -58,7 +58,7 @@ const REFERENCE_SERVICES: ComposeServices = {
 const PROD_SERVICES: ComposeServices = {
   recommended: "web",
   services: [
-    { name: "web", role: "proxy", hint: "ports 80, 443 · proxy", ports: [80, 443], build: false, healthcheck: false, image: "caddy", recommended: true },
+    { name: "web", role: "proxy", hint: "ports 80, 443 · proxy · ports refusés, utilisez expose", ports: [80, 443], build: false, healthcheck: false, image: "caddy", recommended: true },
     { name: "app", role: "app", hint: "port 3000 · build", ports: [3000], build: true, healthcheck: false, image: null, recommended: false },
   ],
 };

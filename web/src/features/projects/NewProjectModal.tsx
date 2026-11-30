@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Fragment, useState, type CSSProperties } from "react";
+import { Fragment, useEffect, useState, type CSSProperties } from "react";
 
 import { composeFilesQueryKey, composeServicesQueryKey, fetchComposeFiles, fetchComposeServices, fetchGithubBranches, fetchGithubRepos, GITHUB_REPOS_QUERY_KEY, githubBranchesQueryKey, type GithubRepo } from "@/features/connectors/api";
 import { Badge, Button, Icon, Modal, RadioCard, Select, StatusDot, Switch, TextField, type IconName } from "@/design-system";
@@ -53,6 +53,25 @@ function scanStatus(on: boolean, q: { isPending: boolean; isError: boolean; erro
   if (q.isPending) return { kind: "loading", message: loading };
   if (empty) return { kind: "empty", message: emptyMessage };
   return { kind: "ready", note: truncated ? "Liste partielle : dépôt très volumineux. « Autre… » pour saisir une valeur." : undefined };
+}
+
+/** Pause de frappe avant de chercher les fichiers d'une branche saisie a la main. */
+const BRANCH_TYPING_MS = 500;
+
+/**
+ * `value` apres `delay` ms sans changement (immediat si `delay` vaut 0), et de quoi
+ * le prendre tout de suite (sortie du champ).
+ */
+function useSettled(value: string, delay: number): [string, () => void] {
+  const [settled, setSettled] = useState(value);
+  // Sans delai, la valeur suit directement (pas de retard au passage en saisie libre).
+  if (delay === 0 && settled !== value) setSettled(value);
+  useEffect(() => {
+    if (delay === 0) return;
+    const t = setTimeout(() => setSettled(value), delay);
+    return () => clearTimeout(t);
+  }, [value, delay]);
+  return [delay === 0 ? value : settled, () => setSettled(value)];
 }
 
 function Stepper({ step }: { step: number }) {
@@ -134,15 +153,18 @@ export function NewProjectModal({ onClose, onOpen, onCreated }: NewProjectModalP
   const effBranch = branchList?.length && branchesQuery.data && !branchManual && !branchList.includes(branch) ? branchesQuery.data.default_branch : branch;
   const branchStatus = scanStatus(scanOn, branchesQuery, "Lecture des branches…", branchList?.length === 0, "Aucune branche trouvée : saisissez son nom.", branchesQuery.data?.truncated);
 
-  const filesOn = scanOn && kind === "compose" && effBranch.trim() !== "";
-  const filesQuery = useQuery({ queryKey: composeFilesQueryKey(repoName, effBranch.trim()), queryFn: () => fetchComposeFiles(repoName, effBranch.trim()), enabled: filesOn, retry: false, staleTime: 60_000 });
-  const files = filesOn ? (filesQuery.data?.files ?? null) : null;
+  // Branche tapee a la main : fichiers cherches apres une pause de frappe ou a la sortie du champ.
+  const [scanBranch, settleBranch] = useSettled(effBranch.trim(), branchManual ? BRANCH_TYPING_MS : 0);
+  const typing = scanBranch !== effBranch.trim();
+  const filesOn = scanOn && kind === "compose" && scanBranch !== "";
+  const filesQuery = useQuery({ queryKey: composeFilesQueryKey(repoName, scanBranch), queryFn: () => fetchComposeFiles(repoName, scanBranch), enabled: filesOn && !typing, retry: false, staleTime: 60_000 });
+  const files = filesOn && !typing ? (filesQuery.data?.files ?? null) : null;
   const paths = files?.map((f) => f.path) ?? [];
   const effPath = files?.length && filesQuery.data && !pathManual && !paths.includes(composePath) ? (filesQuery.data.default_path ?? "") : composePath;
-  const pathStatus = scanStatus(filesOn, filesQuery, "Recherche des fichiers Compose…", files?.length === 0, "Aucun fichier Compose trouvé sur cette branche : saisissez son chemin.", filesQuery.data?.truncated);
+  const pathStatus = scanStatus(filesOn, typing ? { isPending: true, isError: false, error: null } : filesQuery, "Recherche des fichiers Compose…", files?.length === 0, "Aucun fichier Compose trouvé sur cette branche : saisissez son chemin.", filesQuery.data?.truncated);
 
-  const servicesOn = filesOn && !pathManual && paths.includes(effPath);
-  const servicesQuery = useQuery({ queryKey: composeServicesQueryKey(repoName, effBranch.trim(), effPath), queryFn: () => fetchComposeServices(repoName, effBranch.trim(), effPath), enabled: servicesOn, retry: false, staleTime: 60_000 });
+  const servicesOn = filesOn && !typing && !pathManual && paths.includes(effPath);
+  const servicesQuery = useQuery({ queryKey: composeServicesQueryKey(repoName, scanBranch, effPath), queryFn: () => fetchComposeServices(repoName, scanBranch, effPath), enabled: servicesOn, retry: false, staleTime: 60_000 });
   const services = servicesOn ? (servicesQuery.data?.services ?? null) : null;
   const effService = services?.length && servicesQuery.data && !serviceManual && !services.some((s) => s.name === composeService) ? (servicesQuery.data.recommended ?? "") : composeService;
   const serviceStatus = scanStatus(servicesOn, servicesQuery, "Lecture des services…", services?.length === 0, "Aucun service dans ce fichier : saisissez son nom.");
@@ -305,6 +327,7 @@ export function NewProjectModal({ onClose, onOpen, onCreated }: NewProjectModalP
                     setBranch(effBranch);
                     setBranchManual(m);
                   }}
+                  onBlur={settleBranch}
                   style={{ width: 240, maxWidth: "100%" }}
                 />
               )}
