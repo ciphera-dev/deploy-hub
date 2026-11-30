@@ -79,7 +79,10 @@ test("aucune ressource tierce n'est chargee", async ({ page }) => {
 
 test("le menu du compte ouvre le profil et grise les entrees a venir", async ({ page }) => {
   await page.goto("/");
-  await page.getByRole("button", { name: "Compte" }).click();
+  // Deux declencheurs ouvrent ce menu : l'avatar de l'en-tete (« Mon compte ») et le pied de la
+  // barre laterale (nom de l'utilisateur, « Compte » tant qu'il est inconnu). On vise l'avatar,
+  // nom exact : un nom partiel (« Compte ») trouverait les deux boutons.
+  await page.getByRole("button", { name: "Mon compte", exact: true }).click();
   await expect(page.getByRole("menuitem", { name: /Équipe/ })).toHaveAttribute("aria-disabled", "true");
   await page.getByRole("menuitem", { name: "Mon profil" }).click();
   await expect(page).toHaveURL(/\/profile$/);
