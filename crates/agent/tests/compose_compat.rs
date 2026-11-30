@@ -260,7 +260,13 @@ fn user_bundle_is_neutralized_then_deployed_on_the_project_network_only() {
     }
     assert_eq!(
         f["services"]["postgres"]["cap_add"],
-        json!(["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"])
+        json!([
+            "CAP_CHOWN",
+            "CAP_DAC_OVERRIDE",
+            "CAP_FOWNER",
+            "CAP_SETGID",
+            "CAP_SETUID"
+        ])
     );
     let mount = &f["services"]["db-init"]["volumes"][0];
     assert_eq!(mount["source"], copy.to_str().unwrap());
@@ -619,7 +625,10 @@ fn ulimits_bounded_and_scheduler_limits_refused() {
         json!({"name": PROJECT, "services": {"web": {"image": "nginx",
             "networks": {"default": null}, "ulimits": limits}}})
     };
-    compose_policy::check(&normalized(&norm(json!({"nofile": {"soft": 1, "hard": 2}})))).unwrap();
+    compose_policy::check(&normalized(&norm(
+        json!({"nofile": {"soft": 1, "hard": 2}}),
+    )))
+    .unwrap();
     assert_eq!(
         compose_policy::check(&normalized(&norm(json!({"rtprio": 99}))))
             .unwrap_err()
@@ -697,7 +706,10 @@ fn long_mounts_sub_keys_and_types_are_whitelisted() {
             "{type: cluster, source: x, target: /x}",
             "services.web.volumes[0].type",
         ),
-        ("{type: npipe, source: x, target: /x}", "services.web.volumes[0].type"),
+        (
+            "{type: npipe, source: x, target: /x}",
+            "services.web.volumes[0].type",
+        ),
         // Lecteur Windows ou volume d'une seule lettre.
         ("'C:/data:/data'", "services.web.volumes[0]"),
         ("'c:/data:ro'", "services.web.volumes[0]"),
@@ -739,7 +751,11 @@ fn file_text_in_messages_is_cleaned_and_bounded() {
     let message = err.to_string();
     assert!(!message.contains('\n'), "{message}");
     // Deux points exactement, separes une seule fois.
-    assert_eq!(message.matches(compose_policy::SEPARATOR).count(), 1, "{message}");
+    assert_eq!(
+        message.matches(compose_policy::SEPARATOR).count(),
+        1,
+        "{message}"
+    );
 
     // Premier point tres long : borne, la mention des autres survit.
     let many: String = (0..5)
@@ -763,7 +779,10 @@ fn file_text_in_messages_is_cleaned_and_bounded() {
         assert!(!n.contains(['\n', ';']), "{n}");
         assert!(n.len() < 1024, "{n}");
     }
-    assert!(notices.iter().any(|n| n.contains("et 30 autre(s)")), "{notices:?}");
+    assert!(
+        notices.iter().any(|n| n.contains("et 30 autre(s)")),
+        "{notices:?}"
+    );
 }
 
 // --- montages du depot -----------------------------------------------------------

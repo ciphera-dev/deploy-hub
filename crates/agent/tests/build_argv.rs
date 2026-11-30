@@ -1804,19 +1804,24 @@ true
 }
 
 /// Montage dont un dossier intermediaire est un lien symbolique qui sort du
-/// depot : refuse avant toute copie (le chemin lexical, lui, est dans le
-/// depot).
+/// depot (hors du contexte de build) : refuse avant toute copie, bien que le
+/// chemin lexical soit dans le depot. Le controle des liens de tout le depot
+/// (`check_symlinks`) l'arrete le premier ; `copy_mounts` (`confine`) le
+/// refuserait ensuite.
 #[cfg(unix)]
 #[tokio::test]
 async fn compose_repo_mount_through_an_escaping_link_is_refused() {
     let compose = "services:
   web:
-    build: .
+    build: ./app
     volumes: ['./conf/etc:/x:ro']
 ";
-    let json = r#"{"name":"cp-x","services":{"web":{"build":{"context":"@DIR@","dockerfile":"Dockerfile"},"networks":{"default":null},"volumes":[{"type":"bind","source":"@DIR@/conf/etc","target":"/x","read_only":true,"bind":{"create_host_path":true}}]}}}"#;
+    let json = r#"{"name":"cp-x","services":{"web":{"build":{"context":"@DIR@/app","dockerfile":"Dockerfile"},"networks":{"default":null},"volumes":[{"type":"bind","source":"@DIR@/conf/etc","target":"/x","read_only":true,"bind":{"create_host_path":true}}]}}}"#;
     let backend = FakeBackend {
-        repo: vec![("compose.yaml", compose), ("Dockerfile", "FROM busybox\n")],
+        repo: vec![
+            ("compose.yaml", compose),
+            ("app/Dockerfile", "FROM busybox\n"),
+        ],
         links: vec![("conf", "/")],
         compose_json: Some(json.into()),
         ..Default::default()
@@ -1829,7 +1834,7 @@ async fn compose_repo_mount_through_an_escaping_link_is_refused() {
     let err = run(&spec, &backend, &dir).await.0.unwrap_err();
     let text = err.to_string();
     assert!(
-        text.contains("montage") && text.contains("conf/etc"),
+        text.contains("lien symbolique hors du depot") && text.contains("conf"),
         "{text}"
     );
     assert!(!Path::new(&format!("{}-files/{}", dir.0, spec.deployment_id)).exists());
@@ -1845,10 +1850,7 @@ async fn compose_policy_violations_logged_are_bounded() {
     let compose: &'static str =
         Box::leak(format!("services:\n  web:\n    build: .\n{services}").into_boxed_str());
     let backend = FakeBackend {
-        repo: vec![
-            ("compose.yaml", compose),
-            ("Dockerfile", "FROM busybox\n"),
-        ],
+        repo: vec![("compose.yaml", compose), ("Dockerfile", "FROM busybox\n")],
         ..Default::default()
     };
     let dir = BuildsDir::new();

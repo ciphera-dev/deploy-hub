@@ -238,7 +238,11 @@ async fn log_violations(sink: &ProgressSink, e: &PolicyError) {
         ),
     )
     .await;
-    log_bounded(sink, e.violations.iter().map(|v| format!("- {v}")).collect()).await;
+    log_bounded(
+        sink,
+        e.violations.iter().map(|v| format!("- {v}")).collect(),
+    )
+    .await;
 }
 
 /// Ecrit `lines` au journal, `MAX_LOGGED` au plus, puis le nombre des
@@ -358,8 +362,8 @@ fn copy_all(
             .unwrap_or(canon)
             .display()
             .to_string();
-        let copied = repo_files::copy(canon, &files.join(n.to_string()), &mut budget)
-            .map_err(|e| {
+        let copied =
+            repo_files::copy(canon, &files.join(n.to_string()), &mut budget).map_err(|e| {
                 BuildError::Path(format!("montage {} : {e}", compose_policy::shown(&rel)))
             })?;
         out.push((rel, copied));

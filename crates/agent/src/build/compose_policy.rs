@@ -763,8 +763,7 @@ impl Policy<'_> {
         let parts: Vec<&str> = short.split(':').collect();
         // Une lettre seule devant `:` : lecteur Windows (`C:\...`), jamais
         // pris pour un volume nomme.
-        if parts.len() >= 2 && parts[0].len() == 1 && parts[0].as_bytes()[0].is_ascii_alphabetic()
-        {
+        if parts.len() >= 2 && parts[0].len() == 1 && parts[0].as_bytes()[0].is_ascii_alphabetic() {
             self.deny(
                 at,
                 "lecteur Windows ou volume d'une seule lettre : utilisez un volume nomme d'au moins deux caracteres, ou ./chemin:/cible:ro",
@@ -1075,9 +1074,9 @@ impl Policy<'_> {
                 continue;
             }
             let reason = match name.as_str() {
-                "rtprio" | "rttime" | "nice" => format!(
-                    "priorite d'ordonnancement de l'hote : retirez la limite {name}"
-                ),
+                "rtprio" | "rttime" | "nice" => {
+                    format!("priorite d'ordonnancement de l'hote : retirez la limite {name}")
+                }
                 "nofile" => format!(
                     "valeur hors bornes : nofile jusqu'a {MAX_NOFILE} (soft au plus hard, jamais -1)"
                 ),
@@ -1087,7 +1086,9 @@ impl Policy<'_> {
                 "memlock" => format!(
                     "valeur hors bornes : memlock jusqu'a {MAX_MEMLOCK} octets (64 Mio, soft au plus hard, jamais -1)"
                 ),
-                "core" => "valeur refusee : core seulement a 0 (vidages memoire coupes)".to_string(),
+                "core" => {
+                    "valeur refusee : core seulement a 0 (vidages memoire coupes)".to_string()
+                }
                 _ => "limite non prise en charge : gardez nofile, nproc, memlock ou core a 0"
                     .to_string(),
             };
