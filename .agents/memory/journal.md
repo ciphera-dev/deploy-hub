@@ -528,3 +528,7 @@ Chaque entrée indique l'agent qui l'a écrite.
 ## 2026-11-30 R69 — CI de main remise au vert
 - fait : test e2e du menu du compte visé sur « Mon compte » (nom exact) ; exception datée RUSTSEC-2026-0620 dans deny.toml et .cargo/audit.toml (curve25519-dalek 4.1.3, nightly seulement, x25519 non touché)
 - résultat : voir le rapport R69 ; install-docker (HTTP 618 sur railpack) laissé tel quel, `curl --retry 3` déjà présent
+
+## 2026-11-30 23:37 — Session v0.1-sdd — claude-code (orchestrateur) — Task R69 : CI de main remise au vert
+- fait : Test e2e du menu du compte ciblé sur « Mon compte » ; exception datée et justifiée pour RUSTSEC-2026-0620 (curve25519-dalek 4.1.3 via age, backend AVX-512 nightly seulement)
+- résultat : cargo audit et cargo deny verts en local ; Playwright 8/8
