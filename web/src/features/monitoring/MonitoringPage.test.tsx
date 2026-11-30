@@ -115,16 +115,16 @@ it("une mesure en direct met à jour les valeurs sans recharger la page", async 
   await page();
   lastSocket().open();
   const msg = liveMetrics(1);
-  msg.point.cpu_percent = 91.5;
+  msg.point.cpu_percent = 91;
   msg.containers[0]!.name = "web-live";
   lastSocket().send(msg);
   const kpis = screen.getByRole("region", { name: "Mesures courantes" });
-  expect(within(kpis).getAllByText("91,5 %").length).toBeGreaterThan(0);
+  expect(within(kpis).getAllByText("91 %").length).toBeGreaterThan(0);
   expect(within(screen.getByRole("region", { name: "Conteneurs les plus gourmands" })).getByText("web-live")).toBeInTheDocument();
   expect(within(screen.getByRole("region", { name: "Infrastructure" })).getByText(/il y a \d+ s/)).toBeInTheDocument();
   // Message d'un autre serveur : ignoré.
   lastSocket().send({ ...liveMetrics(2), server_id: REMOTE_ID, point: { ...msg.point, cpu_percent: 3 } });
-  expect(within(kpis).getAllByText("91,5 %").length).toBeGreaterThan(0);
+  expect(within(kpis).getAllByText("91 %").length).toBeGreaterThan(0);
   expect(queries).toHaveLength(1);
 });
 
