@@ -1404,6 +1404,16 @@ async fn compose_scan_errors_are_explicit() {
         .await;
     Mock::given(method("GET"))
         .and(path("/repos/acme/shop/commits/limited"))
+        .respond_with(ResponseTemplate::new(403).insert_header("x-ratelimit-remaining", "0"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/shop/commits/secondary"))
+        .respond_with(ResponseTemplate::new(403).insert_header("retry-after", "60"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/shop/commits/denied"))
         .respond_with(ResponseTemplate::new(403))
         .mount(&server)
         .await;
@@ -1437,6 +1447,16 @@ async fn compose_scan_errors_are_explicit() {
             format!("{base}/compose-files?repo=acme/shop&branch=limited"),
             503,
             "github_rate_limited",
+        ),
+        (
+            format!("{base}/compose-files?repo=acme/shop&branch=secondary"),
+            503,
+            "github_rate_limited",
+        ),
+        (
+            format!("{base}/compose-files?repo=acme/shop&branch=denied"),
+            403,
+            "github_access_denied",
         ),
         (
             format!("{base}/branches?repo=acme/private"),

@@ -85,6 +85,14 @@ fn file_not_found() -> ApiError {
     )
 }
 
+fn access_denied() -> ApiError {
+    ApiError::new(
+        403,
+        "github_access_denied",
+        "GitHub refuse l'accès à ce contenu : vérifiez les droits de la GitHub App sur ce dépôt.",
+    )
+}
+
 fn github_rate_limited() -> ApiError {
     ApiError::new(
         503,
@@ -94,14 +102,18 @@ fn github_rate_limited() -> ApiError {
 }
 
 /// Erreur GitHub : 404 (et 409/422, depot vide ou reference invalide) vers
-/// `not_found`, 403/429 vers `github_rate_limited`, le reste comme les
-/// autres routes GitHub.
+/// `not_found`, limite de debit vers `github_rate_limited`, autre 403 vers
+/// `github_access_denied`, le reste comme les autres routes GitHub.
 fn github_error(e: GithubError, context: &str, not_found: fn() -> ApiError) -> ApiError {
     match e {
         GithubError::Status(404 | 409 | 422) => not_found(),
-        GithubError::Status(403 | 429) => {
+        GithubError::RateLimited => {
             tracing::warn!("{context} : limite de l'API GitHub");
             github_rate_limited()
+        }
+        GithubError::Status(403) => {
+            tracing::warn!("{context} : acces refuse par GitHub");
+            access_denied()
         }
         other => other.into_api(context),
     }

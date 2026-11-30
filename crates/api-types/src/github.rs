@@ -245,7 +245,7 @@ pub fn github_repos() {}
     params(("repo" = String, Query, description = "`proprietaire/nom` ou URL GitHub")),
     responses(
         (status = 200, description = "Branches, branche par defaut en tete", body = GithubBranches),
-        (status = 403, description = "Role insuffisant"),
+        (status = 403, description = "Role insuffisant, ou `github_access_denied` (GitHub refuse l'acces au contenu)"),
         (status = 404, description = "`github_not_connected` ou `github_repo_not_found` (depot inconnu, ou App non installee)"),
         (status = 422, description = "`validation_failed`"),
         (status = 429, description = "`rate_limited` (`Retry-After`)"),
@@ -269,7 +269,7 @@ pub fn github_branches() {}
     ),
     responses(
         (status = 200, description = "Fichiers Compose et fichier par defaut", body = ComposeFiles),
-        (status = 403, description = "Role insuffisant"),
+        (status = 403, description = "Role insuffisant, ou `github_access_denied` (GitHub refuse l'acces au contenu)"),
         (status = 404, description = "`github_not_connected`, `github_repo_not_found` ou `github_branch_not_found`"),
         (status = 422, description = "`validation_failed`"),
         (status = 429, description = "`rate_limited` (`Retry-After`)"),
@@ -294,7 +294,7 @@ pub fn github_compose_files() {}
     ),
     responses(
         (status = 200, description = "Services, recommande en tete", body = ComposeServices),
-        (status = 403, description = "Role insuffisant"),
+        (status = 403, description = "Role insuffisant, ou `github_access_denied` (GitHub refuse l'acces au contenu)"),
         (status = 404, description = "`github_not_connected`, `github_repo_not_found`, `github_branch_not_found` ou `compose_file_not_found`"),
         (status = 422, description = "`validation_failed`, `compose_file_too_large` ou `compose_file_invalid`"),
         (status = 429, description = "`rate_limited` (`Retry-After`)"),

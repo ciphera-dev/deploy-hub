@@ -1634,7 +1634,7 @@
             }
           },
           "403": {
-            "description": "Role insuffisant"
+            "description": "Role insuffisant, ou `github_access_denied` (GitHub refuse l'acces au contenu)"
           },
           "404": {
             "description": "`github_not_connected` ou `github_repo_not_found` (depot inconnu, ou App non installee)"
@@ -1698,7 +1698,7 @@
             }
           },
           "403": {
-            "description": "Role insuffisant"
+            "description": "Role insuffisant, ou `github_access_denied` (GitHub refuse l'acces au contenu)"
           },
           "404": {
             "description": "`github_not_connected`, `github_repo_not_found` ou `github_branch_not_found`"
@@ -1771,7 +1771,7 @@
             }
           },
           "403": {
-            "description": "Role insuffisant"
+            "description": "Role insuffisant, ou `github_access_denied` (GitHub refuse l'acces au contenu)"
           },
           "404": {
             "description": "`github_not_connected`, `github_repo_not_found`, `github_branch_not_found` ou `compose_file_not_found`"

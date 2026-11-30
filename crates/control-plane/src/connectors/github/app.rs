@@ -53,6 +53,9 @@ pub fn routes() -> Router<AppState> {
 pub enum GithubError {
     /// Statut HTTP inattendu.
     Status(u16),
+    /// Limite de debit de GitHub : 429, ou 403 avec `x-ratelimit-remaining: 0`
+    /// ou `retry-after` (limite secondaire). Un autre 403 reste `Status(403)`.
+    RateLimited,
     /// Reseau, delai ou TLS.
     Transport,
     /// Reponse illisible.
@@ -71,6 +74,10 @@ impl GithubError {
                 tracing::warn!(status, "{context} : statut GitHub inattendu");
                 unavailable()
             }
+            GithubError::RateLimited => {
+                tracing::warn!("{context} : limite de l'API GitHub");
+                unavailable()
+            }
             GithubError::Transport => {
                 tracing::warn!("{context} : GitHub injoignable");
                 unavailable()
@@ -84,6 +91,21 @@ impl GithubError {
                 unavailable()
             }
         }
+    }
+}
+
+/// Erreur d'un statut non 2xx : la limite de debit (429, ou 403 avec
+/// `x-ratelimit-remaining: 0` ou `retry-after`) est distinguee d'un refus.
+fn status_error(status: u16, headers: &reqwest::header::HeaderMap) -> GithubError {
+    let exhausted = headers
+        .get("x-ratelimit-remaining")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == "0");
+    let retry_after = headers.contains_key(reqwest::header::RETRY_AFTER);
+    if status == 429 || (status == 403 && (exhausted || retry_after)) {
+        GithubError::RateLimited
+    } else {
+        GithubError::Status(status)
     }
 }
 
@@ -352,7 +374,7 @@ impl GithubClient {
         let mut response = request.send().await.map_err(|_| GithubError::Transport)?;
         let status = response.status();
         if !status.is_success() {
-            return Err(GithubError::Status(status.as_u16()));
+            return Err(status_error(status.as_u16(), response.headers()));
         }
         if response
             .content_length()

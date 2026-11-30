@@ -43,7 +43,7 @@ export function ScanField({ label, status, items, value, onChange, manual, onMan
         <Select
           ariaLabel={label}
           mono
-          items={[...items, { value: OTHER, label: "Autre…" }]}
+          items={[...items, { value: OTHER, label: "Autre…", action: true }]}
           value={value}
           placeholder={placeholder}
           onChange={(v) => (v === OTHER ? onManual(true) : onChange(v))}

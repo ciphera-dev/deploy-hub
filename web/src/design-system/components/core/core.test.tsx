@@ -96,6 +96,35 @@ describe("Select", () => {
     render(<Select options={[]} />);
     expect(screen.getByRole("combobox")).toBeInTheDocument();
   });
+  it("options enrichies : indication, badge aligne, action en police sans empattement", async () => {
+    render(
+      <Select
+        mono
+        ariaLabel="Service"
+        items={[
+          { value: "app", hint: "port 3000", badge: "Recommandé" },
+          { value: "db", hint: "postgres" },
+          { value: "x", label: "Autre…", action: true },
+        ]}
+        value="app"
+      />,
+    );
+    const trigger = screen.getByRole("combobox", { name: "Service" });
+    expect(trigger).toHaveTextContent("app");
+    expect(trigger).toHaveTextContent("Recommandé");
+    expect(trigger).not.toHaveTextContent("port 3000");
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    const db = await screen.findByRole("option", { name: /^db/ });
+    expect(db).toHaveTextContent("postgres");
+    // Colonne de badge reservee meme sans badge : indications alignees.
+    expect(db.querySelector("span[style*='min-width: 88px']")).not.toBeNull();
+    expect(screen.getByRole("option", { name: "Autre…" }).style.font).toContain("var(--font-sans)");
+    expect(db.style.font).toContain("var(--font-mono)");
+  });
+  it("sans valeur, affiche le texte d'attente", () => {
+    render(<Select items={[{ value: "a" }]} placeholder="Choisir" ariaLabel="Liste" />);
+    expect(screen.getByRole("combobox", { name: "Liste" })).toHaveTextContent("Choisir");
+  });
   it("prend la hauteur 30 imposee par ButtonGroup", () => {
     render(<ButtonGroup><Select bare options={["7 jours"]} /></ButtonGroup>);
     expect(screen.getByRole("combobox")).toHaveStyle({ height: "30px" });

@@ -5064,7 +5064,7 @@ export interface operations {
                     "application/json": components["schemas"]["GithubBranches"];
                 };
             };
-            /** @description Role insuffisant */
+            /** @description Role insuffisant, ou `github_access_denied` (GitHub refuse l'acces au contenu) */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -5131,7 +5131,7 @@ export interface operations {
                     "application/json": components["schemas"]["ComposeFiles"];
                 };
             };
-            /** @description Role insuffisant */
+            /** @description Role insuffisant, ou `github_access_denied` (GitHub refuse l'acces au contenu) */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -5200,7 +5200,7 @@ export interface operations {
                     "application/json": components["schemas"]["ComposeServices"];
                 };
             };
-            /** @description Role insuffisant */
+            /** @description Role insuffisant, ou `github_access_denied` (GitHub refuse l'acces au contenu) */
             403: {
                 headers: {
                     [name: string]: unknown;

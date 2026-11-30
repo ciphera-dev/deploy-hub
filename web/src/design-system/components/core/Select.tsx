@@ -12,6 +12,8 @@ export interface SelectOption {
   hint?: string;
   /** badge, dans la liste et le declencheur (ex. "Recommandé") */
   badge?: string;
+  /** option d'action (ex. "Autre…") : police sans empattement, meme avec `mono` */
+  action?: boolean;
 }
 
 export interface SelectProps {
@@ -39,6 +41,9 @@ export function Select({ options = [], items, value, onChange, icon, bare = fals
   const badge = list.find((o) => o.value === cur)?.badge;
   const full = Boolean(style && style.width);
   const font = mono ? "var(--font-mono)" : "var(--font-sans)";
+  // Colonne de badge commune : les indications restent alignees d'une ligne a l'autre.
+  const badgeColumn = list.some((o) => o.badge);
+  const rich = badgeColumn || list.some((o) => o.hint);
   return (
     <div style={{ position: "relative", display: "inline-flex", ...style }}>
       <UiSelect value={cur} onValueChange={(v) => onChange?.(v)}>
@@ -83,11 +88,11 @@ export function Select({ options = [], items, value, onChange, icon, bare = fals
                 o.hint || o.badge ? (
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 8, marginLeft: "auto", paddingLeft: 16 }}>
                     {o.hint && <span style={{ font: "400 12px/1.2 var(--font-sans)", color: "var(--text-subtle)" }}>{o.hint}</span>}
-                    {o.badge && <Badge style={{ height: 18 }}>{o.badge}</Badge>}
+                    {badgeColumn && <span style={{ display: "inline-flex", justifyContent: "flex-end", minWidth: 88 }}>{o.badge && <Badge style={{ height: 18 }}>{o.badge}</Badge>}</span>}
                   </span>
                 ) : undefined
               }
-              style={{ padding: "7px 8px", paddingRight: o.hint || o.badge ? 28 : 8, borderRadius: 6, font: `400 13px/1.2 ${font}`, color: o.value === cur ? "var(--text-strong)" : "var(--text-muted)", background: o.value === cur ? "var(--surface-selected)" : "transparent", cursor: "pointer", whiteSpace: "nowrap" }}
+              style={{ padding: "7px 8px", paddingRight: rich ? 28 : 8, borderRadius: 6, font: `400 13px/1.2 ${o.action ? "var(--font-sans)" : font}`, color: o.value === cur ? "var(--text-strong)" : "var(--text-muted)", background: o.value === cur ? "var(--surface-selected)" : "transparent", cursor: "pointer", whiteSpace: "nowrap" }}
             >
               {o.label ?? o.value}
             </SelectItem>
