@@ -8,8 +8,11 @@
 //!   l'instance, comptes avant toute lecture en base ou appel a GitHub.
 //! - Resultats gardes quelques minutes (`super::cache`) : branches et tete
 //!   de branche peu de temps, fichiers et services par commit. Le jeton du
-//!   depot est toujours redemande (en cache lui aussi) avant de lire le
-//!   cache : un depot retire de l'App n'est plus servi.
+//!   depot est obtenu avant de lire ce cache, mais il vient lui-meme du
+//!   cache des jetons (jusqu'a 55 min environ) sans nouvel appel a GitHub :
+//!   c'est le webhook `installation` / `installation_repositories` (depot
+//!   retire ou ajoute, installation supprimee) qui vide jetons,
+//!   installations et resultats de detection.
 //! - Le depot doit etre accessible a une installation de l'App de
 //!   l'instance : jeton d'installation limite a ce depot, en lecture du
 //!   contenu (`repository_token`), sinon `github_repo_not_found`.

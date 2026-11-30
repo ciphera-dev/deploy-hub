@@ -265,7 +265,18 @@ async fn receive(
         .filter(|d| delivery_ok(d))
         .ok_or_else(|| bad_request("En-tête X-GitHub-Delivery absent ou invalide."))?
         .to_string();
-    if header(&headers, "x-github-event") != Some("push") {
+    let event_name = header(&headers, "x-github-event");
+    if matches!(
+        event_name,
+        Some("installation" | "installation_repositories")
+    ) {
+        // Acces de l'App change (depot retire ou ajoute, installation
+        // supprimee) : jetons, installations et detection oublies. Une
+        // livraison rejouee ne fait que vider ces caches.
+        state.github.forget_tokens();
+        return Ok(ignored("installation"));
+    }
+    if event_name != Some("push") {
         return Ok(ignored("event"));
     }
     let event: PushEvent =

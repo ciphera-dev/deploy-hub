@@ -1299,6 +1299,44 @@ async fn first_build_keeps_the_repo_id_of_an_existing_project() {
     assert_eq!(git_columns(&env, p).await, (Some(777), true));
 }
 
+/// Installation gardee en cache, puis depot sorti de l'App : le jeton est
+/// refuse (422), l'installation est redemandee (404) et le message reste
+/// celui de l'App desinstallee.
+#[tokio::test]
+async fn cached_installation_refused_is_looked_up_again() {
+    let mut env = Env::new().await;
+    let server = github_mock(&mut env).await;
+    let (p, _) = acme_web(&env).await;
+    // Installation mise en cache a la creation du projet (lien a l'App).
+    assert!(git_columns(&env, p).await.1);
+    server.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/app/installations/42/access_tokens"))
+        .respond_with(ResponseTemplate::new(422))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/web/installation"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    let id = deploy(&env.state, p).await;
+    env.run_jobs().await;
+    let d = env.get(id).await;
+    assert_eq!(d["status"], "failed");
+    assert!(
+        d["error"].as_str().unwrap().contains("plus installée"),
+        "{d}"
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .any(|q| q.url.path() == "/repos/acme/web/installation"),
+        "installation redemandee"
+    );
+}
+
 #[tokio::test]
 async fn installation_404_fails_for_app_project() {
     let mut env = Env::new().await;

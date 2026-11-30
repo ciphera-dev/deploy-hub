@@ -554,8 +554,9 @@ impl GithubClient {
         if let Some(id) = self.installations.get(&key) {
             match self.installation_token(base, &jwt, id, scope, now).await {
                 Ok(token) => return Ok(Some(token)),
-                // Installation retiree depuis : on la redemande.
-                Err(GithubError::Status(404)) => self.installations.remove(&key),
+                // Installation retiree, ou depot sorti de l'installation
+                // (422 sur un jeton limite) : on redemande l'installation.
+                Err(GithubError::Status(404 | 422)) => self.installations.remove(&key),
                 Err(e) => return Err(e),
             }
         }

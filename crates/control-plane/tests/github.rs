@@ -1580,6 +1580,52 @@ async fn compose_scan_results_are_cached() {
     }
 }
 
+/// Webhook `installation_repositories` (depot retire de l'App) : jetons,
+/// installations et resultats de detection oublies, GitHub est rappele.
+#[tokio::test]
+async fn installation_webhook_clears_scan_caches() {
+    let (mut state, _pg) = common::state().await;
+    let server = scan_server().await;
+    use_github(&mut state, &server);
+    install_app(&state).await;
+    let dev = login(&state, "developer").await;
+    let url = "/api/git/providers/github/branches?repo=acme/shop";
+    let count = |requests: &[wiremock::Request], p: &str| {
+        requests.iter().filter(|q| q.url.path() == p).count()
+    };
+    for _ in 0..2 {
+        assert_eq!(send(&state, &dev, "GET", url, None).await.status, 200);
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(count(&requests, "/repos/acme/shop/installation"), 1);
+    assert_eq!(count(&requests, "/repos/acme/shop/branches"), 1);
+
+    let body = br#"{"action":"removed","installation":{"id":42}}"#.to_vec();
+    let r = call(
+        &state,
+        "POST",
+        "/v1/webhooks/github",
+        Req {
+            bytes: Some(("application/json", body.clone())),
+            headers: vec![
+                ("x-github-event", "installation_repositories".to_string()),
+                ("x-github-delivery", "d-installation".to_string()),
+                ("x-hub-signature-256", sign(WEBHOOK_SECRET, &body)),
+            ],
+            ..Req::default()
+        },
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(r.json()["reason"], "installation");
+
+    assert_eq!(send(&state, &dev, "GET", url, None).await.status, 200);
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(count(&requests, "/repos/acme/shop/installation"), 2);
+    assert_eq!(count(&requests, "/app/installations/42/access_tokens"), 2);
+    assert_eq!(count(&requests, "/repos/acme/shop/branches"), 2);
+}
+
 /// Plafond de l'instance, tous comptes confondus.
 #[tokio::test]
 async fn compose_scan_has_a_global_limit() {
