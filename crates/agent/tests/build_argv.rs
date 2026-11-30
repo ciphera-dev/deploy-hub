@@ -1803,6 +1803,79 @@ true
     assert!(!Path::new(&format!("{}-files/{}", dir.0, spec.deployment_id)).exists());
 }
 
+/// Montage dont un dossier intermediaire est un lien symbolique qui sort du
+/// depot : refuse avant toute copie (le chemin lexical, lui, est dans le
+/// depot).
+#[cfg(unix)]
+#[tokio::test]
+async fn compose_repo_mount_through_an_escaping_link_is_refused() {
+    let compose = "services:
+  web:
+    build: .
+    volumes: ['./conf/etc:/x:ro']
+";
+    let json = r#"{"name":"cp-x","services":{"web":{"build":{"context":"@DIR@","dockerfile":"Dockerfile"},"networks":{"default":null},"volumes":[{"type":"bind","source":"@DIR@/conf/etc","target":"/x","read_only":true,"bind":{"create_host_path":true}}]}}}"#;
+    let backend = FakeBackend {
+        repo: vec![("compose.yaml", compose), ("Dockerfile", "FROM busybox\n")],
+        links: vec![("conf", "/")],
+        compose_json: Some(json.into()),
+        ..Default::default()
+    };
+    let dir = BuildsDir::new();
+    let spec = spec(BuildMethod::Compose {
+        path: "compose.yaml".into(),
+        service: "web".into(),
+    });
+    let err = run(&spec, &backend, &dir).await.0.unwrap_err();
+    let text = err.to_string();
+    assert!(
+        text.contains("montage") && text.contains("conf/etc"),
+        "{text}"
+    );
+    assert!(!Path::new(&format!("{}-files/{}", dir.0, spec.deployment_id)).exists());
+}
+
+/// Tres nombreuses violations : le journal en garde `MAX_LOGGED`, puis le
+/// nombre des autres.
+#[tokio::test]
+async fn compose_policy_violations_logged_are_bounded() {
+    let services: String = (0..250)
+        .map(|i| format!("  s{i}:\n    image: nginx\n    privileged: true\n"))
+        .collect();
+    let compose: &'static str =
+        Box::leak(format!("services:\n  web:\n    build: .\n{services}").into_boxed_str());
+    let backend = FakeBackend {
+        repo: vec![
+            ("compose.yaml", compose),
+            ("Dockerfile", "FROM busybox\n"),
+        ],
+        ..Default::default()
+    };
+    let dir = BuildsDir::new();
+    let (result, messages) = run(
+        &spec(BuildMethod::Compose {
+            path: "compose.yaml".into(),
+            service: "web".into(),
+        }),
+        &backend,
+        &dir,
+    )
+    .await;
+    let Err(BuildError::Policy(e)) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(e.violations.len(), 250);
+    let listed: Vec<String> = messages
+        .iter()
+        .filter_map(|m| match m {
+            AgentToControl::LogLine(l) if l.line.starts_with("- ") => Some(l.line.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(listed.len(), 201, "{listed:?}");
+    assert_eq!(listed[200], "- et 50 autre(s)");
+}
+
 /// Fichier refuse : chaque violation au journal, toutes dans l'erreur.
 #[tokio::test]
 async fn compose_policy_violations_are_all_logged_and_reported() {
@@ -1861,5 +1934,5 @@ async fn compose_policy_violations_are_all_logged_and_reported() {
         _ => None,
     });
     let failed = failed.expect("echec rapporte");
-    assert!(failed.contains("2 points à corriger"), "{failed}");
+    assert!(failed.contains("2 points a corriger"), "{failed}");
 }

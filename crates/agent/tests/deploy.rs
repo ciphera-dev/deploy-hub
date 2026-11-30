@@ -2477,7 +2477,7 @@ fn replicas_over_cap_refused() {
     let mut bundle = compose_bundle();
     bundle["services"]["api"]["scale"] = json!(5);
     let err = limited_plan(&bundle).unwrap_err();
-    assert!(err.contains("répliques"), "{err}");
+    assert!(err.contains("repliques"), "{err}");
     let mut bundle = compose_bundle();
     bundle["services"]["api"]["deploy"] = json!({"replicas": 100});
     assert!(limited_plan(&bundle).is_err());

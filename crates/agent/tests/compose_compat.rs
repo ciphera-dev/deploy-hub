@@ -121,7 +121,7 @@ fn user_file_passes_without_dac_read_search_and_names_exactly_both_otherwise() {
     assert_eq!(sorted(&err), expected, "{err}");
     let message = err.to_string();
     assert!(
-        message.starts_with("Fichier Compose refusé (2 points à corriger) : "),
+        message.starts_with("Fichier Compose refuse (2 points a corriger) : "),
         "{message}"
     );
     for at in expected {
@@ -139,9 +139,9 @@ fn user_file_passes_without_dac_read_search_and_names_exactly_both_otherwise() {
 
     // Avertissements : nom du projet, reseau et noms de volumes ignores.
     let notices = compose_policy::notices(&repo(&text)).join("\n");
-    assert!(notices.contains("name « shop » ignoré"), "{notices}");
+    assert!(notices.contains("name 'shop' ignore"), "{notices}");
     assert!(
-        notices.contains("réseaux déclarés neutralisés"),
+        notices.contains("reseaux declares neutralises"),
         "{notices}"
     );
     assert!(notices.contains(": shop."), "{notices}");
@@ -363,10 +363,21 @@ networks:
     // Ensemble enregistre avec un reseau declare (ancien ou modifie) : refuse.
     assert!(ComposePlan::new(&norm, "api", project, DeploymentId::new(), b).is_err());
 
-    // Alias invalides : refuses (espace .internal de Ciphera, majuscules...).
-    for alias in ["db.internal", "Api", "-x", "a_b", ""] {
+    // Alias invalides : refuses (espace .internal et prefixe ciphera- de
+    // Ciphera, nom d'un service du fichier, majuscules...).
+    for alias in [
+        "db.internal",
+        "Api",
+        "-x",
+        "a_b",
+        "",
+        "ciphera-proxy",
+        "ciphera-x.y",
+        "db",
+        "api",
+    ] {
         let text = format!(
-            "services:\n  api:\n    image: nginx\n    networks:\n      front:\n        aliases: ['{alias}']\n"
+            "services:\n  api:\n    image: nginx\n    networks:\n      front:\n        aliases: ['{alias}']\n  db:\n    image: postgres:17\n"
         );
         let err = compose_policy::check(&repo(&text)).unwrap_err();
         assert_eq!(
@@ -457,6 +468,21 @@ fn cap_add_only_from_the_docker_default_profile() {
         let err = compose_policy::check(&repo(&text)).unwrap_err();
         assert_eq!(err.paths(), ["services.web.cap_add[1]"], "{cap}");
     }
+    // Au deploiement : nom normalise CAP_<NOM>, jamais la forme du fichier.
+    let norm = json!({"name": PROJECT, "services": {"web": {"image": "nginx",
+        "networks": {"default": null}, "cap_add": ["chown", "CAP_kill", " NET_BIND_SERVICE "]}}});
+    let plan = ComposePlan::new(
+        &norm,
+        "web",
+        ProjectId::new(),
+        DeploymentId::new(),
+        DeploymentId::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        plan.file["services"]["web"]["cap_add"],
+        json!(["CAP_CHOWN", "CAP_KILL", "CAP_NET_BIND_SERVICE"])
+    );
     // Forme normalisee et ensemble : memes regles.
     let norm = json!({"name": PROJECT, "services": {"web": {"image": "nginx",
         "networks": {"default": null}, "cap_add": ["SYS_ADMIN"]}}});
@@ -538,6 +564,206 @@ fn logging_only_local_drivers_with_bounded_rotation() {
         plan.file["services"]["web"]["logging"],
         json!({"driver": "local", "options": {"max-size": "20m", "max-file": "5", "compress": "true"}})
     );
+}
+
+// --- ulimits -----------------------------------------------------------------
+
+#[test]
+fn ulimits_bounded_and_scheduler_limits_refused() {
+    let svc =
+        |limits: &str| format!("services:\n  web:\n    image: nginx\n    ulimits: {limits}\n");
+    for ok in [
+        "{nofile: {soft: 20000, hard: 40000}}",
+        "{nofile: 1048576}",
+        "{nproc: 65536}",
+        "{nproc: '512'}",
+        "{memlock: 67108864}",
+        "{memlock: {soft: 0, hard: 1024}}",
+        "{core: 0}",
+    ] {
+        compose_policy::check(&repo(&svc(ok))).unwrap_or_else(|e| panic!("{ok} : {e}"));
+    }
+    for (bad, at) in [
+        ("{rtprio: 99}", "services.web.ulimits.rtprio"),
+        ("{rttime: -1}", "services.web.ulimits.rttime"),
+        ("{nice: 40}", "services.web.ulimits.nice"),
+        ("{nofile: 1048577}", "services.web.ulimits.nofile"),
+        ("{nofile: -1}", "services.web.ulimits.nofile"),
+        (
+            "{nofile: {soft: 50000, hard: 40000}}",
+            "services.web.ulimits.nofile",
+        ),
+        (
+            "{nofile: {soft: 1, hard: 2, extra: 3}}",
+            "services.web.ulimits.nofile",
+        ),
+        ("{nofile: {soft: 1}}", "services.web.ulimits.nofile"),
+        ("{nproc: 65537}", "services.web.ulimits.nproc"),
+        ("{memlock: 67108865}", "services.web.ulimits.memlock"),
+        ("{memlock: -1}", "services.web.ulimits.memlock"),
+        ("{core: 1}", "services.web.ulimits.core"),
+        ("{stack: 8192}", "services.web.ulimits.stack"),
+        ("{msgqueue: 1}", "services.web.ulimits.msgqueue"),
+    ] {
+        let err = compose_policy::check(&repo(&svc(bad))).expect_err(bad);
+        assert_eq!(err.paths(), [at], "{bad}");
+        assert!(
+            ["retirez", "gardez", "jusqu'a", "seulement"]
+                .iter()
+                .any(|a| err.violations[0].reason.contains(a)),
+            "{err}"
+        );
+    }
+    // Forme normalisee : memes regles.
+    let norm = |limits: Value| {
+        json!({"name": PROJECT, "services": {"web": {"image": "nginx",
+            "networks": {"default": null}, "ulimits": limits}}})
+    };
+    compose_policy::check(&normalized(&norm(json!({"nofile": {"soft": 1, "hard": 2}})))).unwrap();
+    assert_eq!(
+        compose_policy::check(&normalized(&norm(json!({"rtprio": 99}))))
+            .unwrap_err()
+            .paths(),
+        ["services.web.ulimits.rtprio"]
+    );
+    // Au deploiement : ensemble modifie refuse, et le plan ne garde que les
+    // limites acceptees.
+    assert!(
+        ComposePlan::new(
+            &norm(json!({"rtprio": 99})),
+            "web",
+            ProjectId::new(),
+            DeploymentId::new(),
+            DeploymentId::new()
+        )
+        .is_err()
+    );
+    let plan = ComposePlan::new(
+        &norm(json!({"nofile": {"soft": 1024, "hard": 2048}, "core": 0})),
+        "web",
+        ProjectId::new(),
+        DeploymentId::new(),
+        DeploymentId::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        plan.file["services"]["web"]["ulimits"],
+        json!({"core": 0, "nofile": {"soft": 1024, "hard": 2048}})
+    );
+}
+
+// --- montages longs ------------------------------------------------------------
+
+#[test]
+fn long_mounts_sub_keys_and_types_are_whitelisted() {
+    let svc =
+        |vol: &str| format!("services:\n  web:\n    image: nginx\n    volumes:\n      - {vol}\n");
+    for ok in [
+        "{type: volume, source: data, target: /data, volume: {nocopy: true}}",
+        "{type: volume, source: data, target: /data, read_only: true}",
+        "{type: tmpfs, target: /tmp, tmpfs: {size: 1000000, mode: 1777}}",
+        "{type: tmpfs, target: /run}",
+        "data:/data",
+        "/cache",
+    ] {
+        compose_policy::check(&repo(&svc(ok))).unwrap_or_else(|e| panic!("{ok} : {e}"));
+    }
+    for (bad, at) in [
+        (
+            "{type: volume, source: data, target: /data, volume: {subpath: ../..}}",
+            "services.web.volumes[0].volume.subpath",
+        ),
+        (
+            "{type: volume, source: data, target: /data, bind: {propagation: rshared}}",
+            "services.web.volumes[0].bind",
+        ),
+        (
+            "{type: volume, source: data, target: /data, consistency: cached}",
+            "services.web.volumes[0].consistency",
+        ),
+        (
+            "{type: tmpfs, target: /tmp, tmpfs: {size: 1m, uid: 0}}",
+            "services.web.volumes[0].tmpfs.uid",
+        ),
+        (
+            "{type: tmpfs, source: /etc, target: /tmp}",
+            "services.web.volumes[0].source",
+        ),
+        (
+            "{type: image, source: alpine, target: /img}",
+            "services.web.volumes[0].type",
+        ),
+        (
+            "{type: cluster, source: x, target: /x}",
+            "services.web.volumes[0].type",
+        ),
+        ("{type: npipe, source: x, target: /x}", "services.web.volumes[0].type"),
+        // Lecteur Windows ou volume d'une seule lettre.
+        ("'C:/data:/data'", "services.web.volumes[0]"),
+        ("'c:/data:ro'", "services.web.volumes[0]"),
+        ("'D:\\data:/data'", "services.web.volumes[0]"),
+    ] {
+        let err = compose_policy::check(&repo(&svc(bad))).expect_err(bad);
+        assert_eq!(err.paths(), [at], "{bad}");
+    }
+    // Forme normalisee : memes sous-cles.
+    let norm = json!({"name": PROJECT, "services": {"web": {"image": "nginx",
+        "networks": {"default": null},
+        "volumes": [{"type": "volume", "source": "data", "target": "/d", "volume": {"subpath": "x"}}]}},
+        "volumes": {"data": {"name": format!("{PROJECT}_data")}}});
+    assert_eq!(
+        compose_policy::check(&normalized(&norm))
+            .unwrap_err()
+            .paths(),
+        ["services.web.volumes[0].volume.subpath"]
+    );
+}
+
+// --- textes recopies du fichier ---------------------------------------------------
+
+#[test]
+fn file_text_in_messages_is_cleaned_and_bounded() {
+    // Cle avec retour a la ligne, separateur `;` et caractere bidi.
+    let key = "evil\\nfake : ok ; services.x.privileged\\u202e";
+    let long = "a".repeat(400);
+    let text = format!(
+        "services:\n  \"{key}\":\n    image: nginx\n    privileged: true\n  {long}:\n    image: nginx\n    pid: host\n"
+    );
+    let err = compose_policy::check(&repo(&text)).unwrap_err();
+    assert_eq!(err.violations.len(), 2);
+    for v in &err.violations {
+        assert!(!v.path.contains(['\n', '\r', ';', '\u{202e}']), "{v:?}");
+        assert!(v.path.len() <= compose_policy::MAX_SHOWN_BYTES, "{v:?}");
+        assert!(!v.reason.contains(';'), "{v:?}");
+    }
+    let message = err.to_string();
+    assert!(!message.contains('\n'), "{message}");
+    // Deux points exactement, separes une seule fois.
+    assert_eq!(message.matches(compose_policy::SEPARATOR).count(), 1, "{message}");
+
+    // Premier point tres long : borne, la mention des autres survit.
+    let many: String = (0..5)
+        .map(|i| format!("  s{i}{long}:\n    image: nginx\n    privileged: true\n"))
+        .collect();
+    let err = compose_policy::check(&repo(&format!("services:\n{many}"))).unwrap_err();
+    let message = err.to_string();
+    assert!(
+        message.len() <= proto::AgentState::MAX_OUTCOME_MESSAGE,
+        "{message}"
+    );
+    assert!(message.contains("autre(s)"), "{message}");
+
+    // Avertissements : noms nettoyes, bornes et en nombre limite.
+    let nets: String = (0..50).map(|i| format!("  n{i}:\n")).collect();
+    let text = format!(
+        "name: \"x\\ny ; z\"\nservices:\n  web:\n    image: nginx\nnetworks:\n{nets}volumes:\n  data:\n    name: \"{long}\"\n"
+    );
+    let notices = compose_policy::notices(&repo(&text));
+    for n in &notices {
+        assert!(!n.contains(['\n', ';']), "{n}");
+        assert!(n.len() < 1024, "{n}");
+    }
+    assert!(notices.iter().any(|n| n.contains("et 30 autre(s)")), "{notices:?}");
 }
 
 // --- montages du depot -----------------------------------------------------------
@@ -663,7 +889,7 @@ volumes:
     }
     let message = err.to_string();
     assert!(
-        message.starts_with("Fichier Compose refusé (6 points à corriger) : "),
+        message.starts_with("Fichier Compose refuse (6 points a corriger) : "),
         "{message}"
     );
     // Message borne : les premiers points, puis le nombre des autres.
@@ -697,12 +923,42 @@ volumes:
         message.len()
     );
     assert!(
-        message.contains("autre(s), liste complète dans le journal du déploiement"),
+        message.contains("autre(s), liste complete dans le journal du deploiement"),
         "{message}"
     );
 }
 
 // --- copies ------------------------------------------------------------------------
+
+#[test]
+fn repo_copies_are_bounded_in_depth() {
+    let tmp = std::env::temp_dir().join(format!("ciphera-r61-depth-{}", DeploymentId::new()));
+    let mut deep = tmp.join("src");
+    for _ in 0..=repo_files::MAX_DEPTH + 1 {
+        deep.push("d");
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+    let err = repo_files::copy(
+        &tmp.join("src"),
+        &tmp.join("copy"),
+        &mut repo_files::Budget::default(),
+    )
+    .unwrap_err();
+    assert!(err.contains("niveaux"), "{err}");
+    // Juste a la borne : copie.
+    let mut ok = tmp.join("ok");
+    for _ in 0..repo_files::MAX_DEPTH {
+        ok.push("d");
+    }
+    std::fs::create_dir_all(&ok).unwrap();
+    repo_files::copy(
+        &tmp.join("ok"),
+        &tmp.join("ok-copy"),
+        &mut repo_files::Budget::default(),
+    )
+    .unwrap();
+    std::fs::remove_dir_all(&tmp).unwrap();
+}
 
 #[cfg(unix)]
 #[test]
@@ -759,6 +1015,20 @@ fn repo_copies_are_readable_never_follow_links_and_are_bounded() {
     let err = repo_files::copy(
         &many,
         &tmp.path().join("many-copy"),
+        &mut repo_files::Budget::default(),
+    )
+    .unwrap_err();
+    assert!(err.contains("fichiers"), "{err}");
+
+    // Entrees ignorees (liens) comptees aussi dans le budget.
+    let links = tmp.path().join("links");
+    std::fs::create_dir(&links).unwrap();
+    for i in 0..repo_files::MAX_ENTRIES {
+        std::os::unix::fs::symlink("/etc/passwd", links.join(format!("l{i}"))).unwrap();
+    }
+    let err = repo_files::copy(
+        &links,
+        &tmp.path().join("links-copy"),
         &mut repo_files::Budget::default(),
     )
     .unwrap_err();

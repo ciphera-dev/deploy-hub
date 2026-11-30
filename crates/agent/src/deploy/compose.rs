@@ -258,17 +258,35 @@ fn bound_service(
     // Capacites ajoutees : la liste de la politique seule (deja verifiee ;
     // Docker applique `cap_add` apres `cap_drop`, une capacite de
     // `APP_CAP_DROP` ajoutee reviendrait).
-    match svc.get_mut("cap_add") {
-        None => {}
-        Some(Value::Array(caps)) => {
-            caps.retain(|c| c.as_str().is_some_and(compose_policy::allowed_cap));
-            if caps.is_empty() {
-                svc.remove("cap_add");
-            }
-        }
-        Some(_) => {
-            svc.remove("cap_add");
-        }
+    // Ecrites sous leur nom normalise `CAP_<NOM>`, jamais la forme du fichier.
+    let caps: Vec<Value> = match svc.get("cap_add") {
+        Some(Value::Array(caps)) => caps
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|c| compose_policy::allowed_cap(c))
+            .filter_map(compose_policy::normalize_cap)
+            .map(|c| Value::String(format!("CAP_{c}")))
+            .collect(),
+        _ => Vec::new(),
+    };
+    if caps.is_empty() {
+        svc.remove("cap_add");
+    } else {
+        svc.insert("cap_add".into(), Value::Array(caps));
+    }
+    // Limites `ulimits` : celles de la politique seules, dans ses bornes.
+    let ulimits: Map<String, Value> = match svc.get("ulimits") {
+        Some(Value::Object(l)) => l
+            .iter()
+            .filter(|(k, v)| compose_policy::allowed_ulimit(k, v))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        _ => Map::new(),
+    };
+    if ulimits.is_empty() {
+        svc.remove("ulimits");
+    } else {
+        svc.insert("ulimits".into(), Value::Object(ulimits));
     }
 
     if let Some(shm) = svc.get("shm_size") {

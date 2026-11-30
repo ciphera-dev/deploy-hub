@@ -10,10 +10,11 @@
 //!
 //! Copie : dossiers 0755, fichiers 0644 (bit d'execution retire),
 //! proprietaire le compte de l'agent ; liens symboliques, sockets, tubes et
-//! peripheriques jamais copies (ignores, comptes dans `Copied::skipped`) ;
-//! `MAX_BYTES` octets et `MAX_ENTRIES` entrees au plus pour tout le build ;
-//! `MAX_DEPTH` niveaux. Le depot clone appartient a l'agent (0700) et rien
-//! ne l'ecrit pendant la copie.
+//! peripheriques jamais copies (ignores, comptes dans `Copied::skipped` et
+//! dans le budget) ; fichiers ouverts avec `O_NOFOLLOW` ; `MAX_BYTES`
+//! octets et `MAX_ENTRIES` entrees au plus pour tout le build ; `MAX_DEPTH`
+//! niveaux ; dossiers lus en flux. Le depot clone appartient a l'agent
+//! (0700) et rien ne l'ecrit pendant la copie.
 //!
 //! Duree de vie : celle de l'ensemble Compose du deploiement du build
 //! (`StateDb::put_bundle` / `remove_bundle`) : un rollback vers ce build
@@ -114,7 +115,7 @@ impl Budget {
     fn entry(&mut self) -> Result<(), String> {
         self.entries = self.entries.checked_sub(1).ok_or_else(|| {
             format!(
-                "plus de {MAX_ENTRIES} fichiers et dossiers à copier : montez un dossier plus petit"
+                "plus de {MAX_ENTRIES} fichiers et dossiers a copier : montez un dossier plus petit"
             )
         })?;
         Ok(())
@@ -177,12 +178,10 @@ fn copy_dir(
     budget.entry()?;
     std::fs::create_dir(dst).map_err(|e| e.to_string())?;
     set_mode(dst, 0o755).map_err(|e| e.to_string())?;
-    let mut entries: Vec<_> = std::fs::read_dir(src)
-        .map_err(|e| e.to_string())?
-        .collect::<Result<_, _>>()
-        .map_err(|e| e.to_string())?;
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
+    // Lu en flux : chaque entree, ignoree ou non, compte dans le budget
+    // (un dossier de millions d'entrees n'est jamais charge en entier).
+    for entry in std::fs::read_dir(src).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
         // Type de l'entree elle-meme : un lien symbolique n'est jamais suivi.
         let kind = entry.file_type().map_err(|e| e.to_string())?;
         let target = dst.join(entry.file_name());
@@ -191,10 +190,29 @@ fn copy_dir(
         } else if kind.is_file() {
             copy_file(&entry.path(), &target, budget, copied)?;
         } else {
+            budget.entry()?;
             copied.skipped += 1;
         }
     }
     Ok(())
+}
+
+/// Ouvre `src` en lecture sans suivre de lien symbolique (`O_NOFOLLOW` :
+/// un lien pose a sa place entre le parcours et l'ouverture est refuse) ni
+/// attendre (`O_NONBLOCK` : un tube pose a sa place ne bloque pas).
+#[cfg(unix)]
+fn open_nofollow(src: &Path) -> std::io::Result<std::fs::File> {
+    use rustix::fs::OFlags;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(src)
+}
+
+#[cfg(not(unix))]
+fn open_nofollow(src: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(src)
 }
 
 fn copy_file(
@@ -206,7 +224,7 @@ fn copy_file(
     budget.entry()?;
     let too_big = || {
         format!(
-            "plus de {} Mio à copier : montez moins de fichiers",
+            "plus de {} Mio a copier : montez moins de fichiers",
             MAX_BYTES >> 20
         )
     };
@@ -215,10 +233,16 @@ fn copy_file(
         copied.skipped += 1;
         return Ok(());
     }
+    let input = open_nofollow(src).map_err(|e| e.to_string())?;
+    // Type et taille du fichier ouvert lui-meme.
+    let meta = input.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        copied.skipped += 1;
+        return Ok(());
+    }
     if meta.len() > budget.bytes {
         return Err(too_big());
     }
-    let input = std::fs::File::open(src).map_err(|e| e.to_string())?;
     let mut output = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)

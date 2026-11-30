@@ -70,8 +70,12 @@ export function stageState(d: Deployment, stage: DeploymentStage): { state: Stag
 /** Garde « déjà en cours » : un déploiement de la liste est en file ou en cours. */
 export const inProgress = (list: Deployment[] | undefined): boolean => !!list?.some((d) => d.status === "queued" || d.status === "running");
 
-/** Début et séparateur de la cause d'un fichier Compose refusé (agent : `build::compose_policy`). */
-const COMPOSE_REFUSED = /^(Fichier Compose refusé(?: \(\d+ points à corriger\))?) : ([\s\S]+)$/;
+/**
+ * Début et séparateur de la cause d'un fichier Compose refusé (agent : `build::compose_policy`, texte ASCII ;
+ * la forme accentuée des premiers agents reste reconnue). Sans ambiguïté : l'agent remplace tout « ; »
+ * venu du fichier (clé, nom, valeur) par « , ».
+ */
+const COMPOSE_REFUSED = /^(Fichier Compose refus[ée](?: \(\d+ points [àa] corriger\))?) : ([\s\S]+)$/;
 export const CAUSE_SEPARATOR = " ; ";
 
 /** Cause d'échec découpée : une cause Compose qui liste plusieurs points donne un titre et la liste. */

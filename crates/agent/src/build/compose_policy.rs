@@ -20,6 +20,12 @@
 //! - `logging` : pilote `json-file` ou `local`, options `max-size`
 //!   (`MAX_LOG_SIZE` au plus), `max-file` (`MAX_LOG_FILES` au plus) et
 //!   `compress` seulement ;
+//! - `ulimits` : `nofile`, `nproc`, `memlock` bornes, `core` a 0 ;
+//!   `rtprio`, `rttime`, `nice` et les autres refuses ;
+//! - alias reseau : jamais le nom d'un service, ni `ciphera-*`, ni
+//!   `*.internal` ;
+//! - montages longs : sous-cles en liste blanche (`volume.nocopy`,
+//!   `tmpfs.size`, `tmpfs.mode`, `bind.create_host_path`) ;
 //! - dossier ou fichier du depot monte en lecture seule
 //!   (`./chemin:/cible:ro`) : le build en copie le contenu
 //!   (`repo_files`), l'ensemble enregistre ne designe que cette copie
@@ -33,6 +39,9 @@
 //!
 //! Les chemins sont verifies ici sans toucher au disque (forme lexicale) ;
 //! les liens symboliques sont verifies par `compose` (`confine`).
+//!
+//! Tout texte du fichier recopie dans un message (cle, nom, valeur) est
+//! nettoye et borne (`shown`).
 
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
@@ -82,25 +91,71 @@ impl From<PolicyViolation> for PolicyError {
 
 /// Debut du message d'un fichier refuse (lu par le panneau pour l'afficher
 /// en liste : `web/src/features/deployments/format.ts`).
-pub const REFUSED: &str = "Fichier Compose refusé";
+pub const REFUSED: &str = "Fichier Compose refuse";
 /// Separateur des violations dans le message.
 pub const SEPARATOR: &str = " ; ";
 /// Taille au plus du message (octets) : la cause d'echec gardee par l'agent
 /// et le plan de controle est bornee a 512 ; la liste complete est au
 /// journal du deploiement.
 pub const MAX_SUMMARY_BYTES: usize = 500;
+/// Taille au plus (octets) d'un point du message.
+pub const MAX_ITEM_BYTES: usize = 240;
+/// Taille au plus (octets) d'un texte du fichier (cle, nom, valeur) recopie
+/// dans le journal ou le message.
+pub const MAX_SHOWN_BYTES: usize = 128;
+
+/// Texte du fichier recopie dans un message : caracteres de controle (dont
+/// les retours a la ligne) et de mise en forme invisibles (bidi, largeur
+/// nulle) remplaces par `?`, `;` (separateur des points, lu par le panneau)
+/// par `,`.
+pub fn clean(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            ';' => ',',
+            c if c.is_control() || invisible(c) => '?',
+            c => c,
+        })
+        .collect()
+}
+
+/// `clean`, borne a `MAX_SHOWN_BYTES` octets.
+pub fn shown(s: &str) -> String {
+    truncate(&clean(s), MAX_SHOWN_BYTES)
+}
+
+fn invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'
+    )
+}
+
+/// `s` borne a `max` octets (sur une limite de caractere), `...` a la fin
+/// s'il est coupe.
+pub(crate) fn truncate(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max.saturating_sub(3);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &s[..end])
+}
 
 impl fmt::Display for PolicyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let n = self.violations.len();
         let mut out = if n > 1 {
-            format!("{REFUSED} ({n} points à corriger) : ")
+            format!("{REFUSED} ({n} points a corriger) : ")
         } else {
             format!("{REFUSED} : ")
         };
         let mut shown = 0;
         for v in &self.violations {
-            let item = v.to_string();
+            // Chaque point est borne : la mention des points non affiches
+            // tient toujours dans le message.
+            let item = truncate(&v.to_string(), MAX_ITEM_BYTES);
             let sep = if shown == 0 { "" } else { SEPARATOR };
             // Place gardee pour la mention des violations non affichees.
             let reserve = if shown + 1 < n { 80 } else { 0 };
@@ -114,7 +169,7 @@ impl fmt::Display for PolicyError {
         if shown < n {
             out.push_str(SEPARATOR);
             out.push_str(&format!(
-                "et {} autre(s), liste complète dans le journal du déploiement",
+                "et {} autre(s), liste complete dans le journal du deploiement",
                 n - shown
             ));
         }
@@ -126,15 +181,17 @@ impl std::error::Error for PolicyError {}
 
 type Checked = Result<(), PolicyError>;
 
+/// Violation ; l'emplacement (fait de cles du fichier) est nettoye et borne
+/// (`shown`), la raison nettoyee (`clean`).
 fn violation(path: impl Into<String>, reason: impl Into<String>) -> PolicyViolation {
     PolicyViolation {
-        path: path.into(),
-        reason: reason.into(),
+        path: shown(&path.into()),
+        reason: clean(&reason.into()),
     }
 }
 
-const UNSUPPORTED: &str = "clé non prise en charge par Ciphera : retirez-la";
-const OUTSIDE: &str = "chemin hors du dépôt ou invalide : utilisez un chemin relatif du dépôt";
+const UNSUPPORTED: &str = "cle non prise en charge par Ciphera : retirez-la";
+const OUTSIDE: &str = "chemin hors du depot ou invalide : utilisez un chemin relatif du depot";
 
 /// Cles acceptees d'un service (avec leurs regles propres plus bas).
 const SERVICE_KEYS: &[&str] = &[
@@ -190,39 +247,39 @@ const SERVICE_KEYS: &[&str] = &[
 
 /// Cles refusees d'un service, avec la phrase d'action.
 const SERVICE_DENIED: &[(&str, &str)] = &[
-    ("privileged", "privilège de l'hôte : retirez privileged"),
+    ("privileged", "privilege de l'hote : retirez privileged"),
     (
         "network_mode",
-        "réseau de l'hôte ou d'un autre conteneur : retirez network_mode (chaque service est placé sur le réseau du projet)",
+        "reseau de l'hote ou d'un autre conteneur : retirez network_mode (chaque service est place sur le reseau du projet)",
     ),
-    ("pid", "espace de noms PID de l'hôte : retirez pid"),
-    ("ipc", "espace de noms IPC de l'hôte : retirez ipc"),
-    ("devices", "périphérique de l'hôte : retirez devices"),
+    ("pid", "espace de noms PID de l'hote : retirez pid"),
+    ("ipc", "espace de noms IPC de l'hote : retirez ipc"),
+    ("devices", "peripherique de l'hote : retirez devices"),
     (
         "device_cgroup_rules",
-        "périphérique de l'hôte : retirez device_cgroup_rules",
+        "peripherique de l'hote : retirez device_cgroup_rules",
     ),
-    ("gpus", "périphérique de l'hôte : retirez gpus"),
+    ("gpus", "peripherique de l'hote : retirez gpus"),
     (
         "ports",
-        "port publié sur l'hôte : remplacez ports par expose (le proxy publie le service exposé)",
+        "port publie sur l'hote : remplacez ports par expose (le proxy publie le service expose)",
     ),
-    ("userns_mode", "privilège de l'hôte : retirez userns_mode"),
-    ("uts", "privilège de l'hôte : retirez uts"),
-    ("cgroup", "privilège de l'hôte : retirez cgroup"),
+    ("userns_mode", "privilege de l'hote : retirez userns_mode"),
+    ("uts", "privilege de l'hote : retirez uts"),
+    ("cgroup", "privilege de l'hote : retirez cgroup"),
     (
         "cgroup_parent",
-        "privilège de l'hôte : retirez cgroup_parent",
+        "privilege de l'hote : retirez cgroup_parent",
     ),
-    ("sysctls", "réglage du noyau : retirez sysctls"),
+    ("sysctls", "reglage du noyau : retirez sysctls"),
     (
         "runtime",
-        "environnement d'exécution de l'hôte : retirez runtime",
+        "environnement d'execution de l'hote : retirez runtime",
     ),
-    ("isolation", "privilège de l'hôte : retirez isolation"),
+    ("isolation", "privilege de l'hote : retirez isolation"),
     (
         "volumes_from",
-        "volumes d'un autre conteneur : partagez plutôt un volume nommé",
+        "volumes d'un autre conteneur : partagez plutot un volume nomme",
     ),
     (
         "external_links",
@@ -233,20 +290,20 @@ const SERVICE_DENIED: &[(&str, &str)] = &[
         "nom de conteneur fixe : retirez container_name (Ciphera nomme les conteneurs)",
     ),
     ("use_api_socket", "socket Docker : retirez use_api_socket"),
-    ("provider", "programme de l'hôte : retirez provider"),
-    ("post_start", "commande privilégiée : retirez post_start"),
-    ("pre_stop", "commande privilégiée : retirez pre_stop"),
+    ("provider", "programme de l'hote : retirez provider"),
+    ("post_start", "commande privilegiee : retirez post_start"),
+    ("pre_stop", "commande privilegiee : retirez pre_stop"),
     (
         "label_file",
-        "fichier lu sur l'hôte : retirez label_file et écrivez les étiquettes dans labels",
+        "fichier lu sur l'hote : retirez label_file et ecrivez les etiquettes dans labels",
     ),
     (
         "configs",
-        "fichier lu sur l'hôte : retirez configs et montez un fichier du dépôt en lecture seule (./fichier:/cible:ro)",
+        "fichier lu sur l'hote : retirez configs et montez un fichier du depot en lecture seule (./fichier:/cible:ro)",
     ),
     (
         "secrets",
-        "fichier lu sur l'hôte : retirez secrets et passez la valeur par les variables du projet dans Ciphera",
+        "fichier lu sur l'hote : retirez secrets et passez la valeur par les variables du projet dans Ciphera",
     ),
 ];
 
@@ -255,26 +312,26 @@ const BUILD_DENIED: &[(&str, &str)] = &[
         "entitlements",
         "entitlement BuildKit (security.insecure, network.host) : retirez entitlements",
     ),
-    ("network", "réseau du build : retirez network"),
-    ("privileged", "privilège de l'hôte : retirez privileged"),
+    ("network", "reseau du build : retirez network"),
+    ("privileged", "privilege de l'hote : retirez privileged"),
     (
         "additional_contexts",
-        "contexte hors du dépôt : retirez additional_contexts",
+        "contexte hors du depot : retirez additional_contexts",
     ),
-    ("ssh", "agent SSH de l'hôte : retirez ssh"),
+    ("ssh", "agent SSH de l'hote : retirez ssh"),
     (
         "secrets",
-        "fichier lu sur l'hôte : retirez secrets du build",
+        "fichier lu sur l'hote : retirez secrets du build",
     ),
     ("cache_from", "cache hors de BuildKit : retirez cache_from"),
     ("cache_to", "cache hors de BuildKit : retirez cache_to"),
     (
         "extra_hosts",
-        "réseau du build : retirez extra_hosts du build",
+        "reseau du build : retirez extra_hosts du build",
     ),
     (
         "args",
-        "arguments de build non pris en charge en v0.1 : retirez args (valeurs par défaut dans le Dockerfile)",
+        "arguments de build non pris en charge en v0.1 : retirez args (valeurs par defaut dans le Dockerfile)",
     ),
 ];
 
@@ -325,6 +382,51 @@ pub const MAX_LOG_FILES: u64 = 10;
 /// noeud, sans le filtrage de sortie des applications.
 pub const LOG_DRIVERS: &[&str] = &["json-file", "local"];
 
+/// Fichiers ouverts au plus (`ulimits.nofile`).
+pub const MAX_NOFILE: u64 = 1 << 20;
+/// Processus au plus par utilisateur (`ulimits.nproc` ; `pids_limit` borne
+/// de toute facon le conteneur).
+pub const MAX_NPROC: u64 = 65536;
+/// Memoire verrouillee au plus (`ulimits.memlock`, octets).
+pub const MAX_MEMLOCK: u64 = 64 << 20;
+
+/// Borne d'une limite `ulimits` acceptee (`core` : 0 seulement, pour
+/// couper les vidages memoire) ; `None` : limite refusee (`rtprio`,
+/// `rttime` et `nice` donneraient la main sur l'ordonnanceur de l'hote,
+/// les autres ne sont pas prises en charge).
+fn ulimit_max(name: &str) -> Option<u64> {
+    match name {
+        "nofile" => Some(MAX_NOFILE),
+        "nproc" => Some(MAX_NPROC),
+        "memlock" => Some(MAX_MEMLOCK),
+        "core" => Some(0),
+        _ => None,
+    }
+}
+
+/// Valeurs `(soft, hard)` d'une limite : entier, ou table `{soft, hard}`
+/// avec `soft <= hard`. Jamais -1 (illimite).
+fn ulimit_values(v: &Value) -> Option<(u64, u64)> {
+    match v {
+        Value::Object(o) => {
+            if o.keys().any(|k| k != "soft" && k != "hard") {
+                return None;
+            }
+            let soft = parse_count(o.get("soft")?)?;
+            let hard = parse_count(o.get("hard")?)?;
+            (soft <= hard).then_some((soft, hard))
+        }
+        other => parse_count(other).map(|n| (n, n)),
+    }
+}
+
+/// Limite `ulimits` acceptee (nom et valeurs dans les bornes).
+pub fn allowed_ulimit(name: &str, v: &Value) -> bool {
+    ulimit_max(name)
+        .zip(ulimit_values(v))
+        .is_some_and(|(max, (_, hard))| hard <= max)
+}
+
 /// Alias au plus d'un service sur le reseau du projet.
 pub const MAX_ALIASES: usize = 16;
 /// Suffixe des alias poses par Ciphera (`<service>.internal`).
@@ -357,8 +459,13 @@ const NETWORK_DECLARATION_KEYS: &[&str] = &[
     "enable_ipv4",
 ];
 
+/// Prefixe des alias reserve a Ciphera.
+const RESERVED_ALIAS_PREFIX: &str = "ciphera-";
+
 /// Alias DNS d'un service : `[a-z0-9]`, `-` et `.` a l'interieur, 63
-/// caracteres au plus, jamais dans l'espace `.internal` de Ciphera.
+/// caracteres au plus, jamais dans l'espace `.internal` ni le prefixe
+/// `ciphera-` de Ciphera. (Un alias egal au nom d'un service est refuse par
+/// la politique, qui connait les services.)
 pub fn valid_alias(alias: &str) -> bool {
     let b = alias.as_bytes();
     (1..=63).contains(&b.len())
@@ -367,6 +474,7 @@ pub fn valid_alias(alias: &str) -> bool {
         && b[0].is_ascii_alphanumeric()
         && b[b.len() - 1].is_ascii_alphanumeric()
         && !alias.ends_with(INTERNAL_SUFFIX)
+        && !alias.starts_with(RESERVED_ALIAS_PREFIX)
 }
 
 /// Octets d'une taille Compose ou Docker : entier, ou texte
@@ -564,6 +672,7 @@ impl Policy<'_> {
                     "labels" => self.labels(v, &path),
                     "cap_add" => self.cap_add(v, &path),
                     "logging" => self.logging(v, &path),
+                    "ulimits" => self.ulimits(v, &path),
                     _ => {}
                 }
             }
@@ -584,11 +693,11 @@ impl Policy<'_> {
             Some(i) if shared::validate::image(i).is_ok() => {}
             Some(i) if shared::images::is_internal_ref(i) => self.deny(
                 path,
-                "image interne de Ciphera (réservée) : utilisez une image publique ou une section build",
+                "image interne de Ciphera (reservee) : utilisez une image publique ou une section build",
             ),
             _ => self.deny(
                 path,
-                "référence d'image invalide : utilisez registre/dépôt:étiquette",
+                "reference d'image invalide : utilisez registre/depot:etiquette",
             ),
         }
     }
@@ -652,6 +761,16 @@ impl Policy<'_> {
     /// normalisee est toujours longue).
     fn short_volume(&mut self, short: &str, at: &str) {
         let parts: Vec<&str> = short.split(':').collect();
+        // Une lettre seule devant `:` : lecteur Windows (`C:\...`), jamais
+        // pris pour un volume nomme.
+        if parts.len() >= 2 && parts[0].len() == 1 && parts[0].as_bytes()[0].is_ascii_alphabetic()
+        {
+            self.deny(
+                at,
+                "lecteur Windows ou volume d'une seule lettre : utilisez un volume nomme d'au moins deux caracteres, ou ./chemin:/cible:ro",
+            );
+            return;
+        }
         // Une seule partie : volume anonyme (chemin du conteneur).
         if parts.len() < 2 || named_volume(parts[0]) {
             return;
@@ -666,7 +785,7 @@ impl Policy<'_> {
             return;
         }
         if parts.len() > 3 || !parts[1].starts_with('/') {
-            self.deny(at, "montage invalide : écrivez ./chemin:/cible:ro");
+            self.deny(at, "montage invalide : ecrivez ./chemin:/cible:ro");
             return;
         }
         let opts: Vec<&str> = parts
@@ -676,7 +795,10 @@ impl Policy<'_> {
         if let Some(bad) = opts.iter().find(|o| !matches!(**o, "ro" | "readonly")) {
             self.deny(
                 at,
-                format!("option de montage {bad} refusée : gardez seulement :ro"),
+                format!(
+                    "option de montage {} refusee : gardez seulement :ro",
+                    shown(bad)
+                ),
             );
             return;
         }
@@ -688,6 +810,7 @@ impl Policy<'_> {
     fn long_volume(&mut self, long: &Map<String, Value>, at: &str) {
         match long.get("type").and_then(Value::as_str) {
             Some("volume") => {
+                self.long_keys(long, at, "volume", &["nocopy"]);
                 if let Some(source) = long.get("source") {
                     match source.as_str() {
                         Some(s) if named_volume(s) => {}
@@ -695,9 +818,49 @@ impl Policy<'_> {
                     }
                 }
             }
-            Some("tmpfs") => {}
+            Some("tmpfs") => self.long_keys(long, at, "tmpfs", &["size", "mode"]),
             Some("bind") => self.bind(long, at),
-            _ => self.deny(at, BIND_HOST),
+            Some(other) => self.deny(
+                format!("{at}.type"),
+                format!(
+                    "type de montage {} refuse : utilisez volume, tmpfs ou bind (chemin du depot en lecture seule)",
+                    shown(other)
+                ),
+            ),
+            None => self.deny(at, BIND_HOST),
+        }
+    }
+
+    /// Cles d'un montage long `volume` ou `tmpfs` : `type`, `source`
+    /// (`volume`), `target`, `read_only` et la sous-table `sub` limitee a
+    /// `allowed`.
+    fn long_keys(&mut self, long: &Map<String, Value>, at: &str, sub: &str, allowed: &[&str]) {
+        for (key, v) in long {
+            let k = key.as_str();
+            if matches!(k, "type" | "target" | "read_only") || (k == "source" && sub == "volume") {
+                continue;
+            }
+            if k != sub {
+                self.deny(format!("{at}.{key}"), UNSUPPORTED);
+                continue;
+            }
+            if v.is_null() {
+                continue;
+            }
+            let Some(opts) = self.table(v, &format!("{at}.{key}")) else {
+                continue;
+            };
+            for o in opts.keys() {
+                if !allowed.contains(&o.as_str()) {
+                    self.deny(
+                        format!("{at}.{key}.{o}"),
+                        format!(
+                            "option de montage refusee : gardez seulement {}",
+                            allowed.join(", ")
+                        ),
+                    );
+                }
+            }
         }
     }
 
@@ -719,7 +882,7 @@ impl Policy<'_> {
                             "create_host_path" if o.is_boolean() => {}
                             _ => self.deny(
                                 format!("{at}.bind.{k}"),
-                                "option de montage refusée (propagation, SELinux...) : retirez-la",
+                                "option de montage refusee (propagation, SELinux...) : retirez-la",
                             ),
                         }
                     }
@@ -799,7 +962,7 @@ impl Policy<'_> {
         if reserved {
             self.deny(
                 path,
-                "étiquette réservée à Ciphera (dev.ciphera.*) : renommez-la",
+                "etiquette reservee a Ciphera (dev.ciphera.*) : renommez-la",
             );
         }
     }
@@ -817,7 +980,7 @@ impl Policy<'_> {
         }) {
             self.deny(
                 path,
-                "option de sécurité assouplie : gardez seulement no-new-privileges:true",
+                "option de securite assouplie : gardez seulement no-new-privileges:true",
             );
         }
     }
@@ -880,15 +1043,56 @@ impl Policy<'_> {
             }
             return 0;
         };
+        let services = self.file.doc.get("services").and_then(Value::as_object);
         for (i, a) in items.iter().enumerate() {
-            if !a.as_str().is_some_and(valid_alias) {
-                self.deny(
-                    format!("{path}[{i}]"),
-                    "alias invalide : lettres minuscules, chiffres, - et . (63 caractères au plus, suffixe .internal réservé à Ciphera)",
-                );
+            let at = format!("{path}[{i}]");
+            match a.as_str() {
+                Some(a) if services.is_some_and(|s| s.contains_key(a)) => self.deny(
+                    at,
+                    "alias egal au nom d'un service du fichier : choisissez un autre alias",
+                ),
+                Some(a) if valid_alias(a) => {}
+                _ => self.deny(
+                    at,
+                    "alias invalide : lettres minuscules, chiffres, - et . (63 caracteres au plus, prefixe ciphera- et suffixe .internal reserves a Ciphera)",
+                ),
             }
         }
         items.len()
+    }
+
+    /// Limites `ulimits` : `nofile`, `nproc`, `memlock` bornees, `core` a 0 ;
+    /// les autres refusees.
+    fn ulimits(&mut self, value: &Value, path: &str) {
+        if value.is_null() {
+            return;
+        }
+        let Some(limits) = self.table(value, path) else {
+            return;
+        };
+        for (name, v) in limits {
+            if allowed_ulimit(name, v) {
+                continue;
+            }
+            let reason = match name.as_str() {
+                "rtprio" | "rttime" | "nice" => format!(
+                    "priorite d'ordonnancement de l'hote : retirez la limite {name}"
+                ),
+                "nofile" => format!(
+                    "valeur hors bornes : nofile jusqu'a {MAX_NOFILE} (soft au plus hard, jamais -1)"
+                ),
+                "nproc" => format!(
+                    "valeur hors bornes : nproc jusqu'a {MAX_NPROC} (soft au plus hard, jamais -1)"
+                ),
+                "memlock" => format!(
+                    "valeur hors bornes : memlock jusqu'a {MAX_MEMLOCK} octets (64 Mio, soft au plus hard, jamais -1)"
+                ),
+                "core" => "valeur refusee : core seulement a 0 (vidages memoire coupes)".to_string(),
+                _ => "limite non prise en charge : gardez nofile, nproc, memlock ou core a 0"
+                    .to_string(),
+            };
+            self.deny(format!("{path}.{name}"), reason);
+        }
     }
 
     fn extends(&mut self, value: &Value, path: &str) {
@@ -909,8 +1113,8 @@ impl Policy<'_> {
         }
         match replica_count(value) {
             Some(n) if n <= MAX_REPLICAS => {}
-            Some(_) => self.deny(path, "trop de répliques : 4 au plus par service"),
-            None => self.deny(path, "nombre de répliques invalide"),
+            Some(_) => self.deny(path, "trop de repliques : 4 au plus par service"),
+            None => self.deny(path, "nombre de repliques invalide"),
         }
     }
 
@@ -970,17 +1174,18 @@ impl Policy<'_> {
         for (i, item) in items.iter().enumerate() {
             let at = format!("{path}[{i}]");
             let Some(cap) = item.as_str().and_then(normalize_cap) else {
-                self.deny(at, "nom de capacité invalide : retirez-le");
+                self.deny(at, "nom de capacite invalide : retirez-le");
                 continue;
             };
             if ALLOWED_CAP_ADD.contains(&cap.as_str()) {
                 continue;
             }
+            let cap = shown(&cap);
             let reason = if crate::docker::APP_CAP_DROP.contains(&cap.as_str()) {
-                format!("capacité {cap} retirée par Ciphera à tous les conteneurs : retirez-la")
+                format!("capacite {cap} retiree par Ciphera a tous les conteneurs : retirez-la")
             } else {
                 format!(
-                    "capacité {cap} refusée (sensible ou hors du profil par défaut de Docker) : retirez-la"
+                    "capacite {cap} refusee (sensible ou hors du profil par defaut de Docker) : retirez-la"
                 )
             };
             self.deny(at, reason);
@@ -1002,7 +1207,7 @@ impl Policy<'_> {
                     Value::String(d) if LOG_DRIVERS.contains(&d.as_str()) => {}
                     _ => self.deny(
                         at,
-                        "pilote de journaux refusé : utilisez json-file ou local (un pilote réseau enverrait les journaux hors du nœud)",
+                        "pilote de journaux refuse : utilisez json-file ou local (un pilote reseau enverrait les journaux hors du noeud)",
                     ),
                 },
                 "options" => {
@@ -1027,7 +1232,7 @@ impl Policy<'_> {
                             _ => {
                                 self.deny(
                                     at,
-                                    "option de journaux refusée : gardez max-size, max-file ou compress",
+                                    "option de journaux refusee : gardez max-size, max-file ou compress",
                                 );
                                 continue;
                             }
@@ -1035,7 +1240,7 @@ impl Policy<'_> {
                         if !ok {
                             self.deny(
                                 at,
-                                "valeur hors bornes : max-size jusqu'à 100m, max-file de 1 à 10, compress true ou false",
+                                "valeur hors bornes : max-size jusqu'a 100m, max-file de 1 a 10, compress true ou false",
                             );
                         }
                     }
@@ -1073,11 +1278,11 @@ impl Policy<'_> {
                     "external" if is_empty(val) => {}
                     "external" => self.deny(
                         at,
-                        "volume externe : retirez external (Ciphera crée le volume, propre au projet)",
+                        "volume externe : retirez external (Ciphera cree le volume, propre au projet)",
                     ),
                     "driver" | "driver_opts" => self.deny(
                         at,
-                        "pilote de volume (chemin de l'hôte) : retirez driver et driver_opts",
+                        "pilote de volume (chemin de l'hote) : retirez driver et driver_opts",
                     ),
                     "name" => {
                         let ok = match self.mode {
@@ -1143,11 +1348,11 @@ impl Policy<'_> {
     }
 }
 
-const NETWORK_IN_BUNDLE: &str = "réseau déclaré dans l'ensemble enregistré : refaites le build (les réseaux sont neutralisés au build)";
-const BIND_HOST: &str = "chemin de l'hôte : utilisez un volume nommé, ou un chemin relatif du dépôt en lecture seule (./dossier:/cible:ro)";
+const NETWORK_IN_BUNDLE: &str = "reseau declare dans l'ensemble enregistre : refaites le build (les reseaux sont neutralises au build)";
+const BIND_HOST: &str = "chemin de l'hote : utilisez un volume nomme, ou un chemin relatif du depot en lecture seule (./dossier:/cible:ro)";
 const BIND_OUTSIDE: &str =
-    "chemin hors du dépôt : montez un fichier ou un dossier du dépôt (./chemin:/cible:ro)";
-const BIND_WRITE: &str = "montage du dépôt en écriture : ajoutez :ro (read_only: true), ou utilisez un volume nommé pour les données écrites";
+    "chemin hors du depot : montez un fichier ou un dossier du depot (./chemin:/cible:ro)";
+const BIND_WRITE: &str = "montage du depot en ecriture : ajoutez :ro (read_only: true), ou utilisez un volume nomme pour les donnees ecrites";
 
 /// Source relative d'un montage du depot (`.`, `./...`, `../...`).
 fn relative_source(s: &str) -> bool {
@@ -1239,7 +1444,8 @@ pub fn notices(file: &ComposeFile) -> Vec<String> {
     };
     if let Some(name) = doc.get("name").and_then(Value::as_str) {
         out.push(format!(
-            "avertissement : name « {name} » ignoré, Ciphera garde son propre nom de projet Compose"
+            "avertissement : name '{}' ignore, Ciphera garde son propre nom de projet Compose",
+            shown(name)
         ));
     }
     let mut networks: Vec<String> = doc
@@ -1259,7 +1465,7 @@ pub fn notices(file: &ComposeFile) -> Vec<String> {
                     networks.push(net.clone());
                     for k in c.as_object().into_iter().flat_map(Map::keys) {
                         if IGNORED_NETWORK_KEYS.contains(&k.as_str()) {
-                            ignored.push(format!("services.{svc}.networks.{net}.{k}"));
+                            ignored.push(shown(&format!("services.{svc}.networks.{net}.{k}")));
                         }
                     }
                 }
@@ -1267,18 +1473,19 @@ pub fn notices(file: &ComposeFile) -> Vec<String> {
             _ => {}
         }
     }
+    let mut networks: Vec<String> = networks.iter().map(String::as_str).map(shown).collect();
     networks.sort();
     networks.dedup();
     if !networks.is_empty() {
         out.push(format!(
-            "avertissement : réseaux déclarés neutralisés (jamais créés ni rejoints) : {}. Chaque service reste sur le réseau du projet, ses alias sont gardés",
-            networks.join(", ")
+            "avertissement : reseaux declares neutralises (jamais crees ni rejoints) : {}. Chaque service reste sur le reseau du projet, ses alias sont gardes",
+            listed(&networks)
         ));
     }
     if !ignored.is_empty() {
         out.push(format!(
-            "avertissement : réglages réseau ignorés (adresses attribuées par Docker sur le réseau du projet) : {}",
-            ignored.join(", ")
+            "avertissement : reglages reseau ignores (adresses attribuees par Docker sur le reseau du projet) : {}",
+            listed(&ignored)
         ));
     }
     for (key, v) in doc
@@ -1288,10 +1495,30 @@ pub fn notices(file: &ComposeFile) -> Vec<String> {
         .flatten()
     {
         if let Some(name) = v.get("name").and_then(Value::as_str) {
+            let key = shown(key);
             out.push(format!(
-                "avertissement : volumes.{key}.name « {name} » ignoré, le volume reste propre au projet (<projet Compose>_{key})"
+                "avertissement : volumes.{key}.name '{}' ignore, le volume reste propre au projet (<projet Compose>_{key})",
+                shown(name)
             ));
         }
     }
     out
 }
+
+/// Noms listes dans un avertissement : `NOTICE_ITEMS` au plus, puis le
+/// nombre des autres.
+fn listed(items: &[String]) -> String {
+    let mut out = items
+        .iter()
+        .take(NOTICE_ITEMS)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if items.len() > NOTICE_ITEMS {
+        out.push_str(&format!(" et {} autre(s)", items.len() - NOTICE_ITEMS));
+    }
+    out
+}
+
+/// Noms au plus dans une ligne d'avertissement.
+const NOTICE_ITEMS: usize = 20;

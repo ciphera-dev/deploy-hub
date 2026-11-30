@@ -65,6 +65,17 @@ it("fichier Compose refusé sur plusieurs points : la cause liste chaque point �
   ]);
 });
 
+it("fichier Compose refusé, texte ASCII de l'agent : la cause est aussi listée", () => {
+  const ascii =
+    "Fichier Compose refuse (2 points a corriger) : services.web.ulimits.rtprio : priorite d'ordonnancement de l'hote : retirez la limite rtprio ; services.web.networks.front.aliases[0] : alias egal au nom d'un service du fichier : choisissez un autre alias";
+  render(<DeploymentTimeline deployment={{ ...byNumber(4807), error: ascii, steps: byNumber(4807).steps.map((s) => (s.status === "failed" ? { ...s, message: ascii } : s)) }} />);
+  const alert = screen.getByRole("alert");
+  expect(alert).toHaveTextContent("Build : Fichier Compose refuse (2 points a corriger) :");
+  const items = within(within(alert).getByRole("list", { name: "Points à corriger" })).getAllByRole("listitem");
+  expect(items).toHaveLength(2);
+  expect(items[0]).toHaveTextContent("services.web.ulimits.rtprio : priorite d'ordonnancement de l'hote : retirez la limite rtprio");
+});
+
 it("fichier Compose refusé sur un seul point : cause en une ligne, sans liste", () => {
   const one = "Fichier Compose refusé : services.web.privileged : privilège de l'hôte : retirez privileged";
   render(<DeploymentTimeline deployment={{ ...byNumber(4807), error: one, steps: byNumber(4807).steps.map((s) => (s.status === "failed" ? { ...s, message: one } : s)) }} />);

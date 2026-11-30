@@ -224,18 +224,35 @@ async fn checked(sink: &ProgressSink, file: &ComposeFile) -> Result<(), BuildErr
     Ok(())
 }
 
+/// Lignes au plus ecrites au journal pour une liste (violations,
+/// avertissements) ; les suivantes sont seulement comptees.
+pub(crate) const MAX_LOGGED: usize = 200;
+
 async fn log_violations(sink: &ProgressSink, e: &PolicyError) {
     sink.log(
         LogStream::Stderr,
         &format!(
-            "{} : {} point(s) à corriger",
+            "{} : {} point(s) a corriger",
             compose_policy::REFUSED,
             e.violations.len()
         ),
     )
     .await;
-    for v in &e.violations {
-        sink.log(LogStream::Stderr, &format!("- {v}")).await;
+    log_bounded(sink, e.violations.iter().map(|v| format!("- {v}")).collect()).await;
+}
+
+/// Ecrit `lines` au journal, `MAX_LOGGED` au plus, puis le nombre des
+/// autres.
+async fn log_bounded(sink: &ProgressSink, lines: Vec<String>) {
+    for line in lines.iter().take(MAX_LOGGED) {
+        sink.log(LogStream::Stderr, line).await;
+    }
+    if lines.len() > MAX_LOGGED {
+        sink.log(
+            LogStream::Stderr,
+            &format!("- et {} autre(s)", lines.len() - MAX_LOGGED),
+        )
+        .await;
     }
 }
 
@@ -277,11 +294,13 @@ async fn copy_mounts(
         if numbers.contains_key(&source) {
             continue;
         }
-        let shown = Path::new(&source)
-            .strip_prefix(&file.root)
-            .unwrap_or(Path::new(&source))
-            .display()
-            .to_string();
+        let shown = compose_policy::shown(
+            &Path::new(&source)
+                .strip_prefix(&file.root)
+                .unwrap_or(Path::new(&source))
+                .display()
+                .to_string(),
+        );
         let (_, canon) = confine(src, &file.root, Path::new(&source))
             .map_err(|e| BuildError::Path(format!("montage {shown} : {e}")))?;
         // Meme chemin resolu par deux sources : une seule copie.
@@ -294,31 +313,58 @@ async fn copy_mounts(
         };
         numbers.insert(source, n);
     }
-    repo_files::remove_dir(files);
-    if copies.is_empty() {
-        return Ok(numbers);
-    }
-    repo_files::private_dir(files).map_err(|e| BuildError::Workdir(e.to_string()))?;
-    let mut budget = repo_files::Budget::default();
-    for (n, canon) in copies.iter().enumerate() {
-        let rel = canon.strip_prefix(&file.root).unwrap_or(canon);
-        let copied = repo_files::copy(canon, &files.join(n.to_string()), &mut budget)
-            .map_err(|e| BuildError::Path(format!("montage {} : {e}", rel.display())))?;
+    // Copie hors des fils de l'executeur asynchrone (lectures et ecritures
+    // bloquantes, jusqu'a `repo_files::MAX_BYTES`).
+    let root = file.root.clone();
+    let dir = files.to_path_buf();
+    let results = tokio::task::spawn_blocking(move || copy_all(&root, &dir, &copies))
+        .await
+        .map_err(|e| BuildError::Workdir(format!("copie des fichiers du depot : {e}")))??;
+    for (rel, copied) in results {
         let mut line = format!(
-            "fichiers du dépôt copiés pour un montage en lecture seule : {} ({} fichier(s), {} octets)",
-            rel.display(),
+            "fichiers du depot copies pour un montage en lecture seule : {} ({} fichier(s), {} octets)",
+            compose_policy::shown(&rel),
             copied.files,
             copied.bytes
         );
         if copied.skipped > 0 {
             line.push_str(&format!(
-                ", {} lien(s) symbolique(s) ou fichier(s) spécial(aux) non copié(s)",
+                ", {} lien(s) symbolique(s) ou fichier(s) special(aux) non copie(s)",
                 copied.skipped
             ));
         }
         sink.log(LogStream::Stdout, &line).await;
     }
     Ok(numbers)
+}
+
+/// Copie chaque chemin de `copies` dans `files/<n>` (`files` recree) ;
+/// renvoie, pour chacun, son chemin dans le depot et le bilan.
+fn copy_all(
+    root: &Path,
+    files: &Path,
+    copies: &[PathBuf],
+) -> Result<Vec<(String, repo_files::Copied)>, BuildError> {
+    repo_files::remove_dir(files);
+    if copies.is_empty() {
+        return Ok(Vec::new());
+    }
+    repo_files::private_dir(files).map_err(|e| BuildError::Workdir(e.to_string()))?;
+    let mut budget = repo_files::Budget::default();
+    let mut out = Vec::new();
+    for (n, canon) in copies.iter().enumerate() {
+        let rel = canon
+            .strip_prefix(root)
+            .unwrap_or(canon)
+            .display()
+            .to_string();
+        let copied = repo_files::copy(canon, &files.join(n.to_string()), &mut budget)
+            .map_err(|e| {
+                BuildError::Path(format!("montage {} : {e}", compose_policy::shown(&rel)))
+            })?;
+        out.push((rel, copied));
+    }
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -355,9 +401,7 @@ pub(crate) async fn build<B: BuildBackend>(
 
     let raw = ComposeFile::from_yaml(&text, &root, &base)?;
     checked(sink, &raw).await?;
-    for notice in compose_policy::notices(&raw) {
-        sink.log(LogStream::Stderr, &notice).await;
-    }
+    log_bounded(sink, compose_policy::notices(&raw)).await;
     check_read_files(&raw, src)?;
 
     let project = targets.compose_project()?;
