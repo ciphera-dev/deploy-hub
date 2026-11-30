@@ -289,7 +289,7 @@ export function NewProjectModal({ onClose, onOpen, onCreated }: NewProjectModalP
         )}
         {step === 1 && (
           <>
-            <div style={{ display: "flex", alignItems: "center", gap: 12, padding: "12px 14px", borderRadius: "var(--radius-lg)", border: "1px solid var(--border-default)" }}>
+            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 12, padding: "12px 14px", borderRadius: "var(--radius-lg)", border: "1px solid var(--border-default)" }}>
               <Icon name={PROVIDERS[provider].icon} size={16} />
               <span style={{ font: "500 13px/1 var(--font-sans)", color: "var(--text-strong)", wordBreak: "break-all" }}>{source.trim()}</span>
               <span style={{ flex: 1 }} />
@@ -305,7 +305,7 @@ export function NewProjectModal({ onClose, onOpen, onCreated }: NewProjectModalP
                     setBranch(effBranch);
                     setBranchManual(m);
                   }}
-                  style={{ width: 240 }}
+                  style={{ width: 240, maxWidth: "100%" }}
                 />
               )}
             </div>
@@ -323,7 +323,7 @@ export function NewProjectModal({ onClose, onOpen, onCreated }: NewProjectModalP
                 </div>
                 {kind === "dockerfile" && <TextField label="Chemin du Dockerfile" mono value={dockerfilePath} onChange={setDockerfilePath} />}
                 {kind === "compose" && (
-                  <div style={{ display: "flex", gap: 16, alignItems: "flex-start" }}>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 16, alignItems: "flex-start" }}>
                     <ScanField
                       label="Fichier Compose"
                       status={pathStatus}
@@ -336,7 +336,7 @@ export function NewProjectModal({ onClose, onOpen, onCreated }: NewProjectModalP
                         setPathManual(m);
                       }}
                       placeholder="Choisir un fichier"
-                      style={{ flex: 1 }}
+                      style={{ flex: "1 1 220px" }}
                     />
                     <ScanField
                       label="Service exposé"
@@ -351,7 +351,7 @@ export function NewProjectModal({ onClose, onOpen, onCreated }: NewProjectModalP
                       }}
                       placeholder="Choisir un service"
                       hint={filesOn ? "Nom du service qui reçoit le trafic HTTP." : undefined}
-                      style={{ flex: 1 }}
+                      style={{ flex: "1 1 220px" }}
                     />
                   </div>
                 )}
