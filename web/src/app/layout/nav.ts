@@ -27,7 +27,7 @@ export const NAV: NavGroup[] = [
       { icon: "Gauge", label: "Vue d'ensemble", to: "/" },
       { icon: "Layers", label: "Projets", to: "/projects" },
       { icon: "Rocket", label: "Déploiements", to: "/deployments" },
-      { icon: "ChartLine", label: "Monitoring", since: "v0.2" },
+      { icon: "ChartLine", label: "Monitoring", to: "/monitoring" },
       { icon: "Radar", label: "Sécurité", since: "v0.3" },
     ],
   },

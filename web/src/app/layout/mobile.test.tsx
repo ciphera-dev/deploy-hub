@@ -67,6 +67,11 @@ it("« Plus » ouvre une feuille du bas accessible, fermee par Echap", async () 
   const sheet = await screen.findByRole("dialog", { name: "Plus de navigation" });
   expect(within(sheet).getByText("Bases de données")).toBeInTheDocument();
   expect(within(sheet).getAllByText("Bientôt").length).toBeGreaterThan(0);
+  // Connecteurs reste dans la feuille ; Monitoring y est actif, sans « Bientôt ».
+  expect(within(sheet).getByRole("link", { name: "Connecteurs" })).toHaveAttribute("href", "/connectors");
+  const monitoring = within(sheet).getByRole("link", { name: "Monitoring" });
+  expect(monitoring).toHaveAttribute("href", "/monitoring");
+  expect(within(monitoring).queryByText("Bientôt")).toBeNull();
   fireEvent.keyDown(sheet, { key: "Escape" });
   await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 });
@@ -90,8 +95,8 @@ it("les quatre onglets sont presents, nommes, et ouvrent leur page", async () =>
   const router = mount("/");
   const nav = await screen.findByRole("navigation", { name: "Navigation principale" });
   const links = within(nav).getAllByRole("link");
-  expect(links.map((a) => a.textContent)).toEqual(["Accueil", "Projets", "Déploiements", "Connecteurs"]);
-  expect(links.map((a) => a.getAttribute("href"))).toEqual(["/", "/projects", "/deployments", "/connectors"]);
+  expect(links.map((a) => a.textContent)).toEqual(["Accueil", "Projets", "Déploiements", "Monitoring"]);
+  expect(links.map((a) => a.getAttribute("href"))).toEqual(["/", "/projects", "/deployments", "/monitoring"]);
   // le nom accessible contient le texte visible (WCAG 2.5.3)
   for (const a of links) expect(a).toHaveAccessibleName(a.textContent ?? "");
   fireEvent.click(within(nav).getByRole("link", { name: "Déploiements" }));

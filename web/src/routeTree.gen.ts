@@ -15,6 +15,7 @@ import { Route as SetupRouteImport } from './routes/_setup'
 import { Route as AppIndexRouteImport } from './routes/_app/index'
 import { Route as AppConnectorsRouteImport } from './routes/_app/connectors'
 import { Route as AppDeploymentsRouteImport } from './routes/_app/deployments'
+import { Route as AppMonitoringRouteImport } from './routes/_app/monitoring'
 import { Route as AppProfileRouteImport } from './routes/_app/profile'
 import { Route as AppShortcutsRouteImport } from './routes/_app/shortcuts'
 import { Route as AppVariablesRouteImport } from './routes/_app/variables'
@@ -68,6 +69,11 @@ const AppConnectorsRoute = AppConnectorsRouteImport.update({
 const AppDeploymentsRoute = AppDeploymentsRouteImport.update({
   id: '/deployments',
   path: '/deployments',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppMonitoringRoute = AppMonitoringRouteImport.update({
+  id: '/monitoring',
+  path: '/monitoring',
   getParentRoute: () => AppRoute,
 } as any)
 const AppProfileRoute = AppProfileRouteImport.update({
@@ -217,6 +223,7 @@ export interface FileRoutesByFullPath {
   '/': typeof AppIndexRoute
   '/connectors': typeof AppConnectorsRoute
   '/deployments': typeof AppDeploymentsRouteWithChildren
+  '/monitoring': typeof AppMonitoringRoute
   '/profile': typeof AppProfileRoute
   '/shortcuts': typeof AppShortcutsRoute
   '/variables': typeof AppVariablesRoute
@@ -248,6 +255,7 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/': typeof AppIndexRoute
   '/connectors': typeof AppConnectorsRoute
+  '/monitoring': typeof AppMonitoringRoute
   '/profile': typeof AppProfileRoute
   '/shortcuts': typeof AppShortcutsRoute
   '/variables': typeof AppVariablesRoute
@@ -282,6 +290,7 @@ export interface FileRoutesById {
   '/_setup': typeof SetupRouteWithChildren
   '/_app/connectors': typeof AppConnectorsRoute
   '/_app/deployments': typeof AppDeploymentsRouteWithChildren
+  '/_app/monitoring': typeof AppMonitoringRoute
   '/_app/profile': typeof AppProfileRoute
   '/_app/shortcuts': typeof AppShortcutsRoute
   '/_app/variables': typeof AppVariablesRoute
@@ -317,6 +326,7 @@ export interface FileRouteTypes {
     | '/'
     | '/connectors'
     | '/deployments'
+    | '/monitoring'
     | '/profile'
     | '/shortcuts'
     | '/variables'
@@ -348,6 +358,7 @@ export interface FileRouteTypes {
   to:
     | '/'
     | '/connectors'
+    | '/monitoring'
     | '/profile'
     | '/shortcuts'
     | '/variables'
@@ -381,6 +392,7 @@ export interface FileRouteTypes {
     | '/_setup'
     | '/_app/connectors'
     | '/_app/deployments'
+    | '/_app/monitoring'
     | '/_app/profile'
     | '/_app/shortcuts'
     | '/_app/variables'
@@ -459,6 +471,13 @@ declare module '@tanstack/react-router' {
       path: '/deployments'
       fullPath: '/deployments'
       preLoaderRoute: typeof AppDeploymentsRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/monitoring': {
+      id: '/_app/monitoring'
+      path: '/monitoring'
+      fullPath: '/monitoring'
+      preLoaderRoute: typeof AppMonitoringRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/profile': {
@@ -693,6 +712,7 @@ const AppProjectsProjectIdRouteWithChildren =
 interface AppRouteChildren {
   AppConnectorsRoute: typeof AppConnectorsRoute
   AppDeploymentsRoute: typeof AppDeploymentsRouteWithChildren
+  AppMonitoringRoute: typeof AppMonitoringRoute
   AppProfileRoute: typeof AppProfileRoute
   AppShortcutsRoute: typeof AppShortcutsRoute
   AppVariablesRoute: typeof AppVariablesRoute
@@ -706,6 +726,7 @@ interface AppRouteChildren {
 const AppRouteChildren: AppRouteChildren = {
   AppConnectorsRoute: AppConnectorsRoute,
   AppDeploymentsRoute: AppDeploymentsRouteWithChildren,
+  AppMonitoringRoute: AppMonitoringRoute,
   AppProfileRoute: AppProfileRoute,
   AppShortcutsRoute: AppShortcutsRoute,
   AppVariablesRoute: AppVariablesRoute,

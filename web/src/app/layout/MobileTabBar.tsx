@@ -5,9 +5,9 @@ import { Icon } from "@/design-system";
 
 import { isActivePath, NAV, type NavEntry } from "./nav";
 
-// Onglets du bas : les entrees de la barre laterale qui ont une route. Monitoring n'en a pas
-// encore (v0.2) : Connecteurs prend sa place jusqu'a sa livraison.
-const TAB_LABELS = ["Vue d'ensemble", "Projets", "Déploiements", "Connecteurs"];
+// Onglets du bas : les quatre entrees de pilotage de la barre laterale (Connecteurs reste
+// dans la feuille « Plus »).
+const TAB_LABELS = ["Vue d'ensemble", "Projets", "Déploiements", "Monitoring"];
 
 // Libelles courts : quatre onglets + « Plus » tiennent sur 320 px.
 const SHORT: Record<string, string> = { "Vue d'ensemble": "Accueil" };

@@ -43,7 +43,7 @@ Chaque écran existant est **porté et branché, jamais redessiné**.
 |---|---|---|---|---|---|---|---|
 | Vue d'ensemble | `Pages2.jsx#OverviewV2` | `routes/_app/index.tsx` → `features/overview/` | branché (Task 31 ; requêtes, latence p95 et taux d'erreur en état vide, sans source de données en v0.1) | à traiter, KPI, graphe 30 j, déploiements récents, charge serveurs | `GET /api/overview?period=` | viewer+ | adapter (extraire de Pages2) + brancher |
 | Déploiements (global) | `Pages2.jsx#DeploymentsPage` | `routes/_app/deployments.tsx` | branché (Task 25) | liste tous projets | `GET /api/deployments` | viewer+ | brancher ; factoriser la ligne avec ProjectDeployments |
-| Monitoring | `Pages2.jsx#MonitoringV2` (+ `Monitoring.jsx` pour MultiChart, top conteneurs, stockage) | `routes/_app/monitoring.tsx` | mock | CPU/RAM/disque/trafic, alertes, seuils | `GET /api/metrics?server=&kind=&range=`, `GET/PUT /api/alerts[/rules]`, SSE | viewer+ / ops | fusionner les deux versions puis brancher |
+| Monitoring | `Pages2.jsx#MonitoringV2` (+ `Monitoring.jsx` pour MultiChart, top conteneurs, stockage) | `routes/_app/monitoring.tsx` → `features/monitoring/` | branché (R65 ; alertes et seuils hors périmètre) | CPU/RAM/disque/trafic, conteneurs (dont services Compose), stockage, direct | `GET /api/metrics?server=&project=&range=`, `GET /api/ws/metrics?server=` (WebSocket) ; plus tard `GET/PUT /api/alerts[/rules]` | viewer+ | voir `docs/operations/monitoring.md` |
 
 ## Projets
 

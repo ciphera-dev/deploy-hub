@@ -81,17 +81,23 @@ it("cliquer une entree navigue sans recharger", async () => {
   expect(within(nav).getByText("Déploiements").closest("a")).toHaveAttribute("aria-current", "page");
 });
 
-it("les entrees v0.2 et v0.3 sont visibles, desactivees, avec « Bientôt » et une infobulle", async () => {
+it("Monitoring est actif ; les entrees v0.2 et v0.3 sont visibles, desactivees, avec « Bientôt » et une infobulle", async () => {
   const { router } = mount("/");
   const nav = await navigation();
   const monitoring = within(nav).getByText("Monitoring").closest("a")!;
-  expect(monitoring).toHaveAttribute("aria-disabled", "true");
-  expect(monitoring).not.toHaveAttribute("href");
-  expect(within(monitoring).getByText("Bientôt")).toBeInTheDocument();
-  fireEvent.click(monitoring);
+  expect(monitoring).toHaveAttribute("href", "/monitoring");
+  expect(monitoring).not.toHaveAttribute("aria-disabled");
+  expect(within(monitoring).queryByText("Bientôt")).toBeNull();
+  const servers = within(nav).getByText("Serveurs").closest("a")!;
+  expect(servers).toHaveAttribute("aria-disabled", "true");
+  expect(servers).not.toHaveAttribute("href");
+  expect(within(servers).getByText("Bientôt")).toBeInTheDocument();
+  fireEvent.click(servers);
   expect(router.state.location.pathname).toBe("/");
-  act(() => monitoring.focus());
+  act(() => servers.focus());
   expect((await screen.findAllByText("Disponible en v0.2")).length).toBeGreaterThan(0);
+  const security = within(nav).getByText("Sécurité").closest("a")!;
+  expect(within(security).getByText("Bientôt")).toBeInTheDocument();
   const tickets = within(nav).getByText("Tickets").closest("a")!;
   act(() => tickets.focus());
   expect((await screen.findAllByText("Disponible en v0.3")).length).toBeGreaterThan(0);

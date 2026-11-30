@@ -18,6 +18,13 @@ export interface ErrorPolicyHandlers {
 
 const AUTH_FAILURE_PATHS = ["/api/auth/", "/api/setup/"];
 
+/**
+ * Meta d'une requete rafraichie en tache de fond (page en direct) : une erreur 403, reseau ou 5xx
+ * pendant un rafraichissement garde la page et ses donnees (la page affiche son propre bandeau) au
+ * lieu de l'ecran d'erreur plein page. Premier chargement et 401 : politique habituelle.
+ */
+export const KEEP_PAGE_ON_REFETCH_ERROR = { keepPageOnRefetchError: true } as const;
+
 /** fetch rejette avec un TypeError quand l'API est injoignable (reseau coupe, DNS, connexion refusee). */
 export function classifyError(error: unknown): ErrorClass {
   if (error instanceof ApiError) {
@@ -39,7 +46,9 @@ export function createQueryClient(handlers: ErrorPolicyHandlers): QueryClient {
     else if (kind) onKind(kind);
   };
   return new QueryClient({
-    queryCache: new QueryCache({ onError: (e) => handle(e, handlers.onFatal) }),
+    queryCache: new QueryCache({
+      onError: (e, query) => handle(e, query.meta?.keepPageOnRefetchError === true && query.state.data !== undefined ? () => undefined : handlers.onFatal),
+    }),
     mutationCache: new MutationCache({ onError: (e) => handle(e, handlers.onMutationError) }),
     defaultOptions: {
       queries: {

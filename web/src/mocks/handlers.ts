@@ -1,7 +1,8 @@
-import { http, HttpResponse, type RequestHandler } from "msw";
+import { http, HttpResponse, ws, type AnyHandler } from "msw";
 
 import { OVERVIEW } from "./fixtures/dashboard";
 import { DEPLOYMENTS, queuedDeployment } from "./fixtures/deployments";
+import { liveMetrics, LOCAL_ID, serverMetrics } from "./fixtures/monitoring";
 import { WEB_DOMAINS } from "./fixtures/domains";
 import { createdHook, DEPLOY_HOOKS, gitSettings } from "./fixtures/git";
 import { COMPOSE_FILES, composeServices, GITHUB_BRANCHES, GITHUB_DISCONNECTED } from "./fixtures/github";
@@ -12,8 +13,25 @@ import { exportedGlobals, GLOBAL_VARIABLES, PROJECT_VARIABLES } from "./fixtures
 
 const NOT_FOUND = { error: { code: "not_found", message: "Déploiement introuvable." } };
 
+// Flux en direct simule : une mesure a l'ouverture puis toutes les 10 s (serveur local
+// seulement ; le serveur distant a des mesures perimees, son flux reste muet).
+const liveMetricsLink = ws.link(/\/api\/ws\/metrics/);
+
 // Les handlers des ecrans sont ajoutes avec chaque ecran ; les donnees factices vivent dans ./fixtures.
-export const handlers: RequestHandler[] = [
+export const handlers: AnyHandler[] = [
+  http.get("*/api/metrics", ({ request }) => {
+    const q = new URL(request.url).searchParams;
+    const range = q.get("range") ?? "1h";
+    const ok = ["15m", "1h", "6h", "24h", "7d", "30d"].includes(range);
+    return HttpResponse.json(serverMetrics(ok ? (range as Parameters<typeof serverMetrics>[0]) : "1h", q.get("server") ?? undefined));
+  }),
+  liveMetricsLink.addEventListener("connection", ({ client }) => {
+    if (new URL(client.url).searchParams.get("server") !== LOCAL_ID) return;
+    let tick = 0;
+    client.send(JSON.stringify(liveMetrics(tick++)));
+    const timer = setInterval(() => client.send(JSON.stringify(liveMetrics(tick++))), 10_000);
+    client.addEventListener("close", () => clearInterval(timer));
+  }),
   http.get("*/api/overview", ({ request }) => HttpResponse.json({ ...OVERVIEW, period: new URL(request.url).searchParams.get("period") === "7d" ? "7d" : "30d" })),
   http.get("*/api/domains", () => HttpResponse.json(WEB_DOMAINS)),
   http.patch("*/api/domains", () => HttpResponse.json(WEB_DOMAINS)),

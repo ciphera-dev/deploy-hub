@@ -58,8 +58,11 @@ const sourceKey = (s: LogSource) => ("deployment" in s ? `d:${s.deployment}` : `
 
 let probing: Promise<void> | null = null;
 
-/** GET /api/me (une seule sonde à la fois) : un 401 signale la session expirée, tout autre résultat est ignoré. */
-function probeSession(): void {
+/**
+ * GET /api/me (une seule sonde à la fois) : un 401 signale la session expirée, tout autre résultat est ignoré.
+ * Partagée par les flux en direct (journaux, mesures).
+ */
+export function probeSession(): void {
   probing ??= api
     .GET("/api/me")
     .then((result) => {

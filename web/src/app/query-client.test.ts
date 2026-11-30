@@ -1,10 +1,10 @@
 import createClient from "openapi-fetch";
 import { afterEach, expect, it, vi } from "vitest";
 
-import { unwrap } from "@/lib/api/errors";
+import { ApiError, unwrap } from "@/lib/api/errors";
 import type { paths } from "@/lib/api/schema";
 
-import { classifyError, createQueryClient } from "./query-client";
+import { classifyError, createQueryClient, KEEP_PAGE_ON_REFETCH_ERROR } from "./query-client";
 
 function setup(fetchImpl: (request: Request) => Promise<Response>) {
   const handlers = { onUnauthorized: vi.fn(), onFatal: vi.fn(), onMutationError: vi.fn() };
@@ -17,6 +17,24 @@ function setup(fetchImpl: (request: Request) => Promise<Response>) {
 const status = (code: number) => async () => new Response("{}", { status: code, headers: { "content-type": "application/json" } });
 
 afterEach(() => vi.restoreAllMocks());
+
+it("page en direct : un rafraichissement en echec garde la page, le premier chargement non", async () => {
+  const handlers = { onUnauthorized: vi.fn(), onFatal: vi.fn(), onMutationError: vi.fn() };
+  const client = createQueryClient(handlers);
+  let fail = false;
+  const queryFn = async () => {
+    if (fail) throw new ApiError(503, "/api/metrics");
+    return 1;
+  };
+  const opts = { queryKey: ["metrics"], retry: false, meta: KEEP_PAGE_ON_REFETCH_ERROR, queryFn } as const;
+  await client.fetchQuery(opts);
+  fail = true;
+  await client.fetchQuery({ ...opts, staleTime: 0 }).catch(() => undefined);
+  expect(handlers.onFatal).not.toHaveBeenCalled();
+  // Sans donnees : ecran d'erreur habituel.
+  await client.fetchQuery({ ...opts, queryKey: ["metrics", "autre"] }).catch(() => undefined);
+  expect(handlers.onFatal).toHaveBeenCalledWith("server");
+});
 
 it("401 : redirection vers la connexion, sans ecran d'erreur", async () => {
   const { handlers, load } = setup(status(401));
