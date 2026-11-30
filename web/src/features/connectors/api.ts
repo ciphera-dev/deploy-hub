@@ -87,3 +87,51 @@ export async function fetchGithubRepos(): Promise<GithubRepo[] | null> {
   if (result.data) return result.data;
   return null;
 }
+
+export type GithubBranches = components["schemas"]["GithubBranches"];
+export type ComposeFiles = components["schemas"]["ComposeFiles"];
+export type ComposeServices = components["schemas"]["ComposeServices"];
+
+/** Echec d'une route de detection : message affichable (jamais de detail interne). */
+export class ScanError extends Error {
+  readonly code: string | undefined;
+  constructor(message: string, code?: string) {
+    super(message);
+    this.name = "ScanError";
+    this.code = code;
+  }
+}
+
+type ScanPath = "/api/git/providers/github/branches" | "/api/git/providers/github/compose-files" | "/api/git/providers/github/compose-services";
+
+async function scan<T>(path: ScanPath, query: Record<string, string>, fallback: string): Promise<T> {
+  let result;
+  try {
+    // Les trois routes partagent la meme forme de requete (`repo`, `branch`, `path`).
+    result = await api.GET(path, { params: { query: query as never } });
+  } catch {
+    throw new ScanError("Serveur injoignable. Réessayez.");
+  }
+  if (result.data) return result.data as T;
+  const code = (result.error as { error?: { code?: unknown } } | undefined)?.error?.code;
+  throw new ScanError(messageOf(result.error) ?? fallback, typeof code === "string" ? code : undefined);
+}
+
+export const githubBranchesQueryKey = (repo: string) => ["git", "github", "branches", repo] as const;
+export const composeFilesQueryKey = (repo: string, branch: string) => ["git", "github", "compose-files", repo, branch] as const;
+export const composeServicesQueryKey = (repo: string, branch: string, path: string) => ["git", "github", "compose-services", repo, branch, path] as const;
+
+/** GET /api/git/providers/github/branches : branche par defaut en tete. */
+export function fetchGithubBranches(repo: string): Promise<GithubBranches> {
+  return scan("/api/git/providers/github/branches", { repo }, "Branches du dépôt illisibles.");
+}
+
+/** GET /api/git/providers/github/compose-files : fichiers Compose de la branche. */
+export function fetchComposeFiles(repo: string, branch: string): Promise<ComposeFiles> {
+  return scan("/api/git/providers/github/compose-files", { repo, branch }, "Analyse du dépôt impossible.");
+}
+
+/** GET /api/git/providers/github/compose-services : services du fichier, recommande en tete. */
+export function fetchComposeServices(repo: string, branch: string, path: string): Promise<ComposeServices> {
+  return scan("/api/git/providers/github/compose-services", { repo, branch, path }, "Fichier Compose illisible.");
+}

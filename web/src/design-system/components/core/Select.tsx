@@ -1,25 +1,49 @@
 import type { CSSProperties } from "react";
 import { Select as UiSelect, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Badge } from "./Badge";
 import { Icon, type IconName } from "./Icon";
 
+/** Option enrichie : indication discrete et badge a droite du libelle. */
+export interface SelectOption {
+  value: string;
+  /** libelle affiche (defaut : `value`) */
+  label?: string;
+  /** indication courte, dans la liste seulement (ex. "port 3000 · build") */
+  hint?: string;
+  /** badge, dans la liste et le declencheur (ex. "Recommandé") */
+  badge?: string;
+}
+
 export interface SelectProps {
-  options: string[];
+  options?: string[];
+  /** options enrichies (remplacent `options`) */
+  items?: SelectOption[];
   value?: string;
   onChange?: (v: string) => void;
   /** icone lucide en tete (ex. "Calendar") */
   icon?: IconName;
   /** sans bordure, pour l'usage dans un ButtonGroup */
   bare?: boolean;
+  /** texte affiche sans valeur choisie (avec `items`) */
+  placeholder?: string;
+  /** police Geist Mono pour les libelles (chemins, noms techniques) */
+  mono?: boolean;
+  /** nom accessible du declencheur */
+  ariaLabel?: string;
   style?: CSSProperties;
 }
 
-export function Select({ options = [], value, onChange, icon, bare = false, style }: SelectProps) {
-  const cur = value ?? options[0] ?? "";
+export function Select({ options = [], items, value, onChange, icon, bare = false, placeholder, mono = false, ariaLabel, style }: SelectProps) {
+  const list: SelectOption[] = items ?? options.map((o) => ({ value: o }));
+  const cur = items ? (value ?? "") : (value ?? options[0] ?? "");
+  const badge = list.find((o) => o.value === cur)?.badge;
   const full = Boolean(style && style.width);
+  const font = mono ? "var(--font-mono)" : "var(--font-sans)";
   return (
     <div style={{ position: "relative", display: "inline-flex", ...style }}>
       <UiSelect value={cur} onValueChange={(v) => onChange?.(v)}>
         <SelectTrigger
+          aria-label={ariaLabel}
           className="hover:!bg-[var(--surface-control-hover)] [&>svg:last-child]:!size-[13px] [&>svg:last-child]:!opacity-100 [&>svg:last-child]:!text-[color:var(--text-muted)]"
           style={{
             display: "inline-flex",
@@ -34,29 +58,38 @@ export function Select({ options = [], value, onChange, icon, bare = false, styl
             border: bare ? "1px solid transparent" : "1px solid var(--border-strong)",
             boxShadow: bare ? "none" : "var(--shadow-control)",
             color: "var(--text-body)",
-            font: "500 13px/1 var(--font-sans)",
+            font: `500 13px/1 ${font}`,
             cursor: "pointer",
             whiteSpace: "nowrap",
           }}
         >
           {icon && <Icon name={icon} size={14} className="size-[14px]" />}
-          <span style={{ flex: full ? 1 : undefined, textAlign: "left" }}>
-            <SelectValue />
+          <span style={{ flex: full ? 1 : undefined, minWidth: 0, textAlign: "left", overflow: "hidden", textOverflow: "ellipsis", color: cur ? undefined : "var(--text-faint)" }}>
+            <SelectValue placeholder={placeholder} />
           </span>
+          {badge && <Badge style={{ height: 18 }}>{badge}</Badge>}
         </SelectTrigger>
         <SelectContent
           position="popper"
           sideOffset={4}
           style={{ zIndex: 1000, maxHeight: 280, padding: 4, background: "var(--surface-tooltip)", border: 0, borderRadius: "var(--radius-lg)", boxShadow: "var(--shadow-tooltip)", color: "var(--text-body)" }}
         >
-          {options.map((o) => (
+          {list.map((o) => (
             <SelectItem
-              key={o}
-              value={o}
+              key={o.value}
+              value={o.value}
               className="data-[highlighted]:!bg-[var(--surface-control-hover)]"
-              style={{ padding: "7px 8px", borderRadius: 6, font: "400 13px/1.2 var(--font-sans)", color: o === cur ? "var(--text-strong)" : "var(--text-muted)", background: o === cur ? "var(--surface-selected)" : "transparent", cursor: "pointer", whiteSpace: "nowrap" }}
+              aside={
+                o.hint || o.badge ? (
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 8, marginLeft: "auto", paddingLeft: 16 }}>
+                    {o.hint && <span style={{ font: "400 12px/1.2 var(--font-sans)", color: "var(--text-subtle)" }}>{o.hint}</span>}
+                    {o.badge && <Badge style={{ height: 18 }}>{o.badge}</Badge>}
+                  </span>
+                ) : undefined
+              }
+              style={{ padding: "7px 8px", paddingRight: o.hint || o.badge ? 28 : 8, borderRadius: 6, font: `400 13px/1.2 ${font}`, color: o.value === cur ? "var(--text-strong)" : "var(--text-muted)", background: o.value === cur ? "var(--surface-selected)" : "transparent", cursor: "pointer", whiteSpace: "nowrap" }}
             >
-              {o}
+              {o.label ?? o.value}
             </SelectItem>
           ))}
         </SelectContent>

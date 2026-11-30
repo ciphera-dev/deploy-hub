@@ -2,7 +2,7 @@
 export { Icon, type IconName, type IconProps } from "./components/core/Icon";
 export { Button, type ButtonProps } from "./components/core/Button";
 export { IconButton, type IconButtonProps } from "./components/core/IconButton";
-export { Select, type SelectProps } from "./components/core/Select";
+export { Select, type SelectOption, type SelectProps } from "./components/core/Select";
 export { ButtonGroup, type ButtonGroupProps } from "./components/core/ButtonGroup";
 export { GroupButton, type GroupButtonProps } from "./components/core/GroupButton";
 export { Badge, type BadgeProps } from "./components/core/Badge";

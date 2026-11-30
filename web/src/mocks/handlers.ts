@@ -4,7 +4,7 @@ import { OVERVIEW } from "./fixtures/dashboard";
 import { DEPLOYMENTS, queuedDeployment } from "./fixtures/deployments";
 import { WEB_DOMAINS } from "./fixtures/domains";
 import { createdHook, DEPLOY_HOOKS, gitSettings } from "./fixtures/git";
-import { GITHUB_DISCONNECTED } from "./fixtures/github";
+import { COMPOSE_FILES, composeServices, GITHUB_BRANCHES, GITHUB_DISCONNECTED } from "./fixtures/github";
 import { emptyOverview, WEB_OVERVIEW, WEB_SERVICES } from "./fixtures/overview";
 import { PROJECT_SUMMARIES, projectDetail } from "./fixtures/projects";
 import { DANGER, DEPLOY, GENERAL, NOTIFICATIONS, PANEL_DOMAIN, SECURITY, TEAM_INVITATIONS, TEAM_MEMBERS } from "./fixtures/settings";
@@ -36,6 +36,9 @@ export const handlers: RequestHandler[] = [
   http.delete("*/api/variables/:id", () => new HttpResponse(null, { status: 204 })),
   http.get("*/api/connectors/github", () => HttpResponse.json(GITHUB_DISCONNECTED)),
   http.get("*/api/git/providers/github/repos", () => HttpResponse.json({ error: { code: "github_not_connected", message: "GitHub n'est pas connecté." } }, { status: 404 })),
+  http.get("*/api/git/providers/github/branches", () => HttpResponse.json(GITHUB_BRANCHES)),
+  http.get("*/api/git/providers/github/compose-files", () => HttpResponse.json(COMPOSE_FILES)),
+  http.get("*/api/git/providers/github/compose-services", ({ request }) => HttpResponse.json(composeServices(new URL(request.url).searchParams.get("path") ?? ""))),
   http.get("*/api/projects", () => HttpResponse.json(PROJECT_SUMMARIES)),
   http.get("*/api/projects/:id", ({ params }) => {
     const found = PROJECT_SUMMARIES.find((p) => p.id === params.id);

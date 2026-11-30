@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Fragment, useState, type CSSProperties } from "react";
 
-import { fetchGithubRepos, GITHUB_REPOS_QUERY_KEY, type GithubRepo } from "@/features/connectors/api";
+import { composeFilesQueryKey, composeServicesQueryKey, fetchComposeFiles, fetchComposeServices, fetchGithubBranches, fetchGithubRepos, GITHUB_REPOS_QUERY_KEY, githubBranchesQueryKey, type GithubRepo } from "@/features/connectors/api";
 import { Badge, Button, Icon, Modal, RadioCard, Select, StatusDot, Switch, TextField, type IconName } from "@/design-system";
 
 import { createDeployment, DEPLOYMENTS_QUERY_KEY, deploymentQueryKey, fetchDeployment, isActive, POLL_MS, type Deployment } from "@/features/deployments/api";
@@ -9,6 +9,7 @@ import { createDeployment, DEPLOYMENTS_QUERY_KEY, deploymentQueryKey, fetchDeplo
 import { createProject, type Build, type NewProject, type Project } from "./api";
 import { updateServiceSecurity } from "./overview/api";
 import { DeployProgress } from "./DeployProgress";
+import { ScanField, type ScanStatus } from "./ScanField";
 import { timeAgo } from "./format";
 
 // Projects.jsx#NewProjectModal. Liste des depots : ceux de la GitHub App de
@@ -22,6 +23,11 @@ import { timeAgo } from "./format";
 // Fournisseurs sans prise en charge : tuiles visibles mais desactivees, badge
 // v0.2 (GitLab, Gitea, Bitbucket, URL Git + cle de deploiement, decision du
 // 2026-11-23).
+// Etape Configuration, GitHub App connectee : branche, fichier Compose et
+// service expose choisis dans des listes lues en direct sur le depot
+// (`/api/git/providers/github/branches|compose-files|compose-services`), le
+// service recommande par le serveur preselectionne ; « Autre… » et les etats
+// chargement / vide / erreur basculent sur la saisie libre.
 
 /** Utilisateur proposé par « Exécuter sans root ». */
 const NON_ROOT = "1000:1000";
@@ -39,6 +45,15 @@ const PROVIDERS: Record<Provider, { icon: IconName; name: string; supported: boo
 };
 
 const STEPS = ["Source", "Configuration", "Déploiement"];
+
+/** Etat d'une liste de detection a partir de sa requete. */
+function scanStatus(on: boolean, q: { isPending: boolean; isError: boolean; error: Error | null }, loading: string, empty: boolean, emptyMessage: string, truncated?: boolean): ScanStatus {
+  if (!on) return { kind: "off" };
+  if (q.isError) return { kind: "error", message: `${q.error?.message ?? "Détection impossible."} Saisissez la valeur à la main.` };
+  if (q.isPending) return { kind: "loading", message: loading };
+  if (empty) return { kind: "empty", message: emptyMessage };
+  return { kind: "ready", note: truncated ? "Liste partielle : dépôt très volumineux. « Autre… » pour saisir une valeur." : undefined };
+}
 
 function Stepper({ step }: { step: number }) {
   return (
@@ -86,6 +101,10 @@ export function NewProjectModal({ onClose, onOpen, onCreated }: NewProjectModalP
   const [dockerfilePath, setDockerfilePath] = useState("Dockerfile");
   const [composePath, setComposePath] = useState("compose.yaml");
   const [composeService, setComposeService] = useState("");
+  // Saisie libre choisie (« Autre… ») pour chaque liste de detection.
+  const [branchManual, setBranchManual] = useState(false);
+  const [pathManual, setPathManual] = useState(false);
+  const [serviceManual, setServiceManual] = useState(false);
   const [pending, setPending] = useState(false);
   // Source image : exécuter sans root (uid 1000:1000). L'USER de l'image n'est pas lisible à la création : décoché par défaut.
   const [nonRoot, setNonRoot] = useState(false);
@@ -107,23 +126,52 @@ export function NewProjectModal({ onClose, onOpen, onCreated }: NewProjectModalP
   const live = progress.data ?? first;
   const picker = provider === "github" && repos !== null && repos.length > 0;
 
+  // Detection en direct : seulement avec la GitHub App connectee.
+  const repoName = source.trim();
+  const scanOn = step === 1 && provider === "github" && repos !== null && repoName !== "";
+  const branchesQuery = useQuery({ queryKey: githubBranchesQueryKey(repoName), queryFn: () => fetchGithubBranches(repoName), enabled: scanOn, retry: false, staleTime: 60_000 });
+  const branchList = scanOn ? (branchesQuery.data?.branches ?? null) : null;
+  const effBranch = branchList?.length && branchesQuery.data && !branchManual && !branchList.includes(branch) ? branchesQuery.data.default_branch : branch;
+  const branchStatus = scanStatus(scanOn, branchesQuery, "Lecture des branches…", branchList?.length === 0, "Aucune branche trouvée : saisissez son nom.", branchesQuery.data?.truncated);
+
+  const filesOn = scanOn && kind === "compose" && effBranch.trim() !== "";
+  const filesQuery = useQuery({ queryKey: composeFilesQueryKey(repoName, effBranch.trim()), queryFn: () => fetchComposeFiles(repoName, effBranch.trim()), enabled: filesOn, retry: false, staleTime: 60_000 });
+  const files = filesOn ? (filesQuery.data?.files ?? null) : null;
+  const paths = files?.map((f) => f.path) ?? [];
+  const effPath = files?.length && filesQuery.data && !pathManual && !paths.includes(composePath) ? (filesQuery.data.default_path ?? "") : composePath;
+  const pathStatus = scanStatus(filesOn, filesQuery, "Recherche des fichiers Compose…", files?.length === 0, "Aucun fichier Compose trouvé sur cette branche : saisissez son chemin.", filesQuery.data?.truncated);
+
+  const servicesOn = filesOn && !pathManual && paths.includes(effPath);
+  const servicesQuery = useQuery({ queryKey: composeServicesQueryKey(repoName, effBranch.trim(), effPath), queryFn: () => fetchComposeServices(repoName, effBranch.trim(), effPath), enabled: servicesOn, retry: false, staleTime: 60_000 });
+  const services = servicesOn ? (servicesQuery.data?.services ?? null) : null;
+  const effService = services?.length && servicesQuery.data && !serviceManual && !services.some((s) => s.name === composeService) ? (servicesQuery.data.recommended ?? "") : composeService;
+  const serviceStatus = scanStatus(servicesOn, servicesQuery, "Lecture des services…", services?.length === 0, "Aucun service dans ce fichier : saisissez son nom.");
+
+  const resetScan = () => {
+    setBranchManual(false);
+    setPathManual(false);
+    setServiceManual(false);
+  };
+
   const next = () => {
     setName(suggestName(provider, source));
     setError(null);
+    resetScan();
     setStep(1);
   };
 
   const pick = (r: GithubRepo) => {
     setSource(r.full_name);
     setBranch(r.default_branch);
+    resetScan();
     setName(suggestName("github", r.full_name));
     setError(null);
     setStep(1);
   };
 
   const submit = async () => {
-    const build: Build = kind === "railpack" ? { kind } : kind === "dockerfile" ? { kind, path: dockerfilePath.trim() } : { kind, path: composePath.trim(), service: composeService.trim() };
-    const body: NewProject = isImage ? { name: name.trim(), source: { type: "image", image: source.trim() } } : { name: name.trim(), source: { type: "git", repository: source.trim(), branch: branch.trim() }, build };
+    const build: Build = kind === "railpack" ? { kind } : kind === "dockerfile" ? { kind, path: dockerfilePath.trim() } : { kind, path: effPath.trim(), service: effService.trim() };
+    const body: NewProject = isImage ? { name: name.trim(), source: { type: "image", image: source.trim() } } : { name: name.trim(), source: { type: "git", repository: source.trim(), branch: effBranch.trim() }, build };
     setPending(true);
     setError(null);
     const result = await createProject(body);
@@ -245,7 +293,21 @@ export function NewProjectModal({ onClose, onOpen, onCreated }: NewProjectModalP
               <Icon name={PROVIDERS[provider].icon} size={16} />
               <span style={{ font: "500 13px/1 var(--font-sans)", color: "var(--text-strong)", wordBreak: "break-all" }}>{source.trim()}</span>
               <span style={{ flex: 1 }} />
-              {!isImage && <TextField label="Branche" mono value={branch} onChange={setBranch} style={{ width: 200 }} />}
+              {!isImage && (
+                <ScanField
+                  label="Branche"
+                  status={branchStatus}
+                  items={(branchList ?? []).map((b) => ({ value: b, badge: b === branchesQuery.data?.default_branch ? "Par défaut" : undefined }))}
+                  value={effBranch}
+                  onChange={setBranch}
+                  manual={branchManual}
+                  onManual={(m) => {
+                    setBranch(effBranch);
+                    setBranchManual(m);
+                  }}
+                  style={{ width: 240 }}
+                />
+              )}
             </div>
             <TextField label="Nom du projet" value={name} onChange={setName} hint="Minuscules, chiffres et tirets." />
             {isImage && <Switch label="Exécuter sans root (recommandé)" description="Le conteneur tourne sous l'utilisateur 1000:1000 au lieu de celui de l'image. Si l'image déclare déjà un USER non root, laissez décoché. Modifiable ensuite dans Sécurité." checked={nonRoot} onChange={setNonRoot} />}
@@ -261,9 +323,36 @@ export function NewProjectModal({ onClose, onOpen, onCreated }: NewProjectModalP
                 </div>
                 {kind === "dockerfile" && <TextField label="Chemin du Dockerfile" mono value={dockerfilePath} onChange={setDockerfilePath} />}
                 {kind === "compose" && (
-                  <div style={{ display: "flex", gap: 16 }}>
-                    <TextField label="Fichier Compose" mono value={composePath} onChange={setComposePath} style={{ flex: 1 }} />
-                    <TextField label="Service exposé" mono value={composeService} onChange={setComposeService} placeholder="web" style={{ flex: 1 }} />
+                  <div style={{ display: "flex", gap: 16, alignItems: "flex-start" }}>
+                    <ScanField
+                      label="Fichier Compose"
+                      status={pathStatus}
+                      items={(files ?? []).map((f) => ({ value: f.path, hint: f.kind === "override" ? "complément" : undefined }))}
+                      value={effPath}
+                      onChange={setComposePath}
+                      manual={pathManual}
+                      onManual={(m) => {
+                        setComposePath(effPath);
+                        setPathManual(m);
+                      }}
+                      placeholder="Choisir un fichier"
+                      style={{ flex: 1 }}
+                    />
+                    <ScanField
+                      label="Service exposé"
+                      status={serviceStatus}
+                      items={(services ?? []).map((s) => ({ value: s.name, hint: s.hint, badge: s.recommended ? "Recommandé" : undefined }))}
+                      value={effService}
+                      onChange={setComposeService}
+                      manual={serviceManual}
+                      onManual={(m) => {
+                        setComposeService(effService);
+                        setServiceManual(m);
+                      }}
+                      placeholder="Choisir un service"
+                      hint={filesOn ? "Nom du service qui reçoit le trafic HTTP." : undefined}
+                      style={{ flex: 1 }}
+                    />
                   </div>
                 )}
               </>
@@ -275,7 +364,7 @@ export function NewProjectModal({ onClose, onOpen, onCreated }: NewProjectModalP
             )}
           </>
         )}
-        {step === 2 && created && !launchError && <DeployProgress deployment={live} subtitle={`${created.name} · ${isImage ? source.trim() : branch.trim()} · production`} />}
+        {step === 2 && created && !launchError && <DeployProgress deployment={live} subtitle={`${created.name} · ${isImage ? source.trim() : effBranch.trim()} · production`} />}
         {step === 2 && created && launchError && (
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>

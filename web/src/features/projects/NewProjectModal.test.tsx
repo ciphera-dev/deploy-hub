@@ -6,7 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vite
 
 import { ToastProvider } from "@/design-system";
 import { setCsrfToken } from "@/lib/api/csrf";
-import { GITHUB_REPOS } from "@/mocks/fixtures/github";
+import { COMPOSE_FILES, composeServices, GITHUB_BRANCHES, GITHUB_REPOS } from "@/mocks/fixtures/github";
 import { DEPLOYMENTS, queuedDeployment } from "@/mocks/fixtures/deployments";
 import { PROJECT_SUMMARIES, projectDetail } from "@/mocks/fixtures/projects";
 
@@ -20,6 +20,10 @@ let polled: () => Response;
 let deployPosts: { path: string; csrf: string | null; body: unknown }[];
 let securityPatches: { path: string; csrf: string | null; body: unknown }[];
 let securityReply: () => Response;
+let branchesReply: () => Response;
+let filesReply: () => Response;
+let servicesReply: (path: string) => Response;
+let scans: string[];
 
 const NOT_CONNECTED = () => HttpResponse.json({ error: { code: "github_not_connected", message: "GitHub n'est pas connecté." } }, { status: 404 });
 
@@ -29,6 +33,19 @@ const server = setupServer(
     return reply();
   }),
   http.get("*/api/git/providers/github/repos", () => reposReply()),
+  http.get("*/api/git/providers/github/branches", ({ request }) => {
+    scans.push(new URL(request.url).pathname.split("/").pop() + new URL(request.url).search);
+    return branchesReply();
+  }),
+  http.get("*/api/git/providers/github/compose-files", ({ request }) => {
+    scans.push(new URL(request.url).pathname.split("/").pop() + new URL(request.url).search);
+    return filesReply();
+  }),
+  http.get("*/api/git/providers/github/compose-services", ({ request }) => {
+    const url = new URL(request.url);
+    scans.push(url.pathname.split("/").pop() + url.search);
+    return servicesReply(url.searchParams.get("path") ?? "");
+  }),
   http.post("*/api/projects/:id/redeploy", async ({ request }) => {
     deployPosts.push({ path: new URL(request.url).pathname, csrf: request.headers.get("x-csrf-token"), body: (await request.text()) || null });
     return deployReply();
@@ -46,6 +63,10 @@ beforeEach(() => {
   posts = [];
   reply = () => HttpResponse.json(projectDetail(PROJECT_SUMMARIES[0]), { status: 201 });
   reposReply = NOT_CONNECTED;
+  branchesReply = () => HttpResponse.json(GITHUB_BRANCHES);
+  filesReply = () => HttpResponse.json(COMPOSE_FILES);
+  servicesReply = (path) => HttpResponse.json(composeServices(path));
+  scans = [];
   deployPosts = [];
   securityPatches = [];
   securityReply = () => HttpResponse.json({});
@@ -163,6 +184,7 @@ it("« Continuer » reste inactif sans dépôt", () => {
 
 it("GitHub App connectée : choisit un dépôt dans la liste (branche par défaut reprise)", async () => {
   reposReply = () => HttpResponse.json(GITHUB_REPOS);
+  branchesReply = () => HttpResponse.json({ branches: ["develop", "main"], default_branch: "develop", truncated: false });
   renderModal();
   expect(await screen.findByText("acme/web")).toBeInTheDocument();
   // La saisie libre laisse place à la liste.
@@ -171,7 +193,8 @@ it("GitHub App connectée : choisit un dépôt dans la liste (branche par défau
   expect(screen.queryByText("acme/web")).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Importer acme/api" }));
   expect((screen.getByLabelText("Nom du projet") as HTMLInputElement).value).toBe("api");
-  expect((screen.getByLabelText("Branche") as HTMLInputElement).value).toBe("develop");
+  // Branches lues sur le dépôt : liste déroulante, branche par défaut du dépôt conservée.
+  expect(await screen.findByRole("combobox", { name: "Branche" })).toHaveTextContent("develop");
   fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
   await waitFor(() => expect(posts).toHaveLength(1));
   expect(posts[0].body).toEqual({
@@ -291,4 +314,123 @@ it("Image Docker : sans root coché mais projet sans service, erreur affichée e
   expect(await screen.findByText(/aucun service/)).toBeInTheDocument();
   expect(securityPatches).toHaveLength(0);
   expect(deployPosts).toHaveLength(0);
+});
+
+/** App connectée : importe `acme/web` puis passe en Compose. */
+async function importAndCompose() {
+  reposReply = () => HttpResponse.json(GITHUB_REPOS);
+  renderModal();
+  fireEvent.click(await screen.findByRole("button", { name: "Importer acme/web" }));
+  fireEvent.click(screen.getByRole("button", { name: /Compose/ }));
+}
+
+/** Ouvre la liste `name` et choisit l'option `option`. */
+async function choose(name: string, option: string | RegExp) {
+  fireEvent.keyDown(await screen.findByRole("combobox", { name }), { key: "Enter" });
+  fireEvent.click(await screen.findByRole("option", { name: option }));
+}
+
+it("détection : fichier Compose et service recommandé présélectionnés depuis le dépôt", async () => {
+  await importAndCompose();
+  expect(await screen.findByRole("combobox", { name: "Branche" })).toHaveTextContent("main");
+  expect(await screen.findByRole("combobox", { name: "Fichier Compose" })).toHaveTextContent("docker-compose.yml");
+  const service = await screen.findByRole("combobox", { name: "Service exposé" });
+  await waitFor(() => expect(service).toHaveTextContent("app"));
+  expect(service).toHaveTextContent("Recommandé");
+  // Candidats en tête, avec leur indication.
+  fireEvent.keyDown(service, { key: "Enter" });
+  const options = await screen.findAllByRole("option");
+  expect(options.map((o) => o.textContent)).toEqual([
+    "appport 3000 · build · healthcheck HTTPRecommandé",
+    "workerbuild · tâche de fond",
+    "pgbouncerpgbouncer · base de données",
+    "migratebuild · tâche ponctuelle",
+    "postgrespostgres · base de données",
+    "redisredis · cache",
+    "Autre…",
+  ]);
+  fireEvent.keyDown(options[0], { key: "Escape" });
+  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0].body).toEqual({
+    name: "web",
+    source: { type: "git", repository: "acme/web", branch: "main" },
+    build: { kind: "compose", path: "docker-compose.yml", service: "app" },
+  });
+  expect(scans).toEqual([
+    "branches?repo=acme%2Fweb",
+    "compose-files?repo=acme%2Fweb&branch=main",
+    "compose-services?repo=acme%2Fweb&branch=main&path=docker-compose.yml",
+  ]);
+});
+
+it("détection : changer de fichier recharge les services et présélectionne le nouveau recommandé", async () => {
+  await importAndCompose();
+  await waitFor(() => expect(screen.getByRole("combobox", { name: "Service exposé" })).toHaveTextContent("app"));
+  await choose("Fichier Compose", /^deploy\/compose\.prod\.yml/);
+  await waitFor(() => expect(screen.getByRole("combobox", { name: "Service exposé" })).toHaveTextContent("web"));
+  expect(scans).toContain("compose-services?repo=acme%2Fweb&branch=main&path=deploy%2Fcompose.prod.yml");
+  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0].body).toMatchObject({ build: { kind: "compose", path: "deploy/compose.prod.yml", service: "web" } });
+});
+
+it("détection : changer de branche relance la recherche des fichiers", async () => {
+  await importAndCompose();
+  await screen.findByRole("combobox", { name: "Fichier Compose" });
+  await choose("Branche", /^develop/);
+  await waitFor(() => expect(scans).toContain("compose-files?repo=acme%2Fweb&branch=develop"));
+  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0].body).toMatchObject({ source: { branch: "develop" } });
+});
+
+it("détection : aucun fichier Compose, la saisie manuelle reste possible", async () => {
+  filesReply = () => HttpResponse.json({ files: [], default_path: null, truncated: false });
+  await importAndCompose();
+  expect(await screen.findByText(/Aucun fichier Compose trouvé sur cette branche/)).toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText("Fichier Compose"), { target: { value: "ops/stack.compose.yml" } });
+  fireEvent.change(screen.getByLabelText("Service exposé"), { target: { value: "front" } });
+  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0].body).toMatchObject({ build: { kind: "compose", path: "ops/stack.compose.yml", service: "front" } });
+  expect(scans.some((s) => s.startsWith("compose-services"))).toBe(false);
+});
+
+it("détection : erreur d'accès au dépôt affichée, champ libre de secours", async () => {
+  filesReply = () => HttpResponse.json({ error: { code: "github_repo_not_found", message: "Dépôt introuvable, ou la GitHub App n'y est pas installée." } }, { status: 404 });
+  await importAndCompose();
+  expect(await screen.findByText(/Dépôt introuvable, ou la GitHub App n'y est pas installée\. Saisissez la valeur à la main\./)).toBeInTheDocument();
+  expect((screen.getByLabelText("Fichier Compose") as HTMLInputElement).value).toBe("compose.yaml");
+});
+
+it("détection : fichier illisible, le service se saisit à la main", async () => {
+  servicesReply = () => HttpResponse.json({ error: { code: "compose_file_invalid", message: "Fichier Compose illisible (YAML invalide ou trop complexe)." } }, { status: 422 });
+  await importAndCompose();
+  expect(await screen.findByText(/Fichier Compose illisible/)).toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText("Service exposé"), { target: { value: "web" } });
+  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0].body).toMatchObject({ build: { path: "docker-compose.yml", service: "web" } });
+});
+
+it("détection : « Autre… » ouvre la saisie libre, « Choisir dans la liste » y revient", async () => {
+  await importAndCompose();
+  await waitFor(() => expect(screen.getByRole("combobox", { name: "Service exposé" })).toHaveTextContent("app"));
+  await choose("Service exposé", "Autre…");
+  expect((screen.getByLabelText("Service exposé") as HTMLInputElement).value).toBe("app");
+  // Retour à la liste, puis saisie libre d'un autre nom.
+  fireEvent.click(screen.getByRole("button", { name: "Choisir dans la liste" }));
+  expect(await screen.findByRole("combobox", { name: "Service exposé" })).toHaveTextContent("app");
+  await choose("Service exposé", "Autre…");
+  fireEvent.change(screen.getByLabelText("Service exposé"), { target: { value: "api" } });
+  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0].body).toMatchObject({ build: { service: "api" } });
+});
+
+it("détection : chargement annoncé pendant la lecture du dépôt", async () => {
+  filesReply = () => new Promise<Response>(() => {}) as unknown as Response;
+  await importAndCompose();
+  expect(await screen.findByText("Recherche des fichiers Compose…")).toBeInTheDocument();
 });
