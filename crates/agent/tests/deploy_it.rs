@@ -384,6 +384,26 @@ async fn real_compose_deploy_forces_every_service_onto_the_project_network() {
     let addr = bench.routes.upstreams("shop.example.test")[0];
     TcpProbe::default().check(addr, "/").await.unwrap();
 
+    // Mesures (R65) : le conteneur servi dans `containers`, l'autre service
+    // du projet Compose (`cache`) dans `components`, avec son nom Compose.
+    let (tx, rx) = ciphera_agent::metrics::slot();
+    ciphera_agent::metrics::sample_once(&*bench.docker, &bench.db, &tx).await;
+    let sample = rx.borrow().clone().expect("mesure");
+    assert!(
+        sample
+            .containers
+            .iter()
+            .any(|c| c.deployment_id == deployment && c.running),
+        "{sample:?}"
+    );
+    let names: Vec<_> = sample
+        .components
+        .iter()
+        .filter(|c| c.deployment_id == deployment)
+        .map(|c| (c.name.as_str(), c.running, c.service_id))
+        .collect();
+    assert_eq!(names, vec![("cache", true, web)], "{sample:?}");
+
     // Chaque conteneur du projet : reseau du projet seul.
     let api = Docker::connect_with_socket_defaults().unwrap();
     let mut seen = Vec::new();

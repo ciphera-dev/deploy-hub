@@ -2730,6 +2730,73 @@
         ]
       }
     },
+    "/api/metrics": {
+      "get": {
+        "tags": [
+          "monitoring"
+        ],
+        "summary": "Series et conteneurs d'un serveur (viewer et plus ; lecture des\nserveurs). Sans `server` : le premier serveur (local d'abord).",
+        "operationId": "get_metrics",
+        "parameters": [
+          {
+            "name": "server",
+            "in": "query",
+            "description": "Identifiant du serveur",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project",
+            "in": "query",
+            "description": "Ne garder que les conteneurs de ce projet",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "range",
+            "in": "query",
+            "description": "Periode (1h par defaut)",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/MetricsRange"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Series du serveur",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerMetrics"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Session absente"
+          },
+          "403": {
+            "description": "Role insuffisant"
+          },
+          "404": {
+            "description": "Serveur ou projet introuvable"
+          },
+          "422": {
+            "description": "Parametres invalides"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/api/organization": {
       "delete": {
         "tags": [
@@ -6054,6 +6121,51 @@
         ]
       }
     },
+    "/api/ws/metrics": {
+      "get": {
+        "tags": [
+          "monitoring"
+        ],
+        "summary": "Mesures en direct d'un serveur (viewer et plus ; lecture des serveurs).\nMise a niveau WebSocket : l'en-tete `Origin` doit etre celui du panneau,\nsinon 403 `origin`. Chaque message est un `LiveMetrics` ; le client\nn'envoie rien. Un acces retire ferme la connexion (code 1008).",
+        "operationId": "stream_metrics",
+        "parameters": [
+          {
+            "name": "server",
+            "in": "query",
+            "description": "Identifiant du serveur",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Flux ouvert (mise a niveau WebSocket)"
+          },
+          "403": {
+            "description": "Role insuffisant, ou origine refusee (`origin`)"
+          },
+          "404": {
+            "description": "Serveur introuvable"
+          },
+          "422": {
+            "description": "Parametres invalides"
+          },
+          "429": {
+            "description": "Trop de flux ouverts pour ce compte"
+          },
+          "503": {
+            "description": "Trop de flux ouverts sur l'instance"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/v1/hooks/deploy/{hookId}": {
       "post": {
         "tags": [
@@ -6572,6 +6684,64 @@
           }
         },
         "additionalProperties": false
+      },
+      "ContainerRole": {
+        "type": "string",
+        "description": "Genre de conteneur mesure.",
+        "enum": [
+          "served",
+          "component"
+        ]
+      },
+      "ContainerUsage": {
+        "type": "object",
+        "description": "Consommation d'un conteneur a l'instant d'une mesure.",
+        "required": [
+          "project_id",
+          "project_name",
+          "service_id",
+          "service_name",
+          "name",
+          "role",
+          "cpu_percent",
+          "mem_used_bytes",
+          "running"
+        ],
+        "properties": {
+          "cpu_percent": {
+            "type": "number",
+            "format": "double",
+            "description": "CPU en pourcentage d'un coeur (100 = un coeur plein)."
+          },
+          "mem_used_bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "name": {
+            "type": "string",
+            "description": "Nom affiche : service Ciphera (conteneur servi) ou service Compose."
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "project_name": {
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/ContainerRole"
+          },
+          "running": {
+            "type": "boolean",
+            "description": "En marche (faux : arrete, en echec ou disparu)."
+          },
+          "service_id": {
+            "type": "string"
+          },
+          "service_name": {
+            "type": "string",
+            "description": "Nom du service Ciphera."
+          }
+        }
       },
       "CreateInvitation": {
         "type": "object",
@@ -7665,6 +7835,29 @@
           }
         }
       },
+      "LiveMetrics": {
+        "type": "object",
+        "description": "Message du flux `GET /api/ws/metrics` : une mesure recue de l'agent.",
+        "required": [
+          "server_id",
+          "point",
+          "containers"
+        ],
+        "properties": {
+          "containers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContainerUsage"
+            }
+          },
+          "point": {
+            "$ref": "#/components/schemas/MetricsPoint"
+          },
+          "server_id": {
+            "type": "string"
+          }
+        }
+      },
       "LoginRequest": {
         "type": "object",
         "description": "Corps de `POST /api/auth/login`.",
@@ -7765,6 +7958,122 @@
           "webauthn_enabled": {
             "type": "boolean",
             "description": "Au moins une passkey (cle de securite) enregistree."
+          }
+        }
+      },
+      "MetricsPoint": {
+        "type": "object",
+        "description": "Point d'une serie (moyenne des mesures de son intervalle).",
+        "required": [
+          "t",
+          "cpu_percent",
+          "mem_used_bytes",
+          "mem_total_bytes",
+          "disk_used_bytes",
+          "disk_total_bytes"
+        ],
+        "properties": {
+          "cpu_percent": {
+            "type": "number",
+            "format": "double"
+          },
+          "disk_total_bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "disk_used_bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "mem_percent": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Memoire utilisee en pourcentage (absente si la taille est inconnue)."
+          },
+          "mem_total_bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "mem_used_bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "net_rx_bps": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Debit reseau entrant, octets par seconde (absent : pas de paire de\nmesures exploitable, compteurs remis a zero, agregat ancien)."
+          },
+          "net_tx_bps": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Debit reseau sortant, octets par seconde."
+          },
+          "t": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Debut de l'intervalle (ou instant de la mesure), millisecondes Unix."
+          }
+        }
+      },
+      "MetricsRange": {
+        "type": "string",
+        "description": "Periode des series.",
+        "enum": [
+          "15m",
+          "1h",
+          "6h",
+          "24h",
+          "7d",
+          "30d"
+        ]
+      },
+      "MetricsResolution": {
+        "type": "string",
+        "description": "Source des points.",
+        "enum": [
+          "raw",
+          "hourly"
+        ]
+      },
+      "MetricsServer": {
+        "type": "object",
+        "description": "Serveur proposable dans le selecteur.",
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "online"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`local` ou `remote`."
+          },
+          "link_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cause du dernier refus de l'agent, tant qu'il n'est pas reconnecte."
+          },
+          "name": {
+            "type": "string"
+          },
+          "online": {
+            "type": "boolean",
+            "description": "Agent connecte."
           }
         }
       },
@@ -9052,6 +9361,92 @@
           "online": {
             "type": "boolean",
             "description": "Agent connecte."
+          }
+        }
+      },
+      "ServerMetrics": {
+        "type": "object",
+        "description": "Reponse de `GET /api/metrics`.",
+        "required": [
+          "servers",
+          "range",
+          "resolution",
+          "step_secs",
+          "fresh",
+          "stale_after_secs",
+          "live_interval_secs",
+          "points",
+          "containers"
+        ],
+        "properties": {
+          "containers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContainerUsage"
+            },
+            "description": "Conteneurs de la derniere mesure (filtre `project` applique), les\nplus gourmands en CPU d'abord."
+          },
+          "current": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MetricsPoint",
+                "description": "Derniere mesure enregistree (meme perimee)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "fresh": {
+            "type": "boolean",
+            "description": "Derniere mesure de moins de `stale_after_secs` secondes."
+          },
+          "last_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Heure de la derniere mesure enregistree (millisecondes Unix)."
+          },
+          "live_interval_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Periode d'envoi de l'agent pour le direct, en secondes."
+          },
+          "points": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MetricsPoint"
+            },
+            "description": "Serie de la periode, la plus ancienne d'abord (360 points au plus)."
+          },
+          "range": {
+            "$ref": "#/components/schemas/MetricsRange"
+          },
+          "resolution": {
+            "$ref": "#/components/schemas/MetricsResolution"
+          },
+          "server": {
+            "$ref": "#/components/schemas/MetricsServer",
+            "description": "Serveur affiche (absent : aucun serveur)."
+          },
+          "servers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MetricsServer"
+            },
+            "description": "Serveurs de l'instance (agent revoque exclu), le local d'abord."
+          },
+          "stale_after_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Au-dela, une mesure n'est plus courante (« Plus de mesure depuis… »)."
+          },
+          "step_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Largeur d'un point, en secondes."
           }
         }
       },

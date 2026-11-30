@@ -880,6 +880,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/metrics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Series et conteneurs d'un serveur (viewer et plus ; lecture des
+         *     serveurs). Sans `server` : le premier serveur (local d'abord).
+         */
+        get: operations["get_metrics"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/organization": {
         parameters: {
             query?: never;
@@ -1746,6 +1766,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ws/metrics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Mesures en direct d'un serveur (viewer et plus ; lecture des serveurs).
+         *     Mise a niveau WebSocket : l'en-tete `Origin` doit etre celui du panneau,
+         *     sinon 403 `origin`. Chaque message est un `LiveMetrics` ; le client
+         *     n'envoie rien. Un acces retire ferme la connexion (code 1008).
+         */
+        get: operations["stream_metrics"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/hooks/deploy/{hookId}": {
         parameters: {
             query?: never;
@@ -1967,6 +2009,31 @@ export interface components {
              *     `github_setup_url`.
              */
             github_setup_url_updated?: boolean;
+        };
+        /**
+         * @description Genre de conteneur mesure.
+         * @enum {string}
+         */
+        ContainerRole: "served" | "component";
+        /** @description Consommation d'un conteneur a l'instant d'une mesure. */
+        ContainerUsage: {
+            /**
+             * Format: double
+             * @description CPU en pourcentage d'un coeur (100 = un coeur plein).
+             */
+            cpu_percent: number;
+            /** Format: int64 */
+            mem_used_bytes: number;
+            /** @description Nom affiche : service Ciphera (conteneur servi) ou service Compose. */
+            name: string;
+            project_id: string;
+            project_name: string;
+            role: components["schemas"]["ContainerRole"];
+            /** @description En marche (faux : arrete, en echec ou disparu). */
+            running: boolean;
+            service_id: string;
+            /** @description Nom du service Ciphera. */
+            service_name: string;
         };
         /** @description Corps de `POST /api/team/invitations`. */
         CreateInvitation: {
@@ -2429,6 +2496,12 @@ export interface components {
              */
             total?: number | null;
         };
+        /** @description Message du flux `GET /api/ws/metrics` : une mesure recue de l'agent. */
+        LiveMetrics: {
+            containers: components["schemas"]["ContainerUsage"][];
+            point: components["schemas"]["MetricsPoint"];
+            server_id: string;
+        };
         /** @description Corps de `POST /api/auth/login`. */
         LoginRequest: {
             email: string;
@@ -2474,6 +2547,61 @@ export interface components {
             totp_enabled: boolean;
             /** @description Au moins une passkey (cle de securite) enregistree. */
             webauthn_enabled: boolean;
+        };
+        /** @description Point d'une serie (moyenne des mesures de son intervalle). */
+        MetricsPoint: {
+            /** Format: double */
+            cpu_percent: number;
+            /** Format: int64 */
+            disk_total_bytes: number;
+            /** Format: int64 */
+            disk_used_bytes: number;
+            /**
+             * Format: double
+             * @description Memoire utilisee en pourcentage (absente si la taille est inconnue).
+             */
+            mem_percent?: number | null;
+            /** Format: int64 */
+            mem_total_bytes: number;
+            /** Format: int64 */
+            mem_used_bytes: number;
+            /**
+             * Format: double
+             * @description Debit reseau entrant, octets par seconde (absent : pas de paire de
+             *     mesures exploitable, compteurs remis a zero, agregat ancien).
+             */
+            net_rx_bps?: number | null;
+            /**
+             * Format: double
+             * @description Debit reseau sortant, octets par seconde.
+             */
+            net_tx_bps?: number | null;
+            /**
+             * Format: int64
+             * @description Debut de l'intervalle (ou instant de la mesure), millisecondes Unix.
+             */
+            t: number;
+        };
+        /**
+         * @description Periode des series.
+         * @enum {string}
+         */
+        MetricsRange: "15m" | "1h" | "6h" | "24h" | "7d" | "30d";
+        /**
+         * @description Source des points.
+         * @enum {string}
+         */
+        MetricsResolution: "raw" | "hourly";
+        /** @description Serveur proposable dans le selecteur. */
+        MetricsServer: {
+            id: string;
+            /** @description `local` ou `remote`. */
+            kind: string;
+            /** @description Cause du dernier refus de l'agent, tant qu'il n'est pas reconnecte. */
+            link_error?: string | null;
+            name: string;
+            /** @description Agent connecte. */
+            online: boolean;
         };
         /**
          * @description Code saisi : TOTP a 6 chiffres, ou code de secours (`XXXXX-XXXXX`,
@@ -3030,6 +3158,45 @@ export interface components {
             name: string;
             /** @description Agent connecte. */
             online: boolean;
+        };
+        /** @description Reponse de `GET /api/metrics`. */
+        ServerMetrics: {
+            /**
+             * @description Conteneurs de la derniere mesure (filtre `project` applique), les
+             *     plus gourmands en CPU d'abord.
+             */
+            containers: components["schemas"]["ContainerUsage"][];
+            current?: components["schemas"]["MetricsPoint"] | null;
+            /** @description Derniere mesure de moins de `stale_after_secs` secondes. */
+            fresh: boolean;
+            /**
+             * Format: int64
+             * @description Heure de la derniere mesure enregistree (millisecondes Unix).
+             */
+            last_at?: number | null;
+            /**
+             * Format: int64
+             * @description Periode d'envoi de l'agent pour le direct, en secondes.
+             */
+            live_interval_secs: number;
+            /** @description Serie de la periode, la plus ancienne d'abord (360 points au plus). */
+            points: components["schemas"]["MetricsPoint"][];
+            range: components["schemas"]["MetricsRange"];
+            resolution: components["schemas"]["MetricsResolution"];
+            /** @description Serveur affiche (absent : aucun serveur). */
+            server?: components["schemas"]["MetricsServer"];
+            /** @description Serveurs de l'instance (agent revoque exclu), le local d'abord. */
+            servers: components["schemas"]["MetricsServer"][];
+            /**
+             * Format: int64
+             * @description Au-dela, une mesure n'est plus courante (« Plus de mesure depuis… »).
+             */
+            stale_after_secs: number;
+            /**
+             * Format: int64
+             * @description Largeur d'un point, en secondes.
+             */
+            step_secs: number;
         };
         Service: {
             /** @description Nom de l'environnement du service. */
@@ -6075,6 +6242,61 @@ export interface operations {
             };
         };
     };
+    get_metrics: {
+        parameters: {
+            query?: {
+                /** @description Identifiant du serveur */
+                server?: string;
+                /** @description Ne garder que les conteneurs de ce projet */
+                project?: string;
+                /** @description Periode (1h par defaut) */
+                range?: components["schemas"]["MetricsRange"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Series du serveur */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerMetrics"];
+                };
+            };
+            /** @description Session absente */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Role insuffisant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Serveur ou projet introuvable */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Parametres invalides */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     delete_organization: {
         parameters: {
             query?: never;
@@ -8882,6 +9104,62 @@ export interface operations {
             };
             /** @description Trop de flux ouverts */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    stream_metrics: {
+        parameters: {
+            query: {
+                /** @description Identifiant du serveur */
+                server: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Flux ouvert (mise a niveau WebSocket) */
+            101: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Role insuffisant, ou origine refusee (`origin`) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Serveur introuvable */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Parametres invalides */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Trop de flux ouverts pour ce compte */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Trop de flux ouverts sur l'instance */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
