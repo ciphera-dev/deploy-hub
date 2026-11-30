@@ -476,6 +476,7 @@ fn sample(n: u32) -> NodeMetrics {
         net_rx_bytes: 5,
         net_tx_bytes: 6,
         containers: Vec::new(),
+        components: Vec::new(),
     }
 }
 

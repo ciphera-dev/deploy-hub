@@ -1564,7 +1564,11 @@ pub async fn on_agent_message(state: &AppState, server: ServerId, msg: AgentToCo
             health.and(reconciled)
         }
         AgentToControl::Metrics(m) => {
-            crate::domain::metrics::record(&state.db, server.0, &m, now(state)).await
+            let at = now(state);
+            let recorded = crate::domain::metrics::record(&state.db, server.0, &m, at).await;
+            // Direct : chaque mesure, enregistree ou non.
+            state.metrics.publish(&state.db, server.0, &m, at).await;
+            recorded.map(|_| ())
         }
         AgentToControl::LogLine(line) => match line.target {
             LogTarget::Deployment(id) => touch(state, server.0, id.0).await,

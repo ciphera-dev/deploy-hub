@@ -425,6 +425,7 @@ async fn agent_reported_state_and_metrics_feed_the_overview() {
                 mem_used_bytes: 256 << 20,
                 running,
             }],
+            components: Vec::new(),
         })
     };
 

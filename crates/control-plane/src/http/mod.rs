@@ -10,6 +10,7 @@ pub mod ip_allowlist;
 pub mod listener;
 pub mod me;
 pub mod mfa;
+pub mod monitoring;
 pub mod notifications;
 pub mod organization;
 pub mod overview;

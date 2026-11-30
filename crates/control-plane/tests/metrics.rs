@@ -101,6 +101,7 @@ fn sample(cpu: f32, (deployment, service): (DeploymentId, ServiceId)) -> NodeMet
             mem_used_bytes: 64 << 20,
             running: true,
         }],
+        components: Vec::new(),
     }
 }
 

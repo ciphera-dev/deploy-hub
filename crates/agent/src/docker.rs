@@ -1435,6 +1435,7 @@ impl Probe {
             net_rx_bytes: rx,
             net_tx_bytes: tx,
             containers: Vec::new(),
+            components: Vec::new(),
         }
     }
 }

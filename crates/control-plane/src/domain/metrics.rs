@@ -1,6 +1,11 @@
-//! Metriques des agents (`AgentToControl::Metrics`, toutes les 30 s) : noeud
-//! et conteneur servi de chaque service.
+//! Metriques des agents (`AgentToControl::Metrics`, toutes les 10 s depuis
+//! la v0.1.2, 30 s avant) : noeud, conteneur servi de chaque service et
+//! autres conteneurs des projets Compose (`components`).
 //!
+//! - Une mesure au plus par [`MIN_INTERVAL`] (25 s) et par serveur est
+//!   enregistree : la base garde le rythme d'avant la v0.1.2 (une mesure
+//!   toutes les 30 s) ; les mesures intermediaires ne servent qu'au direct
+//!   ([`crate::domain::monitoring::live`]).
 //! - Mesures brutes gardees 24 h (par heures entieres : une heure presente
 //!   dans les mesures brutes y est complete), agregats horaires 30 jours.
 //! - L'agregation est la tache `metrics_rollup` (une seule en file, cle
@@ -30,16 +35,46 @@ pub const RAW_RETENTION: Duration = Duration::from_secs(24 * 3600);
 pub const HOURLY_RETENTION: Duration = Duration::from_secs(30 * 86_400);
 /// Intervalle des demandes d'agregation.
 pub const ROLLUP_EVERY: Duration = Duration::from_secs(3600);
-/// Une mesure plus ancienne n'est plus « courante » (4 periodes de 30 s).
+/// Une mesure plus ancienne n'est plus « courante » (4 periodes
+/// d'enregistrement de 30 s ; agent d'avant la v0.1.2 compris).
 pub const FRESH: Duration = Duration::from_secs(120);
 /// Cle de deduplication de la tache d'agregation.
 const ROLLUP_KEY: &str = "metrics-rollup";
-/// Ecart minimal entre deux mesures enregistrees d'un meme serveur (l'agent
-/// mesure toutes les 30 s, plus une fois a chaque connexion) : un agent qui
+/// Ecart minimal entre deux mesures enregistrees d'un meme serveur. L'agent
+/// mesure toutes les 10 s (plus une fois a chaque connexion) : une mesure
+/// sur trois est enregistree, comme a 30 s avant la v0.1.2 ; un agent qui
 /// en envoie davantage ne remplit pas la base.
-pub const MIN_INTERVAL: Duration = Duration::from_secs(10);
+pub const MIN_INTERVAL: Duration = Duration::from_secs(25);
 /// Conteneurs enregistres au plus par mesure.
 pub const MAX_CONTAINERS: usize = 512;
+/// Autres conteneurs Compose enregistres au plus par mesure.
+pub const MAX_COMPONENTS: usize = 512;
+/// Nom Compose garde au plus (caracteres) ; au-dela, conteneur ignore.
+pub const MAX_COMPONENT_NAME: usize = 128;
+/// Ecart au-dela duquel deux mesures successives ne donnent pas de debit
+/// reseau (agent deconnecte entre les deux).
+pub const MAX_RATE_GAP: f64 = 300.0;
+
+/// Nom Compose acceptable (1 a `MAX_COMPONENT_NAME` caracteres, sans
+/// caractere de controle).
+pub fn valid_component_name(name: &str) -> bool {
+    let n = name.chars().count();
+    (1..=MAX_COMPONENT_NAME).contains(&n) && !name.chars().any(char::is_control)
+}
+
+/// Memoire utilisee en pourcentage (une decimale) ; taille inconnue :
+/// absente. Seul calcul de ce pourcentage (vue d'ensemble, Monitoring).
+pub fn mem_percent(used: i64, total: i64) -> Option<f64> {
+    (total > 0).then(|| (used as f64 / total as f64 * 1000.0).round() / 10.0)
+}
+
+/// Debit (octets par seconde) entre deux compteurs cumules separes de `dt`
+/// secondes. Compteur en baisse (remise a zero au redemarrage du serveur),
+/// ecart nul ou superieur a `MAX_RATE_GAP` : aucun debit.
+pub fn rate(previous: i64, current: i64, dt: f64) -> Option<f64> {
+    (dt > 0.0 && dt <= MAX_RATE_GAP && current >= previous)
+        .then(|| (current - previous) as f64 / dt)
+}
 
 fn int(v: u64) -> i64 {
     i64::try_from(v).unwrap_or(i64::MAX)
@@ -47,10 +82,11 @@ fn int(v: u64) -> i64 {
 
 /// Enregistre une mesure de l'agent `server` (horodatee `at`, secondes
 /// Unix) et l'etat des conteneurs servis qu'elle porte. Mesure ignoree si
-/// une autre du meme serveur est a moins de `MIN_INTERVAL` ; seuls les
-/// conteneurs des deploiements de ce serveur (pour un service de leur
-/// environnement) sont gardes, `MAX_CONTAINERS` au plus.
-pub async fn record(db: &PgPool, server: Uuid, m: &NodeMetrics, at: f64) -> sqlx::Result<()> {
+/// une autre du meme serveur est a moins de `MIN_INTERVAL` (renvoie
+/// `false`) ; seuls les conteneurs des deploiements de ce serveur (pour un
+/// service de leur environnement) sont gardes, `MAX_CONTAINERS` au plus
+/// (`MAX_COMPONENTS` autres conteneurs Compose).
+pub async fn record(db: &PgPool, server: Uuid, m: &NodeMetrics, at: f64) -> sqlx::Result<bool> {
     let mut tx = db.begin().await?;
     // Mesures d'un meme serveur serialisees (verrou de transaction).
     sqlx::query(
@@ -70,8 +106,9 @@ pub async fn record(db: &PgPool, server: Uuid, m: &NodeMetrics, at: f64) -> sqlx
     .fetch_one(&mut *tx)
     .await?;
     if recent {
-        tracing::debug!(%server, "mesure trop rapprochee de la precedente : ignoree");
-        return tx.commit().await;
+        tracing::debug!(%server, "mesure trop rapprochee de la precedente : non enregistree");
+        tx.commit().await?;
+        return Ok(false);
     }
     sqlx::query(
         "INSERT INTO node_metrics_raw (server_id, at, cpu_percent, mem_used_bytes, \
@@ -130,7 +167,43 @@ pub async fn record(db: &PgPool, server: Uuid, m: &NodeMetrics, at: f64) -> sqlx
         .execute(&mut *tx)
         .await?;
     }
-    tx.commit().await
+    let components: Vec<_> = m
+        .components
+        .iter()
+        .filter(|c| valid_component_name(&c.name))
+        .take(MAX_COMPONENTS)
+        .collect();
+    if !components.is_empty() {
+        let deployments: Vec<Uuid> = components.iter().map(|c| c.deployment_id.0).collect();
+        let services: Vec<Uuid> = components.iter().map(|c| c.service_id.0).collect();
+        let names: Vec<&str> = components.iter().map(|c| c.name.as_str()).collect();
+        let cpu: Vec<f32> = components.iter().map(|c| c.cpu_percent).collect();
+        let mem: Vec<i64> = components.iter().map(|c| int(c.mem_used_bytes)).collect();
+        let running: Vec<bool> = components.iter().map(|c| c.running).collect();
+        // Meme regle que les conteneurs servis : deploiement de ce serveur,
+        // service de son environnement.
+        sqlx::query(
+            "INSERT INTO component_metrics_raw (server_id, deployment_id, service_id, name, at, \
+             cpu_percent, mem_used_bytes, running) \
+             SELECT $1, x.d, x.s, x.n, to_timestamp($2::float8), x.c, x.m, x.r \
+             FROM unnest($3::uuid[], $4::uuid[], $5::text[], $6::real[], $7::bigint[], $8::bool[]) \
+                  AS x(d, s, n, c, m, r) \
+             JOIN deployments dep ON dep.id = x.d AND dep.server_id = $1 \
+             JOIN services svc ON svc.id = x.s AND svc.environment_id = dep.environment_id",
+        )
+        .bind(server)
+        .bind(at)
+        .bind(&deployments)
+        .bind(&services)
+        .bind(&names)
+        .bind(&cpu)
+        .bind(&mem)
+        .bind(&running)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Etat complet de l'agent `server` (`State`, a chaque connexion) : chaque
@@ -168,17 +241,43 @@ pub async fn record_state(
 /// Idempotent.
 pub async fn rollup(db: &PgPool, now: f64) -> sqlx::Result<()> {
     let mut tx = db.begin().await?;
+    // Debit reseau de l'heure : octets echanges entre deux mesures
+    // successives (compteurs cumules) sur leur duree, paires exploitables
+    // seulement (meme regle que `rate` : ecart de 0 a `MAX_RATE_GAP`
+    // secondes, compteur en hausse). Une paire compte pour l'heure de sa
+    // seconde mesure.
     sqlx::query(
-        "INSERT INTO node_metrics_hourly (server_id, hour, cpu_avg, mem_used_avg, \
-         mem_total_bytes, disk_used_bytes, disk_total_bytes, samples) \
-         SELECT server_id, date_trunc('hour', at), avg(cpu_percent), avg(mem_used_bytes)::bigint, \
-                max(mem_total_bytes), max(disk_used_bytes), max(disk_total_bytes), count(*) \
-         FROM node_metrics_raw GROUP BY 1, 2 \
+        "WITH pairs AS ( \
+           SELECT server_id, date_trunc('hour', at) AS hour, \
+                  net_rx_bytes - lag(net_rx_bytes) OVER w AS drx, \
+                  net_tx_bytes - lag(net_tx_bytes) OVER w AS dtx, \
+                  extract(epoch FROM at - lag(at) OVER w)::float8 AS dt \
+           FROM node_metrics_raw WINDOW w AS (PARTITION BY server_id ORDER BY at) \
+         ), rates AS ( \
+           SELECT server_id, hour, \
+                  sum(drx) FILTER (WHERE dt > 0 AND dt <= $1 AND drx >= 0)::float8 \
+                    / nullif(sum(dt) FILTER (WHERE dt > 0 AND dt <= $1 AND drx >= 0), 0) AS rx, \
+                  sum(dtx) FILTER (WHERE dt > 0 AND dt <= $1 AND dtx >= 0)::float8 \
+                    / nullif(sum(dt) FILTER (WHERE dt > 0 AND dt <= $1 AND dtx >= 0), 0) AS tx \
+           FROM pairs GROUP BY 1, 2 \
+         ) \
+         INSERT INTO node_metrics_hourly (server_id, hour, cpu_avg, mem_used_avg, \
+         mem_total_bytes, disk_used_bytes, disk_total_bytes, samples, net_rx_bps, net_tx_bps) \
+         SELECT n.server_id, n.hour, n.cpu, n.mem, n.mem_total, n.disk, n.disk_total, n.samples, \
+                r.rx, r.tx \
+         FROM (SELECT server_id, date_trunc('hour', at) AS hour, avg(cpu_percent) AS cpu, \
+                      avg(mem_used_bytes)::bigint AS mem, max(mem_total_bytes) AS mem_total, \
+                      max(disk_used_bytes) AS disk, max(disk_total_bytes) AS disk_total, \
+                      count(*) AS samples \
+               FROM node_metrics_raw GROUP BY 1, 2) n \
+         LEFT JOIN rates r ON r.server_id = n.server_id AND r.hour = n.hour \
          ON CONFLICT (server_id, hour) DO UPDATE SET cpu_avg = excluded.cpu_avg, \
            mem_used_avg = excluded.mem_used_avg, mem_total_bytes = excluded.mem_total_bytes, \
            disk_used_bytes = excluded.disk_used_bytes, \
-           disk_total_bytes = excluded.disk_total_bytes, samples = excluded.samples",
+           disk_total_bytes = excluded.disk_total_bytes, samples = excluded.samples, \
+           net_rx_bps = excluded.net_rx_bps, net_tx_bps = excluded.net_tx_bps",
     )
+    .bind(MAX_RATE_GAP)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
@@ -194,7 +293,11 @@ pub async fn rollup(db: &PgPool, now: f64) -> sqlx::Result<()> {
     .execute(&mut *tx)
     .await?;
     let raw_before = now - RAW_RETENTION.as_secs_f64();
-    for table in ["node_metrics_raw", "container_metrics_raw"] {
+    for table in [
+        "node_metrics_raw",
+        "container_metrics_raw",
+        "component_metrics_raw",
+    ] {
         // Nom de table fixe (liste ci-dessus), aucune donnee.
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {table} WHERE at < date_trunc('hour', to_timestamp($1::float8))"
@@ -300,10 +403,7 @@ pub async fn current_load(
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(s, cpu, used, total)| {
-            let mem = (total > 0).then(|| (used as f64 / total as f64 * 1000.0).round() / 10.0);
-            (s, (f64::from(cpu), mem))
-        })
+        .map(|(s, cpu, used, total)| (s, (f64::from(cpu), mem_percent(used, total))))
         .collect())
 }
 

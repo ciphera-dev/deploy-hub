@@ -749,6 +749,29 @@ pub struct NodeMetrics {
     /// liste vide).
     #[serde(default)]
     pub containers: Vec<ContainerMetrics>,
+    /// Autres conteneurs des projets Compose servis (postgres, redis...),
+    /// hors conteneur servi. Ajoute apres `containers`, en dernier (une
+    /// trame plus ancienne, sans lui, se lit avec une liste vide).
+    #[serde(default)]
+    pub components: Vec<ComponentMetrics>,
+}
+
+/// Mesure d'un autre conteneur d'un projet Compose servi (service Compose
+/// non expose : base de donnees, cache...).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ComponentMetrics {
+    /// Deploiement servi du projet Compose.
+    pub deployment_id: DeploymentId,
+    /// Service Ciphera de ce deploiement.
+    pub service_id: ServiceId,
+    /// Nom du service dans le fichier Compose (etiquette
+    /// `com.docker.compose.service`).
+    pub name: String,
+    /// CPU en pourcentage d'un coeur (100 = un coeur plein).
+    pub cpu_percent: f32,
+    pub mem_used_bytes: u64,
+    /// En marche pour Docker (faux : arrete ou en echec).
+    pub running: bool,
 }
 
 /// Mesure du conteneur servi d'un service.
@@ -763,9 +786,9 @@ pub struct ContainerMetrics {
     pub running: bool,
 }
 
-/// Lecture de `NodeMetrics`, comme `BuildSpec` : `containers` absent (fin
-/// de la charge, trame d'un agent plus ancien) se lit comme une liste vide ;
-/// toute autre erreur, et une fin de charge sur un autre champ, restent des
+/// Lecture de `NodeMetrics`, comme `BuildSpec` : `containers` puis
+/// `components` absents (fin de la charge, trame d'un agent plus ancien) se
+/// lisent comme des listes vides ; toute autre erreur, et une fin de charge sur un autre champ, restent des
 /// erreurs.
 impl<'de> Deserialize<'de> for NodeMetrics {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -780,6 +803,7 @@ impl<'de> Deserialize<'de> for NodeMetrics {
             "net_rx_bytes",
             "net_tx_bytes",
             "containers",
+            "components",
         ];
         const EXPECTING: &str = "des metriques du noeud";
 
@@ -806,11 +830,14 @@ impl<'de> Deserialize<'de> for NodeMetrics {
                 let disk_total_bytes = next(&mut seq, 4)?;
                 let net_rx_bytes = next(&mut seq, 5)?;
                 let net_tx_bytes = next(&mut seq, 6)?;
-                let containers = match seq.next_element::<Vec<ContainerMetrics>>() {
-                    Ok(v) => v.unwrap_or_default(),
-                    Err(e) if is_end_of_payload(&e) => Vec::new(),
-                    Err(e) => return Err(e),
+                let containers = tail_vec::<_, ContainerMetrics>(&mut seq)?;
+                // `components` ne se lit qu'apres `containers` present.
+                let components = if containers.is_present() {
+                    tail_vec::<_, ComponentMetrics>(&mut seq)?.into_value()
+                } else {
+                    Vec::new()
                 };
+                let containers = containers.into_value();
                 Ok(NodeMetrics {
                     cpu_percent,
                     mem_used_bytes,
@@ -820,6 +847,7 @@ impl<'de> Deserialize<'de> for NodeMetrics {
                     net_rx_bytes,
                     net_tx_bytes,
                     containers,
+                    components,
                 })
             }
         }

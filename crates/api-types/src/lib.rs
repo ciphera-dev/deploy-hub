@@ -10,6 +10,7 @@ pub mod health;
 pub mod invitations;
 pub mod logs;
 pub mod me;
+pub mod metrics;
 pub mod mfa;
 pub mod notifications;
 pub mod overview;
@@ -136,6 +137,8 @@ use utoipa::OpenApi;
         domains::primary_domain,
         domains::redirect_domain,
         overview::get_overview,
+        metrics::get_metrics,
+        metrics::stream_metrics,
         panel_domain::get_panel_domain,
         panel_domain::put_panel_domain,
         panel_domain::confirm_panel_domain,
@@ -281,6 +284,14 @@ use utoipa::OpenApi;
         overview::OverviewChart,
         overview::ServerLoad,
         overview::Overview,
+        metrics::MetricsRange,
+        metrics::MetricsResolution,
+        metrics::MetricsPoint,
+        metrics::ContainerRole,
+        metrics::ContainerUsage,
+        metrics::MetricsServer,
+        metrics::ServerMetrics,
+        metrics::LiveMetrics,
         panel_domain::PanelDomainStatus,
         panel_domain::PanelDomain,
         panel_domain::SetPanelDomain,

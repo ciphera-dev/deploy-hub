@@ -1,4 +1,4 @@
-//! Metriques du noeud mesurees toutes les 30 s dans un emplacement « derniere
+//! Metriques du noeud mesurees toutes les 10 s dans un emplacement « derniere
 //! valeur » (horloge tokio en pause : aucun temps reel ecoule).
 
 mod common;
@@ -6,11 +6,14 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ciphera_agent::docker::{ContainerId, Health};
+use ciphera_agent::deploy::compose::COMPOSE_SERVICE_LABEL;
+use ciphera_agent::docker::{
+    COMPOSE_LABEL, ContainerId, DEPLOYMENT_LABEL, Health, PROJECT_LABEL, ROLE_LABEL,
+};
 use ciphera_agent::metrics;
 use ciphera_agent::state::StateDb;
 use common::{FakeDocker, TempPath};
-use proto::{ContainerMetrics, ImageRef, NodeMetrics, RunningDeployment};
+use proto::{ComponentMetrics, ContainerMetrics, ImageRef, NodeMetrics, RunningDeployment};
 use shared::ids::{DeploymentId, ServiceId};
 use tokio::sync::watch;
 
@@ -31,22 +34,22 @@ fn fresh(rx: &mut watch::Receiver<Option<NodeMetrics>>) -> bool {
 }
 
 #[tokio::test(start_paused = true)]
-async fn metrics_emitted_every_30s() {
-    assert_eq!(metrics::INTERVAL, Duration::from_secs(30));
+async fn metrics_emitted_every_10s() {
+    assert_eq!(metrics::INTERVAL, Duration::from_secs(10));
     let (tx, mut rx) = metrics::slot();
     let (_path, db) = db();
     let task = tokio::spawn(metrics::run(Arc::new(FakeDocker::default()), db, tx));
 
-    tokio::time::sleep(Duration::from_secs(29)).await;
-    assert!(!fresh(&mut rx), "rien avant 30 s");
-    tokio::time::sleep(Duration::from_secs(2)).await; // 31 s
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    assert!(!fresh(&mut rx), "rien avant 10 s");
+    tokio::time::sleep(Duration::from_secs(2)).await; // 11 s
     assert!(fresh(&mut rx));
-    tokio::time::sleep(Duration::from_secs(28)).await; // 59 s
+    tokio::time::sleep(Duration::from_secs(8)).await; // 19 s
     assert!(!fresh(&mut rx));
-    tokio::time::sleep(Duration::from_secs(2)).await; // 61 s
+    tokio::time::sleep(Duration::from_secs(2)).await; // 21 s
     assert!(fresh(&mut rx));
     for _ in 0..18 {
-        tokio::time::sleep(Duration::from_secs(30)).await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
         assert!(fresh(&mut rx), "une mesure par periode");
     }
     task.abort();
@@ -59,7 +62,7 @@ async fn missed_ticks_collapse_into_the_latest_sample() {
     let (tx, mut rx) = metrics::slot();
     let (_path, db) = db();
     let task = tokio::spawn(metrics::run(Arc::new(FakeDocker::default()), db, tx));
-    tokio::time::sleep(Duration::from_secs(10 * 30 + 1)).await;
+    tokio::time::sleep(metrics::INTERVAL * 10 + Duration::from_secs(1)).await;
     assert!(fresh(&mut rx), "la derniere mesure");
     assert!(!fresh(&mut rx), "une seule, pas dix");
     task.abort();
@@ -132,6 +135,145 @@ async fn metrics_include_each_serving_container() {
         },
         common::metrics()
     );
+}
+
+/// Projet Compose servi : ses autres services (postgres, redis) sont
+/// mesures avec leur nom Compose, arretes compris ; ceux d'un autre projet,
+/// les conteneurs techniques et le conteneur servi lui-meme non.
+#[tokio::test(start_paused = true)]
+async fn metrics_include_the_other_compose_services_of_a_served_project() {
+    let (_path, db) = db();
+    let docker = FakeDocker::default();
+    let d = RunningDeployment {
+        deployment_id: DeploymentId::new(),
+        service_id: ServiceId::new(),
+        image: ImageRef("ghcr.io/acme/app:1".into()),
+        healthy: true,
+        serving: false,
+        runs_as_root: false,
+    };
+    db.put_deployment(&d, &ContainerId("web-id".into()))
+        .unwrap();
+    db.set_serving(d.deployment_id).unwrap();
+    docker.set_health("web-id", Health::Healthy);
+    let dep = d.deployment_id.to_string();
+    let stack = |svc: &'static str| {
+        [
+            (COMPOSE_LABEL, "ciphera-e-stack"),
+            (PROJECT_LABEL, "p1"),
+            (COMPOSE_SERVICE_LABEL, svc),
+            (ROLE_LABEL, ""),
+            (DEPLOYMENT_LABEL, ""),
+        ]
+    };
+    let web = [
+        (COMPOSE_LABEL, "ciphera-e-stack"),
+        (PROJECT_LABEL, "p1"),
+        (COMPOSE_SERVICE_LABEL, "web"),
+        (ROLE_LABEL, ""),
+        (DEPLOYMENT_LABEL, dep.as_str()),
+    ];
+    docker.add_container("web-id", "ciphera-e-stack-web-1", &web, None);
+    docker.add_container(
+        "db-id",
+        "ciphera-e-stack-postgres-1",
+        &stack("postgres"),
+        None,
+    );
+    docker.add_container("cache-id", "ciphera-e-stack-redis-1", &stack("redis"), None);
+    docker.set_running("cache-id", false);
+    // Autre projet Compose, conteneur technique : jamais mesures.
+    docker.add_container(
+        "other-id",
+        "ciphera-e-other-db-1",
+        &[
+            (COMPOSE_LABEL, "ciphera-e-other"),
+            (PROJECT_LABEL, "p2"),
+            (COMPOSE_SERVICE_LABEL, "db"),
+        ],
+        None,
+    );
+    docker.add_container(
+        "prep-id",
+        "ciphera-prepare",
+        &[
+            (COMPOSE_LABEL, "ciphera-e-stack"),
+            (PROJECT_LABEL, "p1"),
+            (COMPOSE_SERVICE_LABEL, "init"),
+            (ROLE_LABEL, "prepare"),
+        ],
+        None,
+    );
+    docker.set_usage("web-id", 10.0, 32 << 20);
+    docker.set_usage("db-id", 55.5, 512 << 20);
+    docker.set_usage("other-id", 99.0, 1 << 30);
+
+    let (tx, rx) = metrics::slot();
+    metrics::sample_once(&docker, &db, &tx).await;
+    let sample = rx.borrow().clone().expect("mesure");
+    assert_eq!(
+        sample.containers.len(),
+        1,
+        "conteneur servi seul dans containers"
+    );
+    assert_eq!(
+        sample.components,
+        vec![
+            ComponentMetrics {
+                deployment_id: d.deployment_id,
+                service_id: d.service_id,
+                name: "postgres".into(),
+                cpu_percent: 55.5,
+                mem_used_bytes: 512 << 20,
+                running: true,
+            },
+            ComponentMetrics {
+                deployment_id: d.deployment_id,
+                service_id: d.service_id,
+                name: "redis".into(),
+                cpu_percent: 0.0,
+                mem_used_bytes: 0,
+                running: false,
+            },
+        ]
+    );
+}
+
+/// Deploiement d'image (hors Compose) : aucun autre conteneur.
+#[tokio::test(start_paused = true)]
+async fn plain_image_deployments_have_no_components() {
+    let (_path, db) = db();
+    let docker = FakeDocker::default();
+    let d = RunningDeployment {
+        deployment_id: DeploymentId::new(),
+        service_id: ServiceId::new(),
+        image: ImageRef("ghcr.io/acme/app:1".into()),
+        healthy: true,
+        serving: false,
+        runs_as_root: false,
+    };
+    db.put_deployment(&d, &ContainerId("app-id".into()))
+        .unwrap();
+    db.set_serving(d.deployment_id).unwrap();
+    docker.add_container(
+        "app-id",
+        "ciphera-app",
+        &[(PROJECT_LABEL, "p1"), (COMPOSE_LABEL, "")],
+        None,
+    );
+    docker.add_container(
+        "x-id",
+        "ciphera-x",
+        &[
+            (PROJECT_LABEL, "p1"),
+            (COMPOSE_LABEL, ""),
+            (COMPOSE_SERVICE_LABEL, "x"),
+        ],
+        None,
+    );
+    let (tx, rx) = metrics::slot();
+    metrics::sample_once(&docker, &db, &tx).await;
+    assert!(rx.borrow().as_ref().unwrap().components.is_empty());
 }
 
 #[tokio::test(start_paused = true)]

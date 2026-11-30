@@ -174,6 +174,14 @@ fn agent_messages() -> Vec<AgentToControl> {
                 mem_used_bytes: 64 << 20,
                 running: true,
             }],
+            components: vec![ComponentMetrics {
+                deployment_id,
+                service_id,
+                name: "redis".into(),
+                cpu_percent: 0.5,
+                mem_used_bytes: 8 << 20,
+                running: false,
+            }],
         }),
         AgentToControl::State(AgentState {
             deployments: vec![RunningDeployment {
@@ -436,12 +444,16 @@ fn env_values_never_appear_in_debug() {
     assert_eq!(codec::decode::<ControlToAgent>(&frame).unwrap(), msg);
 }
 
-#[test]
-fn metrics_without_containers_from_an_older_agent_still_decode() {
-    // `containers` ajoute en fin de `NodeMetrics` (dernier champ de
-    // `Metrics`) : une trame d'avant ce champ est la meme charge sans son
-    // dernier octet (liste vide = 0), et se lit avec une liste vide.
-    let msg = AgentToControl::Metrics(NodeMetrics {
+/// Trame `frame` sans ses `drop` derniers octets (charge raccourcie).
+fn shortened(frame: &[u8], drop: usize) -> Vec<u8> {
+    let payload = &frame[4..frame.len() - drop];
+    let mut out = (payload.len() as u32).to_be_bytes().to_vec();
+    out.extend_from_slice(payload);
+    out
+}
+
+fn bare_metrics() -> NodeMetrics {
+    NodeMetrics {
         cpu_percent: 1.0,
         mem_used_bytes: 2,
         mem_total_bytes: 3,
@@ -450,23 +462,77 @@ fn metrics_without_containers_from_an_older_agent_still_decode() {
         net_rx_bytes: 6,
         net_tx_bytes: 7,
         containers: Vec::new(),
-    });
+        components: Vec::new(),
+    }
+}
+
+#[test]
+fn metrics_without_containers_from_an_older_agent_still_decode() {
+    // `containers` puis `components` ajoutes en fin de `NodeMetrics` (dernier
+    // champ de `Metrics`) : une trame d'avant ces champs est la meme charge
+    // sans ses derniers octets (liste vide = 0), et se lit avec des listes
+    // vides.
+    let msg = AgentToControl::Metrics(bare_metrics());
     let frame = codec::encode(&msg).unwrap();
-    assert_eq!(frame.last(), Some(&0));
-    let old = &frame[4..frame.len() - 1];
-    let mut old_frame = (old.len() as u32).to_be_bytes().to_vec();
-    old_frame.extend_from_slice(old);
-    assert_eq!(codec::decode::<AgentToControl>(&old_frame).unwrap(), msg);
+    assert_eq!(&frame[frame.len() - 2..], &[0, 0]);
+    // Agent d'avant `components` (avec `containers`).
+    assert_eq!(
+        codec::decode::<AgentToControl>(&shortened(&frame, 1)).unwrap(),
+        msg
+    );
+    // Agent d'avant `containers`.
+    assert_eq!(
+        codec::decode::<AgentToControl>(&shortened(&frame, 2)).unwrap(),
+        msg
+    );
     // Une charge tronquee ailleurs, ou suivie d'octets en trop, reste refusee.
-    let cut = &frame[4..frame.len() - 2];
-    let mut cut_frame = (cut.len() as u32).to_be_bytes().to_vec();
-    cut_frame.extend_from_slice(cut);
-    assert!(codec::decode::<AgentToControl>(&cut_frame).is_err());
+    assert!(codec::decode::<AgentToControl>(&shortened(&frame, 3)).is_err());
     let mut longer = frame[4..].to_vec();
     longer.push(0);
     let mut longer_frame = (longer.len() as u32).to_be_bytes().to_vec();
     longer_frame.extend_from_slice(&longer);
     assert!(codec::decode::<AgentToControl>(&longer_frame).is_err());
+}
+
+/// Agent d'avant `components` qui mesure des conteneurs servis : sa trame se
+/// lit avec ses conteneurs et une liste `components` vide ; une trame
+/// actuelle garde ses autres conteneurs Compose.
+#[test]
+fn metrics_components_round_trip_and_older_frames_keep_containers() {
+    let container = ContainerMetrics {
+        deployment_id: DeploymentId::new(),
+        service_id: ServiceId::new(),
+        cpu_percent: 12.5,
+        mem_used_bytes: 64 << 20,
+        running: true,
+    };
+    let older = AgentToControl::Metrics(NodeMetrics {
+        containers: vec![container.clone()],
+        ..bare_metrics()
+    });
+    let frame = codec::encode(&older).unwrap();
+    assert_eq!(frame.last(), Some(&0), "components vide en fin de charge");
+    assert_eq!(
+        codec::decode::<AgentToControl>(&shortened(&frame, 1)).unwrap(),
+        older
+    );
+
+    let current = AgentToControl::Metrics(NodeMetrics {
+        containers: vec![container.clone()],
+        components: vec![ComponentMetrics {
+            deployment_id: container.deployment_id,
+            service_id: container.service_id,
+            name: "postgres".into(),
+            cpu_percent: 3.25,
+            mem_used_bytes: 256 << 20,
+            running: true,
+        }],
+        ..bare_metrics()
+    });
+    let frame = codec::encode(&current).unwrap();
+    assert_eq!(codec::decode::<AgentToControl>(&frame).unwrap(), current);
+    // Coupee au milieu de `components` : refusee.
+    assert!(codec::decode::<AgentToControl>(&shortened(&frame, 3)).is_err());
 }
 
 #[test]

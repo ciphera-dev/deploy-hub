@@ -47,7 +47,7 @@ use crate::state::AppState;
 /// Lignes passees envoyees a l'ouverture, par defaut.
 pub const DEFAULT_TAIL: u32 = 500;
 /// Delai d'envoi d'un message a un client avant de fermer son flux.
-const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// Taille maximale d'un message du client (il n'envoie rien d'utile).
 const MAX_CLIENT_MESSAGE: usize = 1024;
 /// Reverification periodique des droits d'un flux ouvert (expiration de
@@ -71,21 +71,21 @@ impl AccessChanges {
         self.0.send_modify(|v| *v = v.wrapping_add(1));
     }
 
-    fn subscribe(&self) -> watch::Receiver<u64> {
+    pub(crate) fn subscribe(&self) -> watch::Receiver<u64> {
         self.0.subscribe()
     }
 }
 
 /// Qui a ouvert le flux, pour le reverifier.
-struct Access {
-    session: Uuid,
-    ip: IpAddr,
+pub(crate) struct Access {
+    pub(crate) session: Uuid,
+    pub(crate) ip: IpAddr,
 }
 
 /// La session existe encore (complete, non expiree), son compte garde le
-/// droit de lire les logs et son adresse reste autorisee. Erreur de lecture :
-/// refus (le client se reconnecte).
-async fn still_allowed(state: &AppState, access: &Access) -> bool {
+/// droit de lire `resource` et son adresse reste autorisee. Erreur de
+/// lecture : refus (le client se reconnecte). Flux de logs et de metriques.
+pub(crate) async fn still_allowed(state: &AppState, access: &Access, resource: Resource) -> bool {
     let role: Result<Option<String>, _> = sqlx::query_scalar(
         "SELECT u.role FROM sessions s JOIN users u ON u.id = s.user_id          WHERE s.id = $1 AND s.expires_at > now()            AND NOT s.mfa_pending AND NOT s.enrollment_required",
     )
@@ -95,7 +95,7 @@ async fn still_allowed(state: &AppState, access: &Access) -> bool {
     let Ok(Some(role)) = role else {
         return false;
     };
-    Role::parse(&role).is_some_and(|r| allowed(r, Resource::Logs, Level::Read))
+    Role::parse(&role).is_some_and(|r| allowed(r, resource, Level::Read))
         && state.ip_allowlist.allows(state, access.ip).await
 }
 
@@ -379,13 +379,13 @@ async fn stream(mut socket: WebSocket, opened: Opened, state: AppState, access: 
                 Some(Ok(_)) => {}
             },
             changed = changes.changed() => {
-                if changed.is_err() || !still_allowed(&state, &access).await {
+                if changed.is_err() || !still_allowed(&state, &access, Resource::Logs).await {
                     revoked(&mut socket).await;
                     break;
                 }
             }
             _ = tick.tick() => {
-                if !still_allowed(&state, &access).await {
+                if !still_allowed(&state, &access, Resource::Logs).await {
                     revoked(&mut socket).await;
                     break;
                 }
@@ -395,7 +395,7 @@ async fn stream(mut socket: WebSocket, opened: Opened, state: AppState, access: 
 }
 
 /// Fermeture d'un flux dont l'acces a ete retire.
-async fn revoked(socket: &mut WebSocket) {
+pub(crate) async fn revoked(socket: &mut WebSocket) {
     let frame = CloseFrame {
         code: close_code::POLICY,
         reason: "Accès révoqué".into(),

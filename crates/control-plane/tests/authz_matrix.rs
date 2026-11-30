@@ -123,6 +123,8 @@ const MATRIX: &[(&str, &str, Guard)] = &[
     ("POST", "/api/team/members/{id}/reset-mfa", R(Team, A)),
     // Projets.
     ("GET", "/api/overview", R(Projects, Rd)),
+    ("GET", "/api/metrics", R(Servers, Rd)),
+    ("GET", "/api/ws/metrics", R(Servers, Rd)),
     ("GET", "/api/projects", R(Projects, Rd)),
     ("POST", "/api/projects", R(Projects, W)),
     ("GET", "/api/projects/{id}", R(Projects, Rd)),

@@ -54,6 +54,8 @@ pub struct AppState {
     pub public_limits: crate::http::public_limit::PublicLimits,
     /// Connexions en vol par compte (un seul calcul Argon2 par compte).
     pub login_flights: crate::auth::rate_limit::LoginFlights,
+    /// Mesures des agents diffusees en direct aux pages Monitoring.
+    pub metrics: crate::domain::monitoring::live::MetricsHub,
 }
 
 impl AppState {

@@ -207,6 +207,7 @@ pub fn metrics() -> NodeMetrics {
         net_rx_bytes: 1000,
         net_tx_bytes: 2000,
         containers: Vec::new(),
+        components: Vec::new(),
     }
 }
 

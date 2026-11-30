@@ -221,6 +221,7 @@ pub async fn state() -> (AppState, TestDb) {
             update_request_dir: shared::update::REQUEST_DIR.into(),
             public_limits: Default::default(),
             login_flights: Default::default(),
+            metrics: Default::default(),
         },
         container,
     )
