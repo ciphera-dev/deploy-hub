@@ -1,7 +1,11 @@
 # Exceptions de cargo audit ; garder alignées avec deny.toml.
 [advisories]
-# Aucune exception : rsa 0.10.0 corrige RUSTSEC-2023-0071 (R54, 2026-11-26).
-ignore = []
+# RUSTSEC-2026-0620 (R69, 2026-11-30) : curve25519-dalek 4.1.3, tirée par x25519-dalek 2.0.1 puis
+# age 0.11.5. Le backend AVX-512 n'existe en 4.x que sous compilateur nightly (nous sommes en
+# stable) et x25519 n'est pas touché ; le correctif (>= 5.1.0) est incompatible avec x25519-dalek 2.x.
+# Même exception dans deny.toml ; à lever quand une version d'age ou de x25519-dalek acceptera curve25519-dalek >= 5.1.
+# (rsa 0.10.0 corrige RUSTSEC-2023-0071, R54, 2026-11-26.)
+ignore = ["RUSTSEC-2026-0620"]
 
 # Avis « unmaintained » (chrono, serde_yaml, unsafe-libyaml, derivative, rustls-pemfile,
 # basic-toml, proc-macro-error2, astral-tokio-tar) : affichés en avertissements non
