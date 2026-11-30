@@ -21,14 +21,18 @@
 //! APRES expansion des alias : une ancre reprise des milliers de fois
 //! (amplification lineaire, que la borne de sauts de la crate laisse
 //! passer) est refusee des que le budget est epuise, avant d'occuper la
-//! memoire. Cles de fusion `<<` appliquees (comme `apply_merge`) ; etiquettes
+//! memoire. Cles de fusion `<<` appliquees, celles des tables fusionnees
+//! d'abord (comme Docker Compose) ; etiquettes
 //! (`!reset`, `!!str`…) ignorees ; `${…}` jamais interpole, seul le defaut
 //! numerique d'une variable `PORT` est lu.
 //!
 //! # Service expose (score, du plus probable au moins probable)
 //! - port HTTP plausible ([`HTTP_PORTS`]) dans `ports`, `expose` ou `PORT` :
 //!   +40 ; seulement 443 : +10 ; autre port : +15 ; aucun port : -30 ;
-//!   `ports` publies : +5 ; variable `PORT` : +10 ;
+//!   variable `PORT` : +10. `ports` n'apporte aucun bonus (refuse au
+//!   deploiement, voir docs/operations/compose.md) : son port de conteneur
+//!   sert d'indice et l'indication rappelle « ports refusés, utilisez
+//!   expose » ;
 //! - healthcheck HTTP (`http://`, `curl`, `wget`) : +20 ; autre : +3 ;
 //! - `build` (code de l'application) : +25 ;
 //! - nom usuel : `app`, `web`, `frontend`, `site`… +20 ; `server`, `api`,
@@ -41,12 +45,19 @@
 //! - +3 par service dont il depend (+15 au plus), -5 par service qui depend
 //!   de lui (-20 au plus) ; `profiles` (service optionnel) : -10.
 //!
+//! Seuls les noms de services valides (`shared::validate::compose_service`)
+//! sont gardes, [`MAX_SERVICES`] au plus : au-dela, le fichier est refuse
+//! (`ParseError::TooManyServices`, `compose_too_complex`) plutot que coupe,
+//! une liste partielle pouvant cacher le service expose. Image et indication
+//! sont bornees ([`MAX_IMAGE_CHARS`], [`MAX_HINT_CHARS`]).
+//!
 //! Recommande : le meilleur score s'il est positif. Rien d'autre ne sort du
 //! fichier que le nom des services, leurs ports, l'image sans registre ni
 //! etiquette, `build` et healthcheck oui/non et le role devine : jamais la
 //! valeur d'une variable d'environnement.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::fmt;
 
 use serde::de::{self, DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
@@ -62,6 +73,12 @@ pub const MAX_FILE_BYTES: u64 = 256 * 1024;
 pub const MAX_NODES: usize = 100_000;
 /// Octets de texte (cles et valeurs) au plus, alias developpes.
 pub const MAX_SCALAR_BYTES: usize = 4 * 1024 * 1024;
+/// Services analyses au plus (noms valides) ; au-dela, fichier refuse.
+pub const MAX_SERVICES: usize = 200;
+/// Longueur maximale de l'image renvoyee (sinon aucune image).
+pub const MAX_IMAGE_CHARS: usize = 128;
+/// Longueur maximale d'une indication (coupee par « … »).
+pub const MAX_HINT_CHARS: usize = 96;
 
 /// Dossiers jamais parcourus (dependances, sorties de build, outils).
 pub const IGNORED_DIRS: &[&str] = &[
@@ -205,6 +222,8 @@ pub enum ParseError {
     Invalid,
     /// Budget de noeuds ou d'octets epuise (alias developpes).
     TooComplex,
+    /// Plus de [`MAX_SERVICES`] services.
+    TooManyServices,
 }
 
 /// Message d'erreur du budget, reconnu apres la deserialisation.
@@ -322,38 +341,37 @@ impl<'de> Visitor<'de> for Seed<'_> {
 }
 
 /// Applique les cles de fusion `<<` (table ou liste de tables), sans
-/// ecraser les cles deja presentes, comme `serde_norway::Value::apply_merge`.
-fn apply_merge(root: &mut Value) -> Result<(), ParseError> {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        match node {
-            Value::Object(map) => {
-                match map.remove("<<") {
-                    None => {}
-                    Some(Value::Object(merge)) => {
-                        for (k, v) in merge {
-                            map.entry(k).or_insert(v);
-                        }
-                    }
-                    Some(Value::Array(list)) => {
-                        for item in list {
-                            let Value::Object(merge) = item else {
-                                return Err(ParseError::Invalid);
-                            };
-                            for (k, v) in merge {
-                                map.entry(k).or_insert(v);
-                            }
-                        }
-                    }
-                    Some(_) => return Err(ParseError::Invalid),
-                }
-                stack.extend(map.values_mut());
+/// ecraser les cles deja presentes. Les fusions des tables a fusionner sont
+/// appliquees d'abord (`x-base: {<<: *common}` puis `app: {<<: *base}`
+/// recoit aussi les cles de `common`), comme Docker Compose. Recursion
+/// bornee par la profondeur du parseur (128).
+fn apply_merge(node: &mut Value) -> Result<(), ParseError> {
+    match node {
+        Value::Object(map) => {
+            let merge = map.remove("<<");
+            for child in map.values_mut() {
+                apply_merge(child)?;
             }
-            Value::Array(list) => stack.extend(list.iter_mut()),
-            _ => {}
+            let sources = match merge {
+                None => return Ok(()),
+                Some(Value::Object(m)) => vec![Value::Object(m)],
+                Some(Value::Array(list)) => list,
+                Some(_) => return Err(ParseError::Invalid),
+            };
+            for mut source in sources {
+                apply_merge(&mut source)?;
+                let Value::Object(source) = source else {
+                    return Err(ParseError::Invalid);
+                };
+                for (k, v) in source {
+                    map.entry(k).or_insert(v);
+                }
+            }
+            Ok(())
         }
+        Value::Array(list) => list.iter_mut().try_for_each(apply_merge),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// Lit un fichier Compose (contenu non fiable) en table JSON, cles de
@@ -646,7 +664,7 @@ fn image_name(raw: &str) -> Option<String> {
     let last = last.split(':').next()?;
     segments.push(last);
     let name = segments.join("/").to_ascii_lowercase();
-    (!name.is_empty()).then_some(name)
+    (!name.is_empty() && name.chars().count() <= MAX_IMAGE_CHARS).then_some(name)
 }
 
 fn words(name: &str) -> Vec<String> {
@@ -690,21 +708,42 @@ fn runs_once(service: &Value) -> bool {
     }
 }
 
-/// Services du document, du plus probable au moins probable.
-pub fn analyze(doc: &Value) -> Vec<Service> {
-    let Some(services) = doc.get("services").and_then(Value::as_object) else {
-        return Vec::new();
+/// Services du document, du plus probable au moins probable. Noms invalides
+/// ecartes ; plus de [`MAX_SERVICES`] services : `TooManyServices`.
+pub fn analyze(doc: &Value) -> Result<Vec<Service>, ParseError> {
+    let Some(all) = doc.get("services").and_then(Value::as_object) else {
+        return Ok(Vec::new());
     };
-    let deps: Vec<(&String, Vec<String>)> = services
+    let mut services: HashMap<&str, &Value> = HashMap::new();
+    for (name, s) in all {
+        if shared::validate::compose_service(name).is_ok() {
+            if services.len() == MAX_SERVICES {
+                return Err(ParseError::TooManyServices);
+            }
+            services.insert(name.as_str(), s);
+        }
+    }
+    let mut names: Vec<&str> = services.keys().copied().collect();
+    names.sort_unstable();
+    let deps: Vec<(&str, Vec<String>)> = names
         .iter()
-        .map(|(name, s)| {
-            let mut d = depends_on(s);
-            d.retain(|n| n != name && services.contains_key(n));
+        .map(|name| {
+            let mut d = depends_on(services[name]);
+            d.retain(|n| n != name && services.contains_key(n.as_str()));
             d.sort();
             d.dedup();
-            (name, d)
+            (*name, d)
         })
         .collect();
+    // Dependants comptes une fois pour toutes (lineaire, pas n²).
+    let mut dependents_of: HashMap<&str, usize> = HashMap::new();
+    for (_, d) in &deps {
+        for n in d {
+            if let Some((key, _)) = services.get_key_value(n.as_str()) {
+                *dependents_of.entry(*key).or_default() += 1;
+            }
+        }
+    }
     let built = |name: &str| {
         services
             .get(name)
@@ -714,7 +753,7 @@ pub fn analyze(doc: &Value) -> Vec<Service> {
     let mut out: Vec<Service> = deps
         .iter()
         .map(|(name, own_deps)| {
-            let s = &services[name.as_str()];
+            let s = services[name];
             let w = words(name);
             let build = s.get("build").is_some_and(|b| !b.is_null());
             let image = s.get("image").and_then(Value::as_str).and_then(image_name);
@@ -736,7 +775,7 @@ pub fn analyze(doc: &Value) -> Vec<Service> {
                 }
             }
             let hc = healthcheck(s);
-            let dependents = deps.iter().filter(|(_, d)| d.contains(name)).count();
+            let dependents = dependents_of.get(name).copied().unwrap_or(0);
 
             let image_role = image.as_deref().and_then(known_image);
             let role = if runs_once(s) || has_word(&w, JOB_WORDS) {
@@ -767,9 +806,6 @@ pub fn analyze(doc: &Value) -> Vec<Service> {
                 score += 15;
             } else {
                 score -= 30;
-            }
-            if !published.is_empty() {
-                score += 5;
             }
             if port_env.is_some() {
                 score += 10;
@@ -809,7 +845,7 @@ pub fn analyze(doc: &Value) -> Vec<Service> {
                 score -= 10;
             }
 
-            let hint = hint(
+            let mut hint = hint(
                 role,
                 &ports,
                 build,
@@ -817,8 +853,12 @@ pub fn analyze(doc: &Value) -> Vec<Service> {
                 image.as_deref(),
                 name,
             );
+            if !published.is_empty() {
+                hint.push_str(" · ports refusés, utilisez expose");
+            }
             Service {
-                name: (*name).clone(),
+                name: (*name).to_string(),
+                hint: bounded(hint),
                 role,
                 ports,
                 build,
@@ -826,7 +866,6 @@ pub fn analyze(doc: &Value) -> Vec<Service> {
                 image,
                 score,
                 recommended: false,
-                hint,
             }
         })
         .collect();
@@ -836,7 +875,17 @@ pub fn analyze(doc: &Value) -> Vec<Service> {
     {
         first.recommended = true;
     }
-    out
+    Ok(out)
+}
+
+/// Indication bornee a [`MAX_HINT_CHARS`] caracteres (coupee par « … »).
+fn bounded(hint: String) -> String {
+    if hint.chars().count() <= MAX_HINT_CHARS {
+        return hint;
+    }
+    let mut cut: String = hint.chars().take(MAX_HINT_CHARS - 1).collect();
+    cut.push('…');
+    cut
 }
 
 /// Indication courte affichee a cote du service.
@@ -1028,7 +1077,7 @@ mod tests {
     }
 
     fn analyzed(text: &str) -> Vec<Service> {
-        analyze(&parse(text).unwrap())
+        analyze(&parse(text).unwrap()).unwrap()
     }
 
     #[test]
@@ -1096,7 +1145,10 @@ mod tests {
         assert_eq!(services[0].name, "nginx");
         assert_eq!(services[0].role, Role::Proxy);
         assert_eq!(services[0].ports, [80, 443]);
-        assert_eq!(services[0].hint, "ports 80, 443 · proxy");
+        assert_eq!(
+            services[0].hint,
+            "ports 80, 443 · proxy · ports refusés, utilisez expose"
+        );
     }
 
     #[test]
@@ -1122,5 +1174,114 @@ mod tests {
         assert_eq!(get("a").image.as_deref(), Some("team/app"));
         assert_eq!(get("b").image, None);
         assert_eq!(get("c").image.as_deref(), Some("tool"));
+    }
+
+    #[test]
+    fn nested_merges_are_applied_first() {
+        let doc = parse(concat!(
+            "x-common: &common\n",
+            "  restart: always\n",
+            "  expose: ['3000']\n",
+            "x-base: &base\n",
+            "  <<: *common\n",
+            "  build: .\n",
+            "  restart: on-failure\n",
+            "services:\n",
+            "  app:\n",
+            "    <<: *base\n",
+        ))
+        .unwrap();
+        let app = &doc["services"]["app"];
+        assert_eq!(app["build"], ".");
+        assert_eq!(app["expose"], serde_json::json!(["3000"]));
+        // La cle de la table fusionnee l'emporte sur celle qu'elle fusionne.
+        assert_eq!(app["restart"], "on-failure");
+        assert!(app.get("<<").is_none());
+        assert!(doc["x-base"].get("<<").is_none());
+    }
+
+    #[test]
+    fn invalid_service_names_are_ignored() {
+        let services = analyzed(concat!(
+            "services:\n",
+            "  'bad name': {}\n",
+            "  '-x': {}\n",
+            "  'é': {}\n",
+            "  web:\n",
+            "    build: .\n",
+        ));
+        let names: Vec<&str> = services.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["web"]);
+    }
+
+    #[test]
+    fn service_count_is_capped() {
+        let file = |n: usize| {
+            let mut f = String::from("services:\n");
+            for i in 0..n {
+                f.push_str(&format!("  s{i}: {{}}\n"));
+            }
+            f
+        };
+        let services = analyze(&parse(&file(MAX_SERVICES)).unwrap()).unwrap();
+        assert_eq!(services.len(), MAX_SERVICES);
+        assert_eq!(
+            analyze(&parse(&file(MAX_SERVICES + 1)).unwrap()).unwrap_err(),
+            ParseError::TooManyServices
+        );
+        // Noms invalides hors du compte.
+        let mut f = file(MAX_SERVICES);
+        f.push_str("  'not valid': {}\n");
+        assert!(analyze(&parse(&f).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn dense_dependencies_stay_fast() {
+        // 200 services qui dependent chacun de tous les autres.
+        let names: Vec<String> = (0..MAX_SERVICES).map(|i| format!("s{i}")).collect();
+        let mut f = String::from("services:\n");
+        for n in &names {
+            f.push_str(&format!("  {n}:\n    depends_on: [{}]\n", names.join(", ")));
+        }
+        let start = std::time::Instant::now();
+        let services = analyze(&parse(&f).unwrap()).unwrap();
+        assert_eq!(services.len(), MAX_SERVICES);
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn image_and_hint_are_bounded() {
+        let long = "a".repeat(MAX_IMAGE_CHARS + 1);
+        let fits = "b".repeat(MAX_IMAGE_CHARS);
+        let services = analyzed(&format!(
+            "services:\n  x:\n    image: {long}\n  y:\n    image: {fits}\n    \
+             expose: ['1', '2', '3', '4', '5', '6', '7', '8']\n",
+        ));
+        let get = |n: &str| services.iter().find(|s| s.name == n).unwrap();
+        assert_eq!(get("x").image, None);
+        assert_eq!(get("y").image.as_deref(), Some(fits.as_str()));
+        let hint = &get("y").hint;
+        assert_eq!(hint.chars().count(), MAX_HINT_CHARS, "{hint}");
+        assert!(hint.ends_with('…'));
+    }
+
+    #[test]
+    fn published_ports_give_no_bonus_and_a_warning() {
+        let services = analyzed(concat!(
+            "services:\n",
+            "  a:\n",
+            "    build: .\n",
+            "    ports: ['3000:3000']\n",
+            "  b:\n",
+            "    build: .\n",
+            "    expose: ['3000']\n",
+        ));
+        let get = |n: &str| services.iter().find(|s| s.name == n).unwrap();
+        assert_eq!(get("a").score, get("b").score);
+        assert_eq!(
+            get("a").hint,
+            "port 3000 · build · ports refusés, utilisez expose"
+        );
+        assert_eq!(get("b").hint, "port 3000 · build");
     }
 }

@@ -12,6 +12,7 @@
 //! de la configuration (`CIPHERA_GITHUB_API_URL`), jamais d'une requete.
 
 pub mod app;
+pub mod cache;
 pub mod detect;
 pub mod manifest;
 pub mod scan;

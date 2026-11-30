@@ -1609,7 +1609,7 @@
         "tags": [
           "connectors"
         ],
-        "summary": "Branches d'un depot de l'App (developer et plus). 60 appels par minute\net par compte pour l'ensemble des routes de detection.",
+        "summary": "Branches d'un depot de l'App (developer et plus). 20 appels par minute\net par compte, 120 pour toute l'instance, pour l'ensemble des routes de\ndetection ; resultats gardes en cache quelques minutes.",
         "operationId": "github_branches",
         "parameters": [
           {
@@ -1777,7 +1777,7 @@
             "description": "`github_not_connected`, `github_repo_not_found`, `github_branch_not_found` ou `compose_file_not_found`"
           },
           "422": {
-            "description": "`validation_failed`, `compose_file_too_large` ou `compose_file_invalid`"
+            "description": "`validation_failed`, `compose_file_too_large`, `compose_file_invalid` ou `compose_too_complex` (plus de 200 services)"
           },
           "429": {
             "description": "`rate_limited` (`Retry-After`)"
@@ -6494,14 +6494,14 @@
           },
           "hint": {
             "type": "string",
-            "description": "Indication courte (« port 3000 · build », « postgres · base de\ndonnées »)."
+            "description": "Indication courte (« port 3000 · build », « postgres · base de\ndonnées »), 96 caracteres au plus."
           },
           "image": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Image sans registre, etiquette ni digest."
+            "description": "Image sans registre, etiquette ni digest (128 caracteres au plus)."
           },
           "name": {
             "type": "string"

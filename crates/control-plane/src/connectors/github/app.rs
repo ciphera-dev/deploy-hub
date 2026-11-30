@@ -4,6 +4,8 @@
 //!   privee ouverte depuis `SecretBox` ; cle et JWT restent en `Zeroizing`.
 //! - Les jetons d'installation ne sont gardes qu'en memoire (jamais en base,
 //!   jamais journalises) et redemandes 5 minutes avant leur echeance.
+//! - L'installation d'un depot est gardee 5 minutes (`super::cache`), avec
+//!   les resultats de la detection « Nouveau projet » (`scan`).
 //! - Les erreurs de GitHub ne sont journalisees que par leur statut : ni
 //!   corps de reponse, ni en-tete, ni jeton.
 
@@ -26,6 +28,7 @@ use serde_json::json;
 use shared::error::ApiError;
 use zeroize::Zeroizing;
 
+use super::cache::{INSTALLATION_TTL, MAX_ENTRIES, ScanCache, TtlCache};
 use super::{load, not_connected, unavailable};
 use crate::auth::internal;
 use crate::authz::{Require, lvl, res};
@@ -157,6 +160,11 @@ pub struct GithubClient {
     /// Par (installation, depot) : `None` = jeton non restreint (liste des
     /// depots de l'installation), `Some(nom)` = jeton limite a ce depot.
     tokens: Mutex<HashMap<(i64, Option<String>), CachedToken>>,
+    /// (App, depot) -> installation : evite `GET /repos/{depot}/installation`
+    /// a chaque appel. Une absence (404) n'est pas gardee.
+    installations: TtlCache<(i64, String), i64>,
+    /// Resultats de la detection « Nouveau projet ».
+    pub scan: ScanCache,
 }
 
 impl std::fmt::Debug for GithubClient {
@@ -280,13 +288,22 @@ struct TreeEntry {
     path: String,
     #[serde(rename = "type")]
     kind: String,
+    /// `120000` : lien symbolique (jamais propose).
+    #[serde(default)]
+    mode: String,
 }
+
+/// Mode Git d'un lien symbolique.
+const SYMLINK_MODE: &str = "120000";
 
 /// Reponse de `GET /repos/{depot}/contents/{chemin}` pour un fichier.
 #[derive(Deserialize)]
 struct ContentJson {
     #[serde(rename = "type")]
     kind: String,
+    /// Chemin reellement servi : doit etre celui demande.
+    #[serde(default)]
+    path: String,
     size: u64,
     #[serde(default)]
     encoding: Option<String>,
@@ -300,7 +317,8 @@ pub enum FileContent {
     Bytes(Vec<u8>),
     /// Plus grand que la borne demandee : non lu.
     TooLarge,
-    /// Dossier, lien ou sous-module : pas un fichier.
+    /// Dossier, lien, sous-module, ou chemin servi different du chemin
+    /// demande : pas un fichier.
     NotFile,
 }
 
@@ -342,14 +360,18 @@ impl GithubClient {
         Ok(Self {
             http,
             tokens: Mutex::new(HashMap::new()),
+            installations: TtlCache::new(INSTALLATION_TTL, MAX_ENTRIES),
+            scan: ScanCache::default(),
         })
     }
 
-    /// Oublie les jetons d'installation (App deconnectee).
+    /// Oublie les jetons d'installation et les caches (App deconnectee).
     pub fn forget_tokens(&self) {
         if let Ok(mut tokens) = self.tokens.lock() {
             tokens.clear();
         }
+        self.installations.clear();
+        self.scan.clear();
     }
 
     fn request(&self, method: Method, url: String) -> RequestBuilder {
@@ -527,6 +549,16 @@ impl GithubClient {
     ) -> Result<Option<Zeroizing<String>>, GithubError> {
         let jwt = app_jwt(app_id, pem, now)?;
         let name = repository.rsplit('/').next().unwrap_or(repository);
+        let scope = repo_id.map_or(TokenScope::Name(name), TokenScope::Id);
+        let key = (app_id, repository.to_ascii_lowercase());
+        if let Some(id) = self.installations.get(&key) {
+            match self.installation_token(base, &jwt, id, scope, now).await {
+                Ok(token) => return Ok(Some(token)),
+                // Installation retiree depuis : on la redemande.
+                Err(GithubError::Status(404)) => self.installations.remove(&key),
+                Err(e) => return Err(e),
+            }
+        }
         let installation: Result<Installation, _> = Self::send(
             self.request(
                 Method::GET,
@@ -536,16 +568,12 @@ impl GithubClient {
         )
         .await;
         match installation {
-            Ok(i) => self
-                .installation_token(
-                    base,
-                    &jwt,
-                    i.id,
-                    repo_id.map_or(TokenScope::Name(name), TokenScope::Id),
-                    now,
-                )
-                .await
-                .map(Some),
+            Ok(i) => {
+                self.installations.insert(key, i.id);
+                self.installation_token(base, &jwt, i.id, scope, now)
+                    .await
+                    .map(Some)
+            }
             Err(GithubError::Status(404)) => Ok(None),
             Err(e) => Err(e),
         }
@@ -658,14 +686,16 @@ impl GithubClient {
         let files = tree
             .tree
             .into_iter()
-            .filter(|e| e.kind == "blob")
+            .filter(|e| e.kind == "blob" && e.mode != SYMLINK_MODE)
             .map(|e| e.path)
             .collect();
         Ok((files, tree.truncated))
     }
 
     /// Contenu du fichier `path` (deja valide) au commit `sha`, `max`
-    /// octets au plus (taille annoncee verifiee avant le decodage).
+    /// octets au plus (taille annoncee verifiee avant le decodage). Reponse
+    /// de plus de 1 Mio : `TooLarge`. Un lien symbolique suivi par GitHub
+    /// (chemin servi different) : `NotFile`.
     pub async fn file_content(
         &self,
         base: &str,
@@ -675,15 +705,20 @@ impl GithubClient {
         token: &str,
         max: u64,
     ) -> Result<FileContent, GithubError> {
-        let file: ContentJson = Self::send(
+        let file: ContentJson = match Self::send(
             self.request(
                 Method::GET,
                 format!("{base}/repos/{repository}/contents/{path}?ref={sha}"),
             )
             .bearer_auth(token),
         )
-        .await?;
-        if file.kind != "file" {
+        .await
+        {
+            Ok(file) => file,
+            Err(GithubError::TooLarge) => return Ok(FileContent::TooLarge),
+            Err(e) => return Err(e),
+        };
+        if file.kind != "file" || file.path != path {
             return Ok(FileContent::NotFile);
         }
         if file.size > max {

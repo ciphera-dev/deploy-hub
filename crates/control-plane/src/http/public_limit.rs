@@ -3,7 +3,8 @@
 //! rafale ne remplit pas `login_attempts` et ne fait pas dechiffrer le
 //! secret du webhook a chaque requete. Sert aussi aux routes de detection
 //! de l'assistant « Nouveau projet » (branches, fichiers Compose), qui
-//! appellent GitHub : plafond par compte.
+//! appellent GitHub : plafond par compte et plafond global de l'instance
+//! (les appels a GitHub se partagent le quota de l'App).
 //!
 //! Fenetre fixe d'une minute par cle (`IpKey` : IPv4, ou /64 IPv6). Les
 //! compteurs vivent dans le processus (remis a zero au redemarrage) ; la
@@ -36,8 +37,12 @@ pub const HOOK_PER_HOOK: u32 = 10;
 /// Livraisons du webhook GitHub par IP et par fenetre.
 pub const WEBHOOK_PER_IP: u32 = 120;
 /// Appels des routes de detection GitHub (branches, fichiers et services
-/// Compose) par compte et par fenetre.
-pub const GITHUB_SCAN_PER_USER: u32 = 60;
+/// Compose) par compte et par fenetre (jusqu'a 4 appels a GitHub chacun
+/// sans cache).
+pub const GITHUB_SCAN_PER_USER: u32 = 20;
+/// Les memes appels pour toute l'instance, tous comptes confondus : protege
+/// le quota de l'App (5 000 requetes par heure et par installation).
+pub const GITHUB_SCAN_GLOBAL: u32 = 120;
 /// Cles suivies au plus, par categorie.
 pub const MAX_KEYS: usize = 10_000;
 
@@ -83,6 +88,8 @@ struct Tables {
     hook: Windows,
     webhook_ip: Windows,
     github_scan: Windows,
+    /// Une seule cle : jamais evincee par les comptes.
+    github_scan_global: Windows,
 }
 
 /// Compteurs par categorie, partages par l'application.
@@ -122,11 +129,18 @@ impl PublicLimits {
             .admit(IpKey::login(ip).as_str(), WEBHOOK_PER_IP, Instant::now())
     }
 
-    /// Appel d'une route de detection GitHub par le compte `user`.
+    /// Appel d'une route de detection GitHub par le compte `user` : plafond
+    /// du compte, puis plafond de l'instance (un appel refuse par le compte
+    /// n'entame pas celui de l'instance).
     pub fn github_scan(&self, user: uuid::Uuid) -> Result<(), u64> {
-        self.tables()
+        let now = Instant::now();
+        let mut tables = self.tables();
+        tables
             .github_scan
-            .admit(&user.to_string(), GITHUB_SCAN_PER_USER, Instant::now())
+            .admit(&user.to_string(), GITHUB_SCAN_PER_USER, now)?;
+        tables
+            .github_scan_global
+            .admit("instance", GITHUB_SCAN_GLOBAL, now)
     }
 }
 
@@ -154,6 +168,30 @@ mod tests {
             let _ = w.admit(&format!("k{i}"), 1_000_000, now);
         }
         assert!(w.0.len() <= MAX_KEYS);
+    }
+
+    #[test]
+    fn github_scan_has_user_and_global_caps() {
+        let limits = PublicLimits::default();
+        let first = uuid::Uuid::from_u128(1);
+        for _ in 0..GITHUB_SCAN_PER_USER {
+            assert_eq!(limits.github_scan(first), Ok(()));
+        }
+        assert!(limits.github_scan(first).is_err(), "plafond du compte");
+        // Les refus du compte n'entament pas le plafond global.
+        for _ in 0..50 {
+            let _ = limits.github_scan(first);
+        }
+        let mut admitted = GITHUB_SCAN_PER_USER;
+        let mut user = 2u128;
+        while admitted < GITHUB_SCAN_GLOBAL {
+            assert_eq!(limits.github_scan(uuid::Uuid::from_u128(user)), Ok(()));
+            admitted += 1;
+            user += 1;
+        }
+        let fresh = uuid::Uuid::from_u128(1_000_000);
+        let retry = limits.github_scan(fresh).unwrap_err();
+        assert!((1..=60).contains(&retry), "plafond global : {retry}");
     }
 
     /// IPv6 /64 numero `i` (un /48 en contient 65 536).

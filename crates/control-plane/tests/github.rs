@@ -1270,7 +1270,8 @@ async fn scan_server() -> MockServer {
                     { "path": "docker-compose.override.yml", "type": "blob" },
                     { "path": "deploy", "type": "tree" },
                     { "path": "deploy/compose.prod.yml", "type": "blob" },
-                    { "path": "docker-compose.yml", "type": "blob" },
+                    { "path": "docker-compose.yml", "type": "blob", "mode": "100644" },
+                    { "path": "compose.link.yml", "type": "blob", "mode": "120000" },
                     { "path": "node_modules/x/compose.yml", "type": "blob" },
                     { "path": "src/main.ts", "type": "blob" }
                 ]
@@ -1279,6 +1280,7 @@ async fn scan_server() -> MockServer {
             .and(path("/repos/acme/shop/contents/docker-compose.yml"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "type": "file",
+                "path": "docker-compose.yml",
                 "size": REFERENCE_COMPOSE.len(),
                 "encoding": "base64",
                 "content": encoded,
@@ -1385,15 +1387,44 @@ async fn compose_scan_errors_are_explicit() {
     Mock::given(method("GET"))
         .and(path("/repos/acme/shop/contents/compose.big.yml"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "type": "file", "size": 300_000, "encoding": "base64", "content": ""
+            "type": "file", "path": "compose.big.yml", "size": 300_000,
+            "encoding": "base64", "content": ""
         })))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
         .and(path("/repos/acme/shop/contents/compose.bad.yml"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "type": "file", "size": 12, "encoding": "base64",
+            "type": "file", "path": "compose.bad.yml", "size": 12, "encoding": "base64",
             "content": STANDARD.encode("services: [a")
+        })))
+        .mount(&server)
+        .await;
+    // Reponse de plus de 1 Mio (taille annoncee fausse) : trop gros, pas 502.
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/shop/contents/compose.huge.yml"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "type": "file", "path": "compose.huge.yml", "size": 10, "encoding": "base64",
+            "content": "A".repeat(1_100_000)
+        })))
+        .mount(&server)
+        .await;
+    // Lien symbolique suivi par GitHub : chemin servi different.
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/shop/contents/compose.link.yml"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "type": "file", "path": "secrets/compose.yml", "size": 12, "encoding": "base64",
+            "content": STANDARD.encode("services: {}")
+        })))
+        .mount(&server)
+        .await;
+    let many: String = (0..201).map(|i| format!("  s{i}: {{}}\n")).collect();
+    let many = format!("services:\n{many}");
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/shop/contents/compose.many.yml"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "type": "file", "path": "compose.many.yml", "size": many.len(), "encoding": "base64",
+            "content": STANDARD.encode(&many)
         })))
         .mount(&server)
         .await;
@@ -1437,6 +1468,21 @@ async fn compose_scan_errors_are_explicit() {
             format!("{base}/compose-services?repo=acme/shop&branch=main&path=compose.bad.yml"),
             422,
             "compose_file_invalid",
+        ),
+        (
+            format!("{base}/compose-services?repo=acme/shop&branch=main&path=compose.huge.yml"),
+            422,
+            "compose_file_too_large",
+        ),
+        (
+            format!("{base}/compose-services?repo=acme/shop&branch=main&path=compose.link.yml"),
+            404,
+            "compose_file_not_found",
+        ),
+        (
+            format!("{base}/compose-services?repo=acme/shop&branch=main&path=compose.many.yml"),
+            422,
+            "compose_too_complex",
         ),
         (
             format!("{base}/compose-files?repo=acme/shop&branch=gone"),
@@ -1496,6 +1542,70 @@ async fn compose_scan_errors_are_explicit() {
             .all(|q| !q.url.path().contains("/contents/.env")),
         "fichier .env demande"
     );
+}
+
+/// Appels repetes : GitHub n'est appele qu'une fois par donnee (installation,
+/// jeton, depot, branches, tete, arbre, fichier).
+#[tokio::test]
+async fn compose_scan_results_are_cached() {
+    let (mut state, _pg) = common::state().await;
+    let server = scan_server().await;
+    use_github(&mut state, &server);
+    install_app(&state).await;
+    let dev = login(&state, "developer").await;
+    let other = login(&state, "developer").await;
+    let base = "/api/git/providers/github";
+    for who in [&dev, &other, &dev] {
+        for url in [
+            format!("{base}/branches?repo=acme/shop"),
+            format!("{base}/compose-files?repo=acme/shop&branch=main"),
+            format!("{base}/compose-services?repo=acme/shop&branch=main&path=docker-compose.yml"),
+        ] {
+            let r = send(&state, who, "GET", &url, None).await;
+            assert_eq!(r.status, 200, "{url} : {}", r.raw);
+        }
+    }
+    let requests = server.received_requests().await.unwrap();
+    for p in [
+        "/repos/acme/shop/installation".to_string(),
+        "/app/installations/42/access_tokens".to_string(),
+        "/repos/acme/shop".to_string(),
+        "/repos/acme/shop/branches".to_string(),
+        "/repos/acme/shop/commits/main".to_string(),
+        format!("/repos/acme/shop/git/trees/{COMMIT}"),
+        "/repos/acme/shop/contents/docker-compose.yml".to_string(),
+    ] {
+        let n = requests.iter().filter(|q| q.url.path() == p).count();
+        assert_eq!(n, 1, "{p} appele {n} fois");
+    }
+}
+
+/// Plafond de l'instance, tous comptes confondus.
+#[tokio::test]
+async fn compose_scan_has_a_global_limit() {
+    use control_plane::http::public_limit::{GITHUB_SCAN_GLOBAL, GITHUB_SCAN_PER_USER};
+    let (state, _pg) = common::state().await;
+    let dev = login(&state, "developer").await;
+    // D'autres comptes epuisent le plafond global.
+    let mut admitted = 0;
+    while admitted < GITHUB_SCAN_GLOBAL {
+        let user = Uuid::new_v4();
+        for _ in 0..GITHUB_SCAN_PER_USER.min(GITHUB_SCAN_GLOBAL - admitted) {
+            state.public_limits.github_scan(user).unwrap();
+            admitted += 1;
+        }
+    }
+    let r = send(
+        &state,
+        &dev,
+        "GET",
+        "/api/git/providers/github/branches?repo=acme/shop",
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 429, "{}", r.raw);
+    assert_eq!(r.code(), "rate_limited");
+    assert!(r.retry_after.is_some());
 }
 
 #[tokio::test]

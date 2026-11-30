@@ -4,7 +4,12 @@
 //!
 //! - Developer et plus (`Require<Projects, Write>`, comme la liste des
 //!   depots) ; [`public_limit::GITHUB_SCAN_PER_USER`] appels par minute et
-//!   par compte, comptes avant toute lecture en base ou appel a GitHub.
+//!   par compte, et [`public_limit::GITHUB_SCAN_GLOBAL`] pour toute
+//!   l'instance, comptes avant toute lecture en base ou appel a GitHub.
+//! - Resultats gardes quelques minutes (`super::cache`) : branches et tete
+//!   de branche peu de temps, fichiers et services par commit. Le jeton du
+//!   depot est toujours redemande (en cache lui aussi) avant de lire le
+//!   cache : un depot retire de l'App n'est plus servi.
 //! - Le depot doit etre accessible a une installation de l'App de
 //!   l'instance : jeton d'installation limite a ce depot, en lecture du
 //!   contenu (`repository_token`), sinon `github_repo_not_found`.
@@ -14,6 +19,7 @@
 //!   `detect`) : jamais le contenu du fichier ni une valeur de variable.
 //!
 //! [`public_limit::GITHUB_SCAN_PER_USER`]: crate::http::public_limit::GITHUB_SCAN_PER_USER
+//! [`public_limit::GITHUB_SCAN_GLOBAL`]: crate::http::public_limit::GITHUB_SCAN_GLOBAL
 
 use api_types::github::{
     ComposeFileEntry, ComposeFileKind, ComposeFiles, ComposeRole, ComposeServiceInfo,
@@ -30,6 +36,7 @@ use shared::error::ApiError;
 use zeroize::Zeroizing;
 
 use super::app::{FileContent, GithubError};
+use super::cache::ServicesOutcome;
 use super::detect::{self, FileKind, ParseError, Role};
 use super::{load, not_connected};
 use crate::auth::internal;
@@ -119,7 +126,7 @@ fn github_error(e: GithubError, context: &str, not_found: fn() -> ApiError) -> A
     }
 }
 
-/// Plafond par compte : `Some(reponse 429)` au-dela.
+/// Plafonds par compte et de l'instance : `Some(reponse 429)` au-dela.
 fn refused(state: &AppState, user: uuid::Uuid) -> Option<Response> {
     let retry_after = state.public_limits.github_scan(user).err()?;
     let mut res = ApiError::new(
@@ -195,18 +202,24 @@ async fn repo_token(state: &AppState, repository: &str) -> Result<Zeroizing<Stri
         .ok_or_else(repo_not_found)
 }
 
-/// Commit en tete de `branch`.
+/// Commit en tete de `branch` (cache court).
 async fn head(
     state: &AppState,
     repository: &str,
     branch: &str,
     token: &str,
 ) -> Result<String, ApiError> {
-    state
+    let key = (repository.to_ascii_lowercase(), branch.to_string());
+    if let Some(sha) = state.github.scan.heads.get(&key) {
+        return Ok(sha);
+    }
+    let sha = state
         .github
         .branch_head(&state.cfg.github_api_url, repository, branch, Some(token))
         .await
-        .map_err(|e| github_error(e, "tete de branche GitHub", branch_not_found))
+        .map_err(|e| github_error(e, "tete de branche GitHub", branch_not_found))?;
+    state.github.scan.heads.insert(key, sha.clone());
+    Ok(sha)
 }
 
 /// `GET /api/git/providers/github/branches?repo=`
@@ -221,6 +234,10 @@ async fn branches(
     let Query(q) = query.map_err(|_| invalid("Paramètres invalides."))?;
     let repository = repo_of(&q)?;
     let token = repo_token(&state, &repository).await?;
+    let key = repository.to_ascii_lowercase();
+    if let Some(cached) = state.github.scan.branches.get(&key) {
+        return Ok(Json(cached).into_response());
+    }
     let base = &state.cfg.github_api_url;
     let default_branch = state
         .github
@@ -235,12 +252,13 @@ async fn branches(
     names.retain(|n| *n != default_branch);
     names.sort_by_key(|n| n.to_ascii_lowercase());
     names.insert(0, default_branch.clone());
-    Ok(Json(GithubBranches {
+    let found = GithubBranches {
         branches: names,
         default_branch,
         truncated,
-    })
-    .into_response())
+    };
+    state.github.scan.branches.insert(key, found.clone());
+    Ok(Json(found).into_response())
 }
 
 /// `GET /api/git/providers/github/compose-files?repo=&branch=`
@@ -257,13 +275,18 @@ async fn compose_files(
     let branch = branch_of(&q)?;
     let token = repo_token(&state, &repository).await?;
     let sha = head(&state, &repository, &branch, &token).await?;
+    let key = (repository.to_ascii_lowercase(), sha.clone());
+    if let Some(cached) = state.github.scan.files.get(&key) {
+        return Ok(Json(cached).into_response());
+    }
     let (paths, tree_truncated) = state
         .github
         .tree_files(&state.cfg.github_api_url, &repository, &sha, &token)
         .await
         .map_err(|e| github_error(e, "arbre Git GitHub", branch_not_found))?;
     let found = detect::select_files(paths.iter().map(String::as_str));
-    Ok(Json(ComposeFiles {
+    drop(paths);
+    let files = ComposeFiles {
         files: found
             .files
             .into_iter()
@@ -278,8 +301,9 @@ async fn compose_files(
             .collect(),
         default_path: found.default_path,
         truncated: tree_truncated || found.capped,
-    })
-    .into_response())
+    };
+    state.github.scan.files.insert(key, files.clone());
+    Ok(Json(files).into_response())
 }
 
 fn role(r: Role) -> ComposeRole {
@@ -315,50 +339,83 @@ async fn compose_services(
     let path = compose_path_of(&q)?;
     let token = repo_token(&state, &repository).await?;
     let sha = head(&state, &repository, &branch, &token).await?;
+    let key = (repository.to_ascii_lowercase(), sha.clone(), path.clone());
+    let outcome = match state.github.scan.services.get(&key) {
+        Some(outcome) => outcome,
+        None => {
+            let outcome = analyze_file(&state, &repository, &path, &sha, &token).await?;
+            state.github.scan.services.insert(key, outcome.clone());
+            outcome
+        }
+    };
+    match outcome {
+        ServicesOutcome::Found(services) => Ok(Json(services).into_response()),
+        ServicesOutcome::NotFile => Err(file_not_found()),
+        ServicesOutcome::TooLarge => Err(ApiError::new(
+            422,
+            "compose_file_too_large",
+            "Fichier Compose trop volumineux (256 Kio au plus).",
+        )),
+        ServicesOutcome::Unreadable => Err(ApiError::new(
+            422,
+            "compose_file_invalid",
+            "Fichier Compose illisible (YAML invalide ou trop complexe).",
+        )),
+        ServicesOutcome::TooManyServices => Err(ApiError::new(
+            422,
+            "compose_too_complex",
+            "Fichier Compose trop complexe (200 services au plus).",
+        )),
+    }
+}
+
+/// Lit et analyse `path` au commit `sha`. Les erreurs de GitHub (reseau,
+/// limite, droits) ne sont pas gardees en cache ; un fichier absent, trop
+/// gros ou illisible l'est (contenu fixe pour ce commit).
+async fn analyze_file(
+    state: &AppState,
+    repository: &str,
+    path: &str,
+    sha: &str,
+    token: &str,
+) -> Result<ServicesOutcome, ApiError> {
     let content = state
         .github
         .file_content(
             &state.cfg.github_api_url,
-            &repository,
-            &path,
-            &sha,
-            &token,
+            repository,
+            path,
+            sha,
+            token,
             detect::MAX_FILE_BYTES,
         )
         .await
         .map_err(|e| github_error(e, "fichier Compose GitHub", file_not_found))?;
     let bytes = match content {
         FileContent::Bytes(bytes) => bytes,
-        FileContent::NotFile => return Err(file_not_found()),
-        FileContent::TooLarge => {
-            return Err(ApiError::new(
-                422,
-                "compose_file_too_large",
-                "Fichier Compose trop volumineux (256 Kio au plus).",
-            ));
-        }
+        FileContent::NotFile => return Ok(ServicesOutcome::NotFile),
+        FileContent::TooLarge => return Ok(ServicesOutcome::TooLarge),
     };
-    let unreadable = || {
-        ApiError::new(
-            422,
-            "compose_file_invalid",
-            "Fichier Compose illisible (YAML invalide ou trop complexe).",
-        )
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Ok(ServicesOutcome::Unreadable);
     };
-    let text = String::from_utf8(bytes).map_err(|_| unreadable())?;
     // Analyse bornee mais couteuse en CPU : hors de la boucle asynchrone.
     let analyzed =
-        tokio::task::spawn_blocking(move || detect::parse(&text).map(|d| detect::analyze(&d)))
+        tokio::task::spawn_blocking(move || detect::parse(&text).and_then(|d| detect::analyze(&d)))
             .await
             .map_err(|e| internal("analyse du fichier Compose", e))?;
-    let services = analyzed.map_err(|e| match e {
-        ParseError::Invalid | ParseError::TooComplex => unreadable(),
-    })?;
+    let services = match analyzed {
+        Ok(services) => services,
+        Err(ParseError::Invalid | ParseError::TooComplex) => {
+            return Ok(ServicesOutcome::Unreadable);
+        }
+        Err(ParseError::TooManyServices) => return Ok(ServicesOutcome::TooManyServices),
+    };
     let recommended = services
         .iter()
         .find(|s| s.recommended)
         .map(|s| s.name.clone());
-    Ok(Json(ComposeServices {
+    Ok(ServicesOutcome::Found(ComposeServices {
         services: services
             .into_iter()
             .map(|s| ComposeServiceInfo {
@@ -373,6 +430,5 @@ async fn compose_services(
             })
             .collect(),
         recommended,
-    })
-    .into_response())
+    }))
 }

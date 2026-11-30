@@ -560,8 +560,9 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Branches d'un depot de l'App (developer et plus). 60 appels par minute
-         *     et par compte pour l'ensemble des routes de detection.
+         * Branches d'un depot de l'App (developer et plus). 20 appels par minute
+         *     et par compte, 120 pour toute l'instance, pour l'ensemble des routes de
+         *     detection ; resultats gardes en cache quelques minutes.
          */
         get: operations["github_branches"];
         put?: never;
@@ -1927,10 +1928,10 @@ export interface components {
             healthcheck: boolean;
             /**
              * @description Indication courte (« port 3000 · build », « postgres · base de
-             *     données »).
+             *     données »), 96 caracteres au plus.
              */
             hint: string;
-            /** @description Image sans registre, etiquette ni digest. */
+            /** @description Image sans registre, etiquette ni digest (128 caracteres au plus). */
             image?: string | null;
             name: string;
             /** @description Ports du conteneur (`ports`, `expose`, variable `PORT`). */
@@ -5214,7 +5215,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description `validation_failed`, `compose_file_too_large` ou `compose_file_invalid` */
+            /** @description `validation_failed`, `compose_file_too_large`, `compose_file_invalid` ou `compose_too_complex` (plus de 200 services) */
             422: {
                 headers: {
                     [name: string]: unknown;

@@ -63,7 +63,7 @@ pub struct GithubRepo {
 }
 
 /// Branches d'un depot (`GET /api/git/providers/github/branches`).
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct GithubBranches {
     /// Noms des branches, branche par defaut en tete puis par nom.
     pub branches: Vec<String>,
@@ -86,7 +86,7 @@ pub enum ComposeFileKind {
 }
 
 /// Fichier Compose du depot.
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct ComposeFileEntry {
     /// Chemin relatif a la racine du depot.
     pub path: String,
@@ -95,7 +95,7 @@ pub struct ComposeFileEntry {
 
 /// Fichiers Compose d'une branche
 /// (`GET /api/git/providers/github/compose-files`).
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct ComposeFiles {
     /// Racine d'abord, puis noms canoniques, variantes, `override` (50 au
     /// plus).
@@ -127,19 +127,19 @@ pub enum ComposeRole {
 
 /// Service d'un fichier Compose et ses indices. Jamais la valeur d'une
 /// variable d'environnement.
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct ComposeServiceInfo {
     pub name: String,
     pub role: ComposeRole,
     /// Indication courte (« port 3000 · build », « postgres · base de
-    /// données »).
+    /// données »), 96 caracteres au plus.
     pub hint: String,
     /// Ports du conteneur (`ports`, `expose`, variable `PORT`).
     pub ports: Vec<u16>,
     /// Construit depuis le depot (`build`).
     pub build: bool,
     pub healthcheck: bool,
-    /// Image sans registre, etiquette ni digest.
+    /// Image sans registre, etiquette ni digest (128 caracteres au plus).
     pub image: Option<String>,
     /// Service expose le plus probable (au plus un).
     pub recommended: bool,
@@ -147,7 +147,7 @@ pub struct ComposeServiceInfo {
 
 /// Services d'un fichier Compose, du plus probable au moins probable
 /// (`GET /api/git/providers/github/compose-services`).
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct ComposeServices {
     pub services: Vec<ComposeServiceInfo>,
     /// Nom du service recommande, s'il y en a un.
@@ -236,8 +236,9 @@ pub fn github_disconnect() {}
 #[allow(dead_code)]
 pub fn github_repos() {}
 
-/// Branches d'un depot de l'App (developer et plus). 60 appels par minute
-/// et par compte pour l'ensemble des routes de detection.
+/// Branches d'un depot de l'App (developer et plus). 20 appels par minute
+/// et par compte, 120 pour toute l'instance, pour l'ensemble des routes de
+/// detection ; resultats gardes en cache quelques minutes.
 #[utoipa::path(
     get,
     path = "/api/git/providers/github/branches",
@@ -296,7 +297,7 @@ pub fn github_compose_files() {}
         (status = 200, description = "Services, recommande en tete", body = ComposeServices),
         (status = 403, description = "Role insuffisant, ou `github_access_denied` (GitHub refuse l'acces au contenu)"),
         (status = 404, description = "`github_not_connected`, `github_repo_not_found`, `github_branch_not_found` ou `compose_file_not_found`"),
-        (status = 422, description = "`validation_failed`, `compose_file_too_large` ou `compose_file_invalid`"),
+        (status = 422, description = "`validation_failed`, `compose_file_too_large`, `compose_file_invalid` ou `compose_too_complex` (plus de 200 services)"),
         (status = 429, description = "`rate_limited` (`Retry-After`)"),
         (status = 502, description = "`github_unavailable`"),
         (status = 503, description = "`github_rate_limited` : limite de l'API GitHub atteinte"),
