@@ -252,3 +252,7 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - Constat vérifié le 2026-11-26 : 184 commits antérieurs à la réécriture du 24 novembre ne sont plus atteignables depuis aucune branche ni tag, mais GitHub les sert encore par leur identifiant ; 97 portent l'adresse e-mail personnelle de l'auteur. L'historique actuel n'utilise que l'adresse `noreply` de GitHub ; aucune pull request ne les garde en vie.
 - Fait en local : `git reflog expire --expire=now --expire-unreachable=now --all` puis `git gc --prune=now` ; plus aucun de ces commits dans le dépôt local, `git fsck` sans erreur. Les deux sauvegardes `.bundle` du 24 novembre restent à côté du dépôt, dans un dossier non synchronisé.
 - Reste (utilisateur) : demande de purge au support GitHub (suppression des commits non référencés et des vues en cache) avant de rendre le dépôt public. H11-2 reste résiduel jusqu'à la confirmation du support.
+
+## 2026-11-30 — CI de main rouge depuis 8368bf9 (R66) sans être vue
+- e2e `shell.spec.ts:82` : deux boutons « Compte » (avatar de l'en-tête et barre latérale) depuis R66 ; nouveaux avis RustSec (cargo-audit, cargo-deny) parus après le 27/11 ; install-docker en erreur réseau (HTTP 618 sur le téléchargement de railpack).
+- Cause du retard : la CI de 8368bf9 n'a pas été surveillée après l'intégration de R66 (session coupée par manque de mémoire). Correction en cours : R69. Règle : surveiller la CI de chaque intégration avant d'en enchaîner une autre.

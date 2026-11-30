@@ -1,15 +1,16 @@
-# État courant — mis à jour le 2026-11-30 21:56
+# État courant — mis à jour le 2026-11-30 23:35
 
 ## Objectif global
 Exécuter le plan v0.1 (docs/superpowers/plans/2026-11-21-ciphera-v0.1.md) par sous-agents (subagent-driven-development), commit + push par tâche
 
 ## Tâche en cours
-Task R61 : Fichiers Compose réels acceptés sans recul de l'isolation — statut : TERMINÉ (Revue sécurité opus approuvée après un tour ; tests agent Windows et Linux verts, clippy 0)
+Task R62 : Détection des branches, fichiers Compose et service exposé — statut : TERMINÉ (Revue opus approuvée après un tour ; Rust lib 212, github 31, deployments 42, vitest et e2e (hors shell.spec connu) verts)
 
 ## Tâche précédente
 Task 35b : Domaine get.ciphera.ch, clé de production, tri CodeQL, SECURITY.md et CONTRIBUTING.md — statut : TERMINÉ (relectures propres ; CI à confirmer sur le dernier commit)
 
 ## Fait récemment
+- Task R62 : Détection des branches, fichiers Compose et service exposé
 - Task R61 : Fichiers Compose réels acceptés sans recul de l'isolation
 - Task R66 : En-tête conforme à la maquette et navigation mobile
 - Task R60 : Audit de design de la landing
@@ -17,10 +18,9 @@ Task 35b : Domaine get.ciphera.ch, clé de production, tri CodeQL, SECURITY.md e
 - Task R59 : Landing page get.ciphera.ch
 - Task R58 : Affichage soigné de l'installeur
 - Task readme : README refait, code de conduite, remerciements
-- Task fixe2e : Test golden-path aligné sur le step-up de R56
 
 ## Prochaine étape exacte
-R62 (en cours), puis R65, R63, R64, R67, R68
+R69 (CI de main), R65 (Monitoring), puis R63, R64, R67, R68
 
 ## Action en cours au moment de l'arrêt (si applicable)
 - Commande / modification : aucune
@@ -32,11 +32,10 @@ R62 (en cours), puis R65, R63, R64, R67, R68
 - cargo test --workspace (PowerShell) ; npm --prefix web test
 
 ## Fichiers clés touchés dans cette tâche
-- `crates/agent/src/build/compose_policy.rs`
-- `crates/agent/src/build/compose.rs`
-- `crates/agent/src/build/repo_files.rs`
-- `crates/agent/src/deploy/compose.rs`
-- `docs/operations/compose.md`
+- `crates/control-plane/src/connectors/github/detect.rs`
+- `crates/control-plane/src/connectors/github/scan.rs`
+- `crates/control-plane/src/connectors/github/cache.rs`
+- `web/src/features/projects/NewProjectModal.tsx`
 
 ## Questions ouvertes pour l'utilisateur
 - Qui se connecte (admin seul, admin + utilisateurs) ? MFA obligatoire ?

@@ -521,3 +521,7 @@ Chaque entrée indique l'agent qui l'a écrite.
 ## 2026-11-30 21:56 — Session v0.1-sdd — claude-code (orchestrateur) — Task R61 : Fichiers Compose réels acceptés sans recul de l'isolation
 - fait : Réseaux et noms neutralisés, cap_add et logging en liste blanche, ulimits bornés, montages ro copiés par build, toutes les violations listées, doc compose.md
 - résultat : Revue sécurité opus approuvée après un tour ; tests agent Windows et Linux verts, clippy 0
+
+## 2026-11-30 23:35 — Session v0.1-sdd — claude-code (orchestrateur) — Task R62 : Détection des branches, fichiers Compose et service exposé
+- fait : Trois listes dans l'assistant Nouveau projet (branche, fichier Compose, service exposé recommandé), YAML borné, cache et limites GitHub
+- résultat : Revue opus approuvée après un tour ; Rust lib 212, github 31, deployments 42, vitest et e2e (hors shell.spec connu) verts
