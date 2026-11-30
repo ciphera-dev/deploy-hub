@@ -146,6 +146,17 @@ const MATRIX: &[(&str, &str, Guard)] = &[
     ("GET", "/api/projects/{id}/services", R(Projects, Rd)),
     ("PATCH", "/api/projects/{id}/services/{sid}", R(Projects, W)),
     ("GET", "/api/git/providers/github/repos", R(Projects, W)),
+    ("GET", "/api/git/providers/github/branches", R(Projects, W)),
+    (
+        "GET",
+        "/api/git/providers/github/compose-files",
+        R(Projects, W),
+    ),
+    (
+        "GET",
+        "/api/git/providers/github/compose-services",
+        R(Projects, W),
+    ),
     // Deploiements.
     ("POST", "/api/projects/{id}/deployments", R(Deployments, W)),
     ("POST", "/api/projects/{id}/restart", R(Deployments, W)),

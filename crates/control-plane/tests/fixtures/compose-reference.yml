@@ -1,0 +1,159 @@
+# Fichier Compose de reference de l'assistant « Nouveau projet » (forme d'un
+# depot reel, valeurs remplacees). Attendu : `app` recommande, puis `worker`.
+name: reference_app
+
+x-app-image: &app-image
+  build:
+    context: .
+    dockerfile: Dockerfile
+    target: runner
+  image: reference_app:local
+
+x-app-env: &app-env
+  NODE_ENV: ${NODE_ENV:-production}
+  APP_URL: ${APP_URL:-http://localhost:3000}
+  PORT: '3000'
+  DATABASE_URL: ${DATABASE_URL:-postgresql://app:sentinel-db-value@pgbouncer:6432/app}
+  REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+  S3_SECRET_KEY: ${S3_SECRET_KEY:-sentinel-s3-value}
+
+x-hardening: &hardening
+  security_opt:
+    - no-new-privileges:true
+  cap_drop: [ALL]
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: '10m'
+      max-file: '3'
+
+services:
+  app:
+    <<: [*app-image, *hardening]
+    environment: *app-env
+    env_file:
+      - path: .env
+        required: false
+    read_only: true
+    expose:
+      - '3000'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      db-grants:
+        condition: service_completed_successfully
+      pgbouncer:
+        condition: service_started
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -qO- http://127.0.0.1:3000/api/health || exit 1']
+      interval: 15s
+    networks: [reference_app]
+
+  worker:
+    <<: [*app-image, *hardening]
+    command: ['node', 'worker/index.js']
+    environment:
+      <<: *app-env
+      WORKER_ROLE: 'watcher,queue'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      db-grants:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      app:
+        condition: service_started
+    networks: [reference_app]
+
+  postgres:
+    image: postgres:16.11-alpine
+    <<: *hardening
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sentinel-pg-value}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U app']
+    networks: [reference_app]
+
+  db-init:
+    image: postgres:16.11-alpine
+    <<: *hardening
+    restart: 'no'
+    entrypoint: ['/bin/sh', '/rls/docker-init.sh']
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [reference_app]
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: builder
+    <<: *hardening
+    restart: 'no'
+    command: ['npx', 'prisma', 'migrate', 'deploy']
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    networks: [reference_app]
+
+  db-grants:
+    image: postgres:16.11-alpine
+    <<: *hardening
+    restart: 'no'
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    networks: [reference_app]
+
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.24.1-p1
+    <<: *hardening
+    environment:
+      LISTEN_PORT: '6432'
+    depends_on:
+      postgres:
+        condition: service_healthy
+    expose:
+      - '6432'
+    networks: [reference_app]
+
+  redis:
+    image: redis:7.4-alpine
+    <<: *hardening
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+    networks: [reference_app]
+
+  minio:
+    image: minio/minio:RELEASE.2025-09-07T16-13-09Z
+    <<: *hardening
+    command: ['server', '/data', '--console-address', ':9001']
+    healthcheck:
+      test: ['CMD-SHELL', 'mc ready local || exit 1']
+    networks: [reference_app]
+
+  clamav:
+    image: clamav/clamav:1.4.3
+    <<: *hardening
+    networks: [reference_app]
+
+  mailhog:
+    image: mailhog/mailhog:v1.0.1
+    <<: *hardening
+    networks: [reference_app]
+
+volumes:
+  postgres-data:
+
+networks:
+  reference_app:
+    driver: bridge

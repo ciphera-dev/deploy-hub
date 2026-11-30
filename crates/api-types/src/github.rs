@@ -1,5 +1,5 @@
 //! GitHub App de l'instance : `/api/connectors/github…` et
-//! `/api/git/providers/github/repos`.
+//! `/api/git/providers/github/…` (depots, branches, fichiers Compose).
 //!
 //! La cle privee de l'App et le secret de webhook ne figurent dans aucune
 //! reponse : ils sont chiffres cote serveur, en ecriture seule.
@@ -60,6 +60,98 @@ pub struct GithubRepo {
     pub default_branch: String,
     /// RFC 3339 (derniere mise a jour), si GitHub le fournit.
     pub updated_at: Option<String>,
+}
+
+/// Branches d'un depot (`GET /api/git/providers/github/branches`).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct GithubBranches {
+    /// Noms des branches, branche par defaut en tete puis par nom.
+    pub branches: Vec<String>,
+    pub default_branch: String,
+    /// Plus de branches que la limite lue (300) : liste incomplete.
+    pub truncated: bool,
+}
+
+/// Genre d'un fichier Compose trouve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ComposeFileKind {
+    /// `compose.y(a)ml` ou `docker-compose.y(a)ml`.
+    Canonical,
+    /// Variante (`compose.prod.yml`, `app.compose.yaml`…).
+    Variant,
+    /// `*.override.*` : complement d'un autre fichier, jamais propose par
+    /// defaut.
+    Override,
+}
+
+/// Fichier Compose du depot.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ComposeFileEntry {
+    /// Chemin relatif a la racine du depot.
+    pub path: String,
+    pub kind: ComposeFileKind,
+}
+
+/// Fichiers Compose d'une branche
+/// (`GET /api/git/providers/github/compose-files`).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ComposeFiles {
+    /// Racine d'abord, puis noms canoniques, variantes, `override` (50 au
+    /// plus).
+    pub files: Vec<ComposeFileEntry>,
+    /// Fichier propose par defaut (jamais un `override`).
+    pub default_path: Option<String>,
+    /// Arbre tronque par GitHub, ou plus de 50 fichiers : liste incomplete.
+    pub truncated: bool,
+}
+
+/// Role devine d'un service Compose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ComposeRole {
+    App,
+    Proxy,
+    Database,
+    Cache,
+    Queue,
+    Storage,
+    Search,
+    Mail,
+    Antivirus,
+    Monitoring,
+    Job,
+    Worker,
+    Other,
+}
+
+/// Service d'un fichier Compose et ses indices. Jamais la valeur d'une
+/// variable d'environnement.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ComposeServiceInfo {
+    pub name: String,
+    pub role: ComposeRole,
+    /// Indication courte (« port 3000 · build », « postgres · base de
+    /// données »).
+    pub hint: String,
+    /// Ports du conteneur (`ports`, `expose`, variable `PORT`).
+    pub ports: Vec<u16>,
+    /// Construit depuis le depot (`build`).
+    pub build: bool,
+    pub healthcheck: bool,
+    /// Image sans registre, etiquette ni digest.
+    pub image: Option<String>,
+    /// Service expose le plus probable (au plus un).
+    pub recommended: bool,
+}
+
+/// Services d'un fichier Compose, du plus probable au moins probable
+/// (`GET /api/git/providers/github/compose-services`).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ComposeServices {
+    pub services: Vec<ComposeServiceInfo>,
+    /// Nom du service recommande, s'il y en a un.
+    pub recommended: Option<String>,
 }
 
 /// Etat de la GitHub App de l'instance (owner et admin).
@@ -143,6 +235,75 @@ pub fn github_disconnect() {}
 )]
 #[allow(dead_code)]
 pub fn github_repos() {}
+
+/// Branches d'un depot de l'App (developer et plus). 60 appels par minute
+/// et par compte pour l'ensemble des routes de detection.
+#[utoipa::path(
+    get,
+    path = "/api/git/providers/github/branches",
+    tag = "connectors",
+    params(("repo" = String, Query, description = "`proprietaire/nom` ou URL GitHub")),
+    responses(
+        (status = 200, description = "Branches, branche par defaut en tete", body = GithubBranches),
+        (status = 403, description = "Role insuffisant"),
+        (status = 404, description = "`github_not_connected` ou `github_repo_not_found` (depot inconnu, ou App non installee)"),
+        (status = 422, description = "`validation_failed`"),
+        (status = 429, description = "`rate_limited` (`Retry-After`)"),
+        (status = 502, description = "`github_unavailable`"),
+        (status = 503, description = "`github_rate_limited` : limite de l'API GitHub atteinte"),
+    )
+)]
+#[allow(dead_code)]
+pub fn github_branches() {}
+
+/// Fichiers Compose d'une branche (developer et plus), trouves dans l'arbre
+/// Git (4 dossiers de profondeur, dossiers de dependances et de build
+/// ignores).
+#[utoipa::path(
+    get,
+    path = "/api/git/providers/github/compose-files",
+    tag = "connectors",
+    params(
+        ("repo" = String, Query, description = "`proprietaire/nom` ou URL GitHub"),
+        ("branch" = String, Query, description = "Branche"),
+    ),
+    responses(
+        (status = 200, description = "Fichiers Compose et fichier par defaut", body = ComposeFiles),
+        (status = 403, description = "Role insuffisant"),
+        (status = 404, description = "`github_not_connected`, `github_repo_not_found` ou `github_branch_not_found`"),
+        (status = 422, description = "`validation_failed`"),
+        (status = 429, description = "`rate_limited` (`Retry-After`)"),
+        (status = 502, description = "`github_unavailable`"),
+        (status = 503, description = "`github_rate_limited` : limite de l'API GitHub atteinte"),
+    )
+)]
+#[allow(dead_code)]
+pub fn github_compose_files() {}
+
+/// Services d'un fichier Compose (developer et plus) et service expose
+/// recommande. Fichier de 256 Kio au plus, lu sans interpolation ni
+/// execution, alias bornes.
+#[utoipa::path(
+    get,
+    path = "/api/git/providers/github/compose-services",
+    tag = "connectors",
+    params(
+        ("repo" = String, Query, description = "`proprietaire/nom` ou URL GitHub"),
+        ("branch" = String, Query, description = "Branche"),
+        ("path" = String, Query, description = "Chemin d'un fichier Compose du depot"),
+    ),
+    responses(
+        (status = 200, description = "Services, recommande en tete", body = ComposeServices),
+        (status = 403, description = "Role insuffisant"),
+        (status = 404, description = "`github_not_connected`, `github_repo_not_found`, `github_branch_not_found` ou `compose_file_not_found`"),
+        (status = 422, description = "`validation_failed`, `compose_file_too_large` ou `compose_file_invalid`"),
+        (status = 429, description = "`rate_limited` (`Retry-After`)"),
+        (status = 502, description = "`github_unavailable`"),
+        (status = 503, description = "`github_rate_limited` : limite de l'API GitHub atteinte"),
+    )
+)]
+#[allow(dead_code)]
+pub fn github_compose_services() {}
 
 /// Livraison de webhook de la GitHub App (evenement `push`). Route publique :
 /// signature HMAC SHA-256 du corps brut dans `X-Hub-Signature-256`, identifiant

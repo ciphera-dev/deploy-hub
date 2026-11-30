@@ -12,7 +12,9 @@
 //! de la configuration (`CIPHERA_GITHUB_API_URL`), jamais d'une requete.
 
 pub mod app;
+pub mod detect;
 pub mod manifest;
+pub mod scan;
 pub mod webhook;
 
 use axum::Router;
@@ -28,6 +30,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .merge(manifest::routes())
         .merge(app::routes())
+        .merge(scan::routes())
         .merge(webhook::routes())
 }
 

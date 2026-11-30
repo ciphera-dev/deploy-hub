@@ -1,7 +1,9 @@
 //! Limitation de debit en memoire des routes publiques (deploy hooks,
 //! webhook GitHub), appliquee AVANT toute lecture ou ecriture en base : une
 //! rafale ne remplit pas `login_attempts` et ne fait pas dechiffrer le
-//! secret du webhook a chaque requete.
+//! secret du webhook a chaque requete. Sert aussi aux routes de detection
+//! de l'assistant « Nouveau projet » (branches, fichiers Compose), qui
+//! appellent GitHub : plafond par compte.
 //!
 //! Fenetre fixe d'une minute par cle (`IpKey` : IPv4, ou /64 IPv6). Les
 //! compteurs vivent dans le processus (remis a zero au redemarrage) ; la
@@ -33,6 +35,9 @@ pub const HOOK_PER_IP: u32 = 30;
 pub const HOOK_PER_HOOK: u32 = 10;
 /// Livraisons du webhook GitHub par IP et par fenetre.
 pub const WEBHOOK_PER_IP: u32 = 120;
+/// Appels des routes de detection GitHub (branches, fichiers et services
+/// Compose) par compte et par fenetre.
+pub const GITHUB_SCAN_PER_USER: u32 = 60;
 /// Cles suivies au plus, par categorie.
 pub const MAX_KEYS: usize = 10_000;
 
@@ -77,6 +82,7 @@ struct Tables {
     hook_ip: Windows,
     hook: Windows,
     webhook_ip: Windows,
+    github_scan: Windows,
 }
 
 /// Compteurs par categorie, partages par l'application.
@@ -114,6 +120,13 @@ impl PublicLimits {
         self.tables()
             .webhook_ip
             .admit(IpKey::login(ip).as_str(), WEBHOOK_PER_IP, Instant::now())
+    }
+
+    /// Appel d'une route de detection GitHub par le compte `user`.
+    pub fn github_scan(&self, user: uuid::Uuid) -> Result<(), u64> {
+        self.tables()
+            .github_scan
+            .admit(&user.to_string(), GITHUB_SCAN_PER_USER, Instant::now())
     }
 }
 

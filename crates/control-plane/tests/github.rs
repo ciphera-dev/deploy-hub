@@ -1224,3 +1224,279 @@ async fn github_routes_enforce_roles() {
         assert_eq!(r.status, 403, "{method} {path} : {}", r.raw);
     }
 }
+
+// --- Detection de l'assistant « Nouveau projet » (branches, Compose) -------
+
+const REFERENCE_COMPOSE: &str = include_str!("fixtures/compose-reference.yml");
+
+/// Depot `acme/shop` installe (installation 42), branche `main` au commit
+/// `COMMIT`, arbre avec des fichiers Compose et le fichier de reference.
+async fn scan_server() -> MockServer {
+    let server = MockServer::start().await;
+    let expires = jiff::Timestamp::now()
+        .checked_add(jiff::SignedDuration::from_hours(1))
+        .unwrap();
+    let encoded = STANDARD.encode(REFERENCE_COMPOSE.as_bytes());
+    let mocks = vec![
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/shop/installation"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": 42 }))),
+        Mock::given(method("POST"))
+            .and(path("/app/installations/42/access_tokens"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "token": INSTALLATION_TOKEN,
+                "expires_at": expires.to_string(),
+            }))),
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/shop"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "id": 7, "default_branch": "main" })),
+            ),
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/shop/branches"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                { "name": "release" }, { "name": "main" }, { "name": "Feature/x" },
+                { "name": "-bad" }
+            ]))),
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/shop/commits/main"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "sha": COMMIT }))),
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/acme/shop/git/trees/{COMMIT}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "truncated": false,
+                "tree": [
+                    { "path": "docker-compose.override.yml", "type": "blob" },
+                    { "path": "deploy", "type": "tree" },
+                    { "path": "deploy/compose.prod.yml", "type": "blob" },
+                    { "path": "docker-compose.yml", "type": "blob" },
+                    { "path": "node_modules/x/compose.yml", "type": "blob" },
+                    { "path": "src/main.ts", "type": "blob" }
+                ]
+            }))),
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/shop/contents/docker-compose.yml"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "type": "file",
+                "size": REFERENCE_COMPOSE.len(),
+                "encoding": "base64",
+                "content": encoded,
+            }))),
+    ];
+    for mock in mocks {
+        mock.mount(&server).await;
+    }
+    server
+}
+
+#[tokio::test]
+async fn compose_scan_lists_branches_files_and_recommends_service() {
+    let (mut state, _pg) = common::state().await;
+    let server = scan_server().await;
+    use_github(&mut state, &server);
+    install_app(&state).await;
+    let dev = login(&state, "developer").await;
+
+    let r = send(
+        &state,
+        &dev,
+        "GET",
+        "/api/git/providers/github/branches?repo=https://github.com/acme/shop",
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let b = r.json();
+    assert_eq!(b["default_branch"], "main");
+    assert_eq!(b["branches"], json!(["main", "Feature/x", "release"]));
+    assert_eq!(b["truncated"], false);
+
+    let r = send(
+        &state,
+        &dev,
+        "GET",
+        "/api/git/providers/github/compose-files?repo=acme/shop&branch=main",
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let f = r.json();
+    assert_eq!(
+        f["files"],
+        json!([
+            { "path": "docker-compose.yml", "kind": "canonical" },
+            { "path": "docker-compose.override.yml", "kind": "override" },
+            { "path": "deploy/compose.prod.yml", "kind": "variant" }
+        ])
+    );
+    assert_eq!(f["default_path"], "docker-compose.yml");
+    assert_eq!(f["truncated"], false);
+
+    let r = send(
+        &state,
+        &dev,
+        "GET",
+        "/api/git/providers/github/compose-services?repo=acme/shop&branch=main&path=docker-compose.yml",
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let s = r.json();
+    assert_eq!(s["recommended"], "app");
+    assert_eq!(s["services"][0]["name"], "app");
+    assert_eq!(s["services"][0]["recommended"], true);
+    assert_eq!(s["services"][0]["role"], "app");
+    assert_eq!(s["services"][0]["ports"], json!([3000]));
+    assert_eq!(
+        s["services"][0]["hint"],
+        "port 3000 · build · healthcheck HTTP"
+    );
+    assert_eq!(s["services"][1]["name"], "worker");
+    assert_eq!(s["services"].as_array().unwrap().len(), 11);
+    // Ni valeur de variable, ni jeton d'installation dans les reponses.
+    assert!(!r.raw.contains("sentinel"), "{}", r.raw);
+    assert!(!r.raw.contains(INSTALLATION_TOKEN));
+
+    // Contenu lu au commit de la branche, avec le jeton d'installation.
+    let requests = server.received_requests().await.unwrap();
+    let content = requests
+        .iter()
+        .find(|q| q.url.path() == "/repos/acme/shop/contents/docker-compose.yml")
+        .unwrap();
+    assert_eq!(content.url.query(), Some(format!("ref={COMMIT}").as_str()));
+    assert_eq!(
+        content
+            .headers
+            .get("authorization")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        format!("Bearer {INSTALLATION_TOKEN}")
+    );
+}
+
+#[tokio::test]
+async fn compose_scan_errors_are_explicit() {
+    let (mut state, _pg) = common::state().await;
+    let server = scan_server().await;
+    // Fichier trop grand, YAML invalide, branche absente, limite GitHub,
+    // depot sans installation.
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/shop/contents/compose.big.yml"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "type": "file", "size": 300_000, "encoding": "base64", "content": ""
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/shop/contents/compose.bad.yml"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "type": "file", "size": 12, "encoding": "base64",
+            "content": STANDARD.encode("services: [a")
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/shop/commits/gone"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/shop/commits/limited"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/private/installation"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    use_github(&mut state, &server);
+    install_app(&state).await;
+    let dev = login(&state, "developer").await;
+    let base = "/api/git/providers/github";
+
+    for (url, status, code) in [
+        (
+            format!("{base}/compose-services?repo=acme/shop&branch=main&path=compose.big.yml"),
+            422,
+            "compose_file_too_large",
+        ),
+        (
+            format!("{base}/compose-services?repo=acme/shop&branch=main&path=compose.bad.yml"),
+            422,
+            "compose_file_invalid",
+        ),
+        (
+            format!("{base}/compose-files?repo=acme/shop&branch=gone"),
+            404,
+            "github_branch_not_found",
+        ),
+        (
+            format!("{base}/compose-files?repo=acme/shop&branch=limited"),
+            503,
+            "github_rate_limited",
+        ),
+        (
+            format!("{base}/branches?repo=acme/private"),
+            404,
+            "github_repo_not_found",
+        ),
+        (
+            format!("{base}/compose-services?repo=acme/shop&branch=main&path=.env"),
+            422,
+            "validation_failed",
+        ),
+        (
+            format!("{base}/compose-services?repo=acme/shop&branch=main&path=../compose.yml"),
+            422,
+            "validation_failed",
+        ),
+        (
+            format!("{base}/compose-files?repo=acme/shop&branch=-x"),
+            422,
+            "validation_failed",
+        ),
+        (
+            format!("{base}/compose-files?repo=acme/shop"),
+            422,
+            "validation_failed",
+        ),
+    ] {
+        let r = send(&state, &dev, "GET", &url, None).await;
+        assert_eq!(r.status, status, "{url} : {}", r.raw);
+        assert_eq!(r.code(), code, "{url}");
+    }
+    // Un chemin qui n'est pas un fichier Compose n'est jamais demande a GitHub.
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|q| !q.url.path().contains("/contents/.env")),
+        "fichier .env demande"
+    );
+}
+
+#[tokio::test]
+async fn compose_scan_is_rate_limited_per_account() {
+    let (state, _pg) = common::state().await;
+    let dev = login(&state, "developer").await;
+    let other = login(&state, "developer").await;
+    let url = "/api/git/providers/github/branches?repo=acme/shop";
+    for _ in 0..control_plane::http::public_limit::GITHUB_SCAN_PER_USER {
+        let r = send(&state, &dev, "GET", url, None).await;
+        assert_eq!(r.code(), "github_not_connected", "{}", r.raw);
+    }
+    let r = send(&state, &dev, "GET", url, None).await;
+    assert_eq!(r.status, 429, "{}", r.raw);
+    assert_eq!(r.code(), "rate_limited");
+    assert!(r.retry_after.is_some());
+    // Compteur par compte.
+    let r = send(&state, &other, "GET", url, None).await;
+    assert_eq!(r.code(), "github_not_connected", "{}", r.raw);
+    // Viewer : refuse avant tout compteur.
+    let viewer = login(&state, "viewer").await;
+    let r = send(&state, &viewer, "GET", url, None).await;
+    assert_eq!(r.status, 403, "{}", r.raw);
+}

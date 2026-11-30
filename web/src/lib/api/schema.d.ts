@@ -552,6 +552,68 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/git/providers/github/branches": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Branches d'un depot de l'App (developer et plus). 60 appels par minute
+         *     et par compte pour l'ensemble des routes de detection.
+         */
+        get: operations["github_branches"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/git/providers/github/compose-files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Fichiers Compose d'une branche (developer et plus), trouves dans l'arbre
+         *     Git (4 dossiers de profondeur, dossiers de dependances et de build
+         *     ignores).
+         */
+        get: operations["github_compose_files"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/git/providers/github/compose-services": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Services d'un fichier Compose (developer et plus) et service expose
+         *     recommande. Fichier de 256 Kio au plus, lu sans interpolation ni
+         *     execution, alias bornes.
+         */
+        get: operations["github_compose_services"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/git/providers/github/repos": {
         parameters: {
             query?: never;
@@ -1824,6 +1886,68 @@ export interface components {
             /** Format: double */
             value: number;
         };
+        /** @description Fichier Compose du depot. */
+        ComposeFileEntry: {
+            kind: components["schemas"]["ComposeFileKind"];
+            /** @description Chemin relatif a la racine du depot. */
+            path: string;
+        };
+        /**
+         * @description Genre d'un fichier Compose trouve.
+         * @enum {string}
+         */
+        ComposeFileKind: "canonical" | "variant" | "override";
+        /**
+         * @description Fichiers Compose d'une branche
+         *     (`GET /api/git/providers/github/compose-files`).
+         */
+        ComposeFiles: {
+            /** @description Fichier propose par defaut (jamais un `override`). */
+            default_path?: string | null;
+            /**
+             * @description Racine d'abord, puis noms canoniques, variantes, `override` (50 au
+             *     plus).
+             */
+            files: components["schemas"]["ComposeFileEntry"][];
+            /** @description Arbre tronque par GitHub, ou plus de 50 fichiers : liste incomplete. */
+            truncated: boolean;
+        };
+        /**
+         * @description Role devine d'un service Compose.
+         * @enum {string}
+         */
+        ComposeRole: "app" | "proxy" | "database" | "cache" | "queue" | "storage" | "search" | "mail" | "antivirus" | "monitoring" | "job" | "worker" | "other";
+        /**
+         * @description Service d'un fichier Compose et ses indices. Jamais la valeur d'une
+         *     variable d'environnement.
+         */
+        ComposeServiceInfo: {
+            /** @description Construit depuis le depot (`build`). */
+            build: boolean;
+            healthcheck: boolean;
+            /**
+             * @description Indication courte (« port 3000 · build », « postgres · base de
+             *     données »).
+             */
+            hint: string;
+            /** @description Image sans registre, etiquette ni digest. */
+            image?: string | null;
+            name: string;
+            /** @description Ports du conteneur (`ports`, `expose`, variable `PORT`). */
+            ports: number[];
+            /** @description Service expose le plus probable (au plus un). */
+            recommended: boolean;
+            role: components["schemas"]["ComposeRole"];
+        };
+        /**
+         * @description Services d'un fichier Compose, du plus probable au moins probable
+         *     (`GET /api/git/providers/github/compose-services`).
+         */
+        ComposeServices: {
+            /** @description Nom du service recommande, s'il y en a un. */
+            recommended?: string | null;
+            services: components["schemas"]["ComposeServiceInfo"][];
+        };
         /**
          * @description Corps de `POST /api/auth/email-verification/{token}/confirm` : mot de passe
          *     du compte, exige (12 a 1024 caracteres) pour le motif `signup`, ignore
@@ -2165,6 +2289,14 @@ export interface components {
             /** @description Page de l'App sur GitHub. */
             html_url: string;
             name: string;
+        };
+        /** @description Branches d'un depot (`GET /api/git/providers/github/branches`). */
+        GithubBranches: {
+            /** @description Noms des branches, branche par defaut en tete puis par nom. */
+            branches: string[];
+            default_branch: string;
+            /** @description Plus de branches que la limite lue (300) : liste incomplete. */
+            truncated: boolean;
         };
         /**
          * @description Manifest a soumettre a GitHub (formulaire `POST` vers `post_url`, champ
@@ -4904,6 +5036,207 @@ export interface operations {
             };
             /** @description Port interne manquant, ou IP du noeud inconnue */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    github_branches: {
+        parameters: {
+            query: {
+                /** @description `proprietaire/nom` ou URL GitHub */
+                repo: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Branches, branche par defaut en tete */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubBranches"];
+                };
+            };
+            /** @description Role insuffisant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `github_not_connected` ou `github_repo_not_found` (depot inconnu, ou App non installee) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `validation_failed` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `rate_limited` (`Retry-After`) */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `github_unavailable` */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `github_rate_limited` : limite de l'API GitHub atteinte */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    github_compose_files: {
+        parameters: {
+            query: {
+                /** @description `proprietaire/nom` ou URL GitHub */
+                repo: string;
+                /** @description Branche */
+                branch: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Fichiers Compose et fichier par defaut */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ComposeFiles"];
+                };
+            };
+            /** @description Role insuffisant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `github_not_connected`, `github_repo_not_found` ou `github_branch_not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `validation_failed` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `rate_limited` (`Retry-After`) */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `github_unavailable` */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `github_rate_limited` : limite de l'API GitHub atteinte */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    github_compose_services: {
+        parameters: {
+            query: {
+                /** @description `proprietaire/nom` ou URL GitHub */
+                repo: string;
+                /** @description Branche */
+                branch: string;
+                /** @description Chemin d'un fichier Compose du depot */
+                path: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Services, recommande en tete */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ComposeServices"];
+                };
+            };
+            /** @description Role insuffisant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `github_not_connected`, `github_repo_not_found`, `github_branch_not_found` ou `compose_file_not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `validation_failed`, `compose_file_too_large` ou `compose_file_invalid` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `rate_limited` (`Retry-After`) */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `github_unavailable` */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `github_rate_limited` : limite de l'API GitHub atteinte */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

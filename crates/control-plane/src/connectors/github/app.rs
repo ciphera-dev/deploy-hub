@@ -41,6 +41,8 @@ const API_VERSION: &str = "2022-11-28";
 const MAX_SMALL_BODY: usize = 1024 * 1024;
 /// Taille maximale d'une page de liste (installations, depots : 10 Mio).
 const MAX_LIST_BODY: usize = 10 * 1024 * 1024;
+/// Pages de 100 branches lues au plus.
+pub const MAX_BRANCH_PAGES: u32 = 3;
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/api/git/providers/github/repos", get(repos))
@@ -231,10 +233,53 @@ struct Commit {
     sha: String,
 }
 
-/// Metadonnees d'un depot (champ utilise).
+/// Metadonnees d'un depot (champs utilises).
 #[derive(Deserialize)]
 struct RepoMeta {
     id: i64,
+    #[serde(default)]
+    default_branch: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct BranchJson {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct TreeJson {
+    tree: Vec<TreeEntry>,
+    #[serde(default)]
+    truncated: bool,
+}
+
+#[derive(Deserialize)]
+struct TreeEntry {
+    path: String,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+/// Reponse de `GET /repos/{depot}/contents/{chemin}` pour un fichier.
+#[derive(Deserialize)]
+struct ContentJson {
+    #[serde(rename = "type")]
+    kind: String,
+    size: u64,
+    #[serde(default)]
+    encoding: Option<String>,
+    #[serde(default)]
+    content: Option<String>,
+}
+
+/// Contenu d'un fichier du depot.
+#[derive(Debug)]
+pub enum FileContent {
+    Bytes(Vec<u8>),
+    /// Plus grand que la borne demandee : non lu.
+    TooLarge,
+    /// Dossier, lien ou sous-module : pas un fichier.
+    NotFile,
 }
 
 #[derive(Deserialize)]
@@ -519,6 +564,125 @@ impl GithubClient {
         let commit: Commit = Self::send(request).await?;
         shared::validate::commit_sha(&commit.sha).map_err(|_| GithubError::Decode)?;
         Ok(commit.sha)
+    }
+
+    /// Branche par defaut de `repository` (`GET /repos/{depot}`).
+    pub async fn default_branch(
+        &self,
+        base: &str,
+        repository: &str,
+        token: &str,
+    ) -> Result<String, GithubError> {
+        let meta: RepoMeta = Self::send(
+            self.request(Method::GET, format!("{base}/repos/{repository}"))
+                .bearer_auth(token),
+        )
+        .await?;
+        let branch = meta.default_branch.ok_or(GithubError::Decode)?;
+        shared::validate::branch(&branch).map_err(|_| GithubError::Decode)?;
+        Ok(branch)
+    }
+
+    /// Branches de `repository` ([`MAX_BRANCH_PAGES`] pages de 100 au plus)
+    /// et `true` si la liste est coupee. Noms invalides ecartes.
+    pub async fn branches(
+        &self,
+        base: &str,
+        repository: &str,
+        token: &str,
+    ) -> Result<(Vec<String>, bool), GithubError> {
+        let mut all = Vec::new();
+        for page in 1..=MAX_BRANCH_PAGES {
+            let batch: Vec<BranchJson> = Self::send(
+                self.request(
+                    Method::GET,
+                    format!("{base}/repos/{repository}/branches?per_page=100&page={page}"),
+                )
+                .bearer_auth(token),
+            )
+            .await?;
+            let full = batch.len() >= 100;
+            all.extend(
+                batch
+                    .into_iter()
+                    .map(|b| b.name)
+                    .filter(|n| shared::validate::branch(n).is_ok()),
+            );
+            if !full {
+                return Ok((all, false));
+            }
+        }
+        Ok((all, true))
+    }
+
+    /// Chemins des fichiers de l'arbre Git du commit `sha` (recursif) et
+    /// `true` si GitHub a tronque l'arbre.
+    pub async fn tree_files(
+        &self,
+        base: &str,
+        repository: &str,
+        sha: &str,
+        token: &str,
+    ) -> Result<(Vec<String>, bool), GithubError> {
+        let tree: TreeJson = Self::send_bounded(
+            self.request(
+                Method::GET,
+                format!("{base}/repos/{repository}/git/trees/{sha}?recursive=1"),
+            )
+            .bearer_auth(token),
+            MAX_LIST_BODY,
+        )
+        .await?;
+        let files = tree
+            .tree
+            .into_iter()
+            .filter(|e| e.kind == "blob")
+            .map(|e| e.path)
+            .collect();
+        Ok((files, tree.truncated))
+    }
+
+    /// Contenu du fichier `path` (deja valide) au commit `sha`, `max`
+    /// octets au plus (taille annoncee verifiee avant le decodage).
+    pub async fn file_content(
+        &self,
+        base: &str,
+        repository: &str,
+        path: &str,
+        sha: &str,
+        token: &str,
+        max: u64,
+    ) -> Result<FileContent, GithubError> {
+        let file: ContentJson = Self::send(
+            self.request(
+                Method::GET,
+                format!("{base}/repos/{repository}/contents/{path}?ref={sha}"),
+            )
+            .bearer_auth(token),
+        )
+        .await?;
+        if file.kind != "file" {
+            return Ok(FileContent::NotFile);
+        }
+        if file.size > max {
+            return Ok(FileContent::TooLarge);
+        }
+        if file.encoding.as_deref() != Some("base64") {
+            return Err(GithubError::Decode);
+        }
+        let encoded: String = file
+            .content
+            .unwrap_or_default()
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        let bytes = STANDARD
+            .decode(encoded.as_bytes())
+            .map_err(|_| GithubError::Decode)?;
+        if bytes.len() as u64 > max {
+            return Ok(FileContent::TooLarge);
+        }
+        Ok(FileContent::Bytes(bytes))
     }
 
     /// Depots de toutes les installations de l'App, tries par nom.

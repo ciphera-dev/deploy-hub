@@ -1604,6 +1604,198 @@
         ]
       }
     },
+    "/api/git/providers/github/branches": {
+      "get": {
+        "tags": [
+          "connectors"
+        ],
+        "summary": "Branches d'un depot de l'App (developer et plus). 60 appels par minute\net par compte pour l'ensemble des routes de detection.",
+        "operationId": "github_branches",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "`proprietaire/nom` ou URL GitHub",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Branches, branche par defaut en tete",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubBranches"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role insuffisant"
+          },
+          "404": {
+            "description": "`github_not_connected` ou `github_repo_not_found` (depot inconnu, ou App non installee)"
+          },
+          "422": {
+            "description": "`validation_failed`"
+          },
+          "429": {
+            "description": "`rate_limited` (`Retry-After`)"
+          },
+          "502": {
+            "description": "`github_unavailable`"
+          },
+          "503": {
+            "description": "`github_rate_limited` : limite de l'API GitHub atteinte"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/api/git/providers/github/compose-files": {
+      "get": {
+        "tags": [
+          "connectors"
+        ],
+        "summary": "Fichiers Compose d'une branche (developer et plus), trouves dans l'arbre\nGit (4 dossiers de profondeur, dossiers de dependances et de build\nignores).",
+        "operationId": "github_compose_files",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "`proprietaire/nom` ou URL GitHub",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "branch",
+            "in": "query",
+            "description": "Branche",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Fichiers Compose et fichier par defaut",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ComposeFiles"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role insuffisant"
+          },
+          "404": {
+            "description": "`github_not_connected`, `github_repo_not_found` ou `github_branch_not_found`"
+          },
+          "422": {
+            "description": "`validation_failed`"
+          },
+          "429": {
+            "description": "`rate_limited` (`Retry-After`)"
+          },
+          "502": {
+            "description": "`github_unavailable`"
+          },
+          "503": {
+            "description": "`github_rate_limited` : limite de l'API GitHub atteinte"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/api/git/providers/github/compose-services": {
+      "get": {
+        "tags": [
+          "connectors"
+        ],
+        "summary": "Services d'un fichier Compose (developer et plus) et service expose\nrecommande. Fichier de 256 Kio au plus, lu sans interpolation ni\nexecution, alias bornes.",
+        "operationId": "github_compose_services",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "`proprietaire/nom` ou URL GitHub",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "branch",
+            "in": "query",
+            "description": "Branche",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "description": "Chemin d'un fichier Compose du depot",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Services, recommande en tete",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ComposeServices"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role insuffisant"
+          },
+          "404": {
+            "description": "`github_not_connected`, `github_repo_not_found`, `github_branch_not_found` ou `compose_file_not_found`"
+          },
+          "422": {
+            "description": "`validation_failed`, `compose_file_too_large` ou `compose_file_invalid`"
+          },
+          "429": {
+            "description": "`rate_limited` (`Retry-After`)"
+          },
+          "502": {
+            "description": "`github_unavailable`"
+          },
+          "503": {
+            "description": "`github_rate_limited` : limite de l'API GitHub atteinte"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/api/git/providers/github/repos": {
       "get": {
         "tags": [
@@ -6207,6 +6399,153 @@
           }
         }
       },
+      "ComposeFileEntry": {
+        "type": "object",
+        "description": "Fichier Compose du depot.",
+        "required": [
+          "path",
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/ComposeFileKind"
+          },
+          "path": {
+            "type": "string",
+            "description": "Chemin relatif a la racine du depot."
+          }
+        }
+      },
+      "ComposeFileKind": {
+        "type": "string",
+        "description": "Genre d'un fichier Compose trouve.",
+        "enum": [
+          "canonical",
+          "variant",
+          "override"
+        ]
+      },
+      "ComposeFiles": {
+        "type": "object",
+        "description": "Fichiers Compose d'une branche\n(`GET /api/git/providers/github/compose-files`).",
+        "required": [
+          "files",
+          "truncated"
+        ],
+        "properties": {
+          "default_path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Fichier propose par defaut (jamais un `override`)."
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ComposeFileEntry"
+            },
+            "description": "Racine d'abord, puis noms canoniques, variantes, `override` (50 au\nplus)."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "Arbre tronque par GitHub, ou plus de 50 fichiers : liste incomplete."
+          }
+        }
+      },
+      "ComposeRole": {
+        "type": "string",
+        "description": "Role devine d'un service Compose.",
+        "enum": [
+          "app",
+          "proxy",
+          "database",
+          "cache",
+          "queue",
+          "storage",
+          "search",
+          "mail",
+          "antivirus",
+          "monitoring",
+          "job",
+          "worker",
+          "other"
+        ]
+      },
+      "ComposeServiceInfo": {
+        "type": "object",
+        "description": "Service d'un fichier Compose et ses indices. Jamais la valeur d'une\nvariable d'environnement.",
+        "required": [
+          "name",
+          "role",
+          "hint",
+          "ports",
+          "build",
+          "healthcheck",
+          "recommended"
+        ],
+        "properties": {
+          "build": {
+            "type": "boolean",
+            "description": "Construit depuis le depot (`build`)."
+          },
+          "healthcheck": {
+            "type": "boolean"
+          },
+          "hint": {
+            "type": "string",
+            "description": "Indication courte (« port 3000 · build », « postgres · base de\ndonnées »)."
+          },
+          "image": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Image sans registre, etiquette ni digest."
+          },
+          "name": {
+            "type": "string"
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Ports du conteneur (`ports`, `expose`, variable `PORT`)."
+          },
+          "recommended": {
+            "type": "boolean",
+            "description": "Service expose le plus probable (au plus un)."
+          },
+          "role": {
+            "$ref": "#/components/schemas/ComposeRole"
+          }
+        }
+      },
+      "ComposeServices": {
+        "type": "object",
+        "description": "Services d'un fichier Compose, du plus probable au moins probable\n(`GET /api/git/providers/github/compose-services`).",
+        "required": [
+          "services"
+        ],
+        "properties": {
+          "recommended": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Nom du service recommande, s'il y en a un."
+          },
+          "services": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ComposeServiceInfo"
+            }
+          }
+        }
+      },
       "ConfirmEmailVerification": {
         "type": "object",
         "description": "Corps de `POST /api/auth/email-verification/{token}/confirm` : mot de passe\ndu compte, exige (12 a 1024 caracteres) pour le motif `signup`, ignore\nsinon.",
@@ -7012,6 +7351,31 @@
           },
           "name": {
             "type": "string"
+          }
+        }
+      },
+      "GithubBranches": {
+        "type": "object",
+        "description": "Branches d'un depot (`GET /api/git/providers/github/branches`).",
+        "required": [
+          "branches",
+          "default_branch",
+          "truncated"
+        ],
+        "properties": {
+          "branches": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Noms des branches, branche par defaut en tete puis par nom."
+          },
+          "default_branch": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "Plus de branches que la limite lue (300) : liste incomplete."
           }
         }
       },
