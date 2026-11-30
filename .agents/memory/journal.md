@@ -517,3 +517,7 @@ Chaque entrée indique l'agent qui l'a écrite.
 ## 2026-11-27 13:13 — Session v0.1-sdd — claude-code (orchestrateur) — Task R66 : En-tête conforme à la maquette et navigation mobile
 - fait : Pilule d'espace compacte, en-tête de la maquette (dégradé, recherche, cloche, avatar), barre d'onglets en bas et feuille Plus sur mobile, rail en tablette
 - résultat : Revue sonnet approuvée après un tour ; vitest 387/387
+
+## 2026-11-30 21:56 — Session v0.1-sdd — claude-code (orchestrateur) — Task R61 : Fichiers Compose réels acceptés sans recul de l'isolation
+- fait : Réseaux et noms neutralisés, cap_add et logging en liste blanche, ulimits bornés, montages ro copiés par build, toutes les violations listées, doc compose.md
+- résultat : Revue sécurité opus approuvée après un tour ; tests agent Windows et Linux verts, clippy 0
