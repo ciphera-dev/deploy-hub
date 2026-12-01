@@ -93,7 +93,7 @@ it("serveur en direct : cartes, graphique, conteneurs les plus gourmands et stoc
 
   const charts = screen.getByRole("region", { name: "Graphiques" });
   expect(within(charts).getByRole("img")).toHaveAccessibleName(/^CPU sur 1 h : CPU moyenne .* %, pic .*, minimum .*, dernier .*\.$/);
-  fireEvent.click(within(charts).getByRole("tab", { name: "Réseau" }));
+  fireEvent.click(within(charts).getByRole("button", { name: "Réseau" }));
   expect(within(charts).getByRole("img")).toHaveAccessibleName(/^Réseau sur 1 h : Entrant moyenne .*b\/s.*Sortant/);
   expect(within(charts).getByText("Valeurs (tableau)")).toBeInTheDocument();
 
@@ -102,7 +102,10 @@ it("serveur en direct : cartes, graphique, conteneurs les plus gourmands et stoc
   expect(within(rows[0]!).getByText("web")).toBeInTheDocument();
   expect(within(rows[1]!).getByText("postgres")).toBeInTheDocument();
   expect(within(rows[1]!).getByText("Compose")).toBeInTheDocument();
-  expect(within(rows[rows.length - 1]!).getByText("Arrêté")).toBeInTheDocument();
+  const lastRow = rows[rows.length - 1]!;
+  expect(within(lastRow).getAllByText("Arrêté").length).toBe(2);
+  // Mobile : état repris à côté du nom (colonne État masquée sous 768 px).
+  expect(lastRow.querySelector(".mon-cell-state")).toHaveTextContent("Arrêté");
   fireEvent.click(within(top).getByRole("button", { name: "Mémoire" }));
   expect(within(within(top).getAllByRole("row")[1]!).getByText("postgres")).toBeInTheDocument();
 
@@ -138,6 +141,10 @@ it("mesures périmées et agent déconnecté : « Plus de mesure depuis … »",
   expect(alert).toHaveTextContent("Plus de mesure depuis 10 min");
   expect(alert).toHaveTextContent("L'agent de ce serveur est déconnecté");
   expect(alert).toHaveTextContent("Agent injoignable");
+  // Tableau des conteneurs atténué, avec l'heure de l'état affiché.
+  const top = screen.getByRole("region", { name: "Conteneurs les plus gourmands" });
+  expect(top).toHaveClass("mon-panel--stale");
+  expect(within(top).getByText(/^État à \d{2}:\d{2}$/)).toBeInTheDocument();
   lastSocket().open();
   expect(within(hero).getByRole("status")).not.toHaveTextContent("En direct");
 });

@@ -200,12 +200,18 @@ export function MonitoringView({ data, range, onRange, onServer, live, refreshFa
             <Icon name="Activity" size={22} color="#f2f2f2" />
           </span>
           <div className="mon-hero__title">
-            <span style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-              <h1 className="mon-h1">{srv.name}</h1>
+            <span className="mon-hero__name">
+              <h1 className="mon-h1" title={srv.name}>
+                {srv.name}
+              </h1>
               <Badge tone={state.tone}>{state.text}</Badge>
             </span>
-            <span style={lbl}>
-              {srv.kind === "local" ? "Serveur local" : "Serveur distant"} · Agents : {onlineCount} / {data.servers.length} connectés
+            <span className="mon-hero__meta">
+              <span>{srv.kind === "local" ? "Serveur local" : "Serveur distant"}</span>
+              <span aria-hidden="true">·</span>
+              <span className="mon-nowrap">
+                Agents : {onlineCount} / {data.servers.length} connectés
+              </span>
             </span>
           </div>
           <span className={`mon-live${streaming ? " mon-live--on" : ""}`} role="status" aria-live="polite">
@@ -300,9 +306,9 @@ export function MonitoringView({ data, range, onRange, onServer, live, refreshFa
 
       <section aria-label="Graphiques" className="mon-card mon-panel">
         <div className="mon-panel__head">
-          <div role="tablist" aria-label="Indicateur" className="mon-seg">
+          <div role="group" aria-label="Indicateur" className="mon-seg">
             {(Object.keys(METRIC_LABEL) as Metric[]).map((m) => (
-              <button key={m} type="button" role="tab" aria-selected={metric === m} aria-pressed={metric === m} onClick={() => setMetric(m)}>
+              <button key={m} type="button" aria-pressed={metric === m} onClick={() => setMetric(m)}>
                 {METRIC_LABEL[m]}
               </button>
             ))}
@@ -327,9 +333,10 @@ export function MonitoringView({ data, range, onRange, onServer, live, refreshFa
       </section>
 
       <div className="mon-grid">
-        <section aria-label="Conteneurs les plus gourmands" className="mon-card mon-panel mon-panel--flush">
+        <section aria-label="Conteneurs les plus gourmands" className={`mon-card mon-panel mon-panel--flush${dim ? " mon-panel--stale" : ""}`}>
           <div className="mon-panel__head mon-panel__head--pad">
             <h2 className="mon-h2">Conteneurs les plus gourmands</h2>
+            {dim && lastAt != null && <span style={{ ...lbl, fontSize: 11 }}>État à {new Date(lastAt).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })}</span>}
             <span style={{ flex: 1 }} />
             <div role="group" aria-label="Trier par" className="mon-seg mon-seg--sm">
               <button type="button" aria-pressed={sortBy === "cpu"} onClick={() => setSortBy("cpu")}>
@@ -351,8 +358,12 @@ export function MonitoringView({ data, range, onRange, onServer, live, refreshFa
                     <th scope="col">#</th>
                     <th scope="col">Conteneur</th>
                     <th scope="col">CPU</th>
-                    <th scope="col">Mémoire</th>
-                    <th scope="col">État</th>
+                    <th scope="col" className="mon-col-wide">
+                      Mémoire
+                    </th>
+                    <th scope="col" className="mon-col-wide">
+                      État
+                    </th>
                   </tr>
                 </thead>
                 <tbody>
@@ -396,7 +407,17 @@ export function MonitoringView({ data, range, onRange, onServer, live, refreshFa
   );
 }
 
+function State({ running }: { running: boolean }) {
+  return (
+    <span className="mon-state">
+      <span style={{ width: 7, height: 7, borderRadius: 99, background: running ? "var(--green-500)" : "var(--red-500)" }} aria-hidden="true" />
+      {running ? "En marche" : "Arrêté"}
+    </span>
+  );
+}
+
 function ContainerRow({ c, rank }: { c: ContainerUsage; rank: number }) {
+  const mem = c.running ? formatBytes(c.mem_used_bytes) : "—";
   return (
     <tr className={c.running ? undefined : "mon-row--off"}>
       <td>{mono(rank, "var(--text-subtle)", 11)}</td>
@@ -404,6 +425,10 @@ function ContainerRow({ c, rank }: { c: ContainerUsage; rank: number }) {
         <span className="mon-cell-name">
           {mono(c.name, "var(--text-strong)")}
           {c.role === "component" && <Badge>Compose</Badge>}
+        </span>
+        {/* Mobile : colonne État masquée, état à côté du nom. */}
+        <span className="mon-only-narrow mon-cell-state">
+          <State running={c.running} />
         </span>
         <span style={{ ...lbl, fontSize: 11, display: "block", marginTop: 5 }}>
           {c.project_name}
@@ -415,13 +440,12 @@ function ContainerRow({ c, rank }: { c: ContainerUsage; rank: number }) {
           <Bar v={Math.min(100, c.cpu_percent)} />
           {mono(formatPercent(c.cpu_percent), "var(--text-body)", 11)}
         </span>
+        {/* Mobile : colonne Mémoire masquée, mémoire sous le CPU. */}
+        <span className="mon-only-narrow mon-cell-mem">Mémoire {mono(mem, "var(--text-muted)", 11)}</span>
       </td>
-      <td>{mono(c.running ? formatBytes(c.mem_used_bytes) : "—", "var(--text-muted)", 11)}</td>
-      <td>
-        <span className="mon-state">
-          <span style={{ width: 7, height: 7, borderRadius: 99, background: c.running ? "var(--green-500)" : "var(--red-500)" }} aria-hidden="true" />
-          {c.running ? "En marche" : "Arrêté"}
-        </span>
+      <td className="mon-col-wide">{mono(mem, "var(--text-muted)", 11)}</td>
+      <td className="mon-col-wide">
+        <State running={c.running} />
       </td>
     </tr>
   );
