@@ -8,7 +8,7 @@ import { createdHook, DEPLOY_HOOKS, gitSettings } from "./fixtures/git";
 import { COMPOSE_FILES, composeServices, GITHUB_BRANCHES, githubScenario } from "./fixtures/github";
 import { emptyOverview, WEB_OVERVIEW, WEB_SERVICES } from "./fixtures/overview";
 import { PROJECT_SUMMARIES, projectDetail } from "./fixtures/projects";
-import { DANGER, DEPLOY, GENERAL, NOTIFICATIONS, PANEL_DOMAIN, SECURITY, TEAM_INVITATIONS, TEAM_MEMBERS } from "./fixtures/settings";
+import { DANGER, DEPLOY, GENERAL, NOTIFICATIONS, PANEL_DOMAIN, SECURITY, TEAM_INVITATIONS, TEAM_MEMBERS, WORKSPACE } from "./fixtures/settings";
 import { exportedGlobals, GLOBAL_VARIABLES, PROJECT_VARIABLES } from "./fixtures/variables";
 
 /** Scenario choisi dans le navigateur de developpement (absent hors navigateur ou si le stockage est bloque). */
@@ -25,6 +25,9 @@ const NOT_FOUND = { error: { code: "not_found", message: "Déploiement introuvab
 // Flux en direct simule : une mesure a l'ouverture puis toutes les 10 s (serveur local
 // seulement ; le serveur distant a des mesures perimees, son flux reste muet).
 const liveMetricsLink = ws.link(/\/api\/ws\/metrics/);
+
+// Espace de la demonstration, modifiable pendant la session (fenetre « Modifier l'espace »).
+let workspace = { ...WORKSPACE };
 
 // Les handlers des ecrans sont ajoutes avec chaque ecran ; les donnees factices vivent dans ./fixtures.
 export const handlers: AnyHandler[] = [
@@ -129,6 +132,14 @@ export const handlers: AnyHandler[] = [
   http.post("*/api/team/members/:id/reset-mfa", () => new HttpResponse(null, { status: 204 })),
   http.post("*/api/team/members/:id/reset-link", () => HttpResponse.json({ link: "/reset/jeton-factice" }, { status: 201 })),
   http.post("*/api/organization/export", () => HttpResponse.json({ format: "ciphera-export", version: 1, organization: GENERAL })),
+  http.get("*/api/workspace", () => HttpResponse.json(workspace)),
+  http.patch("*/api/workspace", async ({ request }) => {
+    workspace = { ...workspace, ...((await request.json()) as object) };
+    return HttpResponse.json(workspace);
+  }),
+  // Pas d'image factice : l'avatar reste la pastille de couleur.
+  http.put("*/api/workspace/avatar", () => HttpResponse.json({ error: { code: "unsupported_media_type", message: "Envoi d'image indisponible en démonstration." } }, { status: 415 })),
+  http.delete("*/api/workspace/avatar", () => new HttpResponse(null, { status: 204 })),
 ];
 
 /** Service unique d'un projet de la liste, jamais déployé. */

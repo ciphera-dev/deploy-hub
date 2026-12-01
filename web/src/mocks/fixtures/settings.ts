@@ -7,6 +7,9 @@ type S = components["schemas"];
 
 export const GENERAL: S["GeneralSettings"] = { id: "7f2a4c10-1b2c-4d5e-8f90-a1b2c3d4e5f6", name: "Ciphera", slug: "ciphera", timezone: "Europe/Paris", language: "fr", members: 6, mfa_required: true };
 
+/** Espace courant (en-tete, menu « Espaces ») : meme organisation que GENERAL. */
+export const WORKSPACE: S["Workspace"] = { id: GENERAL.id, name: GENERAL.name, slug: GENERAL.slug ?? null, members: GENERAL.members, avatar_color: 0, avatar_url: null, theme: { preset: "default" }, can_edit: true };
+
 export const DEPLOY: S["DeploySettings"] = { auto: true, retention: 5 };
 
 export const SECURITY: S["OrgSecurity"] = { mfa_required: true, ip_allowlist: [], current_ip: "203.0.113.7", self_enrollment_required: false };

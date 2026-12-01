@@ -1,7 +1,7 @@
 import { Outlet, useMatches, useRouter, useRouterState } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Dialog } from "radix-ui";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { Forbidden } from "@/app/errors/Forbidden";
 import { Offline } from "@/app/errors/Offline";
@@ -9,6 +9,10 @@ import { ServerError } from "@/app/errors/ServerError";
 import { MUTATION_ERROR_MESSAGES, fatalError, mutationErrors, useFatalError } from "@/app/errors/fatal-error-store";
 import { useToast } from "@/design-system";
 import { fetchMe, logout, ME_QUERY_KEY, MFA_PENDING } from "@/features/auth/api";
+import { WORKSPACE_QUERY_KEY, type Workspace } from "@/features/workspace/api";
+import { applyTheme, useThemePreview } from "@/features/workspace/theme";
+import { useWorkspace, WorkspaceList } from "@/features/workspace/WorkspaceMenu";
+import { WorkspaceModal } from "@/features/workspace/WorkspaceModal";
 
 import { AppHeader } from "./AppHeader";
 import { AppSidebar } from "./AppSidebar";
@@ -16,15 +20,9 @@ import { MobileTabBar } from "./MobileTabBar";
 import { MOBILE_QUERY, TABLET_QUERY, useMedia } from "./useMedia";
 import { DashboardHeader } from "./DashboardHeader";
 
-// Fond du theme par defaut (maquette, cipheraThemeBg) : cinq lueurs radiales sur #050505.
-const PAGE_BACKGROUND = [
-  "radial-gradient(38% 60% at 8% 0%,rgba(124,77,255,.28),transparent 70%)",
-  "radial-gradient(30% 55% at 52% -10%,rgba(56,189,248,.16),transparent 70%)",
-  "radial-gradient(34% 60% at 96% 4%,rgba(249,115,22,.22),transparent 70%)",
-  "radial-gradient(40% 50% at 70% 110%,rgba(236,72,153,.14),transparent 70%)",
-  "radial-gradient(35% 50% at 0% 100%,rgba(34,192,138,.10),transparent 70%)",
-  "#050505",
-].join(",");
+// Fond de la page (maquette, cipheraThemeBg) : cinq lueurs radiales sur #050505, classe
+// `.app-shell` ; leurs couleurs (`--ws-glow-0` a `--ws-glow-4`) viennent du theme de l'espace,
+// posees par le CSSOM (`applyTheme`).
 
 // Affiche seulement si GET /api/me echoue autrement que par un 401 (ecran d'erreur plein page).
 const UNKNOWN_USER = { name: "Compte", email: "" };
@@ -59,6 +57,20 @@ export function AppShell() {
   // page se demonte, se remonte a l'echec et relance la requete, en boucle.
   const [settled, setSettled] = useState(false);
   if (!settled && !me.isPending) setSettled(true);
+  const signedIn = !!me.data && me.data !== MFA_PENDING && !me.data.mfa_enrollment_required;
+  const workspace = useWorkspace(signedIn);
+  const preview = useThemePreview();
+  const [editing, setEditing] = useState(false);
+  const shellRef = useRef<HTMLDivElement>(null);
+  const switcherRef = useRef<HTMLButtonElement>(null);
+  // Theme montre : l'apercu de la fenetre ouverte, sinon celui de l'espace (defaut sans donnees).
+  useLayoutEffect(() => {
+    if (shellRef.current) applyTheme(shellRef.current, preview ?? workspace?.theme);
+  });
+  const onWorkspaceSaved = async (updated?: Workspace) => {
+    if (updated) queryClient.setQueryData(WORKSPACE_QUERY_KEY, updated);
+    await queryClient.invalidateQueries({ queryKey: WORKSPACE_QUERY_KEY });
+  };
   const signOut = useMutation({
     mutationFn: logout,
     onSuccess: async () => {
@@ -110,8 +122,17 @@ export function AppShell() {
   else if (fatal === "server") body = <ServerError onRetry={retry} />;
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", height: "100dvh", background: PAGE_BACKGROUND }}>
-      <AppHeader user={user} collapsed={collapsed} mobile={mobile} onToggle={toggleCollapsed} onLogout={() => signOut.mutate()} />
+    <div ref={shellRef} className="app-shell" style={{ display: "flex", flexDirection: "column", height: "100dvh" }}>
+      <AppHeader
+        user={user}
+        collapsed={collapsed}
+        mobile={mobile}
+        onToggle={toggleCollapsed}
+        onLogout={() => signOut.mutate()}
+        workspace={workspace}
+        onEditWorkspace={() => setEditing(true)}
+        switcherRef={switcherRef}
+      />
       <div style={{ flex: 1, minHeight: 0, display: "flex", margin: mobile ? "0 4px 0" : "0 8px 8px", borderRadius: mobile ? 16 : 20, border: "1px solid var(--border-default)", overflow: "hidden", background: "var(--surface-app)" }}>
         {mobile ? (
           <Dialog.Root open={drawerOpen} onOpenChange={setDrawerOpen}>
@@ -128,6 +149,21 @@ export function AppShell() {
               >
                 <span className="app-sheet__grip" aria-hidden="true" />
                 <Dialog.Title className="sr-only">Plus de navigation</Dialog.Title>
+                {workspace && (
+                  <div className="app-sheet__workspace">
+                    <WorkspaceList
+                      workspace={workspace}
+                      onEdit={
+                        workspace.can_edit
+                          ? () => {
+                              setDrawerOpen(false);
+                              setEditing(true);
+                            }
+                          : undefined
+                      }
+                    />
+                  </div>
+                )}
                 <AppSidebar user={user} collapsed={false} fill navLabel="Navigation complète" onNavigate={() => setDrawerOpen(false)} onLogout={() => signOut.mutate()} />
               </Dialog.Content>
             </Dialog.Portal>
@@ -145,6 +181,7 @@ export function AppShell() {
         </main>
       </div>
       {mobile && <MobileTabBar moreRef={moreRef} moreOpen={drawerOpen} onMore={() => setDrawerOpen(true)} />}
+      {editing && workspace && <WorkspaceModal workspace={workspace} onClose={() => setEditing(false)} onSaved={onWorkspaceSaved} returnFocus={switcherRef} />}
     </div>
   );
 }

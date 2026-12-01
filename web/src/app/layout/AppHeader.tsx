@@ -1,6 +1,10 @@
 import { useRouter } from "@tanstack/react-router";
 
-import { BrandMark, Icon, IconButton, Menu, WorkspaceSwitcher } from "@/design-system";
+import type { Ref } from "react";
+
+import { BrandMark, Icon, IconButton, Menu } from "@/design-system";
+import type { Workspace } from "@/features/workspace/api";
+import { WorkspaceMenu } from "@/features/workspace/WorkspaceMenu";
 
 import { useMedia, NARROW_QUERY } from "./useMedia";
 import { accountMenuItems, type AppSidebarUser } from "./AppSidebar";
@@ -12,6 +16,12 @@ export interface AppHeaderProps {
   /** sous 768 px : pas de bouton de repli (navigation en barre d'onglets) */
   mobile?: boolean;
   onLogout?: () => void;
+  /** espace courant (GET /api/workspace) ; pilule inactive tant qu'il est inconnu */
+  workspace?: Workspace | null;
+  /** crayon du menu « Espaces » */
+  onEditWorkspace?: () => void;
+  /** pilule de l'espace (reprend le focus a la fermeture de la fenetre) */
+  switcherRef?: Ref<HTMLButtonElement>;
 }
 
 const isApple = () => typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
@@ -33,7 +43,7 @@ const HEADER_VARS = {
  * La recherche et les notifications n'ont pas encore de service : elles restent visibles
  * mais inactives (meme principe que les entrees « Bientot » de la barre laterale).
  */
-export function AppHeader({ user, collapsed, onToggle, onLogout, mobile = false }: AppHeaderProps) {
+export function AppHeader({ user, collapsed, onToggle, onLogout, mobile = false, workspace = null, onEditWorkspace, switcherRef }: AppHeaderProps) {
   const router = useRouter();
   const narrow = useMedia(NARROW_QUERY);
   const initials = (user.name || "").split(" ").map((s) => s[0]).join("").slice(0, 2).toUpperCase();
@@ -47,7 +57,7 @@ export function AppHeader({ user, collapsed, onToggle, onLogout, mobile = false 
         {!mobile && (
           <IconButton variant="ghost" size={28} icon={collapsed ? "PanelLeftOpen" : "PanelLeftClose"} label={collapsed ? "Déplier le menu" : "Replier le menu"} onClick={onToggle} />
         )}
-        <WorkspaceSwitcher collapsed={narrow} style={mobile ? { height: 40 } : undefined} />
+        <WorkspaceMenu workspace={workspace} collapsed={narrow} mobile={mobile} onEdit={() => onEditWorkspace?.()} triggerRef={switcherRef} />
       </div>
       <button type="button" className="app-header__search" aria-disabled="true" aria-label="Rechercher" title="Recherche : bientôt disponible" onClick={(e) => e.preventDefault()}>
         <Icon name="Search" size={14} />
