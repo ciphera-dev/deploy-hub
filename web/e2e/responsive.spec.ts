@@ -1,0 +1,221 @@
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+
+import { expect, test, type BrowserContext, type Page } from "@playwright/test";
+
+import { layoutIssues } from "./layout-audit";
+
+/**
+ * Controle responsive (R68) : chaque route, et les fenetres principales, a
+ * plusieurs largeurs, contre l'API simulee (serveur de developpement,
+ * VITE_MSW=1). Pour chaque couple route x largeur :
+ * - aucun defilement horizontal de la page ;
+ * - aucun texte ni controle qui sort du viewport ou que son conteneur rogne,
+ *   sauf dans une zone qui defile volontairement ou un texte a points de
+ *   suspension ;
+ * - aucun mot coupe en deux d'une ligne a l'autre ;
+ * - aucun texte qui en chevauche un autre ;
+ * - sur mobile, aucun champ de saisie en police < 16 px (zoom d'iOS au focus).
+ *
+ * Largeurs : 390 et 820 px par defaut (job e2e) ; CIPHERA_E2E_RESPONSIVE=full
+ * pour la matrice 320, 375, 390, 430, 768, 820, 1024, 1280, 1440.
+ * CIPHERA_E2E_SHOTS=<dossier> enregistre une capture par couple.
+ */
+
+const FULL = [320, 375, 390, 430, 768, 820, 1024, 1280, 1440];
+const QUICK = [390, 820];
+const WIDTHS = process.env.CIPHERA_E2E_RESPONSIVE === "full" ? FULL : QUICK;
+const SHOTS = process.env.CIPHERA_E2E_SHOTS;
+
+const P1 = "00000000-0000-4000-8000-000000000001";
+const D1 = "10000000-0000-4000-8000-000000004821";
+const IN_A_DAY = Math.floor(Date.now() / 1000) + 86_400;
+
+/**
+ * Reponses des routes que l'API simulee ne couvre pas (session, ecrans
+ * d'authentification et d'installation) : sans elles, ces ecrans resteraient
+ * vides ou en erreur et le controle ne verrait rien.
+ */
+const STUBS: [RegExp, unknown][] = [
+  [/\/api\/me$/, { id: "u1", name: "Kayron Martin", email: "kayron@example.com", role: "owner", language: "fr", csrf_token: "csrf-e2e", mfa_enrollment_required: false, avatar_url: null }],
+  [/\/api\/me\/sessions$/, []],
+  [/\/api\/me\/notification-prefs$/, { deploy_failed: true, deploy_succeeded: false, cert_expiring: true, server_unreachable: true, weekly_digest: false }],
+  [/\/api\/me\/webauthn$/, { available: true, credentials: [] }],
+  [/\/api\/auth\/webauthn\/status$/, { available: true }],
+  [/\/api\/auth\/mfa\/methods$/, { totp: true, webauthn: false, recovery: true }],
+  [/\/api\/auth\/register$/, { public_signup: true }],
+  [/\/api\/auth\/password\/forgot$/, { email_available: true }],
+  [/\/api\/auth\/invitations\/[^/]+$/, { email: "lina.moreau@example.com", name: "Lina Moreau", role: "developer", expires_at: IN_A_DAY }],
+  [/\/api\/auth\/password\/reset\/[^/]+$/, { email: "lina.moreau@example.com", expires_at: IN_A_DAY }],
+  [/\/api\/auth\/email-verification\/[^/]+$/, { email: "lina.moreau@example.com", expires_at: IN_A_DAY, purpose: "signup" }],
+  [/\/api\/setup\/status$/, { initialized: false }],
+  [
+    /\/api\/setup\/checks$/,
+    {
+      checks: [
+        { id: "database", ok: true, warning: false, detail: "Base de données joignable." },
+        { id: "tls", ok: true, warning: true, detail: "Certificat auto-signé : remplacez-le par un domaine." },
+        { id: "data_dir", ok: true, warning: false, detail: "Dossier de données accessible en écriture." },
+        { id: "docker", ok: true, warning: false, detail: "Docker Engine 27 joignable." },
+      ],
+    },
+  ],
+];
+
+async function stubApi(context: BrowserContext, extra: [RegExp, unknown][] = []) {
+  await context.route(/\/api\//, async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    const stub = [...extra, ...STUBS].find(([re]) => re.test(path));
+    if (stub) return route.fulfill({ json: stub[1] });
+    return route.fallback();
+  });
+}
+
+interface Scenario {
+  name: string;
+  path: string;
+  /** Ce qui doit etre affiche avant le controle. */
+  ready: (page: Page) => Promise<void>;
+  /** Interaction avant le controle (ouvrir une fenetre, avancer d'une etape). */
+  act?: (page: Page, width: number) => Promise<void>;
+  /** Scenario de l'API simulee (cle localStorage lue par src/mocks/handlers.ts). */
+  storage?: Record<string, string>;
+  /** Reponses propres au scenario, prioritaires sur STUBS. */
+  stubs?: [RegExp, unknown][];
+}
+
+const heading = (name: string | RegExp) => async (page: Page) => {
+  await expect(page.getByRole("heading", { name }).first()).toBeAttached();
+};
+const text = (value: string | RegExp) => async (page: Page) => {
+  await expect(page.getByText(value).first()).toBeAttached();
+};
+
+const SCENARIOS: Scenario[] = [
+  // Authentification et installation
+  { name: "connexion", path: "/login", ready: heading("Connectez-vous à Ciphera") },
+  { name: "connexion-expiree", path: "/login?expired=1", ready: heading("Session expirée") },
+  { name: "second-facteur", path: "/2fa", ready: text("Votre infrastructure, sur vos serveurs") },
+  {
+    name: "2fa-obligatoire",
+    path: "/2fa-setup",
+    stubs: [[/\/api\/me$/, { id: "u1", name: "Kayron Martin", email: "kayron@example.com", role: "developer", language: "fr", csrf_token: "csrf-e2e", mfa_enrollment_required: true, avatar_url: null }]],
+    ready: async (page) => expect(page.getByRole("dialog")).toBeVisible(),
+  },
+  { name: "inscription", path: "/register", ready: async (page) => expect(page.locator("h1").first()).toBeAttached() },
+  { name: "mot-de-passe-oublie", path: "/reset", ready: async (page) => expect(page.locator("h1").first()).toBeAttached() },
+  { name: "reinitialisation", path: "/reset/jeton-factice", ready: async (page) => expect(page.locator("h1").first()).toBeAttached() },
+  { name: "invitation", path: "/invite/jeton-factice", ready: async (page) => expect(page.locator("h1").first()).toBeAttached() },
+  { name: "verification-email", path: "/verify-email/jeton-factice", ready: async (page) => expect(page.locator("h1").first()).toBeAttached() },
+  { name: "installation", path: "/setup#token=jeton-factice", ready: text("Base de données joignable.") },
+  // Panneau
+  { name: "vue-ensemble", path: "/", ready: text("Déploiements récents") },
+  { name: "projets", path: "/projects", ready: text("ciphera-web") },
+  {
+    name: "nouveau-projet",
+    path: "/projects",
+    ready: text("ciphera-web"),
+    act: async (page) => {
+      await page.getByRole("button", { name: "Importer un dépôt" }).click();
+      await expect(page.getByRole("dialog", { name: "Nouveau projet" })).toBeVisible();
+    },
+  },
+  {
+    name: "nouveau-projet-configuration",
+    path: "/projects",
+    ready: text("ciphera-web"),
+    act: async (page) => {
+      await page.getByRole("button", { name: "Importer un dépôt" }).click();
+      const dialog = page.getByRole("dialog", { name: "Nouveau projet" });
+      await dialog.getByRole("textbox", { name: "Dépôt GitHub" }).fill("ciphera/exemple");
+      await dialog.getByRole("button", { name: "Continuer" }).click();
+      await expect(dialog.getByText("Méthode de build")).toBeVisible();
+    },
+  },
+  { name: "projet", path: `/projects/${P1}`, ready: text("Activité récente") },
+  { name: "projet-services", path: `/projects/${P1}/services`, ready: heading("ciphera-web") },
+  { name: "projet-deploiements", path: `/projects/${P1}/deployments`, ready: heading("ciphera-web") },
+  { name: "projet-journaux", path: `/projects/${P1}/logs`, ready: heading("ciphera-web") },
+  { name: "projet-domaines", path: `/projects/${P1}/domains`, ready: text("app.example.com") },
+  { name: "projet-git", path: `/projects/${P1}/git`, ready: heading("ciphera-web") },
+  { name: "projet-variables", path: `/projects/${P1}/variables`, ready: heading("ciphera-web") },
+  { name: "deploiements", path: "/deployments", ready: text("Push sur main") },
+  { name: "deploiement", path: `/deployments/${D1}`, ready: text("Clonage") },
+  { name: "monitoring", path: "/monitoring", ready: heading("Monitoring") },
+  { name: "connecteurs", path: "/connectors", ready: text("GitHub") },
+  {
+    name: "connecteur-github",
+    path: "/connectors",
+    storage: { "ciphera.msw.github": "several" },
+    ready: text("GitHub"),
+    act: async (page) => {
+      await page.getByRole("button", { name: "Configurer" }).first().click();
+      await expect(page.getByRole("dialog", { name: "Configuration de GitHub" })).toBeVisible();
+    },
+  },
+  { name: "variables", path: "/variables", ready: heading(/Variables/) },
+  { name: "profil", path: "/profile", ready: text("kayron@example.com") },
+  { name: "parametres-general", path: "/settings/general", ready: text("Organisation") },
+  { name: "parametres-domaine", path: "/settings/panel-domain", ready: text("Domaine principal") },
+  { name: "parametres-deploiements", path: "/settings/deployments", ready: heading("Paramètres") },
+  { name: "parametres-notifications", path: "/settings/notifications", ready: text("Serveur SMTP") },
+  { name: "parametres-securite", path: "/settings/security", ready: heading("Paramètres") },
+  { name: "parametres-equipe", path: "/settings/team", ready: text("Rôles et permissions") },
+  { name: "parametres-danger", path: "/settings/danger", ready: text("Supprimer l'organisation") },
+  { name: "raccourcis", path: "/shortcuts", ready: heading(/Raccourcis/) },
+  { name: "page-introuvable", path: "/cette/page/nexiste/pas", ready: heading("Page introuvable") },
+  {
+    name: "menu-compte",
+    path: "/",
+    ready: text("Déploiements récents"),
+    act: async (page) => {
+      await page.getByRole("button", { name: "Mon compte", exact: true }).click();
+      await expect(page.getByRole("menu")).toBeVisible();
+    },
+  },
+  {
+    name: "feuille-plus",
+    path: "/",
+    ready: text("Déploiements récents"),
+    act: async (page, width) => {
+      if (width >= 768) return;
+      await page.getByRole("button", { name: "Plus" }).click();
+      await expect(page.getByRole("dialog")).toBeVisible();
+    },
+  },
+];
+
+for (const width of WIDTHS) {
+  const mobile = width < 768;
+  test.describe(`${width} px`, () => {
+    test.use({ viewport: { width, height: mobile ? 844 : 1000 }, isMobile: mobile, hasTouch: width < 1024 });
+
+    for (const s of SCENARIOS) {
+      test(`${s.name} (${s.path})`, async ({ page, context }) => {
+        await stubApi(context, s.stubs);
+        if (s.storage) {
+          await context.addInitScript((entries) => {
+            for (const [k, v] of Object.entries(entries)) localStorage.setItem(k, v);
+          }, s.storage);
+        }
+        await page.goto(s.path);
+        await s.ready(page);
+        await s.act?.(page, width);
+        await page.evaluate(() => document.fonts.ready);
+        // Animations d'entree (fenetres, etapes) terminees avant de mesurer.
+        await page.waitForTimeout(300);
+        const issues = await page.evaluate(layoutIssues, mobile);
+        if (SHOTS) {
+          // Capture de toute la page : le contenu defile dans <main>, la fenetre est agrandie d'autant.
+          const extra = await page.evaluate(() => Math.max(0, ...Array.from(document.querySelectorAll("main")).map((m) => m.scrollHeight - m.clientHeight)));
+          const size = page.viewportSize()!;
+          await page.setViewportSize({ width: size.width, height: Math.min(4000, size.height + extra) });
+          await page.waitForTimeout(200);
+          mkdirSync(SHOTS, { recursive: true });
+          await page.screenshot({ path: join(SHOTS, `${s.name}-${width}.png`) });
+        }
+        expect(issues, `${s.path} à ${width} px`).toEqual([]);
+      });
+    }
+  });
+}
