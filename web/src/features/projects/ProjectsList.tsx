@@ -4,6 +4,7 @@ import { useState, type CSSProperties } from "react";
 import cloudflareMark from "@/assets/images/cloudflare/cloudflare-mark.png";
 import githubMark from "@/assets/images/connectors/github-mark.png";
 import supabaseMark from "@/assets/images/connectors/supabase-mark.png";
+import { KEEP_PAGE_ON_REFETCH_ERROR } from "@/app/query-client";
 import { Button, Icon, Menu, Tabs, type IconName } from "@/design-system";
 import { POLL_MS } from "@/features/deployments/api";
 import { stageLabel } from "@/features/deployments/format";
@@ -43,8 +44,8 @@ type SortKey = "name" | "status" | "updated_at";
 export function ProjectsList({ open }: { open: (id: string) => void }) {
   const queryClient = useQueryClient();
   // Relue tant qu'un deploiement est en cours : l'echec (ou la mise en ligne)
-  // apparait sans recharger la page.
-  const projects = useQuery({ queryKey: PROJECTS_QUERY_KEY, queryFn: fetchProjects, refetchInterval: (q) => (q.state.data?.some((p) => p.status === "building") ? POLL_MS : false) });
+  // apparait sans recharger la page. Une relecture en echec garde la liste affichee.
+  const projects = useQuery({ queryKey: PROJECTS_QUERY_KEY, queryFn: fetchProjects, meta: KEEP_PAGE_ON_REFETCH_ERROR, refetchInterval: (q) => (q.state.data?.some((p) => p.status === "building") ? POLL_MS : false) });
   const [tab, setTab] = useState<Filter>("all");
   const [expanded, setExpanded] = useState<string | null>(null);
   const [hover, setHover] = useState<string | null>(null);

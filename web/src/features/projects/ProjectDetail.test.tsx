@@ -2,11 +2,13 @@ import { createMemoryHistory } from "@tanstack/react-router";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
-import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 
 import { AppProviders, createAppQueryClient } from "@/app/providers";
 import { createAppRouter } from "@/app/router";
+import { POLL_MS, type Deployment } from "@/features/deployments/api";
 import { setCsrfToken } from "@/lib/api/csrf";
+import { queuedDeployment } from "@/mocks/fixtures/deployments";
 import { emptyOverview } from "@/mocks/fixtures/overview";
 import { PROJECT_SUMMARIES, projectDetail } from "@/mocks/fixtures/projects";
 
@@ -69,6 +71,38 @@ it("Redémarrer : POST /restart avec le jeton CSRF, refus du serveur affiché", 
   status = 409;
   restart.click();
   expect(await screen.findByText("Aucun déploiement en ligne à redémarrer.")).toBeInTheDocument();
+});
+
+it("R63 : un projet en ligne redéployé puis en échec affiche l'indice sans recharger", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    const online = PROJECT_SUMMARIES.find((p) => p.name === "ciphera-web")!;
+    let project = projectDetail(online);
+    let deployments: Deployment[] = [];
+    server.use(
+      http.get("*/api/projects/:id", () => HttpResponse.json(project)),
+      http.get("*/api/deployments", () => HttpResponse.json(deployments)),
+      http.post("*/api/projects/:id/redeploy", () => {
+        deployments = [{ ...queuedDeployment(online.id), project_id: online.id }];
+        return HttpResponse.json(deployments[0], { status: 201 });
+      }),
+    );
+    mount(`/projects/${online.id}`);
+    await screen.findByRole("heading", { name: "ciphera-web" }, { timeout: 5000 });
+    const redeploy = screen.getByRole("button", { name: "Redéployer" });
+    await waitFor(() => expect(redeploy).toBeEnabled());
+    redeploy.click();
+    expect(await screen.findByText("Déploiement #4900 lancé")).toBeInTheDocument();
+    // La nouvelle version échoue ; l'ancienne sert toujours, le projet reste « En ligne ».
+    deployments = [{ ...deployments[0]!, status: "failed" }];
+    project = { ...project, last_failure: { stage: "healthcheck" } };
+    expect(screen.queryByText("Dernier déploiement en échec")).toBeNull();
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect(await screen.findByText("Dernier déploiement en échec")).toBeInTheDocument();
+    expect(screen.getAllByText("En ligne").length).toBeGreaterThan(0);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("onglets : Aperçu, Services, Déploiements, Logs, Variables, Domaines et Git sont des liens", async () => {

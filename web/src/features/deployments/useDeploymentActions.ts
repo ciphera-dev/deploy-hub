@@ -1,8 +1,9 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { useToast } from "@/design-system";
 import { fetchMe, ME_QUERY_KEY, MFA_PENDING } from "@/features/auth/api";
+import { PROJECTS_QUERY_KEY } from "@/features/projects/api";
 
 import { activeQueryKey, cancelDeployment, createDeployment, DEPLOYMENTS_QUERY_KEY, hasActiveDeployment, deploymentsQueryKey, fetchDeployments, pollWhileActive, rollbackDeployment, type ActionResult, type Deployment } from "./api";
 import { inProgress } from "./format";
@@ -39,11 +40,20 @@ export function useDeploymentActions(projectId: string | undefined) {
   // Même clé que la liste du projet : une seule requête.
   const list = useQuery({ queryKey: deploymentsQueryKey(projectId), queryFn: () => fetchDeployments(projectId), refetchInterval: (q) => pollWhileActive(q.state.data) });
   const runningFor = (id: string | undefined) => inProgress(list.data?.filter((d) => d.project_id === id));
+  // Un projet en ligne reste `running` pendant un redéploiement : sa ligne et son en-tête
+  // (statut, « Dernier déploiement en échec ») sont relus quand les déploiements cessent d'être actifs.
+  const active = projectId ? runningFor(projectId) : inProgress(list.data);
+  const wasActive = useRef(active);
+  useEffect(() => {
+    if (wasActive.current && !active) void client.invalidateQueries({ queryKey: PROJECTS_QUERY_KEY });
+    wasActive.current = active;
+  }, [active, client]);
 
   const run = async (call: () => Promise<ActionResult>, done: (d: Deployment) => string) => {
     const result = await call();
     flash(result.ok ? done(result.deployment) : result.message, result.ok ? undefined : 5000);
-    if (result.ok) await client.invalidateQueries({ queryKey: DEPLOYMENTS_QUERY_KEY });
+    // Préfixe `["projects"]` : liste et détail des projets, relus au lancement comme à la fin.
+    if (result.ok) await Promise.all([client.invalidateQueries({ queryKey: DEPLOYMENTS_QUERY_KEY }), client.invalidateQueries({ queryKey: PROJECTS_QUERY_KEY })]);
     return result;
   };
 
