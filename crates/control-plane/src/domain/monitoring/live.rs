@@ -200,13 +200,29 @@ impl MetricsHub {
         send.then_some(sample)
     }
 
-    fn send(&self, server: Uuid, message: LiveMetrics) {
+    /// Garde et diffuse `message`, sauf s'il n'est pas plus recent que le
+    /// dernier garde : deux taches de diffusion (une base lente) peuvent
+    /// finir dans le desordre, et l'ancienne mesure ne remplace jamais la
+    /// nouvelle. Renvoie vrai si le message est diffuse.
+    fn send(&self, server: Uuid, message: LiveMetrics) -> bool {
         let message = Arc::new(message);
-        if let Some(l) = lock(&self.0.last).get_mut(&server) {
+        {
+            let mut last = lock(&self.0.last);
+            let Some(l) = last.get_mut(&server) else {
+                // Serveur oublie entre-temps : rien a diffuser.
+                return false;
+            };
+            if l.message
+                .as_ref()
+                .is_some_and(|kept| kept.point.t >= message.point.t)
+            {
+                return false;
+            }
             l.message = Some(message.clone());
         }
         // Aucun lecteur : rien a faire.
         let _ = self.0.tx.send(message);
+        true
     }
 
     /// Diffuse la mesure `m` de l'agent `server` recue a `at` (secondes
@@ -299,7 +315,7 @@ impl MetricsHub {
             )
             .collect();
         sort_containers(&mut containers);
-        self.send(
+        let _ = self.send(
             server,
             LiveMetrics {
                 server_id: server.to_string(),
@@ -358,6 +374,32 @@ mod tests {
         let next = hub.observe(s, &m(1010), 120.0).expect("diffusee");
         assert_eq!(next.rx, Some(100.0));
         assert_eq!(next.tx, Some(50.0));
+    }
+
+    fn message(server: Uuid, t: i64) -> LiveMetrics {
+        LiveMetrics {
+            server_id: server.to_string(),
+            point: point(&Sample {
+                t: t as f64 / 1000.0,
+                ..live_sample(&m(0), 0.0, None)
+            }),
+            containers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_older_message_finishing_late_never_replaces_the_newer_one() {
+        let hub = MetricsHub::default();
+        let s = Uuid::new_v4();
+        let mut rx = hub.subscribe();
+        hub.observe(s, &m(0), 100.0);
+        assert!(hub.send(s, message(s, 110_000)));
+        // Tache de la mesure precedente, finie apres (base lente).
+        assert!(!hub.send(s, message(s, 105_000)));
+        assert!(!hub.send(s, message(s, 110_000)), "meme instant");
+        assert_eq!(hub.latest(s).unwrap().point.t, 110_000);
+        assert_eq!(rx.try_recv().unwrap().point.t, 110_000);
+        assert!(rx.try_recv().is_err(), "l'ancienne n'est pas diffusee");
     }
 
     #[test]
