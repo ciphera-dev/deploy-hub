@@ -118,10 +118,13 @@ async fn load(conn: &mut PgConnection, role: &str) -> Result<Workspace, ApiError
             colors: None,
         }
     };
+    // `id` et `slug` : seulement pour qui peut modifier (comme
+    // `GET /api/settings/general`) ; le nombre de membres reste visible.
+    let editor = can_edit(role);
     Ok(Workspace {
-        id: id.to_string(),
+        id: editor.then(|| id.to_string()),
         name,
-        slug,
+        slug: slug.filter(|_| editor),
         members,
         avatar_color: u8::try_from(color)
             .ok()
@@ -129,7 +132,7 @@ async fn load(conn: &mut PgConnection, role: &str) -> Result<Workspace, ApiError
             .unwrap_or(0),
         avatar_url: avatar_version.map(avatar_url),
         theme,
-        can_edit: can_edit(role),
+        can_edit: editor,
     })
 }
 
@@ -231,32 +234,41 @@ async fn get_avatar(
     uri: Uri,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let row: Option<(Vec<u8>, i64)> = sqlx::query_as(
+    let missing = || ApiError::new(404, "not_found", "Aucun avatar.");
+    let common = |version: i64| {
+        let cache = if requested_version(&uri) == Some(version) {
+            "private, max-age=31536000, immutable"
+        } else {
+            "private, no-cache"
+        };
+        [
+            (header::CONTENT_TYPE, "image/png".to_string()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (header::CACHE_CONTROL, cache.to_string()),
+            (header::CONTENT_DISPOSITION, "inline".to_string()),
+            (header::ETAG, etag(version)),
+        ]
+    };
+    // Version d'abord : un 304 ne lit pas l'image.
+    let version: i64 = sqlx::query_scalar(
+        "SELECT (extract(epoch FROM updated_at) * 1000)::bigint FROM instance_avatar LIMIT 1",
+    )
+    .fetch_optional(&state.db)
+    .await
+    .map_err(db("lecture de l'avatar de l'espace"))?
+    .ok_or_else(missing)?;
+    if not_modified(&headers, &etag(version)) {
+        return Ok((StatusCode::NOT_MODIFIED, common(version)).into_response());
+    }
+    // Image et version relues ensemble (un envoi a pu passer entre-temps).
+    let (png, version): (Vec<u8>, i64) = sqlx::query_as(
         "SELECT png, (extract(epoch FROM updated_at) * 1000)::bigint FROM instance_avatar LIMIT 1",
     )
     .fetch_optional(&state.db)
     .await
-    .map_err(db("lecture de l'avatar de l'espace"))?;
-    let Some((png, version)) = row else {
-        return Err(ApiError::new(404, "not_found", "Aucun avatar."));
-    };
-    let cache = if requested_version(&uri) == Some(version) {
-        "private, max-age=31536000, immutable"
-    } else {
-        "private, no-cache"
-    };
-    let tag = etag(version);
-    let common = [
-        (header::CONTENT_TYPE, "image/png".to_string()),
-        (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
-        (header::CACHE_CONTROL, cache.to_string()),
-        (header::CONTENT_DISPOSITION, "inline".to_string()),
-        (header::ETAG, tag.clone()),
-    ];
-    if not_modified(&headers, &tag) {
-        return Ok((StatusCode::NOT_MODIFIED, common).into_response());
-    }
-    Ok((common, png).into_response())
+    .map_err(db("lecture de l'avatar de l'espace"))?
+    .ok_or_else(missing)?;
+    Ok((common(version), png).into_response())
 }
 
 /// `PUT /api/workspace/avatar` : corps brut, format lu dans les octets.
@@ -309,6 +321,7 @@ async fn put_avatar(
             AvatarError::Invalid => {
                 invalid("Image illisible ou trop grande (1024 x 1024 au plus).")
             }
+            AvatarError::Shape => invalid(avatar::SHAPE_MESSAGE),
         })?;
 
     let mut tx = state.db.begin().await.map_err(db("transaction"))?;

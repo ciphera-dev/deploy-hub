@@ -94,12 +94,16 @@ impl WorkspaceTheme {
 /// Reponse de `GET|PATCH /api/workspace`.
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
 pub struct Workspace {
-    /// Identifiant de l'instance.
-    pub id: String,
+    /// Identifiant de l'instance : renvoye seulement aux comptes qui peuvent
+    /// modifier l'espace (`can_edit`), absent sinon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub name: String,
-    /// Identifiant court de l'organisation (Parametres › General).
+    /// Identifiant court de l'organisation (Parametres › General) : comme
+    /// `id`, seulement pour `can_edit` (et absent s'il n'est pas defini).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slug: Option<String>,
-    /// Comptes de l'organisation.
+    /// Comptes de l'organisation (visible de tous les membres).
     pub members: i64,
     /// Pastille de l'avatar sans image (0 a 3).
     pub avatar_color: u8,
@@ -189,7 +193,7 @@ pub fn get_workspace_avatar() {}
         (status = 404, description = "Instance non configuree"),
         (status = 413, description = "Plus de 512 Kio"),
         (status = 415, description = "Format autre que PNG, JPEG ou WebP"),
-        (status = 422, description = "Image illisible ou plus grande que 1024 x 1024"),
+        (status = 422, description = "Image illisible, plus grande que 1024 x 1024, plus petite que 16 x 16 ou plus allongee que 4:1"),
         (status = 429, description = "Trop d'envois ; en-tete Retry-After"),
     )
 )]

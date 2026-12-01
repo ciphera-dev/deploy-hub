@@ -186,7 +186,7 @@ async fn avatar_rejects_svg_and_oversize() {
     assert_eq!(r.status, 413, "{}", r.raw);
 
     // Signature PNG, contenu illisible.
-    let mut broken = png(4, 4);
+    let mut broken = png(32, 32);
     broken.truncate(40);
     let r = upload(&state, &who, "image/png", broken).await;
     assert_eq!(r.status, 422, "{}", r.raw);
@@ -196,6 +196,20 @@ async fn avatar_rejects_svg_and_oversize() {
         let r = upload(&state, &who, "image/png", png(w, h)).await;
         assert_eq!(r.status, 422, "{w}x{h} : {}", r.raw);
     }
+    // Dans les limites mais tres allongee (autrefois agrandie a 1048576 x 256
+    // avant recadrage) ou trop petite : refusee a l'en-tete, message clair.
+    // Un compte par envoi : la limite de debit (5 par minute) n'interfere pas.
+    for (i, (w, h)) in [(4096, 1), (1, 4096), (1024, 255), (15, 15)]
+        .into_iter()
+        .enumerate()
+    {
+        let email = format!("forme-{i}@example.com");
+        add_user(&state, &email).await;
+        let other = session(&state, &email).await;
+        let r = upload(&state, &other, "image/png", png(w, h)).await;
+        assert_eq!(r.status, 422, "{w}x{h} : {}", r.raw);
+        assert!(r.raw.contains("4:1"), "{w}x{h} : {}", r.raw);
+    }
 
     // Sans jeton CSRF : refuse.
     let r = call(
@@ -204,7 +218,7 @@ async fn avatar_rejects_svg_and_oversize() {
         "/api/me/avatar",
         Req {
             cookie: Some(&who.0),
-            bytes: Some(("image/png", png(8, 8))),
+            bytes: Some(("image/png", png(32, 32))),
             ..Req::default()
         },
     )
@@ -1081,14 +1095,14 @@ async fn avatar_uploads_are_rate_limited_per_account() {
     let who = session(&state, EMAIL).await;
     let bob = session(&state, "bob@example.com").await;
     for _ in 0..5 {
-        let r = upload(&state, &who, "image/png", png(8, 8)).await;
+        let r = upload(&state, &who, "image/png", png(32, 32)).await;
         assert_eq!(r.status, 200, "{}", r.raw);
     }
-    let r = upload(&state, &who, "image/png", png(8, 8)).await;
+    let r = upload(&state, &who, "image/png", png(32, 32)).await;
     assert_eq!(r.status, 429, "{}", r.raw);
     assert!(header(&r, "retry-after").parse::<u64>().unwrap() >= 1);
     // Autre compte : non concerne.
-    let r = upload(&state, &bob, "image/png", png(8, 8)).await;
+    let r = upload(&state, &bob, "image/png", png(32, 32)).await;
     assert_eq!(r.status, 200, "{}", r.raw);
 }
 

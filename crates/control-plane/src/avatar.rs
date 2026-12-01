@@ -33,6 +33,10 @@ pub const MAX_DIMENSION: u32 = 4096;
 /// decodeurs ne la respectent pas tous : la borne effective est le plafond de
 /// dimensions, controle a l'en-tete (4096 x 4096 RGBA = 64 Mio).
 pub const MAX_ALLOC: u64 = 64 * 1024 * 1024;
+/// Cote minimal de l'image envoyee, en pixels.
+pub const MIN_DIMENSION: u32 = 16;
+/// Rapport maximal entre le grand et le petit cote (4:1).
+pub const MAX_RATIO: u32 = 4;
 /// Decodages simultanes, tous comptes confondus.
 pub const MAX_CONCURRENT: usize = 2;
 /// Envois decodes par compte dans `UPLOAD_WINDOW`.
@@ -71,6 +75,20 @@ pub enum AvatarError {
     Unsupported,
     /// Format reconnu mais image illisible, ou dimensions hors limites.
     Invalid,
+    /// Image trop petite (cote < `MIN_DIMENSION`) ou trop allongee (rapport
+    /// superieur a `MAX_RATIO`:1).
+    Shape,
+}
+
+/// Message de refus d'une image trop petite ou trop allongee (422).
+pub const SHAPE_MESSAGE: &str =
+    "Image trop petite ou trop allongée : 16 x 16 pixels au moins, rapport 4:1 au plus.";
+
+/// `true` si les dimensions annoncees donnent un avatar raisonnable : chaque
+/// cote d'au moins `MIN_DIMENSION` pixels, rapport d'au plus `MAX_RATIO`:1.
+pub fn acceptable_shape(width: u32, height: u32) -> bool {
+    let (short, long) = (width.min(height), width.max(height));
+    short >= MIN_DIMENSION && u64::from(long) <= u64::from(short) * u64::from(MAX_RATIO)
 }
 
 /// Format accepte, lu dans les premiers octets.
@@ -165,14 +183,28 @@ pub fn process_with(bytes: &[u8], bounds: Bounds) -> Result<Vec<u8>, AvatarError
     if width == 0 || height == 0 || width > bounds.max_dimension || height > bounds.max_dimension {
         return Err(AvatarError::Invalid);
     }
+    // Forme controlee a l'en-tete, avant le decodage des pixels.
+    if !acceptable_shape(width, height) {
+        return Err(AvatarError::Shape);
+    }
     // Orientation EXIF lue avant de jeter les metadonnees (photo de telephone).
     let orientation = decoder.orientation().ok();
     let mut img = DynamicImage::from_decoder(decoder).map_err(|_| AvatarError::Invalid)?;
     if let Some(orientation) = orientation {
         img.apply_orientation(orientation);
     }
+    // Carre central d'abord, puis reduction : aucune image intermediaire ne
+    // depasse l'image decodee (`resize_to_fill` agrandirait d'abord l'image
+    // pour couvrir le carre, ce qui explose sur une image tres allongee).
+    let side = img.width().min(img.height());
     let square = img
-        .resize_to_fill(SIZE, SIZE, FilterType::Lanczos3)
+        .crop_imm(
+            (img.width() - side) / 2,
+            (img.height() - side) / 2,
+            side,
+            side,
+        )
+        .resize_exact(SIZE, SIZE, FilterType::Lanczos3)
         .to_rgba8();
     let mut out = Vec::new();
     image::codecs::png::PngEncoder::new(&mut out)
@@ -275,17 +307,21 @@ mod tests {
         assert_eq!(WORKSPACE.max_bytes, 512 * 1024);
         assert_eq!(WORKSPACE.max_dimension, 1024);
         // 1024 accepte, 1025 refuse a la lecture de l'en-tete.
-        assert!(process_with(&encode(ImageFormat::Png, 1024, 1), WORKSPACE).is_ok());
+        assert!(process_with(&encode(ImageFormat::Png, 1024, 256), WORKSPACE).is_ok());
         assert_eq!(
-            process_with(&encode(ImageFormat::Png, 1025, 1), WORKSPACE),
+            process_with(&encode(ImageFormat::Png, 1025, 300), WORKSPACE),
             Err(AvatarError::Invalid)
         );
         assert_eq!(
-            process_with(&encode(ImageFormat::Png, 1, 1025), WORKSPACE),
+            process_with(&encode(ImageFormat::Png, 300, 1025), WORKSPACE),
             Err(AvatarError::Invalid)
         );
         // Accepte pour un compte, refuse pour l'espace.
-        assert!(process(&encode(ImageFormat::Png, 2000, 1)).is_ok());
+        assert!(process(&encode(ImageFormat::Png, 2000, 600)).is_ok());
+        assert_eq!(
+            process_with(&encode(ImageFormat::Png, 2000, 600), WORKSPACE),
+            Err(AvatarError::Invalid)
+        );
         // Taille : refus avant toute lecture du format.
         let mut big = encode(ImageFormat::Png, 1, 1);
         big.resize(WORKSPACE.max_bytes + 1, 0);
@@ -300,7 +336,7 @@ mod tests {
     #[test]
     fn polyglot_payload_does_not_survive() {
         // PNG valide suivi d'un document HTML : seuls les pixels sont gardes.
-        let mut poly = encode(ImageFormat::Png, 8, 8);
+        let mut poly = encode(ImageFormat::Png, 32, 32);
         poly.extend_from_slice(b"<html><script>alert(1)</script></html>");
         let out = process_with(&poly, WORKSPACE).unwrap();
         assert!(!out.windows(7).any(|w| w == b"<script"));
@@ -378,6 +414,60 @@ mod tests {
             process(&encode(ImageFormat::Png, 1, MAX_DIMENSION + 1)),
             Err(AvatarError::Invalid)
         );
-        assert!(process(&encode(ImageFormat::Png, 1, 1)).is_ok());
+        assert!(process(&encode(ImageFormat::Png, 16, 16)).is_ok());
+    }
+
+    fn assert_square(out: &[u8]) {
+        let img = image::load_from_memory(out).unwrap();
+        assert_eq!((img.width(), img.height()), (SIZE, SIZE));
+    }
+
+    #[test]
+    fn elongated_or_tiny_images_are_refused_before_decoding() {
+        // Images tres allongees : autrefois agrandies a 262144 x 256 (espace)
+        // ou 1048576 x 256 (profil) avant recadrage. Refusees a l'en-tete.
+        for (w, h) in [(1024, 1), (1, 1024)] {
+            assert_eq!(
+                process_with(&encode(ImageFormat::Png, w, h), WORKSPACE),
+                Err(AvatarError::Shape),
+                "{w}x{h}"
+            );
+        }
+        assert_eq!(
+            process(&encode(ImageFormat::Png, 4096, 1)),
+            Err(AvatarError::Shape)
+        );
+        assert_eq!(
+            process(&encode(ImageFormat::Png, 1, 4096)),
+            Err(AvatarError::Shape)
+        );
+        // Trop petite.
+        assert_eq!(
+            process(&encode(ImageFormat::Png, 15, 15)),
+            Err(AvatarError::Shape)
+        );
+        assert_eq!(
+            process_with(&encode(ImageFormat::Png, 15, 15), WORKSPACE),
+            Err(AvatarError::Shape)
+        );
+        // 4:1 exactement accepte, au-dela refuse.
+        assert_square(&process_with(&encode(ImageFormat::Png, 1024, 256), WORKSPACE).unwrap());
+        assert_square(&process_with(&encode(ImageFormat::Png, 64, 256), WORKSPACE).unwrap());
+        assert_eq!(
+            process_with(&encode(ImageFormat::Png, 1024, 255), WORKSPACE),
+            Err(AvatarError::Shape)
+        );
+        assert_square(&process(&encode(ImageFormat::Png, 4096, 1024)).unwrap());
+        assert_square(&process(&encode(ImageFormat::Png, 16, 16)).unwrap());
+    }
+
+    #[test]
+    fn shape_rule() {
+        assert!(acceptable_shape(16, 16));
+        assert!(acceptable_shape(16, 64));
+        assert!(!acceptable_shape(16, 65));
+        assert!(!acceptable_shape(15, 20));
+        assert!(!acceptable_shape(0, 0));
+        assert!(acceptable_shape(u32::MAX / 4, u32::MAX / 4));
     }
 }

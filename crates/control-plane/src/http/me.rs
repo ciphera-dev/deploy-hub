@@ -623,6 +623,7 @@ async fn put_avatar(
             AvatarError::Invalid => {
                 invalid("Image illisible ou trop grande (4096 x 4096 au plus).")
             }
+            AvatarError::Shape => invalid(avatar::SHAPE_MESSAGE),
         })?;
 
     let mut tx = begin(&state).await?;

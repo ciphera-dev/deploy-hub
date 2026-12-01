@@ -3809,15 +3809,21 @@ export interface components {
              *     proprietaire).
              */
             can_edit: boolean;
-            /** @description Identifiant de l'instance. */
-            id: string;
+            /**
+             * @description Identifiant de l'instance : renvoye seulement aux comptes qui peuvent
+             *     modifier l'espace (`can_edit`), absent sinon.
+             */
+            id?: string | null;
             /**
              * Format: int64
-             * @description Comptes de l'organisation.
+             * @description Comptes de l'organisation (visible de tous les membres).
              */
             members: number;
             name: string;
-            /** @description Identifiant court de l'organisation (Parametres › General). */
+            /**
+             * @description Identifiant court de l'organisation (Parametres › General) : comme
+             *     `id`, seulement pour `can_edit` (et absent s'il n'est pas defini).
+             */
             slug?: string | null;
             theme: components["schemas"]["WorkspaceTheme"];
         };
@@ -9386,7 +9392,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Image illisible ou plus grande que 1024 x 1024 */
+            /** @description Image illisible, plus grande que 1024 x 1024, plus petite que 16 x 16 ou plus allongee que 4:1 */
             422: {
                 headers: {
                     [name: string]: unknown;

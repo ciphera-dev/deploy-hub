@@ -332,10 +332,8 @@ fn validate(input: SetupComplete) -> Result<(Zeroizing<String>, Validated), ApiE
     if let Err(message) = password::check_policy(&input.admin.password) {
         return Err(invalid(message));
     }
-    let org_name = input.organization.name.trim().to_string();
-    if org_name.is_empty() || org_name.chars().count() > 100 {
-        return Err(invalid("Nom de l'organisation : 1 à 100 caractères."));
-    }
+    // Meme regle que Parametres › General et « Modifier l'espace ».
+    let org_name = crate::http::settings::org_name(&input.organization.name)?;
     let slug = input.organization.slug;
     if !validate_slug(&slug) {
         return Err(invalid(

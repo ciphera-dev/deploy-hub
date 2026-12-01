@@ -73,16 +73,33 @@ pub(crate) fn invalid(message: impl Into<String>) -> ApiError {
 
 /// Nom de l'organisation (Parametres › General et fenetre « Modifier
 /// l'espace ») : espaces de bord retires, 1 a 100 caracteres, aucun
-/// caractere de controle.
+/// caractere de controle ni caractere invisible ou de direction (le nom est
+/// affiche a tous les membres : pas d'usurpation visuelle).
 pub(crate) fn org_name(raw: &str) -> Result<String, ApiError> {
     let name = raw.trim();
     if name.is_empty()
         || name.chars().count() > MAX_NAME_CHARS
-        || name.chars().any(char::is_control)
+        || name.chars().any(|c| c.is_control() || invisible(c))
     {
-        return Err(invalid("Nom de l'organisation : 1 à 100 caractères."));
+        return Err(invalid(
+            "Nom de l'organisation : 1 à 100 caractères visibles.",
+        ));
     }
     Ok(name.to_string())
+}
+
+/// Caracteres invisibles ou de direction : zero-largeur (U+200B-200D),
+/// controles bidi (U+202A-202E, U+2066-2069), separateurs de ligne et de
+/// paragraphe (U+2028-2029), BOM (U+FEFF).
+fn invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200D}'
+            | '\u{2028}'..='\u{2029}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
 }
 
 fn db(context: &'static str) -> impl Fn(sqlx::Error) -> ApiError {
@@ -493,4 +510,29 @@ async fn danger(State(state): State<AppState>, auth: Admin) -> Result<Response, 
         github_app,
     })
     .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn org_name_refuses_invisible_and_direction_characters() {
+        assert_eq!(org_name("  Ciphera  ").unwrap(), "Ciphera");
+        assert_eq!(org_name("Équipe café").unwrap(), "Équipe café");
+        for c in [
+            '\u{200B}', '\u{200C}', '\u{200D}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+            '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{FEFF}', '\u{2028}',
+            '\u{2029}', '\u{0007}', '\n',
+        ] {
+            assert!(
+                org_name(&format!("Cip{c}hera")).is_err(),
+                "U+{:04X}",
+                c as u32
+            );
+        }
+        assert!(org_name("").is_err());
+        assert!(org_name(&"é".repeat(101)).is_err());
+        assert!(org_name(&"é".repeat(100)).is_ok());
+    }
 }
