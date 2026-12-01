@@ -1,6 +1,7 @@
 import type { CSSProperties } from "react";
 
 import { Icon, type IconName } from "@/design-system";
+import { gridCols } from "@/lib/responsive";
 
 import type { Deployment, DeploymentStatus } from "./api";
 import "./deployments.css";
@@ -45,7 +46,7 @@ export function DeploymentTimeline({ deployment: d }: { deployment: Deployment }
   const cause = d.status === "failed" ? (failedStep?.message ?? d.error) : null;
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-      <ol aria-label="Étapes du déploiement" style={{ margin: 0, padding: 0, listStyle: "none", display: "grid", gridTemplateColumns: `repeat(${STAGES.length},minmax(0,1fr))`, gap: 4 }}>
+      <ol aria-label="Étapes du déploiement" className="r-grid" style={{ margin: 0, padding: 0, listStyle: "none", ...gridCols(`repeat(${STAGES.length},minmax(0,1fr))`, { sm: "repeat(3,minmax(0,1fr))" }), gap: "14px 4px" }}>
         {STAGES.map((s) => {
           const { state, step } = stageState(d, s.key);
           const color = state === "failed" ? "var(--red-500)" : state === "done" ? "var(--viz-1)" : state === "running" ? "var(--gray-900)" : state === "cancelled" ? "var(--viz-3)" : "var(--viz-4)";
@@ -67,7 +68,7 @@ export function DeploymentTimeline({ deployment: d }: { deployment: Deployment }
       {cause && (
         <div role="alert" style={{ display: "flex", alignItems: "center", gap: 12, padding: "14px 18px", borderRadius: 12, background: "rgba(239,68,68,.05)", border: "1px solid rgba(239,68,68,.18)" }}>
           <Icon name="CircleX" size={15} color="#f87171" />
-          <div style={{ flex: 1, font: "400 12px/1.4 var(--font-sans)", color: "var(--text-body)" }}>
+          <div style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere", font: "400 12px/1.4 var(--font-sans)", color: "var(--text-body)" }}>
             <FailureCause message={cause} prefix={failedStage?.label} />
           </div>
         </div>

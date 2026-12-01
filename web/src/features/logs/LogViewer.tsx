@@ -3,6 +3,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperti
 import { Button, CodeBlock, Icon, Select, StatusDot, type CodeBlockLine } from "@/design-system";
 
 import { copyText } from "@/lib/clipboard";
+import { gridCols } from "@/lib/responsive";
 
 import { useLogStream, type LogLevel, type LogLine, type LogSource } from "./useLogStream";
 import "./logs.css";
@@ -203,8 +204,8 @@ function ProjectLogViewer({ project, containers }: { project: string; containers
   const stopped = selC?.st === "off";
   const colOf = (c: string) => containers.find((x) => x.id === c)?.col;
   return (
-    <div style={{ display: "grid", gridTemplateColumns: "220px minmax(0,1fr)", gap: 20, alignItems: "start" }}>
-      <div style={{ display: "flex", flexDirection: "column", gap: 4, position: "sticky", top: 0 }}>
+    <div className="r-grid" style={{ ...gridCols("220px minmax(0,1fr)", { md: "minmax(0,1fr)" }), gap: 20, alignItems: "start" }}>
+      <div className="logs-containers" style={{ display: "flex", flexDirection: "column", gap: 4, position: "sticky", top: 0 }}>
         <div style={{ font: "400 12px/1 var(--font-sans)", color: "var(--text-subtle)", padding: "8px 10px 10px" }}>Conteneurs</div>
         {[{ id: ALL } as const, ...containers].map((C) => {
           const on = sel === C.id;
@@ -241,10 +242,10 @@ function ProjectLogViewer({ project, containers }: { project: string; containers
         })}
       </div>
       <div style={{ display: "flex", flexDirection: "column", gap: 14, minWidth: 0 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <div style={{ ...ctrl, flex: 1, minWidth: 0, gap: 8, padding: "0 10px" }}>
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+          <div style={{ ...ctrl, flex: "1 1 220px", minWidth: 0, gap: 8, padding: "0 10px" }}>
             <Icon name="Search" size={14} color="var(--text-subtle)" />
-            <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Rechercher dans les logs" style={{ flex: 1, minWidth: 0, background: "transparent", border: 0, outline: "none", color: "var(--text-strong)", font: "400 13px/1 var(--font-sans)" }} />
+            <input value={q} onChange={(e) => setQ(e.target.value)} aria-label="Rechercher dans les logs" placeholder="Rechercher dans les logs" style={{ flex: 1, minWidth: 0, background: "transparent", border: 0, outline: "none", color: "var(--text-strong)", font: "400 13px/1 var(--font-sans)" }} />
             {q ? (
               <button aria-label="Effacer la recherche" onClick={() => setQ("")} style={{ background: "none", border: 0, padding: 0, cursor: "pointer", color: "var(--text-subtle)", display: "flex" }}>
                 <Icon name="X" size={13} />
@@ -259,10 +260,10 @@ function ProjectLogViewer({ project, containers }: { project: string; containers
           </Button>
         </div>
         <div style={{ borderRadius: "var(--radius-xl)", border: "1px solid var(--border-default)", background: "var(--gray-0)", overflow: "hidden", position: "relative" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 12, padding: "10px 10px 10px 14px", borderBottom: hair }}>
-            <div style={{ display: "flex", gap: 2, padding: 2, borderRadius: 9, background: "var(--surface-control)", border: "1px solid var(--border-default)" }}>
+          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 12, padding: "10px 10px 10px 14px", borderBottom: hair }}>
+            <div className="logs-levels" style={{ display: "flex", gap: 2, padding: 2, maxWidth: "100%", overflowX: "auto", borderRadius: 9, background: "var(--surface-control)", border: "1px solid var(--border-default)" }}>
               {LVTABS.map(([k, n, c]) => (
-                <button key={k} aria-pressed={lv === k} onClick={() => setLv(k)} style={tbtn(lv === k)}>
+                <button key={k} aria-pressed={lv === k} onClick={() => setLv(k)} style={{ ...tbtn(lv === k), flex: "none" }}>
                   {k !== "all" && <span style={{ width: 6, height: 6, borderRadius: 99, background: k === "error" ? "#ef4444" : k === "warn" ? "#e5b454" : k === "info" ? "var(--viz-1)" : "var(--viz-3)" }}></span>}
                   {n}
                   <span style={{ color: "var(--text-faint)", fontFamily: "var(--font-mono)", fontSize: 11, fontWeight: 400 }}>{c}</span>
@@ -303,7 +304,7 @@ function ProjectLogViewer({ project, containers }: { project: string; containers
           </div>
           <div style={{ padding: "14px 16px 10px", borderBottom: hair, display: "flex", flexDirection: "column", gap: 8 }}>
             <Histogram logs={scoped} />
-            <div style={{ display: "flex", justifyContent: "space-between", font: "400 11px/1 var(--font-sans)", color: "var(--text-faint)" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", gap: 8, font: "400 11px/1.3 var(--font-sans)", color: "var(--text-faint)" }}>
               <span>{scoped[0]?.ts.slice(0, 5) || "—"}</span>
               <span>
                 {shown.length} lignes affichées · {sel === ALL ? "tous les conteneurs" : sel}

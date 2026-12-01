@@ -4,6 +4,7 @@ import { useState, type CSSProperties } from "react";
 import { Button, Icon, Menu, useToast, type IconName } from "@/design-system";
 import { timeAgo } from "@/features/projects/format";
 import { copyText } from "@/lib/clipboard";
+import { gridCols } from "@/lib/responsive";
 
 import { isActive, type Deployment, type DeploymentStatus } from "./api";
 import { Author, RollbackModal } from "./DeploymentDetail";
@@ -20,7 +21,8 @@ import type { useDeploymentActions } from "./useDeploymentActions";
 type Actions = ReturnType<typeof useDeploymentActions>;
 
 const lbl: CSSProperties = { font: "400 12px/1 var(--font-sans)", color: "var(--text-subtle)" };
-const COLS = "28px minmax(0,1.7fr) minmax(0,1fr) minmax(0,1fr) 120px 190px";
+// Mobile : chevron et titre, puis projet et date, puis statut et actions (deployments.css).
+const COLS = gridCols("28px minmax(0,1.7fr) minmax(0,1fr) minmax(0,1fr) 120px 190px", { sm: "24px minmax(0,1fr) auto" });
 
 const ST_ICON: Record<DeploymentStatus, { icon: IconName; color: string }> = {
   success: { icon: "CircleCheck", color: "var(--green-500)" },
@@ -48,13 +50,13 @@ export function DeploymentsTable({ deployments, actions }: { deployments: Deploy
   );
   return (
     <div style={{ borderRadius: "var(--radius-xl)", border: "1px solid var(--border-default)", background: "var(--surface-app)" }}>
-      <div style={{ display: "grid", gridTemplateColumns: COLS, gap: 16, padding: "14px 16px" }}>
-        <span />
+      <div className="r-grid dep-head" style={{ ...COLS, gap: 16, padding: "14px 16px" }}>
+        <span className="r-hide-sm" />
         {head("number", "Détails")}
         {head("project_name", "Projet")}
         {head("status", "Statut")}
         {head("created_at", "Date")}
-        <span />
+        <span className="r-hide-sm" />
       </div>
       {rows.map((d) => (
         <DeployRow key={d.id} deployment={d} open={expanded === d.id} onToggle={() => setExpanded((x) => (x === d.id ? null : d.id))} actions={actions} />
@@ -79,7 +81,7 @@ export function DeployRow({ deployment: d, open, onToggle, actions }: { deployme
   };
   return (
     <div data-deployment={d.id} style={{ borderTop: "1px solid var(--border-subtle)" }} onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}>
-      <div onClick={onToggle} style={{ display: "grid", gridTemplateColumns: COLS, gap: 16, alignItems: "center", padding: "14px 16px", cursor: "pointer", background: hover && !open ? "var(--surface-raised)" : "transparent" }}>
+      <div onClick={onToggle} className="r-grid dep-row" style={{ ...COLS, gap: 16, alignItems: "center", padding: "14px 16px", cursor: "pointer", background: hover && !open ? "var(--surface-raised)" : "transparent" }}>
         <span
           role="button"
           tabIndex={0}
@@ -91,11 +93,12 @@ export function DeployRow({ deployment: d, open, onToggle, actions }: { deployme
               onToggle();
             }
           }}
+          className="dep-c-toggle"
           style={{ display: "flex" }}
         >
           <Icon name="ChevronDown" size={15} color="var(--text-muted)" style={{ transform: open ? "rotate(180deg)" : "none", transition: "transform var(--dur-fast)" }} />
         </span>
-        <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
+        <div className="dep-c-title" style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
           <span style={{ width: 40, height: 40, borderRadius: 10, flex: "none", display: "flex", alignItems: "center", justifyContent: "center", background: "var(--surface-selected)", border: "1px solid var(--border-default)" }}>
             <Icon name="GitCommitHorizontal" size={18} color="var(--text-strong)" />
           </span>
@@ -104,18 +107,18 @@ export function DeployRow({ deployment: d, open, onToggle, actions }: { deployme
             <span style={{ ...lbl, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{meta}</span>
           </div>
         </div>
-        <span style={{ font: "400 12px/1 var(--font-mono)", color: "var(--text-body)", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}>{d.project_name}</span>
-        <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <span className="dep-c-project" style={{ font: "400 12px/1 var(--font-mono)", color: "var(--text-body)", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{d.project_name}</span>
+        <span className="dep-c-status" style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
           <Icon name={st.icon} size={16} color={st.color} />
           <span style={{ font: "400 13px/1.2 var(--font-sans)", color: "var(--text-body)" }}>
             {STATUS_VIEW[d.status].label}
             {stage}
           </span>
         </span>
-        <span>
-          <span style={{ display: "inline-flex", alignItems: "center", height: 22, padding: "0 8px", borderRadius: 6, background: failedTime ? "rgba(229,180,84,.12)" : "var(--surface-selected)", font: "500 12px/1 var(--font-mono)", color: failedTime ? "#e5b454" : "var(--text-body)" }}>{timeAgo(d.created_at)}</span>
+        <span className="dep-c-date">
+          <span style={{ display: "inline-flex", alignItems: "center", height: 22, whiteSpace: "nowrap", padding: "0 8px", borderRadius: 6, background: failedTime ? "rgba(229,180,84,.12)" : "var(--surface-selected)", font: "500 12px/1 var(--font-mono)", color: failedTime ? "#e5b454" : "var(--text-body)" }}>{timeAgo(d.created_at)}</span>
         </span>
-        <div style={{ display: "flex", gap: 6, justifyContent: "flex-end", alignItems: "center" }} onClick={(e) => e.stopPropagation()}>
+        <div className="dep-c-actions" style={{ display: "flex", flexWrap: "wrap", gap: 6, justifyContent: "flex-end", alignItems: "center" }} onClick={(e) => e.stopPropagation()}>
           {actions.canDeploy && isActive(d) && (
             <Button size="sm" disabled={actions.busy || d.cancel_requested} onClick={() => void actions.cancel(d)}>
               {d.cancel_requested ? "Annulation demandée" : "Annuler"}
@@ -145,9 +148,9 @@ export function DeployRow({ deployment: d, open, onToggle, actions }: { deployme
       {open && (
         <div style={{ padding: "0 16px 16px" }}>
           {d.status === "failed" && d.error && (
-            <div style={{ display: "flex", alignItems: "center", gap: 12, padding: "14px 18px", borderRadius: 12, background: "rgba(239,68,68,.05)", border: "1px solid rgba(239,68,68,.18)", marginBottom: 10 }}>
+            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 12, padding: "14px 18px", borderRadius: 12, background: "rgba(239,68,68,.05)", border: "1px solid rgba(239,68,68,.18)", marginBottom: 10 }}>
               <Icon name="CircleX" size={15} color="#f87171" />
-              <div style={{ flex: 1, font: "400 12px/1.4 var(--font-sans)", color: "var(--text-body)" }}>
+              <div style={{ flex: "1 1 200px", minWidth: 0, font: "400 12px/1.4 var(--font-sans)", color: "var(--text-body)" }}>
                 <FailureCause message={d.error} />
               </div>
               {actions.canDeploy && (
@@ -157,7 +160,7 @@ export function DeployRow({ deployment: d, open, onToggle, actions }: { deployme
               )}
             </div>
           )}
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(5,minmax(0,1fr))", gap: 24, padding: "16px 22px 18px", borderRadius: 12, background: "var(--surface-raised)" }}>
+          <div className="r-grid" style={{ ...gridCols("repeat(5,minmax(0,1fr))", { md: "repeat(3,minmax(0,1fr))", sm: "repeat(2,minmax(0,1fr))" }), gap: 24, padding: "16px 22px 18px", borderRadius: 12, background: "var(--surface-raised)" }}>
             {(
               [
                 ["Auteur", d.created_by ? <Author key="a" name={d.created_by} /> : "—"],

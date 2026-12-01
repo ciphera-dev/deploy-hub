@@ -3,6 +3,7 @@ import { useState } from "react";
 
 import { Button, Menu, Tabs } from "@/design-system";
 import { fetchProjects, PROJECTS_QUERY_KEY } from "@/features/projects/api";
+import { pagePad } from "@/lib/responsive";
 
 import { deploymentsQueryKey, fetchDeployments, isActive, pollWhileActive, type Deployment } from "./api";
 import { DeploymentsTable } from "./DeploymentsTable";
@@ -34,7 +35,7 @@ export function DeploymentsPage() {
   const failedThisWeek = all.filter((d) => d.status === "failed" && deployments.dataUpdatedAt - Date.parse(d.created_at) < WEEK_MS).length;
   const count = (t: Tab) => all.filter(FILTERS[t]).length;
   return (
-    <div style={{ padding: "20px 32px 40px 34px", display: "flex", flexDirection: "column", gap: 14 }}>
+    <div className="r-page" style={{ ...pagePad("20px 32px 40px 34px"), display: "flex", flexDirection: "column", gap: 14 }}>
       <div style={{ borderRadius: 18, border: "1px solid var(--border-default)", background: "var(--surface-app)", position: "relative", overflow: "hidden", display: "flex", alignItems: "center", gap: 24, padding: "26px 28px" }}>
         <span style={{ position: "absolute", inset: 0, background: "radial-gradient(50% 140% at 100% 0%,rgba(56,189,248,.14),transparent 70%)", pointerEvents: "none" }} />
         <span style={{ position: "relative", display: "flex", flexDirection: "column", gap: 10, flex: 1, minWidth: 0 }}>

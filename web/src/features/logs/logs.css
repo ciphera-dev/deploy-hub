@@ -33,3 +33,13 @@
 .log-scroll::-webkit-scrollbar-thumb:hover {
   background: #333;
 }
+
+/* Liste des conteneurs (LogViewer) : colonne sur le bureau, rangee qui defile au-dessus des logs en dessous de 1024 px. */
+.logs-levels { scrollbar-width: none; }
+.logs-levels::-webkit-scrollbar { display: none; }
+@media (max-width: 1023.98px) {
+  .logs-containers { position: static !important; flex-direction: row !important; overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+  .logs-containers::-webkit-scrollbar { display: none; }
+  .logs-containers > * { flex: none; min-width: 200px; }
+  .logs-containers > :first-child { min-width: 0; align-self: center; padding: 0 4px !important; }
+}

@@ -58,7 +58,7 @@ export function DeploymentActions({ deployment: d }: { deployment: Deployment })
   const [confirm, setConfirm] = useState(false);
   if (!actions.canDeploy) return null;
   return (
-    <div style={{ display: "flex", gap: 6, flex: "none" }}>
+    <div style={{ display: "flex", flexWrap: "wrap", gap: 6, flex: "none" }}>
       {isActive(d) && (
         <Button icon="Square" disabled={actions.busy || d.cancel_requested} onClick={() => void actions.cancel(d)}>
           {d.cancel_requested ? "Annulation demandée" : "Annuler"}
@@ -111,11 +111,11 @@ export function DeploymentDetail({ deployment: d, details = false, link = false 
   const sha = shortSha(d.commit_sha);
   return (
     <div style={{ display: "flex", flexDirection: "column", borderRadius: "var(--radius-xl)", border: "1px solid var(--border-default)", overflow: "hidden" }}>
-      <div style={{ display: "flex", alignItems: "flex-start", gap: 16, padding: "20px 20px 18px" }}>
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "flex-start", gap: 16, padding: "20px 20px 18px" }}>
         <StatusIcon status={d.status} size={36} />
-        <div style={{ display: "flex", flexDirection: "column", gap: 9, flex: 1, minWidth: 0 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <h2 style={{ margin: 0, font: "500 16px/1.2 var(--font-sans)", color: "var(--text-strong)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{deploymentTitle(d)}</h2>
+        <div style={{ display: "flex", flexDirection: "column", gap: 9, flex: "1 1 220px", minWidth: 0 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+            <h2 style={{ margin: 0, minWidth: 0, font: "500 16px/1.2 var(--font-sans)", color: "var(--text-strong)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{deploymentTitle(d)}</h2>
             <Badge>{d.environment}</Badge>
             {d.current && <Badge tone="positive">Actuel</Badge>}
           </div>

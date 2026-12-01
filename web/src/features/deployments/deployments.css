@@ -44,3 +44,16 @@
     animation: none;
   }
 }
+
+/* Tableau des deploiements (DeploymentsTable) sur mobile : chevron et titre,
+   puis projet et date, puis statut et actions. Les tris restent en tete, sur une ligne qui passe a la ligne. */
+@media (max-width: 767.98px) {
+  .dep-head { display: flex !important; flex-wrap: wrap; gap: 10px 16px !important; }
+  .dep-row { gap: 8px 12px !important; padding: 14px 12px !important; }
+  .dep-c-toggle { grid-column: 1; grid-row: 1; align-self: center; }
+  .dep-c-title { grid-column: 2 / -1; grid-row: 1; }
+  .dep-c-project { grid-column: 2; grid-row: 2; }
+  .dep-c-date { grid-column: 3; grid-row: 2; justify-self: end; }
+  .dep-c-status { grid-column: 2; grid-row: 3; }
+  .dep-c-actions { grid-column: 3; grid-row: 3; }
+}

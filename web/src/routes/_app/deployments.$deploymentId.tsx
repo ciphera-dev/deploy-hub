@@ -5,6 +5,7 @@ import { Icon } from "@/design-system";
 import { deploymentQueryKey, fetchDeployment, isActive, POLL_MS } from "@/features/deployments/api";
 import { DeploymentDetail } from "@/features/deployments/DeploymentDetail";
 import { ApiError } from "@/lib/api/errors";
+import { pagePad } from "@/lib/responsive";
 
 // Détail partageable par URL : /deployments/:id (viewer et plus).
 export const Route = createFileRoute("/_app/deployments/$deploymentId")({
@@ -23,7 +24,7 @@ function DeploymentPage() {
   const query = useQuery({ queryKey: deploymentQueryKey(deploymentId), queryFn: () => fetchDeployment(deploymentId), refetchInterval: (q) => (q.state.data && isActive(q.state.data) ? POLL_MS : false) });
   const missing = query.error instanceof ApiError && query.error.status === 404;
   return (
-    <div style={{ padding: "20px 32px 40px 34px", display: "flex", flexDirection: "column", gap: 16 }}>
+    <div className="r-page" style={{ ...pagePad("20px 32px 40px 34px"), display: "flex", flexDirection: "column", gap: 16 }}>
       {back}
       {query.data ? (
         <DeploymentDetail deployment={query.data} details />

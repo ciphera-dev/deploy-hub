@@ -3,6 +3,7 @@ import { useState, type CSSProperties } from "react";
 
 import { Badge, Icon } from "@/design-system";
 import { timeAgo } from "@/features/projects/format";
+import { gridCols, pagePad } from "@/lib/responsive";
 
 import { deploymentsQueryKey, fetchDeployments, pollWhileActive, type Deployment } from "./api";
 import { DeploymentDetail } from "./DeploymentDetail";
@@ -44,7 +45,7 @@ function DeployItem({ deployment: d, on, last, onSelect }: { deployment: Deploym
           <span style={{ font: "500 13px/1.2 var(--font-sans)", color: "var(--text-strong)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", flex: 1 }}>{deploymentTitle(d)}</span>
           {d.current && <Badge tone="positive">Actuel</Badge>}
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 10, font: "400 11px/1 var(--font-sans)", color: "var(--text-subtle)", minWidth: 0, whiteSpace: "nowrap" }}>
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px 10px", font: "400 11px/1 var(--font-sans)", color: "var(--text-subtle)", minWidth: 0, whiteSpace: "nowrap" }}>
           <span style={{ font: "400 12px/1 var(--font-mono)", color: "var(--text-muted)" }}>#{d.number}</span>
           {d.branch && (
             <span style={{ display: "flex", alignItems: "center", gap: 4 }}>
@@ -70,7 +71,7 @@ export function ProjectDeployments({ projectId }: { projectId: string }) {
   const list = query.data ?? [];
   const current = list.find((d) => d.id === sel) ?? list[0];
   return (
-    <div style={{ padding: "24px 32px 40px 34px" }}>
+    <div className="r-page" style={pagePad("24px 32px 40px 34px")}>
       {query.isError ? (
         <div role="alert" style={{ ...lbl, padding: "16px 12px" }}>
           Chargement des déploiements impossible pour le moment.
@@ -82,7 +83,7 @@ export function ProjectDeployments({ projectId }: { projectId: string }) {
       ) : !current ? (
         <div style={{ ...lbl, padding: "16px 12px" }}>Aucun déploiement pour ce projet.</div>
       ) : (
-        <div style={{ display: "grid", gridTemplateColumns: "minmax(300px,380px) minmax(0,1fr)", gap: 24, alignItems: "start" }}>
+        <div className="r-grid" style={{ ...gridCols("minmax(300px,380px) minmax(0,1fr)", { md: "minmax(0,1fr)" }), gap: 24, alignItems: "start" }}>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             {list.map((d, i) => (
               <DeployItem key={d.id} deployment={d} on={d.id === current.id} last={i === list.length - 1} onSelect={() => setSel(d.id)} />
