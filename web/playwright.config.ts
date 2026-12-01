@@ -11,10 +11,13 @@ import { defineConfig, devices } from "@playwright/test";
  *
  * Controle responsive : 390 et 820 px par defaut. CIPHERA_E2E_RESPONSIVE
  * ne lance que lui (sans build ni `vite preview`) : `quick` (390 et 820 px)
- * ou `full` (matrice 320 a 1440 px).
+ * ou `full` (matrice 320 a 1440 px) ; `none` lance la suite existante seule
+ * (un seul serveur, `vite preview`).
  */
 const instance = process.env.CIPHERA_E2E_URL;
-const responsiveOnly = Boolean(process.env.CIPHERA_E2E_RESPONSIVE);
+const responsiveMode = process.env.CIPHERA_E2E_RESPONSIVE;
+const responsiveOnly = Boolean(responsiveMode) && responsiveMode !== "none";
+const withResponsive = responsiveMode !== "none";
 
 const preview = {
   command: "npm run build && npx vite preview --port 4173 --strictPort",
@@ -50,7 +53,7 @@ export default instance
       projects: [
         ...(responsiveOnly ? [] : [{ name: "chromium", testIgnore: "responsive.spec.ts", use: { ...devices["Desktop Chrome"] } }]),
         // Ecrans remplis par l'API simulee : seul le serveur de developpement charge MSW.
-        { name: "responsive", testMatch: "responsive.spec.ts", use: { ...devices["Desktop Chrome"], baseURL: "http://localhost:4174" } },
+        ...(withResponsive ? [{ name: "responsive", testMatch: "responsive.spec.ts", use: { ...devices["Desktop Chrome"], baseURL: "http://localhost:4174" } }] : []),
       ],
-      webServer: responsiveOnly ? [devWithMocks] : [preview, devWithMocks],
+      webServer: responsiveOnly ? [devWithMocks] : withResponsive ? [preview, devWithMocks] : [preview],
     });
