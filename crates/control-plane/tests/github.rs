@@ -1626,6 +1626,401 @@ async fn installation_webhook_clears_scan_caches() {
     assert_eq!(count(&requests, "/repos/acme/shop/branches"), 2);
 }
 
+// --- Etat des installations dans le statut du connecteur -------------------
+
+/// `GET /app/installations` simule (JWT de l'App) : `list`.
+fn installations_mock(list: Value) -> Mock {
+    Mock::given(method("GET"))
+        .and(path("/app/installations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(list))
+}
+
+/// Jeton (portee liste) de l'installation `id`, puis nombre de depots.
+async fn mount_repo_count(server: &MockServer, id: i64, total: u32) {
+    let expires = jiff::Timestamp::now()
+        .checked_add(jiff::SignedDuration::from_hours(1))
+        .unwrap();
+    Mock::given(method("POST"))
+        .and(path(format!("/app/installations/{id}/access_tokens")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "token": INSTALLATION_TOKEN,
+            "expires_at": expires.to_string(),
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/installation/repositories"))
+        .and(wiremock::matchers::query_param("per_page", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": total,
+            "repositories": [],
+        })))
+        .mount(server)
+        .await;
+}
+
+fn installation_json(id: i64, login: &str, kind: &str, selection: &str) -> Value {
+    json!({
+        "id": id,
+        "account": { "login": login, "id": 9000 + id, "type": kind },
+        "repository_selection": selection,
+        "created_at": "2026-11-20T10:00:00.000+01:00",
+        "suspended_at": null,
+        "access_tokens_url": format!("https://api.github.com/app/installations/{id}/access_tokens"),
+        "html_url": format!("https://evil.example/{id}"),
+    })
+}
+
+async fn github_status(state: &AppState, admin: &(String, String)) -> Reply {
+    let r = send(state, admin, "GET", "/api/connectors/github", None).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    r
+}
+
+fn installation_calls(requests: &[wiremock::Request]) -> usize {
+    requests
+        .iter()
+        .filter(|q| q.url.path() == "/app/installations")
+        .count()
+}
+
+#[tokio::test]
+async fn status_without_app_has_no_installations() {
+    let (state, _pg) = common::state().await;
+    let admin = login(&state, "admin").await;
+    let s = github_status(&state, &admin).await.json();
+    assert_eq!(s["connected"], false);
+    assert_eq!(s["installations"], json!([]));
+    assert_eq!(s["installations_state"], "fresh");
+}
+
+#[tokio::test]
+async fn status_with_no_installation() {
+    let (mut state, _pg) = common::state().await;
+    let server = MockServer::start().await;
+    use_github(&mut state, &server);
+    installations_mock(json!([])).mount(&server).await;
+    install_app(&state).await;
+    let admin = login(&state, "admin").await;
+    let s = github_status(&state, &admin).await.json();
+    assert_eq!(s["connected"], true);
+    assert_eq!(s["installations"], json!([]));
+    assert_eq!(s["installations_state"], "fresh");
+}
+
+#[tokio::test]
+async fn status_with_one_installation_on_all_repositories() {
+    let (mut state, _pg) = common::state().await;
+    let server = MockServer::start().await;
+    use_github(&mut state, &server);
+    installations_mock(json!([installation_json(
+        4242,
+        "duckysface",
+        "User",
+        "all"
+    )]))
+    .mount(&server)
+    .await;
+    install_app(&state).await;
+    let admin = login(&state, "admin").await;
+    let r = github_status(&state, &admin).await;
+    let s = r.json();
+    assert_eq!(s["installations_state"], "fresh");
+    assert_eq!(
+        s["installations"],
+        json!([{
+            "account": "duckysface",
+            "account_type": "user",
+            "repository_selection": "all",
+            "repository_count": null,
+            "suspended": false,
+            "created_at": "2026-11-20T09:00:00Z",
+            "manage_url": "https://github.com/settings/installations/4242",
+        }])
+    );
+    // Aucun jeton demande pour une installation sur tous les depots.
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|q| !q.url.path().contains("access_tokens")),
+        "jeton demande sans besoin"
+    );
+    // L'identifiant n'apparait que dans l'URL de gestion ; l'URL renvoyee
+    // par GitHub n'est jamais recopiee.
+    assert_eq!(r.raw.matches("4242").count(), 1, "{}", r.raw);
+    assert!(!r.raw.contains("evil.example"));
+    assert!(!r.raw.contains("access_tokens"));
+}
+
+#[tokio::test]
+async fn status_with_one_installation_on_selected_repositories() {
+    let (mut state, _pg) = common::state().await;
+    let server = MockServer::start().await;
+    use_github(&mut state, &server);
+    installations_mock(json!([installation_json(
+        77,
+        "acme-corp",
+        "Organization",
+        "selected"
+    )]))
+    .mount(&server)
+    .await;
+    mount_repo_count(&server, 77, 3).await;
+    install_app(&state).await;
+    let admin = login(&state, "admin").await;
+    let r = github_status(&state, &admin).await;
+    let s = r.json();
+    let i = &s["installations"][0];
+    assert_eq!(i["account"], "acme-corp");
+    assert_eq!(i["account_type"], "organization");
+    assert_eq!(i["repository_selection"], "selected");
+    assert_eq!(i["repository_count"], 3);
+    assert_eq!(
+        i["manage_url"],
+        "https://github.com/organizations/acme-corp/settings/installations/77"
+    );
+    assert!(!r.raw.contains(INSTALLATION_TOKEN));
+    // Le jeton sert au comptage (portee lecture des metadonnees).
+    let requests = server.received_requests().await.unwrap();
+    let token_request = requests
+        .iter()
+        .find(|q| q.url.path() == "/app/installations/77/access_tokens")
+        .unwrap();
+    let body: Value = serde_json::from_slice(&token_request.body).unwrap();
+    assert_eq!(body["permissions"], json!({ "metadata": "read" }));
+    let count = requests
+        .iter()
+        .find(|q| q.url.path() == "/installation/repositories")
+        .unwrap();
+    assert_eq!(
+        count
+            .headers
+            .get("authorization")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        format!("Bearer {INSTALLATION_TOKEN}")
+    );
+}
+
+#[tokio::test]
+async fn status_with_several_accounts_skips_invalid_entries() {
+    let (mut state, _pg) = common::state().await;
+    let server = MockServer::start().await;
+    use_github(&mut state, &server);
+    let mut suspended = installation_json(3, "old-org", "Organization", "selected");
+    suspended["suspended_at"] = json!("2026-11-21T10:00:00Z");
+    installations_mock(json!([
+        installation_json(1, "duckysface", "User", "all"),
+        installation_json(2, "acme-corp", "Organization", "selected"),
+        suspended,
+        // Ecartees : login invalide, type inconnu, selection inconnue, id nul.
+        installation_json(4, "../../evil", "Organization", "all"),
+        installation_json(5, "entreprise", "Enterprise", "all"),
+        installation_json(6, "bizarre", "User", "some"),
+        installation_json(0, "zero", "User", "all"),
+        { "id": 8, "account": null, "repository_selection": "all" },
+    ]))
+    .mount(&server)
+    .await;
+    mount_repo_count(&server, 2, 12).await;
+    install_app(&state).await;
+    let admin = login(&state, "admin").await;
+    let r = github_status(&state, &admin).await;
+    let s = r.json();
+    let list = s["installations"].as_array().unwrap();
+    let accounts: Vec<&str> = list
+        .iter()
+        .map(|i| i["account"].as_str().unwrap())
+        .collect();
+    assert_eq!(accounts, ["duckysface", "acme-corp", "old-org"]);
+    assert_eq!(list[1]["repository_count"], 12);
+    assert_eq!(list[2]["suspended"], true);
+    // Installation suspendue : aucun jeton demande (GitHub le refuserait).
+    assert_eq!(list[2]["repository_count"], Value::Null);
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|q| q.url.path() != "/app/installations/3/access_tokens")
+    );
+    assert!(!r.raw.contains("evil"));
+}
+
+/// Comptage impossible (jeton refuse) : l'installation reste listee, sans
+/// nombre de depots.
+#[tokio::test]
+async fn status_count_failure_keeps_installation() {
+    let (mut state, _pg) = common::state().await;
+    let server = MockServer::start().await;
+    use_github(&mut state, &server);
+    installations_mock(json!([installation_json(
+        9,
+        "acme",
+        "Organization",
+        "selected"
+    )]))
+    .mount(&server)
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/app/installations/9/access_tokens"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&server)
+        .await;
+    install_app(&state).await;
+    let admin = login(&state, "admin").await;
+    let s = github_status(&state, &admin).await.json();
+    assert_eq!(s["installations_state"], "fresh");
+    assert_eq!(s["installations"][0]["account"], "acme");
+    assert_eq!(s["installations"][0]["repository_count"], Value::Null);
+}
+
+/// Lectures rapprochees : GitHub n'est appele qu'une fois (plafond de
+/// l'instance, tous comptes confondus). Un webhook `installation` signe
+/// invalide l'etat ; un webhook non signe n'a aucun effet.
+#[tokio::test]
+async fn status_is_cached_and_installation_webhook_refreshes_it() {
+    let (mut state, _pg) = common::state().await;
+    let server = MockServer::start().await;
+    use_github(&mut state, &server);
+    installations_mock(json!([])).mount(&server).await;
+    install_app(&state).await;
+    let admin = login(&state, "admin").await;
+    let other = login(&state, "owner").await;
+    for who in [&admin, &other, &admin] {
+        let s = github_status(&state, who).await.json();
+        assert_eq!(s["installations"], json!([]));
+    }
+    assert_eq!(
+        installation_calls(&server.received_requests().await.unwrap()),
+        1
+    );
+
+    // L'App vient d'etre installee sur tous les depots.
+    server.reset().await;
+    installations_mock(json!([installation_json(
+        4242,
+        "duckysface",
+        "User",
+        "all"
+    )]))
+    .mount(&server)
+    .await;
+    let body =
+        br#"{"action":"created","installation":{"id":4242,"account":{"login":"duckysface"}}}"#
+            .to_vec();
+    let deliver = |signature: String, delivery: &'static str| {
+        let body = body.clone();
+        let state = state.clone();
+        async move {
+            call(
+                &state,
+                "POST",
+                "/v1/webhooks/github",
+                Req {
+                    bytes: Some(("application/json", body)),
+                    headers: vec![
+                        ("x-github-event", "installation".to_string()),
+                        ("x-github-delivery", delivery.to_string()),
+                        ("x-hub-signature-256", signature),
+                    ],
+                    ..Req::default()
+                },
+            )
+            .await
+        }
+    };
+    // Signature fausse : 401, l'etat garde reste servi.
+    let r = deliver(sign("wrong-secret", &body), "d-forged").await;
+    assert_eq!(r.status, 401, "{}", r.raw);
+    let s = github_status(&state, &admin).await.json();
+    assert_eq!(s["installations"], json!([]));
+    assert_eq!(
+        installation_calls(&server.received_requests().await.unwrap()),
+        0
+    );
+
+    let r = deliver(sign(WEBHOOK_SECRET, &body), "d-created").await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let s = github_status(&state, &admin).await.json();
+    assert_eq!(s["installations"][0]["account"], "duckysface");
+    assert_eq!(s["installations"][0]["repository_selection"], "all");
+
+    // Installation supprimee.
+    server.reset().await;
+    installations_mock(json!([])).mount(&server).await;
+    let removed = br#"{"action":"deleted","installation":{"id":4242}}"#.to_vec();
+    let r = call(
+        &state,
+        "POST",
+        "/v1/webhooks/github",
+        Req {
+            bytes: Some(("application/json", removed.clone())),
+            headers: vec![
+                ("x-github-event", "installation".to_string()),
+                ("x-github-delivery", "d-deleted".to_string()),
+                ("x-hub-signature-256", sign(WEBHOOK_SECRET, &removed)),
+            ],
+            ..Req::default()
+        },
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let s = github_status(&state, &admin).await.json();
+    assert_eq!(s["installations"], json!([]));
+}
+
+/// GitHub injoignable ou muet : le statut repond vite, sans rien affirmer.
+#[tokio::test]
+async fn status_does_not_block_when_github_is_down() {
+    // Port ferme (configuration de test par defaut).
+    let (state, _pg) = common::state().await;
+    install_app(&state).await;
+    let admin = login(&state, "admin").await;
+    let s = github_status(&state, &admin).await.json();
+    assert_eq!(s["connected"], true);
+    assert_eq!(s["installations"], json!([]));
+    assert_eq!(s["installations_state"], "unknown");
+
+    // Serveur qui ne repond pas avant 30 s.
+    let (mut state, _pg) = common::state().await;
+    let server = MockServer::start().await;
+    use_github(&mut state, &server);
+    Mock::given(method("GET"))
+        .and(path("/app/installations"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([]))
+                .set_delay(Duration::from_secs(30)),
+        )
+        .mount(&server)
+        .await;
+    install_app(&state).await;
+    let admin = login(&state, "admin").await;
+    let started = std::time::Instant::now();
+    let s = github_status(&state, &admin).await.json();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(s["installations_state"], "unknown");
+    // Echec recent : GitHub n'est pas rappele a chaque lecture.
+    let started = std::time::Instant::now();
+    let s = github_status(&state, &admin).await.json();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(s["installations_state"], "unknown");
+    assert_eq!(
+        installation_calls(&server.received_requests().await.unwrap()),
+        1
+    );
+}
+
 /// Plafond de l'instance, tous comptes confondus.
 #[tokio::test]
 async fn compose_scan_has_a_global_limit() {

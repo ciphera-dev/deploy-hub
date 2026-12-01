@@ -705,7 +705,7 @@
         "tags": [
           "connectors"
         ],
-        "summary": "Etat de la GitHub App de l'instance (owner et admin).",
+        "summary": "Etat de la GitHub App de l'instance et de ses installations (owner et\nadmin). Les installations sont relues aupres de GitHub au plus une fois\npar 20 s pour toute l'instance (et apres chaque webhook `installation`\nsigne) ; GitHub lent ou injoignable ne bloque pas la reponse\n(`installations_state` = `stale` ou `unknown`).",
         "operationId": "github_status",
         "responses": {
           "200": {
@@ -7477,6 +7477,14 @@
         },
         "additionalProperties": false
       },
+      "GithubAccountType": {
+        "type": "string",
+        "description": "Type du compte d'une installation.",
+        "enum": [
+          "user",
+          "organization"
+        ]
+      },
       "GithubAppInfo": {
         "type": "object",
         "description": "App GitHub enregistree (aucun secret).",
@@ -7554,6 +7562,62 @@
           }
         }
       },
+      "GithubInstallation": {
+        "type": "object",
+        "description": "Installation de l'App sur un compte ou une organisation (aucun jeton ;\nl'identifiant d'installation ne figure que dans `manage_url`).",
+        "required": [
+          "account",
+          "account_type",
+          "repository_selection",
+          "suspended",
+          "manage_url"
+        ],
+        "properties": {
+          "account": {
+            "type": "string",
+            "description": "Login du compte (valide)."
+          },
+          "account_type": {
+            "$ref": "#/components/schemas/GithubAccountType"
+          },
+          "created_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Date de l'installation (RFC 3339), si GitHub la fournit."
+          },
+          "manage_url": {
+            "type": "string",
+            "description": "Page de gestion de l'installation sur `https://github.com/`,\nconstruite par le serveur."
+          },
+          "repository_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Nombre de depots accessibles, si connu (installations `selected`).",
+            "minimum": 0
+          },
+          "repository_selection": {
+            "$ref": "#/components/schemas/GithubRepositorySelection"
+          },
+          "suspended": {
+            "type": "boolean",
+            "description": "Installation suspendue sur GitHub : aucun depot n'est accessible."
+          }
+        }
+      },
+      "GithubInstallationsState": {
+        "type": "string",
+        "description": "Fraicheur de la liste des installations.",
+        "enum": [
+          "fresh",
+          "stale",
+          "unknown"
+        ]
+      },
       "GithubManifest": {
         "type": "object",
         "description": "Manifest a soumettre a GitHub (formulaire `POST` vers `post_url`, champ\n`manifest` en JSON).",
@@ -7621,11 +7685,21 @@
           }
         }
       },
+      "GithubRepositorySelection": {
+        "type": "string",
+        "description": "Depots accessibles a une installation.",
+        "enum": [
+          "all",
+          "selected"
+        ]
+      },
       "GithubStatus": {
         "type": "object",
         "description": "Reponse de `GET /api/connectors/github` et du retour du flux manifest.",
         "required": [
-          "connected"
+          "connected",
+          "installations",
+          "installations_state"
         ],
         "properties": {
           "app": {
@@ -7640,6 +7714,17 @@
           },
           "connected": {
             "type": "boolean"
+          },
+          "installations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GithubInstallation"
+            },
+            "description": "Installations de l'App (comptes et organisations), lues aupres de\nGitHub avec le JWT de l'App ; vide sans App."
+          },
+          "installations_state": {
+            "$ref": "#/components/schemas/GithubInstallationsState",
+            "description": "Fraicheur de `installations`."
           }
         }
       },

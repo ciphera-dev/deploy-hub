@@ -4,6 +4,8 @@
 //!   lie a la session de l'admin), etat et oubli de l'App ;
 //! - `app` : client de l'API GitHub, JWT RS256 de l'App, jetons
 //!   d'installation (memoire seulement) et liste des depots ;
+//! - `installations` : installations de l'App montrees par le statut du
+//!   connecteur (lues aupres de GitHub, plafond de l'instance, rien en base) ;
 //! - `webhook` : `POST /v1/webhooks/github` (HMAC SHA-256, anti-rejeu, mise
 //!   en file des deploiements).
 //!
@@ -14,6 +16,7 @@
 pub mod app;
 pub mod cache;
 pub mod detect;
+pub mod installations;
 pub mod manifest;
 pub mod scan;
 pub mod webhook;
@@ -130,8 +133,17 @@ pub(crate) fn install_url(slug: &str) -> String {
 }
 
 impl StoredApp {
-    pub(crate) fn status(&self) -> api_types::github::GithubStatus {
+    /// Statut de l'App enregistree, avec ses installations (deja validees).
+    pub(crate) fn status(
+        &self,
+        (installations, installations_state): (
+            Vec<api_types::github::GithubInstallation>,
+            api_types::github::GithubInstallationsState,
+        ),
+    ) -> api_types::github::GithubStatus {
         api_types::github::GithubStatus {
+            installations,
+            installations_state,
             connected: true,
             app: Some(api_types::github::GithubAppInfo {
                 app_id: self.app_id,

@@ -271,7 +271,8 @@ async fn receive(
         Some("installation" | "installation_repositories")
     ) {
         // Acces de l'App change (depot retire ou ajoute, installation
-        // supprimee) : jetons, installations et detection oublies. Une
+        // supprimee) : jetons, installations, etat montre par le statut du
+        // connecteur et detection oublies. Une
         // livraison rejouee ne fait que vider ces caches.
         state.github.forget_tokens();
         return Ok(ignored("installation"));

@@ -311,7 +311,13 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Etat de la GitHub App de l'instance (owner et admin). */
+        /**
+         * Etat de la GitHub App de l'instance et de ses installations (owner et
+         *     admin). Les installations sont relues aupres de GitHub au plus une fois
+         *     par 20 s pour toute l'instance (et apres chaque webhook `installation`
+         *     signe) ; GitHub lent ou injoignable ne bloque pas la reponse
+         *     (`installations_state` = `stale` ou `unknown`).
+         */
         get: operations["github_status"];
         put?: never;
         post?: never;
@@ -2344,6 +2350,11 @@ export interface components {
              */
             repository: string;
         };
+        /**
+         * @description Type du compte d'une installation.
+         * @enum {string}
+         */
+        GithubAccountType: "user" | "organization";
         /** @description App GitHub enregistree (aucun secret). */
         GithubAppInfo: {
             /** Format: int64 */
@@ -2370,6 +2381,35 @@ export interface components {
             /** @description Plus de branches que la limite lue (300) : liste incomplete. */
             truncated: boolean;
         };
+        /**
+         * @description Installation de l'App sur un compte ou une organisation (aucun jeton ;
+         *     l'identifiant d'installation ne figure que dans `manage_url`).
+         */
+        GithubInstallation: {
+            /** @description Login du compte (valide). */
+            account: string;
+            account_type: components["schemas"]["GithubAccountType"];
+            /** @description Date de l'installation (RFC 3339), si GitHub la fournit. */
+            created_at?: string | null;
+            /**
+             * @description Page de gestion de l'installation sur `https://github.com/`,
+             *     construite par le serveur.
+             */
+            manage_url: string;
+            /**
+             * Format: int32
+             * @description Nombre de depots accessibles, si connu (installations `selected`).
+             */
+            repository_count?: number | null;
+            repository_selection: components["schemas"]["GithubRepositorySelection"];
+            /** @description Installation suspendue sur GitHub : aucun depot n'est accessible. */
+            suspended: boolean;
+        };
+        /**
+         * @description Fraicheur de la liste des installations.
+         * @enum {string}
+         */
+        GithubInstallationsState: "fresh" | "stale" | "unknown";
         /**
          * @description Manifest a soumettre a GitHub (formulaire `POST` vers `post_url`, champ
          *     `manifest` en JSON).
@@ -2401,10 +2441,22 @@ export interface components {
             /** @description RFC 3339 (derniere mise a jour), si GitHub le fournit. */
             updated_at?: string | null;
         };
+        /**
+         * @description Depots accessibles a une installation.
+         * @enum {string}
+         */
+        GithubRepositorySelection: "all" | "selected";
         /** @description Reponse de `GET /api/connectors/github` et du retour du flux manifest. */
         GithubStatus: {
             app?: components["schemas"]["GithubAppInfo"] | null;
             connected: boolean;
+            /**
+             * @description Installations de l'App (comptes et organisations), lues aupres de
+             *     GitHub avec le JWT de l'App ; vide sans App.
+             */
+            installations: components["schemas"]["GithubInstallation"][];
+            /** @description Fraicheur de `installations`. */
+            installations_state: components["schemas"]["GithubInstallationsState"];
         };
         /** @description Variable globale. */
         GlobalVariable: {

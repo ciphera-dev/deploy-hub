@@ -29,6 +29,7 @@ use shared::error::ApiError;
 use zeroize::Zeroizing;
 
 use super::cache::{INSTALLATION_TTL, MAX_ENTRIES, ScanCache, TtlCache};
+use super::installations::InstallationsCache;
 use super::{load, not_connected, unavailable};
 use crate::auth::internal;
 use crate::authz::{Require, lvl, res};
@@ -165,6 +166,8 @@ pub struct GithubClient {
     installations: TtlCache<(i64, String), i64>,
     /// Resultats de la detection « Nouveau projet ».
     pub scan: ScanCache,
+    /// Installations de l'App montrees par le statut du connecteur.
+    pub install_state: InstallationsCache,
 }
 
 impl std::fmt::Debug for GithubClient {
@@ -362,6 +365,7 @@ impl GithubClient {
             tokens: Mutex::new(HashMap::new()),
             installations: TtlCache::new(INSTALLATION_TTL, MAX_ENTRIES),
             scan: ScanCache::default(),
+            install_state: InstallationsCache::default(),
         })
     }
 
@@ -372,6 +376,7 @@ impl GithubClient {
         }
         self.installations.clear();
         self.scan.clear();
+        self.install_state.clear();
     }
 
     fn request(&self, method: Method, url: String) -> RequestBuilder {
@@ -463,6 +468,52 @@ impl GithubClient {
             MAX_LIST_BODY,
         )
         .await
+    }
+
+    /// Installations de l'App (`GET /app/installations`, JWT de l'App, une
+    /// page de 100, 10 Mio au plus), brutes : validees par l'appelant.
+    pub(crate) async fn app_installations(
+        &self,
+        base: &str,
+        jwt: &str,
+    ) -> Result<Vec<serde_json::Value>, GithubError> {
+        Self::send_bounded(
+            self.request(
+                Method::GET,
+                format!("{base}/app/installations?per_page=100"),
+            )
+            .bearer_auth(jwt),
+            MAX_LIST_BODY,
+        )
+        .await
+    }
+
+    /// Nombre de depots accessibles a l'installation `installation`
+    /// (`total_count` de `GET /installation/repositories?per_page=1`), avec
+    /// un jeton en lecture des metadonnees garde en memoire.
+    pub(crate) async fn installation_repository_count(
+        &self,
+        base: &str,
+        jwt: &str,
+        installation: i64,
+        now: i64,
+    ) -> Result<u32, GithubError> {
+        #[derive(Deserialize)]
+        struct Count {
+            total_count: u32,
+        }
+        let token = self
+            .installation_token(base, jwt, installation, TokenScope::List, now)
+            .await?;
+        let count: Count = Self::send(
+            self.request(
+                Method::GET,
+                format!("{base}/installation/repositories?per_page=1"),
+            )
+            .bearer_auth(&*token),
+        )
+        .await?;
+        Ok(count.total_count)
     }
 
     /// Jeton d'installation : celui du cache s'il vit encore plus de 5 min,

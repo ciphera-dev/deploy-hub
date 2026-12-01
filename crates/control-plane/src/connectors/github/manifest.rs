@@ -11,7 +11,9 @@
 //! Aussi : `GET /api/connectors/github` (etat, sans secret) et
 //! `DELETE /api/connectors/github` (oubli de l'App).
 
-use api_types::github::{GithubManifest, GithubManifestRequest, GithubStatus};
+use api_types::github::{
+    GithubInstallationsState, GithubManifest, GithubManifestRequest, GithubStatus,
+};
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::StatusCode;
@@ -29,7 +31,7 @@ use shared::error::ApiError;
 use uuid::Uuid;
 
 use super::app::valid_private_key;
-use super::{already_connected, load, not_connected, unavailable};
+use super::{already_connected, installations, load, not_connected, unavailable};
 use crate::auth::internal;
 use crate::authz::{Require, lvl, res};
 use crate::secrets::labels;
@@ -88,10 +90,12 @@ async fn status(
         .await
         .map_err(|e| internal("lecture de la GitHub App", e))?;
     let status = match app {
-        Some(app) => app.status(),
+        Some(app) => app.status(installations::view(&state, &app).await),
         None => GithubStatus {
             connected: false,
             app: None,
+            installations: Vec::new(),
+            installations_state: GithubInstallationsState::Fresh,
         },
     };
     Ok(Json(status).into_response())
@@ -285,7 +289,10 @@ async fn callback(
         .await
         .map_err(|e| internal("lecture de la GitHub App", e))?
         .ok_or_else(not_connected)?;
-    Ok(Json(stored.status()).into_response())
+    // Etat garde d'une App precedente eventuelle : oublie.
+    state.github.install_state.clear();
+    let installations = installations::view(&state, &stored).await;
+    Ok(Json(stored.status(installations)).into_response())
 }
 
 /// `DELETE /api/connectors/github`

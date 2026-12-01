@@ -47,6 +47,60 @@ pub struct GithubAppInfo {
 pub struct GithubStatus {
     pub connected: bool,
     pub app: Option<GithubAppInfo>,
+    /// Installations de l'App (comptes et organisations), lues aupres de
+    /// GitHub avec le JWT de l'App ; vide sans App.
+    pub installations: Vec<GithubInstallation>,
+    /// Fraicheur de `installations`.
+    pub installations_state: GithubInstallationsState,
+}
+
+/// Fraicheur de la liste des installations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum GithubInstallationsState {
+    /// Lue aupres de GitHub il y a peu (ou sans objet : aucune App).
+    Fresh,
+    /// Dernier etat connu : GitHub n'a pas repondu au rafraichissement.
+    Stale,
+    /// Jamais lue : GitHub n'a pas repondu. La liste est vide et ne dit rien.
+    Unknown,
+}
+
+/// Type du compte d'une installation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum GithubAccountType {
+    User,
+    Organization,
+}
+
+/// Depots accessibles a une installation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum GithubRepositorySelection {
+    /// Tous les depots du compte, y compris les futurs.
+    All,
+    /// Une liste choisie de depots.
+    Selected,
+}
+
+/// Installation de l'App sur un compte ou une organisation (aucun jeton ;
+/// l'identifiant d'installation ne figure que dans `manage_url`).
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct GithubInstallation {
+    /// Login du compte (valide).
+    pub account: String,
+    pub account_type: GithubAccountType,
+    pub repository_selection: GithubRepositorySelection,
+    /// Nombre de depots accessibles, si connu (installations `selected`).
+    pub repository_count: Option<u32>,
+    /// Installation suspendue sur GitHub : aucun depot n'est accessible.
+    pub suspended: bool,
+    /// Date de l'installation (RFC 3339), si GitHub la fournit.
+    pub created_at: Option<String>,
+    /// Page de gestion de l'installation sur `https://github.com/`,
+    /// construite par le serveur.
+    pub manage_url: String,
 }
 
 /// Depot accessible par l'installation de l'App.
@@ -154,7 +208,11 @@ pub struct ComposeServices {
     pub recommended: Option<String>,
 }
 
-/// Etat de la GitHub App de l'instance (owner et admin).
+/// Etat de la GitHub App de l'instance et de ses installations (owner et
+/// admin). Les installations sont relues aupres de GitHub au plus une fois
+/// par 20 s pour toute l'instance (et apres chaque webhook `installation`
+/// signe) ; GitHub lent ou injoignable ne bloque pas la reponse
+/// (`installations_state` = `stale` ou `unknown`).
 #[utoipa::path(
     get,
     path = "/api/connectors/github",
