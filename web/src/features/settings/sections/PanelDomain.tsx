@@ -3,6 +3,7 @@ import { useState, type FormEvent, type ReactNode } from "react";
 
 import { Button, Icon, type IconName, Modal, Switch, useToast } from "@/design-system";
 import { FormError } from "@/features/auth/ui";
+import { gridCols } from "@/lib/responsive";
 
 import { confirmPanelDomain, fetchPanelDomain, PANEL_DOMAIN_QUERY_KEY, recheckPanelDomain, removePanelDomain, setPanelDomain, setPanelDomainHsts, type PanelDomain } from "../api";
 import { Card, Input, Note, Pill, Row, SECTION_FORM_ID, SectionState, Soon } from "../ui";
@@ -14,14 +15,14 @@ function AccessCards() {
     ["vpn", "Shield", "Accès privé (VPN)", "Uniquement depuis les appareils de votre tailnet Tailscale. Disponible en v0.2.", false],
   ];
   return (
-    <div role="radiogroup" aria-label="Accès au panneau" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+    <div role="radiogroup" aria-label="Accès au panneau" className="r-grid" style={{ ...gridCols("minmax(0,1fr) minmax(0,1fr)"), gap: 10 }}>
       {cards.map(([k, ic, t, d, on]) => (
         <div key={k} role="radio" aria-checked={on} aria-disabled={!on} style={{ display: "flex", alignItems: "center", gap: 14, padding: "16px 18px", borderRadius: 16, textAlign: "left", border: "1px solid " + (on ? "var(--border-strong)" : "var(--border-default)"), background: on ? "var(--surface-raised)" : "var(--surface-app)", opacity: on ? 1 : 0.6 }}>
           <span style={{ width: 40, height: 40, borderRadius: 10, flex: "none", display: "flex", alignItems: "center", justifyContent: "center", background: "var(--surface-selected)" }}>
             <Icon name={ic} size={18} color="var(--text-strong)" />
           </span>
-          <span style={{ display: "flex", flexDirection: "column", gap: 7, flex: 1 }}>
-            <span style={{ font: "600 14px/1 var(--font-sans)", color: "var(--text-strong)" }}>{t}</span>
+          <span style={{ display: "flex", flexDirection: "column", gap: 7, flex: 1, minWidth: 0 }}>
+            <span style={{ font: "600 14px/1.2 var(--font-sans)", color: "var(--text-strong)" }}>{t}</span>
             <span style={{ font: "400 12px/1.4 var(--font-sans)", color: "var(--text-subtle)" }}>{d}</span>
           </span>
           <span style={{ width: 18, height: 18, borderRadius: 99, flex: "none", border: "2px solid " + (on ? "#8b7cf6" : "var(--border-strong)"), display: "flex", alignItems: "center", justifyContent: "center" }}>

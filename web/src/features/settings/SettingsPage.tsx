@@ -6,6 +6,7 @@ import cipheraIcon from "@/assets/brand/ciphera-icon.svg";
 import { Button, Icon, type IconName } from "@/design-system";
 import { fetchMe, ME_QUERY_KEY, MFA_PENDING } from "@/features/auth/api";
 import { FormError } from "@/features/auth/ui";
+import { gridCols, pagePad } from "@/lib/responsive";
 
 import { fetchGeneral, GENERAL_QUERY_KEY } from "./api";
 import { DangerSection } from "./sections/Danger";
@@ -59,12 +60,12 @@ function Header({ section, readOnly }: { section: SectionKey; readOnly: boolean 
   const g = general.data;
   return (
     <div style={{ ...CARD, borderRadius: 20, padding: "22px 24px", display: "flex", flexDirection: "column", gap: 18 }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 16 }}>
         <span style={{ width: 52, height: 52, borderRadius: 13, flex: "none", display: "flex", alignItems: "center", justifyContent: "center", background: "#fff" }}>
           <img src={cipheraIcon} alt="" style={{ width: 28, filter: "invert(1)" }} />
         </span>
-        <span style={{ display: "flex", flexDirection: "column", gap: 8, flex: 1, minWidth: 0 }}>
-          <span style={{ font: "600 18px/1 var(--font-sans)", color: "var(--text-strong)" }}>{g?.name ?? "Paramètres"}</span>
+        <span style={{ display: "flex", flexDirection: "column", gap: 8, flex: "1 1 160px", minWidth: 0 }}>
+          <span style={{ font: "600 18px/1.15 var(--font-sans)", color: "var(--text-strong)", overflowWrap: "anywhere" }}>{g?.name ?? "Paramètres"}</span>
           <span style={lbl}>{g ? [g.slug, g.timezone].filter(Boolean).join(" · ") : " "}</span>
         </span>
         {section !== "danger" && section !== "team" && (
@@ -101,7 +102,7 @@ export function SettingsPage({ section }: { section: SectionKey }) {
   const role = useRole();
   if (role !== null && role !== "owner" && role !== "admin") {
     return (
-      <div style={{ padding: "20px 32px 40px 34px" }}>
+      <div className="r-page" style={pagePad("20px 32px 40px 34px")}>
         <FormError>Accès refusé : les paramètres sont réservés aux administrateurs.</FormError>
       </div>
     );
@@ -109,10 +110,10 @@ export function SettingsPage({ section }: { section: SectionKey }) {
   const visible = SECTIONS.filter((s) => !s.owner || role === "owner");
   const current = SECTIONS.find((s) => s.key === section) ?? SECTIONS[0];
   return (
-    <div style={{ padding: "20px 32px 40px 34px", display: "flex", flexDirection: "column", gap: 20 }}>
+    <div className="r-page" style={{ ...pagePad("20px 32px 40px 34px"), display: "flex", flexDirection: "column", gap: 20 }}>
       <Header section={current.key} readOnly={current.key === "notifications" && role !== null && role !== "owner"} />
-      <div style={{ display: "grid", gridTemplateColumns: "220px minmax(0,1fr)", gap: 24, alignItems: "start" }}>
-        <nav aria-label="Sections des paramètres" style={{ position: "sticky", top: 12, display: "flex", flexDirection: "column", gap: 2 }}>
+      <div className="r-grid" style={{ ...gridCols("220px minmax(0,1fr)", { md: "minmax(0,1fr)" }), gap: 24, alignItems: "start" }}>
+        <nav aria-label="Sections des paramètres" className="r-subnav" style={{ position: "sticky", top: 12, display: "flex", flexDirection: "column", gap: 2 }}>
           {visible.map((s) => {
             const on = s.key === current.key;
             return (

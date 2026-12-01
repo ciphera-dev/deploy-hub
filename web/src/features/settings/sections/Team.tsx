@@ -4,6 +4,7 @@ import { useState, type CSSProperties } from "react";
 import { Avatar, Badge, Button, CopyButton, Icon, Menu, Modal, TextField, useToast, type IconName, type MenuItem } from "@/design-system";
 import { fetchMe, ME_QUERY_KEY, MFA_PENDING } from "@/features/auth/api";
 import { FormError } from "@/features/auth/ui";
+import { gridCols, tableMin } from "@/lib/responsive";
 
 import {
   cancelInvitation,
@@ -157,13 +158,13 @@ function InviteModal({ roles, onClose, onCreated }: { roles: TeamRole[]; onClose
         </>
       }
     >
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+      <div className="r-grid" style={{ ...gridCols("minmax(0,1fr) minmax(0,1fr)"), gap: 12 }}>
         <TextField label="Nom (facultatif)" placeholder="Nora Kaci" value={name} onChange={(v) => { setName(v); setErr(""); }} />
         <TextField label="E-mail" placeholder="nora@example.com" value={email} onChange={(v) => { setEmail(v); setErr(""); }} />
       </div>
       <div role="radiogroup" aria-label="Rôle" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
         <span style={{ font: "400 12px/1 var(--font-sans)", color: "var(--text-muted)" }}>Rôle</span>
-        <div style={{ display: "grid", gridTemplateColumns: `repeat(${roles.length},minmax(0,1fr))`, gap: 6 }}>
+        <div className="r-grid" style={{ ...gridCols(`repeat(${roles.length},minmax(0,1fr))`, { sm: "repeat(2,minmax(0,1fr))" }), gap: 6 }}>
           {roles.map((r) => {
             const on = role === r;
             return (
@@ -238,8 +239,8 @@ function MembersView({ me, members, invitations }: { me: { id: string; role: str
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 8, height: 32, padding: "0 10px", width: 260, borderRadius: "var(--radius-md)", border: "1px solid var(--border-strong)", background: "var(--surface-control)" }}>
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10 }}>
+        <div className="r-full-sm" style={{ display: "flex", alignItems: "center", gap: 8, height: 32, padding: "0 10px", width: 260, borderRadius: "var(--radius-md)", border: "1px solid var(--border-strong)", background: "var(--surface-control)" }}>
           <Icon name="Search" size={14} color="var(--text-subtle)" />
           <input aria-label="Rechercher un membre" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Rechercher un membre" style={{ flex: 1, minWidth: 0, background: "transparent", border: 0, outline: "none", color: "var(--text-strong)", font: "400 13px/1 var(--font-sans)" }} />
         </div>
@@ -250,7 +251,7 @@ function MembersView({ me, members, invitations }: { me: { id: string; role: str
       </div>
       {err && <FormError>{err}</FormError>}
 
-      <div style={card}>
+      <div className="r-table" style={{ ...card, ...tableMin(640) }}>
         <div style={{ display: "grid", gridTemplateColumns: COLS, gap: 16, padding: "12px 18px", ...lbl }}>
           <span>Membre</span>
           <span>Rôle</span>
@@ -306,7 +307,7 @@ function MembersView({ me, members, invitations }: { me: { id: string; role: str
         {!list.length && <div style={{ padding: "28px 18px", borderTop: hair, ...lbl }}>Aucun membre ne correspond.</div>}
       </div>
 
-      <div style={card}>
+      <div className="r-table" style={{ ...card, ...tableMin(640) }}>
         <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "12px 18px", ...lbl }}>
           <span>Invitations en attente</span>
           <span style={{ fontSize: 11, color: "var(--text-faint)" }}>{invitations.length}</span>

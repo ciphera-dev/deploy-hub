@@ -3,6 +3,7 @@ import type { CSSProperties, ReactNode } from "react";
 import { Icon, type IconName } from "@/design-system";
 import { FormError } from "@/features/auth/ui";
 import { ApiError } from "@/lib/api/errors";
+import { gridCols } from "@/lib/responsive";
 
 // Styles de Pages2.jsx (SettingsV2) : libelles, filets, cartes.
 export const lbl: CSSProperties = { font: "400 12px/1 var(--font-sans)", color: "var(--text-subtle)" };
@@ -25,15 +26,16 @@ export function Card({ title, desc, children }: { title: string; desc?: string; 
   );
 }
 
-/** Ligne de reglage de SettingsV2 : intitule et aide a gauche, controle a droite. */
+/** Ligne de reglage de SettingsV2 : intitule et aide a gauche, controle a droite (en dessous sur mobile). */
+const ROW_COLS = gridCols("minmax(0,1fr) minmax(0,1.2fr)");
 export function Row({ t, d, first, children }: { t: string; d?: ReactNode; first?: boolean; children: ReactNode }) {
   return (
-    <div style={{ display: "grid", gridTemplateColumns: "minmax(0,1fr) minmax(0,1.2fr)", gap: 24, alignItems: "center", padding: "18px 20px", borderTop: first ? "none" : line }}>
-      <span style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+    <div className="r-grid" style={{ ...ROW_COLS, gap: "12px 24px", alignItems: "center", padding: "18px 20px", borderTop: first ? "none" : line }}>
+      <span style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
         <span style={{ font: "500 13px/1.2 var(--font-sans)", color: "var(--text-strong)" }}>{t}</span>
         {d && <span style={{ font: "400 12px/1.45 var(--font-sans)", color: "var(--text-subtle)" }}>{d}</span>}
       </span>
-      <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 8, minWidth: 0, flexWrap: "wrap" }}>{children}</div>
+      <div className="r-left-sm" style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 8, minWidth: 0, flexWrap: "wrap" }}>{children}</div>
     </div>
   );
 }
