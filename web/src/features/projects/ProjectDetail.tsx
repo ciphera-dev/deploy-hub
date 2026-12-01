@@ -4,11 +4,13 @@ import { useRef, useState, type CSSProperties, type ReactNode } from "react";
 
 import { Button, Icon, Select, StatusDot, useToast } from "@/design-system";
 import { useDeploymentActions } from "@/features/deployments/useDeploymentActions";
+import { pagePad } from "@/lib/responsive";
 
 import { projectQueryKey, type Project } from "./api";
 import { DeleteProjectModal, useCanDeleteProject } from "./DeleteProjectModal";
 import { restartProject } from "./git/api";
 import { failedBehindOnline, sourceLabel, statusLabel, STATUS_VIEW } from "./format";
+import "./projects.css";
 
 // Projects.jsx#ProjectDetail : en-tete et onglets. Les onglets deviennent des
 // routes enfants ; ceux dont l'ecran arrive plus tard sont portes mais
@@ -18,7 +20,7 @@ import { failedBehindOnline, sourceLabel, statusLabel, STATUS_VIEW } from "./for
 // Supprimer (owner et admin) ouvre la confirmation ; les volumes ne sont
 // supprimes que sur demande.
 
-const TAB_STYLE: CSSProperties = { height: 38, padding: 0, background: "none", border: 0, marginBottom: -1, font: "500 13px/1 var(--font-sans)", display: "flex", alignItems: "center", gap: 6, textDecoration: "none" };
+const TAB_STYLE: CSSProperties = { flex: "none", whiteSpace: "nowrap", minHeight: 38, padding: 0, background: "none", border: 0, font: "500 13px/1 var(--font-sans)", display: "flex", alignItems: "center", gap: 6, textDecoration: "none" };
 const COUNT: CSSProperties = { font: "400 11px/1 var(--font-sans)", color: "var(--text-faint)" };
 
 /** Onglets de la maquette ; `to` absent : l'ecran arrive avec une tache suivante. */
@@ -29,13 +31,13 @@ const IDLE: CSSProperties = { ...TAB_STYLE, borderBottom: "1px solid transparent
 
 export function ProjectTabs({ project }: { project: Project }) {
   return (
-    <nav aria-label="Onglets du projet" style={{ display: "flex", gap: 22, borderBottom: "1px solid var(--border-subtle)" }}>
+    <nav aria-label="Onglets du projet" className="proj-subtabs" style={{ display: "flex", gap: 22, boxShadow: "inset 0 -1px 0 var(--border-subtle)" }}>
       <Link to="/projects/$projectId" params={{ projectId: project.id }} activeOptions={{ exact: true }} style={IDLE} activeProps={{ style: ACTIVE }}>
         Aperçu
       </Link>
       {TABS.map((label) =>
         label === "Services" ? (
-          <Link key={label} to="/projects/$projectId/services" params={{ projectId: project.id }} style={IDLE} activeProps={{ style: ACTIVE }}>
+          <Link key={label} to="/projects/$projectId/services" params={{ projectId: project.id }} aria-label={`${label}, ${project.services.length}`} style={IDLE} activeProps={{ style: ACTIVE }}>
             {label}
             <span style={COUNT}>{project.services.length}</span>
           </Link>
@@ -95,18 +97,18 @@ export function ProjectDetail({ project, children }: { project: Project; childre
   const environments = project.environments.map((e) => e.name);
   return (
     <div>
-      <div style={{ padding: "20px 32px 0 46px", display: "flex", flexDirection: "column", gap: 20 }}>
+      <div className="r-page" style={{ ...pagePad("20px 32px 0 46px", "16px 8px 0"), display: "flex", flexDirection: "column", gap: 20 }}>
         <Link to="/projects" style={{ alignSelf: "flex-start", display: "flex", alignItems: "center", gap: 6, color: "var(--text-subtle)", font: "400 12px/1 var(--font-sans)", textDecoration: "none" }}>
           <Icon name="ArrowLeft" size={13} />
           Projets
         </Link>
-        <div style={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between", gap: 24 }}>
-          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-              <h1 style={{ margin: 0, font: "500 22px/1.1 var(--font-sans)", color: "var(--text-strong)" }}>{project.name}</h1>
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "flex-end", justifyContent: "space-between", gap: "16px 24px" }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 10, minWidth: 0 }}>
+            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 12 }}>
+              <h1 style={{ margin: 0, minWidth: 0, overflowWrap: "anywhere", font: "500 22px/1.1 var(--font-sans)", color: "var(--text-strong)" }}>{project.name}</h1>
               <Select options={environments} value={environments[0]} />
             </div>
-            <div style={{ display: "flex", gap: 18, alignItems: "center", font: "400 12px/1 var(--font-sans)", color: "var(--text-subtle)" }}>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "10px 18px", alignItems: "center", font: "400 12px/1 var(--font-sans)", color: "var(--text-subtle)" }}>
               <StatusDot status={status.dot} label={statusLabel(project)} />
               {failedBehindOnline(project) && (
                 <span data-hint="last-failure" style={{ display: "flex", gap: 5, alignItems: "center", color: "#f87171" }}>
@@ -116,11 +118,11 @@ export function ProjectDetail({ project, children }: { project: Project; childre
               )}
               <span style={{ display: "flex", gap: 6, alignItems: "center" }}>
                 <Icon name={project.source.type === "git" ? "GitBranch" : "Container"} size={13} />
-                <span style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}>{sourceLabel(project.source)}</span>
+                <span style={{ fontFamily: "var(--font-mono)", fontSize: 12, overflowWrap: "anywhere" }}>{sourceLabel(project.source)}</span>
               </span>
             </div>
           </div>
-          <div style={{ display: "flex", gap: 8 }}>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
             <Button icon="ExternalLink" disabled title="Aucun domaine configuré">
               Visiter
             </Button>

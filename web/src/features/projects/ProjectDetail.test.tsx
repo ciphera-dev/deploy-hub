@@ -112,7 +112,7 @@ it("onglets : Aperçu, Services, Déploiements, Logs, Variables, Domaines et Git
   const overview = within(nav).getByRole("link", { name: "Aperçu" });
   expect(overview).toHaveAttribute("aria-current", "page");
   expect(within(nav).getAllByRole("link")).toHaveLength(7);
-  expect(within(nav).getByRole("link", { name: "Services 1" })).toHaveAttribute("href", `/projects/${FAILED.id}/services`);
+  expect(within(nav).getByRole("link", { name: "Services, 1" })).toHaveAttribute("href", `/projects/${FAILED.id}/services`);
   expect(within(nav).getByRole("link", { name: "Déploiements" })).toHaveAttribute("href", `/projects/${FAILED.id}/deployments`);
   expect(within(nav).getByRole("link", { name: "Logs" })).toHaveAttribute("href", `/projects/${FAILED.id}/logs`);
   expect(within(nav).getByRole("link", { name: "Variables" })).toHaveAttribute("href", `/projects/${FAILED.id}/variables`);

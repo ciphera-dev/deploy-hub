@@ -8,6 +8,7 @@ import { fetchGithubStatus, GITHUB_STATUS_QUERY_KEY } from "@/features/connector
 import { deploymentsQueryKey, fetchDeployments } from "@/features/deployments/api";
 import { shortSha } from "@/features/deployments/format";
 import { ApiError } from "@/lib/api/errors";
+import { gridCols } from "@/lib/responsive";
 
 import type { Project } from "../api";
 import { timeAgo } from "../format";
@@ -35,7 +36,7 @@ const SOON = "Bientôt disponible";
 
 function Section({ title, desc, children, last }: { title: string; desc: string; children: ReactNode; last?: boolean }) {
   return (
-    <section aria-label={title} style={{ display: "grid", gridTemplateColumns: "260px minmax(0,640px)", gap: 40, padding: "28px 12px", borderBottom: last ? "none" : hair }}>
+    <section aria-label={title} className="r-grid" style={{ ...gridCols("260px minmax(0,640px)", { md: "200px minmax(0,1fr)" }), gap: "16px 32px", padding: "28px 12px", borderBottom: last ? "none" : hair }}>
       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
         <h2 style={{ margin: 0, font: "500 14px/1.2 var(--font-sans)", color: "var(--text-strong)" }}>{title}</h2>
         <span style={{ font: "400 12px/1.5 var(--font-sans)", color: "var(--text-subtle)", textWrap: "pretty" }}>{desc}</span>
@@ -47,7 +48,7 @@ function Section({ title, desc, children, last }: { title: string; desc: string;
 
 function Field({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
   return (
-    <label style={{ display: "flex", flexDirection: "column", gap: 8, flex: 1, minWidth: 0 }}>
+    <label style={{ display: "flex", flexDirection: "column", gap: 8, flex: "1 1 200px", minWidth: 0 }}>
       <span style={{ font: "400 12px/1 var(--font-sans)", color: "var(--text-muted)" }}>{label}</span>
       {children}
       {hint && <span style={{ ...lbl, fontSize: 11, color: "var(--text-faint)" }}>{hint}</span>}
@@ -207,18 +208,18 @@ function GitForm({ project, saved }: { project: Project; saved: GitSettings }) {
     <div style={{ position: "relative", paddingBottom: dirty ? 72 : 0 }}>
       <Section title="Dépôt" desc="Ciphera reçoit les événements push et pull request de ce dépôt via un webhook signé (HMAC SHA-256).">
         <div style={{ borderRadius: "var(--radius-lg)", border: "1px solid var(--border-default)", overflow: "hidden" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 14, padding: "16px 16px" }}>
+          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 14, padding: "16px 16px" }}>
             <span style={{ width: 40, height: 40, borderRadius: 10, display: "flex", alignItems: "center", justifyContent: "center", background: "var(--surface-selected)", color: "var(--text-strong)", flex: "none" }}>
               <img src={githubMark} alt="" style={{ width: 20, height: 20, objectFit: "contain" }} />
             </span>
-            <div style={{ display: "flex", flexDirection: "column", gap: 7, flex: 1, minWidth: 0 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <span style={{ font: "500 14px/1 var(--font-sans)", color: "var(--text-strong)" }}>{rest.length ? rest.join("/") : owner}</span>
+            <div style={{ display: "flex", flexDirection: "column", gap: 7, flex: "1 1 180px", minWidth: 0 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                <span style={{ minWidth: 0, overflowWrap: "anywhere", font: "500 14px/1.2 var(--font-sans)", color: "var(--text-strong)" }}>{rest.length ? rest.join("/") : owner}</span>
                 <a href={`https://github.com/${saved.repository}`} target="_blank" rel="noreferrer noopener" aria-label="Ouvrir le dépôt sur GitHub" style={{ display: "flex", color: "var(--text-muted)" }}>
                   <Icon name="ArrowUpRight" size={13} />
                 </a>
               </div>
-              <span style={{ ...lbl, display: "flex", alignItems: "center", gap: 8 }}>
+              <span style={{ ...lbl, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
                 {github.data?.app ? `GitHub App · ${github.data.app.slug}` : `GitHub · ${owner}`}
                 {github.data && (
                   <>
@@ -235,7 +236,7 @@ function GitForm({ project, saved }: { project: Project; saved: GitSettings }) {
               Déconnecter
             </Button>
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "12px 16px", borderTop: hair, background: "var(--surface-raised)", font: "400 12px/1 var(--font-sans)", color: "var(--text-subtle)" }}>
+          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px 10px", padding: "12px 16px", borderTop: hair, background: "var(--surface-raised)", font: "400 12px/1.3 var(--font-sans)", color: "var(--text-subtle)" }}>
             <Icon name="GitCommitHorizontal" size={13} />
             Dernier commit déployé sur {mono(saved.branch, "var(--text-body)")}
             <span style={{ flex: 1 }} />
@@ -252,7 +253,7 @@ function GitForm({ project, saved }: { project: Project; saved: GitSettings }) {
       </Section>
 
       <Section title="Branches" desc="La branche de production met à jour vos domaines. Les autres branches correspondant aux motifs obtiennent un déploiement de preview.">
-        <div style={{ display: "flex", gap: 16 }}>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 16 }}>
           <Field label="Branche de production">
             <input value={s.branch} disabled={!canEdit} onChange={(e) => set("branch", e.target.value)} style={field} />
           </Field>
@@ -298,8 +299,8 @@ function GitForm({ project, saved }: { project: Project; saved: GitSettings }) {
           </div>
         </Field>
         <Field label="Secret de signature" hint="Géré par la GitHub App : chiffré, jamais réaffiché.">
-          <div style={{ display: "flex", gap: 8 }}>
-            <div style={{ ...field, flex: 1, display: "flex", alignItems: "center", gap: 4, paddingRight: 2 }}>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+            <div style={{ ...field, flex: "1 1 200px", display: "flex", alignItems: "center", gap: 4, paddingRight: 2 }}>
               <span style={{ flex: 1, minWidth: 0, overflow: "hidden" }}>{"•".repeat(24)}</span>
               <IconButton size={28} variant="ghost" icon="Eye" label="Afficher" disabled />
             </div>

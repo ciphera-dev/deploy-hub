@@ -4,6 +4,7 @@ import type { CSSProperties, ReactNode } from "react";
 import { Badge, Button, Icon, StatusDot } from "@/design-system";
 import { StatusIcon } from "@/features/deployments/DeploymentTimeline";
 import { deploymentTitle, formatDuration, shortSha, STATUS_VIEW as DEPLOYMENT_STATUS } from "@/features/deployments/format";
+import { gridCols, pagePad } from "@/lib/responsive";
 
 import type { Project } from "../api";
 import { buildLabel, timeAgo } from "../format";
@@ -47,17 +48,17 @@ export function ProjectOverview({ project, overview }: { project: Project; overv
     ["Déployé", prod?.finished_at ? `${timeAgo(prod.finished_at)} · ${formatDuration(prod.duration_ms)}` : "—"],
   ];
   return (
-    <div style={{ padding: "24px 32px 40px 34px", display: "flex", flexDirection: "column", gap: 20 }}>
+    <div className="r-page" style={{ ...pagePad("24px 32px 40px 34px"), display: "flex", flexDirection: "column", gap: 20 }}>
       <section aria-label="Production" style={{ ...card, overflow: "hidden" }}>
-        <div style={{ display: "flex", alignItems: "flex-start", gap: 16, padding: "22px 22px 20px" }}>
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "flex-start", gap: 16, padding: "22px 22px 20px" }}>
           <StatusIcon status={PROJECT_ICON[overview.status]} size={36} />
-          <div style={{ display: "flex", flexDirection: "column", gap: 10, flex: 1, minWidth: 0 }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 10, flex: "1 1 220px", minWidth: 0 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
               <span style={lbl}>Production</span>
               {prod && <Badge tone="positive">Actuel</Badge>}
             </div>
             {overview.domain ? (
-              <a href={`https://${overview.domain}`} target="_blank" rel="noreferrer noopener" style={{ display: "flex", alignItems: "center", gap: 8, font: "500 22px/1.1 var(--font-sans)", color: "var(--text-strong)", letterSpacing: "-0.01em", textDecoration: "none" }}>
+              <a href={`https://${overview.domain}`} target="_blank" rel="noreferrer noopener" style={{ display: "flex", alignItems: "center", gap: 8, font: "500 22px/1.1 var(--font-sans)", color: "var(--text-strong)", letterSpacing: "-0.01em", textDecoration: "none", overflowWrap: "anywhere" }}>
                 {overview.domain}
                 <Icon name="ArrowUpRight" size={16} color="var(--text-muted)" />
               </a>
@@ -71,16 +72,16 @@ export function ProjectOverview({ project, overview }: { project: Project; overv
             <Button icon="RotateCcwClock" onClick={() => go("deployments")}>Historique</Button>
           </div>
         </div>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(5,minmax(0,1fr))", borderTop: hair }}>
-          {cells.map(([k, v], i) => (
-            <div key={k} style={{ display: "flex", flexDirection: "column", gap: 10, padding: "16px 22px", borderLeft: i ? hair : "none", minWidth: 0 }}>
+        <div className="r-grid r-cells" style={{ ...gridCols("repeat(5,minmax(0,1fr))", { md: "repeat(3,minmax(0,1fr))", sm: "repeat(2,minmax(0,1fr))" }), borderTop: hair }}>
+          {cells.map(([k, v]) => (
+            <div key={k} className="r-cell" style={{ display: "flex", flexDirection: "column", gap: 10, padding: "16px 22px", minWidth: 0 }}>
               <span style={lbl}>{k}</span>
               <span style={{ font: "500 13px/1 var(--font-sans)", color: "var(--text-strong)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{v}</span>
             </div>
           ))}
         </div>
       </section>
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(4,minmax(0,1fr))", gap: 12 }}>
+      <div className="r-grid" style={{ ...gridCols("repeat(4,minmax(0,1fr))", { sm: "repeat(2,minmax(0,1fr))" }), gap: 12 }}>
         {kpis(overview.metrics).map(([k, v, data, hl]) => (
           <div key={k} aria-label={k} style={{ ...card, padding: "16px 18px", display: "flex", flexDirection: "column", gap: 14 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
@@ -91,7 +92,7 @@ export function ProjectOverview({ project, overview }: { project: Project; overv
           </div>
         ))}
       </div>
-      <div style={{ display: "grid", gridTemplateColumns: "minmax(0,1fr) minmax(0,1fr)", gap: 12 }}>
+      <div className="r-grid" style={{ ...gridCols("minmax(0,1fr) minmax(0,1fr)", { md: "minmax(0,1fr)" }), gap: 12 }}>
         <section aria-label="Services" style={{ ...card, overflow: "hidden" }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "16px 18px" }}>
             <span style={{ font: "500 13px/1 var(--font-sans)", color: "var(--text-strong)" }}>Services</span>
@@ -100,12 +101,12 @@ export function ProjectOverview({ project, overview }: { project: Project; overv
           {(overview.services ?? []).map((s) => {
             const view = SERVICE_STATE_VIEW[s.state];
             return (
-              <div key={s.id} style={{ display: "grid", gridTemplateColumns: "26px minmax(0,1fr) 90px 60px", gap: 12, alignItems: "center", padding: "12px 18px", borderTop: hair }}>
+              <div key={s.id} className="r-grid" style={{ ...gridCols("26px minmax(0,1fr) 90px 60px", { sm: "26px minmax(0,1fr) 72px auto" }), gap: 12, alignItems: "center", padding: "12px 18px", borderTop: hair }}>
                 <span style={{ width: 26, height: 26, borderRadius: 7, display: "flex", alignItems: "center", justifyContent: "center", background: "var(--surface-selected)" }}>
                   <Icon name="Globe" size={13} color="var(--text-body)" />
                 </span>
                 <div style={{ display: "flex", flexDirection: "column", gap: 5, minWidth: 0 }}>
-                  <span style={{ font: "500 13px/1 var(--font-sans)", color: "var(--text-strong)" }}>{s.name}</span>
+                  <span style={{ font: "500 13px/1.2 var(--font-sans)", color: "var(--text-strong)", overflowWrap: "anywhere" }}>{s.name}</span>
                   <span style={{ ...lbl, fontSize: 11 }}>{imageLabel(project)}</span>
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>

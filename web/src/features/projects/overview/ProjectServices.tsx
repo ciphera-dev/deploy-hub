@@ -5,6 +5,7 @@ import { useRef, useState, type CSSProperties } from "react";
 import { Badge, Button, Icon, IconButton, Menu, Modal, StatusDot, Switch, TextField, useToast } from "@/design-system";
 import { fetchMe, ME_QUERY_KEY, MFA_PENDING } from "@/features/auth/api";
 import { useCanDeploy } from "@/features/deployments/useDeploymentActions";
+import { pagePad } from "@/lib/responsive";
 
 import type { Project } from "../api";
 import { RUN_AS_RE, serviceAction, updateServiceSecurity, type ProjectService, type ServiceAction } from "./api";
@@ -114,8 +115,8 @@ function ServiceCard({ project, s, canDeploy, onLogs, onDone }: { project: Proje
           <Icon name="Globe" size={17} color="var(--text-strong)" />
         </span>
         <div style={{ display: "flex", flexDirection: "column", gap: 7, flex: 1, minWidth: 0 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <span style={{ font: "500 15px/1 var(--font-sans)", color: "var(--text-strong)" }}>{s.name}</span>
+          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+            <span style={{ minWidth: 0, overflowWrap: "anywhere", font: "500 15px/1.15 var(--font-sans)", color: "var(--text-strong)" }}>{s.name}</span>
             <Badge>Application</Badge>
             {s.runs_as_root && (
               <button type="button" aria-label="S'exécute en root : ouvrir les réglages de sécurité" title="S'exécute en root. Réglages de sécurité" onClick={() => setSecurity(true)} style={{ border: 0, padding: 0, background: "transparent", cursor: canWrite ? "pointer" : "default" }} disabled={!canWrite}>
@@ -162,7 +163,7 @@ function ServiceCard({ project, s, canDeploy, onLogs, onDone }: { project: Proje
           </div>
         ))}
       </div>
-      <div style={{ display: "flex", alignItems: "center", gap: 12, padding: "12px 12px 12px 18px", borderTop: hair, marginTop: "auto" }}>
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 12, padding: "12px 12px 12px 18px", borderTop: hair, marginTop: "auto" }}>
         <span style={lbl}>Réplicas</span>
         <div aria-label={`Réplicas ${replicasLabel(s)}`} style={{ display: "flex", gap: 3 }}>
           {Array.from({ length: Math.max(desired, 1) }, (_, i) => (
@@ -191,9 +192,9 @@ export function ProjectServices({ project, services, onChanged }: { project: Pro
   const navigate = useNavigate();
   const canDeploy = useCanDeploy();
   return (
-    <div style={{ padding: "24px 32px 40px 34px", display: "flex", flexDirection: "column", gap: 16 }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-        <span style={{ font: "400 12px/1.4 var(--font-sans)", color: "var(--text-subtle)" }}>
+    <div className="r-page" style={{ ...pagePad("24px 32px 40px 34px"), display: "flex", flexDirection: "column", gap: 16 }}>
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 12 }}>
+        <span style={{ flex: "1 1 240px", font: "400 12px/1.4 var(--font-sans)", color: "var(--text-subtle)" }}>
           Les services communiquent sur le réseau privé du projet via <span style={{ fontFamily: "var(--font-mono)", color: "var(--text-body)" }}>nom.internal</span>.
         </span>
         <span style={{ flex: 1 }} />
@@ -201,7 +202,7 @@ export function ProjectServices({ project, services, onChanged }: { project: Pro
           Ajouter un service
         </Button>
       </div>
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(300px,1fr))", gap: 12 }}>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(min(300px,100%),1fr))", gap: 12 }}>
         {services.map((s) => (
           <ServiceCard key={s.id} project={project} s={s} canDeploy={canDeploy} onDone={onChanged} onLogs={() => void navigate({ to: "/projects/$projectId/logs", params: { projectId: project.id } })} />
         ))}

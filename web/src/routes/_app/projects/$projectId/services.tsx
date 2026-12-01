@@ -5,6 +5,7 @@ import { POLL_MS } from "@/features/deployments/api";
 import { fetchProject, projectQueryKey } from "@/features/projects/api";
 import { fetchServices, overviewQueryKey, servicesQueryKey, type ProjectService } from "@/features/projects/overview/api";
 import { ProjectServices } from "@/features/projects/overview/ProjectServices";
+import { pagePad } from "@/lib/responsive";
 
 export const Route = createFileRoute("/_app/projects/$projectId/services")({
   component: ServicesTab,
@@ -23,7 +24,7 @@ function ServicesTab() {
     void client.invalidateQueries({ queryKey: servicesQueryKey(projectId) });
     void client.invalidateQueries({ queryKey: overviewQueryKey(projectId) });
   };
-  if (services.isError) return <p role="alert" style={{ padding: "24px 32px 40px 34px", margin: 0, font: "400 13px/1.4 var(--font-sans)", color: "var(--text-muted)" }}>Chargement des services impossible pour le moment.</p>;
-  if (!project.data || !services.data) return <p role="status" style={{ padding: "24px 32px 40px 34px", margin: 0, font: "400 13px/1.4 var(--font-sans)", color: "var(--text-subtle)" }}>Chargement des services…</p>;
+  if (services.isError) return <p role="alert" className="r-page" style={{ ...pagePad("24px 32px 40px 34px"), margin: 0, font: "400 13px/1.4 var(--font-sans)", color: "var(--text-muted)" }}>Chargement des services impossible pour le moment.</p>;
+  if (!project.data || !services.data) return <p role="status" className="r-page" style={{ ...pagePad("24px 32px 40px 34px"), margin: 0, font: "400 13px/1.4 var(--font-sans)", color: "var(--text-subtle)" }}>Chargement des services…</p>;
   return <ProjectServices project={project.data} services={services.data} onChanged={changed} />;
 }

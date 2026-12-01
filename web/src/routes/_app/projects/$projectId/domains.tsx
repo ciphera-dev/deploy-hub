@@ -3,6 +3,7 @@ import { createFileRoute } from "@tanstack/react-router";
 
 import { ProjectDomains } from "@/features/domains/ProjectDomains";
 import { fetchProject, projectQueryKey } from "@/features/projects/api";
+import { pagePad } from "@/lib/responsive";
 
 export const Route = createFileRoute("/_app/projects/$projectId/domains")({
   component: DomainsTab,
@@ -14,7 +15,7 @@ function DomainsTab() {
   const project = useQuery({ queryKey: projectQueryKey(projectId), queryFn: () => fetchProject(projectId), refetchOnMount: false });
   if (!project.data) return null;
   return (
-    <div style={{ padding: "16px 32px 40px 34px" }}>
+    <div className="r-page" style={pagePad("16px 32px 40px 34px")}>
       <ProjectDomains project={project.data} />
     </div>
   );

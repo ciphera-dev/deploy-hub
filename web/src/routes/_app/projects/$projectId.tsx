@@ -6,6 +6,7 @@ import { POLL_MS } from "@/features/deployments/api";
 import { fetchProject, projectQueryKey } from "@/features/projects/api";
 import { ProjectDetail } from "@/features/projects/ProjectDetail";
 import { ApiError } from "@/lib/api/errors";
+import { pagePad } from "@/lib/responsive";
 
 // Pas de titre statique : ProjectDetail porte son propre en-tete.
 export const Route = createFileRoute("/_app/projects/$projectId")({
@@ -21,7 +22,7 @@ function ProjectLayout() {
   if (!project.data) {
     const missing = project.error instanceof ApiError && project.error.status === 404;
     return (
-      <div style={{ padding: "24px 32px", display: "flex", flexDirection: "column", gap: 12, font: "400 13px/1.5 var(--font-sans)", color: "var(--text-muted)" }}>
+      <div className="r-page" style={{ ...pagePad("24px 32px"), display: "flex", flexDirection: "column", gap: 12, font: "400 13px/1.5 var(--font-sans)", color: "var(--text-muted)" }}>
         <span>{missing ? "Projet introuvable." : "Chargement du projet impossible pour le moment."}</span>
         <Link to="/projects" style={{ color: "var(--text-strong)" }}>
           Retour aux projets
