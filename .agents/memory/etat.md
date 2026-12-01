@@ -1,15 +1,16 @@
-# État courant — mis à jour le 2026-12-01 01:54
+# État courant — mis à jour le 2026-12-01 02:47
 
 ## Objectif global
 Exécuter le plan v0.1 (docs/superpowers/plans/2026-11-21-ciphera-v0.1.md) par sous-agents (subagent-driven-development), commit + push par tâche
 
 ## Tâche en cours
-Task R65 : Page Monitoring fonctionnelle, métriques en direct — statut : TERMINÉ (Revue spec ✅ qualité ✅ (2 Minor suivis dans problemes.md) ; tests Windows verts, test Docker réel à confirmer en CI)
+Task R70 : Job install-display bloqué : spinner de l'installeur sous dash — statut : TERMINÉ (Revue spec ✅ qualité ✅ (1 Minor accepté) ; display.sh vert sous Podman ubuntu:24.04 et debian:12)
 
 ## Tâche précédente
 Task 35b : Domaine get.ciphera.ch, clé de production, tri CodeQL, SECURITY.md et CONTRIBUTING.md — statut : TERMINÉ (relectures propres ; CI à confirmer sur le dernier commit)
 
 ## Fait récemment
+- Task R70 : Job install-display bloqué : spinner de l'installeur sous dash
 - Task R65 : Page Monitoring fonctionnelle, métriques en direct
 - Task R69 : CI de main remise au vert
 - Task R62 : Détection des branches, fichiers Compose et service exposé
@@ -17,10 +18,9 @@ Task 35b : Domaine get.ciphera.ch, clé de production, tri CodeQL, SECURITY.md e
 - Task R66 : En-tête conforme à la maquette et navigation mobile
 - Task R60 : Audit de design de la landing
 - Task bump011 : Version 0.1.1
-- Task R59 : Landing page get.ciphera.ch
 
 ## Prochaine étape exacte
-R70 (install-display bloqué), puis R63, R64, R67, R68
+R63 (statut des projets), puis R64, R67, R68
 
 ## Action en cours au moment de l'arrêt (si applicable)
 - Commande / modification : aucune
@@ -32,9 +32,9 @@ R70 (install-display bloqué), puis R63, R64, R67, R68
 - cargo test --workspace (PowerShell) ; npm --prefix web test
 
 ## Fichiers clés touchés dans cette tâche
-- `crates/control-plane/src/http/monitoring.rs`
-- `web/src/routes/_app/monitoring.tsx`
-- `crates/agent/src/metrics.rs`
+- `install/install.sh`
+- `install/tests/display.sh`
+- `.github/workflows/ci.yml`
 
 ## Questions ouvertes pour l'utilisateur
 - Qui se connecte (admin seul, admin + utilisateurs) ? MFA obligatoire ?

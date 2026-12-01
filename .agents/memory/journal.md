@@ -536,3 +536,7 @@ Chaque entrée indique l'agent qui l'a écrite.
 ## 2026-12-01 01:54 — Session v0.1-sdd — claude-code (orchestrateur) — Task R65 : Page Monitoring fonctionnelle, métriques en direct
 - fait : API /api/metrics + WebSocket /api/ws/metrics, agent à 10 s, services Compose mesurés, page /monitoring (états périmés, mobile), onglet mobile Monitoring ; revue 2 tours
 - résultat : Revue spec ✅ qualité ✅ (2 Minor suivis dans problemes.md) ; tests Windows verts, test Docker réel à confirmer en CI
+
+## 2026-12-01 02:47 — Session v0.1-sdd — claude-code (orchestrateur) — Task R70 : Job install-display bloqué : spinner de l'installeur sous dash
+- fait : Cause dash (TERM hérité après fork), spinner borné, délais par cas, timeout-minutes CI
+- résultat : Revue spec ✅ qualité ✅ (1 Minor accepté) ; display.sh vert sous Podman ubuntu:24.04 et debian:12
