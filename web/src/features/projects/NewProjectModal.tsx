@@ -5,6 +5,7 @@ import { composeFilesQueryKey, composeServicesQueryKey, fetchComposeFiles, fetch
 import { Badge, Button, Icon, Modal, RadioCard, Select, StatusDot, Switch, TextField, type IconName } from "@/design-system";
 
 import { createDeployment, DEPLOYMENTS_QUERY_KEY, deploymentQueryKey, fetchDeployment, isActive, POLL_MS, type Deployment } from "@/features/deployments/api";
+import { gridCols } from "@/lib/responsive";
 
 import { createProject, type Build, type NewProject, type Project } from "./api";
 import { updateServiceSecurity } from "./overview/api";
@@ -76,7 +77,7 @@ function useSettled(value: string, delay: number): [string, () => void] {
 
 function Stepper({ step }: { step: number }) {
   return (
-    <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+    <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px 10px" }}>
       {STEPS.map((s, i) => (
         <Fragment key={s}>
           {i > 0 && <span style={{ width: 24, height: 1, background: "var(--border-strong)" }} />}
@@ -243,7 +244,7 @@ export function NewProjectModal({ onClose, onOpen, onCreated }: NewProjectModalP
       <div style={{ maxHeight: "62vh", overflowY: "auto", display: "flex", flexDirection: "column", gap: 20, margin: "0 -2px", padding: "0 2px" }} className="ds-scroll-hidden">
         {step === 0 && (
           <>
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(6,minmax(0,1fr))", gap: 6 }}>
+            <div className="r-grid" style={{ ...gridCols("repeat(6,minmax(0,1fr))", { sm: "repeat(3,minmax(0,1fr))" }), gap: 6 }}>
               {(Object.entries(PROVIDERS) as [Provider, (typeof PROVIDERS)[Provider]][]).map(([k, v]) => (
                 <button
                   key={k}
@@ -338,7 +339,7 @@ export function NewProjectModal({ onClose, onOpen, onCreated }: NewProjectModalP
               <>
                 <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                   <span style={{ font: "400 12px/1 var(--font-sans)", color: "var(--text-muted)" }}>Méthode de build</span>
-                  <div style={{ display: "grid", gridTemplateColumns: "repeat(3,minmax(0,1fr))", gap: 8 }}>
+                  <div className="r-grid" style={{ ...gridCols("repeat(3,minmax(0,1fr))"), gap: 8 }}>
                     <RadioCard icon="Package" title="Railpack" description="Détection auto" selected={kind === "railpack"} onClick={() => setKind("railpack")} />
                     <RadioCard icon="FileCode" title="Dockerfile" description="./Dockerfile" selected={kind === "dockerfile"} onClick={() => setKind("dockerfile")} />
                     <RadioCard icon="Boxes" title="Compose" description="compose.yaml" selected={kind === "compose"} onClick={() => setKind("compose")} />
