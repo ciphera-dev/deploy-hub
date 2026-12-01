@@ -5,11 +5,20 @@ import { DEPLOYMENTS, queuedDeployment } from "./fixtures/deployments";
 import { liveMetrics, LOCAL_ID, serverMetrics } from "./fixtures/monitoring";
 import { WEB_DOMAINS } from "./fixtures/domains";
 import { createdHook, DEPLOY_HOOKS, gitSettings } from "./fixtures/git";
-import { COMPOSE_FILES, composeServices, GITHUB_BRANCHES, GITHUB_DISCONNECTED } from "./fixtures/github";
+import { COMPOSE_FILES, composeServices, GITHUB_BRANCHES, githubScenario } from "./fixtures/github";
 import { emptyOverview, WEB_OVERVIEW, WEB_SERVICES } from "./fixtures/overview";
 import { PROJECT_SUMMARIES, projectDetail } from "./fixtures/projects";
 import { DANGER, DEPLOY, GENERAL, NOTIFICATIONS, PANEL_DOMAIN, SECURITY, TEAM_INVITATIONS, TEAM_MEMBERS } from "./fixtures/settings";
 import { exportedGlobals, GLOBAL_VARIABLES, PROJECT_VARIABLES } from "./fixtures/variables";
+
+/** Scenario choisi dans le navigateur de developpement (absent hors navigateur ou si le stockage est bloque). */
+function mswScenario(key: string): string | null {
+  try {
+    return globalThis.localStorage?.getItem(key) ?? null;
+  } catch {
+    return null;
+  }
+}
 
 const NOT_FOUND = { error: { code: "not_found", message: "Déploiement introuvable." } };
 
@@ -52,7 +61,7 @@ export const handlers: AnyHandler[] = [
   http.post("*/api/variables", () => HttpResponse.json(GLOBAL_VARIABLES[0], { status: 201 })),
   http.patch("*/api/variables/:id", ({ params }) => HttpResponse.json(GLOBAL_VARIABLES.find((v) => v.id === params.id) ?? GLOBAL_VARIABLES[0])),
   http.delete("*/api/variables/:id", () => new HttpResponse(null, { status: 204 })),
-  http.get("*/api/connectors/github", () => HttpResponse.json(GITHUB_DISCONNECTED)),
+  http.get("*/api/connectors/github", () => HttpResponse.json(githubScenario(mswScenario("ciphera.msw.github")))),
   http.get("*/api/git/providers/github/repos", () => HttpResponse.json({ error: { code: "github_not_connected", message: "GitHub n'est pas connecté." } }, { status: 404 })),
   http.get("*/api/git/providers/github/branches", () => HttpResponse.json(GITHUB_BRANCHES)),
   http.get("*/api/git/providers/github/compose-files", () => HttpResponse.json(COMPOSE_FILES)),

@@ -1,12 +1,15 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 
+import { KEEP_PAGE_ON_REFETCH_ERROR } from "@/app/query-client";
 import cipheraIcon from "@/assets/brand/ciphera-icon.svg";
-import { Button, Icon, IconButton, Modal, StatusDot, Switch, useToast, type IconName } from "@/design-system";
+import { Badge, Button, Icon, IconButton, Modal, StatusDot, Switch, useToast, type IconName } from "@/design-system";
 
 import { completeGithubManifest, disconnectGithub, fetchGithubStatus, GITHUB_STATUS_QUERY_KEY, startGithubManifest, type GithubStatus } from "./api";
 import { CATS, LIB, rgb, type Connector } from "./catalog";
+import "./connectors.css";
 import { ConnectorCard, Mark } from "./GithubCard";
+import { githubHref, repositoriesLabel, summarize, type GithubInstallation, type InstallSummary } from "./installations";
 
 // Connectors.jsx#ConnectorsPageV2. Etat reel : la GitHub App de l'instance
 // (`/api/connectors/github`), plus rien dans localStorage. Retires faute de
@@ -112,18 +115,103 @@ function ConnectModal({ onClose }: { onClose: () => void }) {
   );
 }
 
+/** Lien externe vers GitHub (nouvel onglet, sans `opener` ni `referer`) ; rien si l'URL ne vise pas https://github.com/. */
+function GithubLink({ href, children, style }: { href: string | null | undefined; children: ReactNode; style?: CSSProperties }) {
+  const safe = githubHref(href);
+  if (!safe) return null;
+  return (
+    <a href={safe} target="_blank" rel="noopener noreferrer" style={{ display: "inline-flex", alignItems: "center", gap: 6, font: "500 12px/1 var(--font-sans)", color: "var(--text-strong)", ...style }}>
+      <Icon name="ArrowUpRight" size={12} />
+      {children}
+    </a>
+  );
+}
+
+/** Statut de la ligne GitHub selon l'installation. */
+function rowStatus(summary: InstallSummary): { dot: "ok" | "error" | "pending" | "off"; label: string } {
+  switch (summary.kind) {
+    case "unknown":
+      return { dot: "pending", label: "Non vérifié" };
+    case "none":
+      return { dot: "pending", label: "À installer" };
+    case "suspended":
+      return { dot: "error", label: "Suspendue" };
+    default:
+      return { dot: "ok", label: "Actif" };
+  }
+}
+
+const dateFmt = new Intl.DateTimeFormat("fr-FR", { day: "numeric", month: "short", year: "numeric" });
+
+function InstallationItem({ installation }: { installation: GithubInstallation }) {
+  const created = installation.created_at ? new Date(installation.created_at) : null;
+  return (
+    <div data-testid="github-installation" style={{ display: "flex", flexDirection: "column", gap: 10, padding: "12px 14px", borderTop: line }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+        <Icon name={installation.account_type === "organization" ? "Building" : "User"} size={13} color="var(--text-subtle)" />
+        <span style={{ font: "500 12px/1 var(--font-mono)", color: "var(--text-strong)" }}>{installation.account}</span>
+        <span style={{ ...lbl, fontSize: 11 }}>{installation.account_type === "organization" ? "Organisation" : "Compte personnel"}</span>
+        <span style={{ flex: 1 }} />
+        {installation.suspended ? <Badge tone="negative">Suspendue</Badge> : <Badge tone={installation.repository_selection === "all" ? "positive" : "neutral"}>{repositoriesLabel(installation)}</Badge>}
+      </div>
+      <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+        <GithubLink href={installation.manage_url}>{installation.repository_selection === "all" ? "Gérer l'accès sur GitHub" : "Ajouter des dépôts"}</GithubLink>
+        <span style={{ flex: 1 }} />
+        {created && !Number.isNaN(created.getTime()) && <span style={{ ...lbl, fontSize: 11 }}>Installée le {dateFmt.format(created)}</span>}
+      </div>
+    </div>
+  );
+}
+
+function InstallationsSection({ status, summary }: { status: GithubStatus; summary: InstallSummary }) {
+  const installUrl = status.app?.install_url;
+  const note = (text: string) => <span style={{ font: "400 12px/1.5 var(--font-sans)", color: "var(--text-muted)" }}>{text}</span>;
+  return (
+    <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+      <span style={{ font: "500 12px/1 var(--font-sans)", color: "var(--text-muted)" }}>Installations</span>
+      {summary.kind === "unknown" && (
+        <>
+          {note("GitHub ne répond pas : l'état des installations n'a pas pu être vérifié.")}
+          <GithubLink href={installUrl}>Installer sur des dépôts</GithubLink>
+        </>
+      )}
+      {summary.kind === "none" && (
+        <>
+          {note("L'App n'est installée sur aucun compte.")}
+          <GithubLink href={installUrl} style={{ alignSelf: "flex-start", height: 32, padding: "0 12px", borderRadius: 8, background: "#ededed", color: "#0b0b0b" }}>
+            Installer sur GitHub
+          </GithubLink>
+        </>
+      )}
+      {status.installations.length > 0 && (
+        <>
+          {status.installations_state === "stale" && note("Dernier état connu : GitHub ne répond pas pour le moment.")}
+          <div style={{ borderRadius: 12, border: line, overflow: "hidden", marginTop: -1 }}>
+            {status.installations.map((i) => (
+              <InstallationItem key={i.manage_url} installation={i} />
+            ))}
+          </div>
+          <GithubLink href={installUrl}>Installer sur un autre compte</GithubLink>
+        </>
+      )}
+    </section>
+  );
+}
+
 function ConfigDrawer({ status, onClose, onDisconnect }: { status: GithubStatus; onClose: () => void; onDisconnect: () => void }) {
   const C = rgb(github.col);
   const app = status.app;
+  const summary = summarize(status);
+  const { dot } = rowStatus(summary);
   return (
     <div style={{ position: "fixed", inset: 0, zIndex: 70, display: "flex", justifyContent: "flex-end", background: "rgba(0,0,0,.5)", backdropFilter: "blur(2px)" }} onClick={onClose}>
-      <div role="dialog" aria-label="Configuration de GitHub" onClick={(e) => e.stopPropagation()} style={{ width: 440, height: "100%", display: "flex", flexDirection: "column", background: "#0c0c0f", borderLeft: "1px solid rgba(255,255,255,.08)", boxShadow: "-24px 0 60px rgba(0,0,0,.5)", animation: "drawerIn .3s cubic-bezier(.2,.8,.2,1)" }}>
+      <div role="dialog" aria-label="Configuration de GitHub" onClick={(e) => e.stopPropagation()} style={{ width: "min(440px, 100vw)", height: "100%", display: "flex", flexDirection: "column", background: "#0c0c0f", borderLeft: "1px solid rgba(255,255,255,.08)", boxShadow: "-24px 0 60px rgba(0,0,0,.5)", animation: "drawerIn .3s cubic-bezier(.2,.8,.2,1)" }}>
         <div style={{ position: "relative", padding: "22px 20px 18px", background: "radial-gradient(120% 100% at 0% 0%,rgba(" + C + ",.18),transparent 60%)", borderBottom: line }}>
           <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
             <Mark c={github} size={48} />
             <span style={{ display: "flex", flexDirection: "column", gap: 7, flex: 1 }}>
               <span style={{ font: "600 17px/1 var(--font-sans)", color: "var(--text-strong)" }}>{github.n}</span>
-              <StatusDot status="ok" label={"Connecté · " + (app?.owner ?? "")} />
+              <StatusDot status={dot} label={"Connecté · " + (app?.owner ?? "")} />
             </span>
             <IconButton size={30} variant="ghost" icon="X" label="Fermer" onClick={onClose} />
           </div>
@@ -140,14 +228,11 @@ function ConfigDrawer({ status, onClose, onDisconnect }: { status: GithubStatus;
               ))}
             </div>
           </section>
+          {app && <InstallationsSection status={status} summary={summary} />}
           {app && (
             <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               <span style={{ font: "500 12px/1 var(--font-sans)", color: "var(--text-muted)" }}>Application</span>
               <span style={{ font: "400 12px/1 var(--font-mono)", color: "var(--text-body)" }}>{app.name}</span>
-              <a href={app.install_url} target="_blank" rel="noopener noreferrer" style={{ display: "flex", alignItems: "center", gap: 6, font: "500 12px/1 var(--font-sans)", color: "var(--text-strong)" }}>
-                <Icon name="ArrowUpRight" size={12} />
-                Installer sur des dépôts
-              </a>
             </section>
           )}
         </div>
@@ -165,10 +250,51 @@ function ConfigDrawer({ status, onClose, onDisconnect }: { status: GithubStatus;
   );
 }
 
+/** Badge de la ligne : etendue de l'installation. */
+function scopeBadge(summary: InstallSummary): ReactNode {
+  switch (summary.kind) {
+    case "all":
+      return <Badge tone="positive">Tous les dépôts</Badge>;
+    case "selected":
+      return <Badge>{repositoriesLabel(summary.installation)}</Badge>;
+    case "several":
+      return <Badge>{summary.count} comptes</Badge>;
+    default:
+      return null;
+  }
+}
+
+/** Action de la ligne : installer (aucune installation), ajouter des depots (certains depots). */
+function rowAction(status: GithubStatus, summary: InstallSummary): ReactNode {
+  if (summary.kind === "none" || summary.kind === "unknown") {
+    const href = githubHref(status.app?.install_url);
+    if (!href) return null;
+    const strong = summary.kind === "none";
+    return (
+      <a href={href} target="_blank" rel="noopener noreferrer" style={strong ? { display: "inline-flex", alignItems: "center", gap: 6, height: 28, padding: "0 10px", borderRadius: 8, background: "#ededed", color: "#0b0b0b", font: "600 12px/1 var(--font-sans)", whiteSpace: "nowrap" } : { font: "500 12px/1 var(--font-sans)", color: "var(--text-muted)", padding: "0 8px" }}>
+        {strong && <Icon name="Download" size={12} />}
+        Installer
+      </a>
+    );
+  }
+  if (summary.kind === "selected") {
+    const href = githubHref(summary.installation.manage_url);
+    if (!href) return null;
+    return (
+      <a href={href} target="_blank" rel="noopener noreferrer" style={{ font: "500 12px/1 var(--font-sans)", color: "var(--text-muted)", padding: "0 8px", whiteSpace: "nowrap" }}>
+        Ajouter des dépôts
+      </a>
+    );
+  }
+  return null;
+}
+
 function ConnRow({ status, onConfig, onDisconnect }: { status: GithubStatus; onConfig: () => void; onDisconnect: () => void }) {
   const [h, setH] = useState(false);
+  const summary = summarize(status);
+  const { dot, label } = rowStatus(summary);
   return (
-    <div onMouseEnter={() => setH(true)} onMouseLeave={() => setH(false)} style={{ display: "grid", gridTemplateColumns: "minmax(0,1.5fr) minmax(0,1.2fr) 120px 200px", gap: 20, alignItems: "center", padding: "14px 16px 14px 18px", background: h ? "rgba(255,255,255,.02)" : "transparent", transition: "background .15s" }}>
+    <div data-testid="connected-github" className="conn-grid" onMouseEnter={() => setH(true)} onMouseLeave={() => setH(false)} style={{ display: "grid", gap: 20, alignItems: "center", padding: "14px 16px 14px 18px", background: h ? "rgba(255,255,255,.02)" : "transparent", transition: "background .15s" }}>
       <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
         <span style={{ width: 34, height: 34, borderRadius: 9, flex: "none", display: "flex", alignItems: "center", justifyContent: "center", background: "#16161a", border: "1px solid rgba(255,255,255,.08)" }}>
           <img src={github.img} alt="" style={{ width: 18, height: 18, objectFit: "contain" }} />
@@ -178,22 +304,51 @@ function ConnRow({ status, onConfig, onDisconnect }: { status: GithubStatus; onC
           <span style={{ ...lbl, fontSize: 11 }}>{github.cat}</span>
         </span>
       </div>
-      <span style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, font: "400 12px/1 var(--font-mono)", color: "var(--text-muted)" }}>
+      <span style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, font: "400 12px/1 var(--font-mono)", color: "var(--text-muted)" }}>
         <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{status.app?.owner}</span>
+        {scopeBadge(summary)}
       </span>
-      <StatusDot status="ok" label="Actif" />
+      <StatusDot status={dot} label={label} />
       <div style={{ display: "flex", alignItems: "center", gap: 4, justifyContent: "flex-end" }}>
-        {status.app && (
-          <a href={status.app.install_url} target="_blank" rel="noopener noreferrer" style={{ font: "500 12px/1 var(--font-sans)", color: "var(--text-muted)", padding: "0 8px" }}>
-            Installer
-          </a>
-        )}
+        {rowAction(status, summary)}
         <Button size="sm" variant="ghost" onClick={onConfig}>
           Configurer
         </Button>
         <IconButton size={28} variant="ghost" icon="Unplug" label="Déconnecter" onClick={onDisconnect} />
       </div>
     </div>
+  );
+}
+
+const headerButton: CSSProperties = { display: "flex", alignItems: "center", gap: 8, height: 38, padding: "0 16px", borderRadius: 11, border: 0, background: "#ededed", color: "#0b0b0b", font: "600 13px/1 var(--font-sans)", boxShadow: "0 0 0 1px rgba(167,139,250,.5), 0 6px 18px -6px rgba(139,92,246,.6)" };
+
+/**
+ * Action de l'en-tete : « Ajouter un connecteur » tant qu'un connecteur disponible n'est pas
+ * connecte ; « Installer GitHub » si l'App n'est installee nulle part ; sinon un etat (non cliquable).
+ */
+function HeaderAction({ allConnected, installUrl, onAdd }: { allConnected: boolean; installUrl?: string; onAdd: () => void }) {
+  if (!allConnected) {
+    return (
+      <button type="button" className="conn-swap" onClick={onAdd} style={{ ...headerButton, cursor: "pointer" }}>
+        <Icon name="Plus" size={14} />
+        Ajouter un connecteur
+      </button>
+    );
+  }
+  const install = githubHref(installUrl);
+  if (install) {
+    return (
+      <a href={install} target="_blank" rel="noopener noreferrer" className="conn-swap" style={headerButton}>
+        <Icon name="Download" size={14} />
+        Installer GitHub
+      </a>
+    );
+  }
+  return (
+    <span role="status" aria-label="Tous les connecteurs sont connectés" className="conn-swap" style={{ display: "flex", alignItems: "center", gap: 8, height: 38, padding: "0 14px", borderRadius: 11, background: "var(--green-900)", border: "1px solid rgba(34,192,138,.28)", color: "var(--text-positive)", font: "500 13px/1 var(--font-sans)" }}>
+      <Icon name="Check" size={14} />
+      Tous les connecteurs sont connectés
+    </span>
   );
 }
 
@@ -207,8 +362,15 @@ export interface ConnectorsPageProps {
 export function ConnectorsPage({ search, clearSearch }: ConnectorsPageProps) {
   const queryClient = useQueryClient();
   const { flash } = useToast();
-  const statusQuery = useQuery({ queryKey: GITHUB_STATUS_QUERY_KEY, queryFn: fetchGithubStatus });
+  // Retour depuis GitHub (onglet rouvert, fenetre de nouveau active) : statut relu.
+  const statusQuery = useQuery({ queryKey: GITHUB_STATUS_QUERY_KEY, queryFn: fetchGithubStatus, refetchOnWindowFocus: true, meta: KEEP_PAGE_ON_REFETCH_ERROR });
   const status = statusQuery.data;
+  const { refetch } = statusQuery;
+  useEffect(() => {
+    const onFocus = () => void refetch();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [refetch]);
   const isOn = (c: Connector) => c.id === "github" && !!status?.connected;
   const [cat, setCat] = useState("Tous");
   const [q, setQ] = useState("");
@@ -234,6 +396,7 @@ export function ConnectorsPage({ search, clearSearch }: ConnectorsPageProps) {
     } else if (installation_id) {
       handled.current = true;
       clearSearch();
+      void queryClient.invalidateQueries({ queryKey: GITHUB_STATUS_QUERY_KEY });
       flash("GitHub App installée");
     }
   }, [code, state, installation_id, clearSearch, queryClient, flash]);
@@ -242,6 +405,10 @@ export function ConnectorsPage({ search, clearSearch }: ConnectorsPageProps) {
   const nOn = LIB.filter(isOn).length;
   const available = LIB.filter((c) => !isOn(c) && match(c));
   const showConnected = !!status?.connected && match(github);
+  // Connecteurs disponibles (hors versions a venir) : tous connectes, le bouton laisse place a un etat.
+  const ready = LIB.filter((c) => !c.soon);
+  const allConnected = ready.length > 0 && ready.every(isOn);
+  const needsInstall = !!status?.connected && summarize(status).kind === "none";
 
   const disconnect = async () => {
     const app = status?.app;
@@ -266,11 +433,8 @@ export function ConnectorsPage({ search, clearSearch }: ConnectorsPageProps) {
           </span>
           <span style={{ font: "600 30px/1.15 var(--font-sans)", color: "var(--text-strong)", letterSpacing: "-0.02em", textWrap: "balance" }}>Connectez vos outils à votre infrastructure</span>
           <span style={{ font: "400 14px/1.6 var(--font-sans)", color: "var(--text-muted)", maxWidth: 480, textWrap: "pretty" }}>Reliez vos dépôts, votre DNS, votre sécurité et vos modèles d'IA. Ciphera synchronise tout en arrière-plan, sans configuration manuelle.</span>
-          <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
-            <button type="button" disabled={!!status?.connected} onClick={() => setConnecting(true)} style={{ display: "flex", alignItems: "center", gap: 8, height: 38, padding: "0 16px", borderRadius: 11, cursor: status?.connected ? "default" : "pointer", border: 0, background: "#ededed", color: "#0b0b0b", font: "600 13px/1 var(--font-sans)", boxShadow: "0 0 0 1px rgba(167,139,250,.5), 0 6px 18px -6px rgba(139,92,246,.6)", opacity: status?.connected ? 0.6 : 1 }}>
-              <Icon name="Plus" size={14} />
-              Ajouter un connecteur
-            </button>
+          <div style={{ display: "flex", gap: 8, marginTop: 4, minHeight: 38 }}>
+            {!statusQuery.isPending && <HeaderAction key={!allConnected ? "add" : needsInstall ? "install" : "done"} allConnected={allConnected} installUrl={needsInstall ? status?.app?.install_url : undefined} onAdd={() => setConnecting(true)} />}
           </div>
         </div>
         <div style={{ position: "relative", padding: "28px 28px 44px", borderRadius: 16, background: "rgba(255,255,255,.025)", border: "1px solid rgba(255,255,255,.05)" }}>
@@ -374,7 +538,7 @@ export function ConnectorsPage({ search, clearSearch }: ConnectorsPageProps) {
             Connectés<span style={{ ...lbl, fontFamily: "var(--font-mono)" }}>1</span>
           </span>
           <div style={{ borderRadius: 14, border: "1px solid rgba(255,255,255,.08)", background: "#0c0c0f", overflow: "hidden" }}>
-            <div style={{ display: "grid", gridTemplateColumns: "minmax(0,1.5fr) minmax(0,1.2fr) 120px 200px", gap: 20, padding: "10px 16px 10px 18px", borderBottom: line, ...lbl, fontSize: 11 }}>
+            <div className="conn-grid conn-grid-head" style={{ display: "grid", gap: 20, padding: "10px 16px 10px 18px", borderBottom: line, ...lbl, fontSize: 11 }}>
               <span>Service</span>
               <span>Compte</span>
               <span>Statut</span>

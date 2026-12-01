@@ -6,7 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vite
 
 import { ToastProvider } from "@/design-system";
 import { setCsrfToken } from "@/lib/api/csrf";
-import { GITHUB_CONNECTED, GITHUB_DISCONNECTED } from "@/mocks/fixtures/github";
+import { GITHUB_CONNECTED, GITHUB_DISCONNECTED, GITHUB_INSTALLATIONS_UNKNOWN, GITHUB_INSTALLED_ALL, GITHUB_INSTALLED_SELECTED, GITHUB_INSTALLED_SEVERAL } from "@/mocks/fixtures/github";
 
 import type { GithubStatus } from "./api";
 import { ConnectorsPage } from "./ConnectorsPage";
@@ -99,11 +99,133 @@ it("retour refusé (state invalide) : le message s'affiche", async () => {
   expect(await screen.findByText("Lien de retour GitHub invalide ou expiré : recommencez la connexion.")).toBeInTheDocument();
 });
 
-it("App connectée : ligne « Connectés » avec le lien d'installation", async () => {
+it("aucun connecteur : l'en-tête propose « Ajouter un connecteur »", async () => {
+  renderPage();
+  await screen.findByText("Aucun connecteur actif.");
+  expect(screen.getByRole("button", { name: "Ajouter un connecteur" })).toBeEnabled();
+  expect(screen.queryByText("Tous les connecteurs sont connectés")).not.toBeInTheDocument();
+});
+
+it("App connectée sans installation : « À installer » et lien « Installer » mis en avant", async () => {
   status = GITHUB_CONNECTED;
   renderPage();
-  expect(await screen.findByText("Connectés")).toBeInTheDocument();
-  expect(screen.getByRole("link", { name: "Installer" })).toHaveAttribute("href", "https://github.com/apps/ciphera-ab12cd/installations/new");
+  const row = await screen.findByTestId("connected-github");
+  expect(within(row).getByText("À installer")).toBeInTheDocument();
+  expect(within(row).queryByText("Actif")).not.toBeInTheDocument();
+  const install = within(row).getByRole("link", { name: "Installer" });
+  expect(install).toHaveAttribute("href", "https://github.com/apps/ciphera-ab12cd/installations/new");
+  expect(install).toHaveAttribute("rel", "noopener noreferrer");
+  // En-tête : pas de « tout est prêt », mais l'action « Installer GitHub ».
+  expect(screen.queryByText("Tous les connecteurs sont connectés")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Ajouter un connecteur" })).not.toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "Installer GitHub" })).toHaveAttribute("href", "https://github.com/apps/ciphera-ab12cd/installations/new");
+  // Tiroir : aucune installation, lien d'installation.
+  fireEvent.click(within(row).getByRole("button", { name: "Configurer" }));
+  const drawer = await screen.findByRole("dialog", { name: "Configuration de GitHub" });
+  expect(within(drawer).getByText("L'App n'est installée sur aucun compte.")).toBeInTheDocument();
+  expect(within(drawer).getByRole("link", { name: "Installer sur GitHub" })).toHaveAttribute("href", "https://github.com/apps/ciphera-ab12cd/installations/new");
+});
+
+it("installation sur tous les dépôts : plus de bouton « Installer », gestion de l'accès dans le tiroir", async () => {
+  status = GITHUB_INSTALLED_ALL;
+  renderPage();
+  const row = await screen.findByTestId("connected-github");
+  expect(within(row).getByText("Tous les dépôts")).toBeInTheDocument();
+  expect(within(row).getByText("Actif")).toBeInTheDocument();
+  expect(within(row).queryByRole("link", { name: "Installer" })).not.toBeInTheDocument();
+  // En-tête : état clair, lu par les lecteurs d'écran, sans bouton désactivé.
+  const done = screen.getByRole("status", { name: "Tous les connecteurs sont connectés" });
+  expect(done).toHaveTextContent("Tous les connecteurs sont connectés");
+  expect(screen.queryByRole("button", { name: "Ajouter un connecteur" })).not.toBeInTheDocument();
+  fireEvent.click(within(row).getByRole("button", { name: "Configurer" }));
+  const drawer = await screen.findByRole("dialog", { name: "Configuration de GitHub" });
+  const manage = within(drawer).getByRole("link", { name: "Gérer l'accès sur GitHub" });
+  expect(manage).toHaveAttribute("href", "https://github.com/settings/installations/4242");
+  expect(manage).toHaveAttribute("rel", "noopener noreferrer");
+  expect(manage).toHaveAttribute("target", "_blank");
+  expect(within(drawer).getByRole("link", { name: "Installer sur un autre compte" })).toHaveAttribute("href", "https://github.com/apps/ciphera-ab12cd/installations/new");
+});
+
+it("installation sur certains dépôts : « 3 dépôts » et « Ajouter des dépôts »", async () => {
+  status = GITHUB_INSTALLED_SELECTED;
+  renderPage();
+  const row = await screen.findByTestId("connected-github");
+  expect(within(row).getByText("3 dépôts")).toBeInTheDocument();
+  expect(within(row).queryByRole("link", { name: "Installer" })).not.toBeInTheDocument();
+  const add = within(row).getByRole("link", { name: "Ajouter des dépôts" });
+  expect(add).toHaveAttribute("href", "https://github.com/organizations/acme-corp/settings/installations/77");
+  expect(add).toHaveAttribute("rel", "noopener noreferrer");
+  expect(screen.getByRole("status", { name: "Tous les connecteurs sont connectés" })).toBeInTheDocument();
+});
+
+it("plusieurs comptes : liste dans le tiroir, « Installer sur un autre compte » dans le tiroir seulement", async () => {
+  status = GITHUB_INSTALLED_SEVERAL;
+  renderPage();
+  const row = await screen.findByTestId("connected-github");
+  expect(within(row).getByText("2 comptes")).toBeInTheDocument();
+  expect(within(row).queryByRole("link")).not.toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: "Installer sur un autre compte" })).not.toBeInTheDocument();
+  fireEvent.click(within(row).getByRole("button", { name: "Configurer" }));
+  const drawer = await screen.findByRole("dialog", { name: "Configuration de GitHub" });
+  const items = within(drawer).getAllByTestId("github-installation");
+  expect(items).toHaveLength(2);
+  expect(within(items[0]).getByText("acme")).toBeInTheDocument();
+  expect(within(items[0]).getByText("Tous les dépôts")).toBeInTheDocument();
+  expect(within(items[0]).getByRole("link", { name: "Gérer l'accès sur GitHub" })).toHaveAttribute("href", "https://github.com/settings/installations/4242");
+  expect(within(items[1]).getByText("acme-corp")).toBeInTheDocument();
+  expect(within(items[1]).getByText("Organisation")).toBeInTheDocument();
+  expect(within(items[1]).getByText("3 dépôts")).toBeInTheDocument();
+  expect(within(items[1]).getByRole("link", { name: "Ajouter des dépôts" })).toHaveAttribute("href", "https://github.com/organizations/acme-corp/settings/installations/77");
+  expect(within(drawer).getByRole("link", { name: "Installer sur un autre compte" })).toBeInTheDocument();
+});
+
+it("GitHub injoignable : rien n'est affirmé sur l'installation", async () => {
+  status = GITHUB_INSTALLATIONS_UNKNOWN;
+  renderPage();
+  const row = await screen.findByTestId("connected-github");
+  expect(within(row).getByText("Non vérifié")).toBeInTheDocument();
+  expect(within(row).queryByText("À installer")).not.toBeInTheDocument();
+  fireEvent.click(within(row).getByRole("button", { name: "Configurer" }));
+  const drawer = await screen.findByRole("dialog", { name: "Configuration de GitHub" });
+  expect(within(drawer).getByText(/GitHub ne répond pas/)).toBeInTheDocument();
+});
+
+it("URL de gestion hors de github.com : aucun lien n'est rendu", async () => {
+  status = { ...GITHUB_INSTALLED_SELECTED, installations: [{ ...GITHUB_INSTALLED_SELECTED.installations[0]!, manage_url: "javascript:alert(1)" }] };
+  renderPage();
+  const row = await screen.findByTestId("connected-github");
+  expect(within(row).getByText("3 dépôts")).toBeInTheDocument();
+  expect(within(row).queryByRole("link", { name: "Ajouter des dépôts" })).not.toBeInTheDocument();
+});
+
+it("retour sur la fenêtre : le statut se rafraîchit", async () => {
+  status = GITHUB_CONNECTED;
+  renderPage();
+  const row = await screen.findByTestId("connected-github");
+  expect(within(row).getByText("À installer")).toBeInTheDocument();
+  status = GITHUB_INSTALLED_ALL;
+  fireEvent.focus(window);
+  expect(await within(row).findByText("Tous les dépôts")).toBeInTheDocument();
+});
+
+it("retour de l'installation (installation_id) : le statut déjà chargé est relu", async () => {
+  status = GITHUB_CONNECTED;
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const clearSearch = vi.fn();
+  const tree = (search: { installation_id?: string }) => (
+    <QueryClientProvider client={client}>
+      <ToastProvider>
+        <ConnectorsPage search={search} clearSearch={clearSearch} />
+      </ToastProvider>
+    </QueryClientProvider>
+  );
+  const { rerender } = render(tree({}));
+  expect(await screen.findByText("À installer")).toBeInTheDocument();
+  // GitHub renvoie sur /connectors?installation_id=… : le statut garde est relu.
+  status = GITHUB_INSTALLED_ALL;
+  rerender(tree({ installation_id: "4242" }));
+  await waitFor(() => expect(clearSearch).toHaveBeenCalled());
+  expect(await screen.findByText("Tous les dépôts")).toBeInTheDocument();
 });
 
 it("déconnexion : le lien vers les réglages de l'App sur GitHub et « supprimez-la aussi sur GitHub » s'affichent", async () => {

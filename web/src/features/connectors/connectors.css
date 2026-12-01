@@ -1,0 +1,14 @@
+/* Bascule douce de l'action d'en-tete (« Ajouter un connecteur » / etat). */
+@keyframes conn-swap-in {
+  from { opacity: 0; transform: translateY(2px); }
+  to { opacity: 1; transform: none; }
+}
+.conn-swap { animation: conn-swap-in .18s ease-out; }
+@media (prefers-reduced-motion: reduce) { .conn-swap { animation: none; } }
+
+/* Ligne des connecteurs : quatre colonnes, puis empilees sous 720 px (en-tete masque). */
+.conn-grid { grid-template-columns: minmax(0,1.5fr) minmax(0,1.2fr) 120px 240px; }
+@media (max-width: 720px) {
+  .conn-grid { grid-template-columns: minmax(0,1fr); row-gap: 10px; }
+  .conn-grid-head { display: none !important; }
+}

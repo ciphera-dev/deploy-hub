@@ -11,8 +11,11 @@ export const GITHUB_REPOS: GithubRepo[] = [
   { full_name: "acme/web", name: "web", owner: "acme", private: true, default_branch: "main", updated_at: null },
 ];
 
-export const GITHUB_DISCONNECTED: GithubStatus = { connected: false, app: null };
+type GithubInstallation = components["schemas"]["GithubInstallation"];
 
+export const GITHUB_DISCONNECTED: GithubStatus = { connected: false, app: null, installations: [], installations_state: "fresh" };
+
+/** App connectee, installee sur aucun compte. */
 export const GITHUB_CONNECTED: GithubStatus = {
   connected: true,
   app: {
@@ -23,7 +26,50 @@ export const GITHUB_CONNECTED: GithubStatus = {
     html_url: "https://github.com/apps/ciphera-ab12cd",
     install_url: "https://github.com/apps/ciphera-ab12cd/installations/new",
   },
+  installations: [],
+  installations_state: "fresh",
 };
+
+export const INSTALLATION_ALL: GithubInstallation = {
+  account: "acme",
+  account_type: "user",
+  repository_selection: "all",
+  repository_count: null,
+  suspended: false,
+  created_at: "2026-11-20T09:00:00Z",
+  manage_url: "https://github.com/settings/installations/4242",
+};
+
+export const INSTALLATION_SELECTED: GithubInstallation = {
+  account: "acme-corp",
+  account_type: "organization",
+  repository_selection: "selected",
+  repository_count: 3,
+  suspended: false,
+  created_at: "2026-11-22T14:30:00Z",
+  manage_url: "https://github.com/organizations/acme-corp/settings/installations/77",
+};
+
+/** Installee sur tous les depots d'un compte. */
+export const GITHUB_INSTALLED_ALL: GithubStatus = { ...GITHUB_CONNECTED, installations: [INSTALLATION_ALL] };
+
+/** Installee sur certains depots d'une organisation. */
+export const GITHUB_INSTALLED_SELECTED: GithubStatus = { ...GITHUB_CONNECTED, installations: [INSTALLATION_SELECTED] };
+
+/** Installee sur plusieurs comptes. */
+export const GITHUB_INSTALLED_SEVERAL: GithubStatus = { ...GITHUB_CONNECTED, installations: [INSTALLATION_ALL, INSTALLATION_SELECTED] };
+
+/** GitHub injoignable : rien n'est affirme sur les installations. */
+export const GITHUB_INSTALLATIONS_UNKNOWN: GithubStatus = { ...GITHUB_CONNECTED, installations_state: "unknown" };
+
+/**
+ * Scenario MSW du developpement (`VITE_MSW=1`) : `localStorage["ciphera.msw.github"]`
+ * vaut `none`, `all`, `selected`, `several` ou `unknown` (App connectee) ; absent, App non connectee.
+ */
+export function githubScenario(name: string | null): GithubStatus {
+  const scenarios: Record<string, GithubStatus> = { none: GITHUB_CONNECTED, all: GITHUB_INSTALLED_ALL, selected: GITHUB_INSTALLED_SELECTED, several: GITHUB_INSTALLED_SEVERAL, unknown: GITHUB_INSTALLATIONS_UNKNOWN };
+  return (name && scenarios[name]) || GITHUB_DISCONNECTED;
+}
 
 type GithubBranches = components["schemas"]["GithubBranches"];
 type ComposeFiles = components["schemas"]["ComposeFiles"];
