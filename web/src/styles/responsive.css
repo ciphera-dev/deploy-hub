@@ -5,9 +5,11 @@
    valeur magique par page dans les media queries.
    Les `!important` ne servent qu'a reprendre la main sur un style inline. */
 
-/* Grille : --cols (bureau), --cols-md (tablette, sinon --cols), --cols-sm (mobile, une colonne par defaut). */
+/* Grille : --cols (bureau), --cols-lg (bureau etroit < 1280 px, ossature comprise), --cols-md (tablette),
+   --cols-sm (mobile, une colonne par defaut). Chaque palier reprend le precedent s'il n'est pas donne. */
 .r-grid { display: grid; grid-template-columns: var(--cols); }
-@media (max-width: 1023.98px) { .r-grid { grid-template-columns: var(--cols-md, var(--cols)); } }
+@media (max-width: 1279.98px) { .r-grid { grid-template-columns: var(--cols-lg, var(--cols)); } }
+@media (max-width: 1023.98px) { .r-grid { grid-template-columns: var(--cols-md, var(--cols-lg, var(--cols))); } }
 @media (max-width: 767.98px) { .r-grid { grid-template-columns: var(--cols-sm, minmax(0, 1fr)); } }
 
 /* Marges d'une page du panneau : --pad (bureau), 16 px / 8 px sur mobile (la carte du shell borde deja l'ecran). */
@@ -19,7 +21,12 @@
 .r-cell { background: var(--surface-app); }
 .r-cell:last-child { grid-column-end: -1; }
 
-/* Navigation laterale (parametres, profil) : rangee qui defile au-dessus du contenu sous 1024 px. */
+/* Navigation laterale (parametres, profil) : rangee qui defile au-dessus du contenu sous 1024 px
+   (sous 1280 px avec .r-subnav--lg, quand le contenu a besoin de toute la largeur). */
+@media (max-width: 1279.98px) {
+  .r-subnav--lg { position: static !important; flex-direction: row !important; overflow-x: auto; scrollbar-width: none; gap: 4px !important; }
+  .r-subnav--lg > * { flex: none; white-space: nowrap; }
+}
 @media (max-width: 1023.98px) {
   .r-subnav { position: static !important; flex-direction: row !important; overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; gap: 4px !important; }
   .r-subnav::-webkit-scrollbar { display: none; }
