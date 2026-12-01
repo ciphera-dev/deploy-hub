@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 // Pages2.jsx#AreaChart : courbe lissée, graduations, info-bulle au survol et
 // cinq libellés de jours. Une série vide ou nulle garde le cadre (aucune
@@ -10,6 +10,11 @@ export function AreaChart({ series, labels, fmt, col }: { series: number[]; labe
   const ref = useRef<HTMLDivElement>(null);
   const [w, setW] = useState(800);
   const [i, setI] = useState<number | null>(null);
+  // Largeur réelle dès le premier rendu : sans elle, la courbe garde 800 px
+  // et déborde à droite sur un téléphone le temps que l'observateur réponde.
+  useLayoutEffect(() => {
+    if (ref.current?.clientWidth) setW(ref.current.clientWidth);
+  }, []);
   useEffect(() => {
     if (!ref.current || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver((e) => setW(e[0]!.contentRect.width));
@@ -85,7 +90,7 @@ export function AreaChart({ series, labels, fmt, col }: { series: number[]; labe
       )}
       {n > 0 && (
         <div style={{ position: "absolute", left: 0, right: 0, bottom: 0, display: "flex", justifyContent: "space-between", font: "400 11px/1 var(--font-sans)", color: "var(--text-faint)" }}>
-          {[0, 0.25, 0.5, 0.75, 1].map((f) => (
+          {(w < 480 ? [0, 0.5, 1] : [0, 0.25, 0.5, 0.75, 1]).map((f) => (
             <span key={f}>{labels[Math.round(f * (n - 1))]}</span>
           ))}
         </div>

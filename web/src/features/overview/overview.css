@@ -1,0 +1,39 @@
+/* Vue d'ensemble (Pages2.jsx#OverviewV2) : grilles du bureau, empilees sur
+   tablette et mobile (R68). Colonnes et marges communes : styles/responsive.css. */
+
+.ov-hero { padding: 26px 28px; }
+
+/* Indicateurs de l'accueil : trois chiffres separes par un filet. */
+.ov-stats { display: flex; align-items: flex-start; margin-top: 8px; }
+.ov-stat { display: flex; flex-direction: column; gap: 9px; padding: 0 24px; border-left: 1px solid var(--border-subtle); }
+.ov-stat:first-child { padding-left: 0; border-left: 0; }
+.ov-stat__label { white-space: nowrap; }
+
+/* Onglets des indicateurs du graphe. */
+.ov-kpis { display: flex; align-items: stretch; }
+.ov-kpi { padding: 4px 28px; border-left: 1px solid var(--border-subtle); }
+.ov-kpi:first-child { padding-left: 0; border-left: 0; }
+.ov-kpi__value { display: flex; align-items: baseline; flex-wrap: wrap; column-gap: 10px; row-gap: 4px; }
+.ov-kpi__change { white-space: nowrap; }
+.ov-period { margin-left: auto; align-self: flex-start; white-space: nowrap; }
+
+@media (max-width: 767.98px) {
+  .ov-hero { padding: 20px 18px; }
+  .ov-section { padding: 18px 16px 16px !important; }
+
+  /* Chiffres en grille 2 x N, sans filet. */
+  .ov-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 12px; }
+  .ov-stat { padding: 0; border-left: 0; }
+  .ov-stat__label { white-space: normal; }
+
+  /* Trois indicateurs cote a cote, la periode sur sa propre ligne. */
+  .ov-kpis { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px 12px; }
+  .ov-kpi { padding: 0; border-left: 0; min-width: 0; }
+  .ov-kpi__total { font-size: 20px !important; }
+  .ov-period { grid-column: 1 / -1; grid-row: 1; margin-left: 0; }
+}
+
+@media (max-width: 767.98px) {
+  .ov-row { --ov-gap: 10px; padding: 12px 14px !important; }
+  .ov-period { min-height: 32px !important; }
+}

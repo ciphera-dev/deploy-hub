@@ -9,9 +9,12 @@ import { deploymentTitle, shortSha } from "@/features/deployments/format";
 import { timeAgo } from "@/features/projects/format";
 import { soonTooltip } from "@/app/layout/nav";
 
+import { gridCols } from "@/lib/responsive";
+
 import { fetchOverview, overviewQueryKey, type KpiSeries, type Overview, type OverviewPeriod } from "./api";
 import { AreaChart } from "./charts";
 import { dayLabel, firstName, formatCount, formatMs, greeting, ISSUE_VIEW, kpiChange, kpiTotal, longDate, PERIOD_LABEL } from "./format";
+import "./overview.css";
 
 // Pages2.jsx#OverviewV2 : en-tête (date, salutation, état, indicateurs,
 // actions, « À traiter »), graphe à trois indicateurs, déploiements récents
@@ -77,7 +80,7 @@ export function OverviewPage() {
   const [now] = useState(() => new Date());
   if (overview.isError && !overview.data) {
     return (
-      <div style={{ padding: "20px 32px 48px 34px" }}>
+      <div className="r-page">
         <div role="alert" style={{ ...card, padding: "18px 20px", font: "400 13px/1.5 var(--font-sans)", color: "var(--text-muted)" }}>
           Vue d'ensemble indisponible pour le moment. Réessayez dans un instant.
         </div>
@@ -85,7 +88,7 @@ export function OverviewPage() {
     );
   }
   if (!overview.data) {
-    return <div aria-busy="true" style={{ padding: "20px 32px 48px 34px", ...lbl }}>Chargement…</div>;
+    return <div aria-busy="true" className="r-page" style={lbl}>Chargement…</div>;
   }
   return <OverviewView o={overview.data} name={name} period={period} onPeriod={setPeriod} now={now} />;
 }
@@ -103,11 +106,11 @@ export function OverviewView({ o, name, period, onPeriod, now }: { o: Overview; 
     void navigate({ to: "/projects/$projectId", params: { projectId: id } });
   };
   return (
-    <div style={{ padding: "20px 32px 48px 34px", display: "flex", flexDirection: "column", gap: 14 }}>
+    <div className="r-page" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       <section aria-label="Vue d'ensemble" style={{ ...card, borderRadius: 20, position: "relative", overflow: "hidden" }}>
         <span style={{ position: "absolute", inset: 0, background: "radial-gradient(55% 120% at 0% 0%,rgba(255,255,255,.06),transparent 70%)", pointerEvents: "none" }} />
         <span style={{ position: "absolute", top: 0, right: 0, bottom: 0, width: "46%", backgroundImage: "radial-gradient(rgba(255,255,255,.07) 1px,transparent 1px)", backgroundSize: "16px 16px", maskImage: "linear-gradient(90deg,transparent,#000 60%)", WebkitMaskImage: "linear-gradient(90deg,transparent,#000 60%)", pointerEvents: "none" }} />
-        <div style={{ position: "relative", display: "grid", gridTemplateColumns: "minmax(0,1fr) minmax(0,360px)", gap: 28, padding: "26px 28px" }}>
+        <div className="r-grid ov-hero" style={{ position: "relative", ...gridCols("minmax(0,1fr) minmax(0,360px)", { md: "minmax(0,1fr)" }), gap: 28 }}>
           <div style={{ display: "flex", flexDirection: "column", gap: 14, minWidth: 0 }}>
             <span style={{ font: "400 12px/1 var(--font-sans)", color: "var(--text-subtle)", textTransform: "capitalize" }}>{longDate(now)}</span>
             <span style={{ font: "600 26px/1.15 var(--font-sans)", color: "var(--text-strong)", letterSpacing: "-0.02em" }}>{[greeting(now.getHours()), name].filter(Boolean).join(" ")}</span>
@@ -115,16 +118,16 @@ export function OverviewView({ o, name, period, onPeriod, now }: { o: Overview; 
               <span style={{ width: 8, height: 8, borderRadius: 99, flex: "none", background: okAll ? "var(--green-500)" : "#e5b454" }} />
               {okAll ? "Tous vos services fonctionnent normalement." : `${issues.length} point${issues.length > 1 ? "s" : ""} à traiter, le reste fonctionne normalement.`}
             </span>
-            <div style={{ display: "flex", alignItems: "center", gap: 0, marginTop: 8 }}>
+            <div className="ov-stats">
               {(
                 [
                   ["Projets en ligne", o.projects_online, "/ " + o.projects_total],
                   ["Serveurs", o.servers_online, "/ " + o.servers_total],
                   ["Déploiements aujourd'hui", o.deployments_today, ""],
                 ] as const
-              ).map(([k, v, u], i) => (
-                <div key={k} style={{ display: "flex", flexDirection: "column", gap: 9, padding: i ? "0 24px" : "0 24px 0 0", borderLeft: i ? hair : "none" }}>
-                  <span style={{ ...lbl, whiteSpace: "nowrap" }}>{k}</span>
+              ).map(([k, v, u]) => (
+                <div key={k} className="ov-stat">
+                  <span className="ov-stat__label" style={{ ...lbl, lineHeight: 1.25 }}>{k}</span>
                   <span style={{ display: "flex", alignItems: "baseline", gap: 5 }}>
                     <span style={{ font: "600 22px/1 var(--font-sans)", color: "var(--text-strong)" }}>{v}</span>
                     <span style={{ font: "400 13px/1 var(--font-sans)", color: "var(--text-subtle)" }}>{u}</span>
@@ -132,7 +135,7 @@ export function OverviewView({ o, name, period, onPeriod, now }: { o: Overview; 
                 </div>
               ))}
             </div>
-            <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 10 }}>
               <Button variant="inverse" icon="Plus" onClick={() => void navigate({ to: "/projects" })}>Nouveau projet</Button>
               <Button icon="Rocket" onClick={() => void navigate({ to: "/deployments" })}>Déploiements</Button>
             </div>
@@ -175,31 +178,33 @@ export function OverviewView({ o, name, period, onPeriod, now }: { o: Overview; 
         </div>
       </section>
 
-      <section aria-label="Indicateurs" style={{ ...card, borderRadius: 18, padding: "20px 22px 18px", display: "flex", flexDirection: "column", gap: 20 }}>
-        <div role="tablist" style={{ display: "flex", alignItems: "stretch", gap: 0 }}>
-          {(Object.entries(MET) as [Metric, MetricView][]).map(([k, v], idx) => {
-            const on = m === k;
-            const change = kpiChange(v.series);
-            const good = (v.series.change_percent ?? 0) >= 0 === v.higherIsBetter;
-            return (
-              <button key={k} type="button" role="tab" aria-selected={on} onClick={() => setM(k)} style={{ display: "flex", flexDirection: "column", gap: 10, padding: "4px 28px 4px " + (idx ? "28px" : "0"), border: 0, borderLeft: idx ? hair : "none", background: "transparent", cursor: "pointer", textAlign: "left", opacity: on ? 1 : 0.5, transition: "opacity .15s" }}>
-                <span style={{ display: "flex", alignItems: "center", gap: 7, ...lbl }}>
-                  <span style={{ width: 8, height: 8, borderRadius: 3, background: v.col }} />
-                  {v.label}
-                </span>
-                <span style={{ display: "flex", alignItems: "baseline", gap: 10 }}>
-                  <span style={{ font: "600 26px/1 var(--font-sans)", color: "var(--text-strong)", letterSpacing: "-0.01em" }}>{kpiTotal(v.series, v.fmt)}</span>
-                  {change && <span style={{ font: "500 12px/1 var(--font-sans)", color: good ? "#86efac" : "#f87171" }}>{change}</span>}
-                </span>
-              </button>
-            );
-          })}
-          <span style={{ flex: 1 }} />
+      <section aria-label="Indicateurs" className="ov-section" style={{ ...card, borderRadius: 18, padding: "20px 22px 18px", display: "flex", flexDirection: "column", gap: 20 }}>
+        <div className="ov-kpis">
+          <div role="tablist" aria-label="Indicateur affiché" style={{ display: "contents" }}>
+            {(Object.entries(MET) as [Metric, MetricView][]).map(([k, v]) => {
+              const on = m === k;
+              const change = kpiChange(v.series);
+              const good = (v.series.change_percent ?? 0) >= 0 === v.higherIsBetter;
+              return (
+                <button key={k} type="button" role="tab" aria-selected={on} onClick={() => setM(k)} className="ov-kpi" style={{ display: "flex", flexDirection: "column", gap: 10, border: 0, background: "transparent", cursor: "pointer", textAlign: "left", opacity: on ? 1 : 0.5, transition: "opacity .15s" }}>
+                  <span style={{ display: "flex", alignItems: "center", gap: 7, ...lbl }}>
+                    <span style={{ width: 8, height: 8, borderRadius: 3, flex: "none", background: v.col }} />
+                    {v.label}
+                  </span>
+                  <span className="ov-kpi__value">
+                    <span className="ov-kpi__total" style={{ font: "600 26px/1 var(--font-sans)", color: "var(--text-strong)", letterSpacing: "-0.01em" }}>{kpiTotal(v.series, v.fmt)}</span>
+                    {change && <span className="ov-kpi__change" style={{ font: "500 12px/1 var(--font-sans)", color: good ? "#86efac" : "#f87171" }}>{change}</span>}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
           <button
             type="button"
             title="Changer de période"
+            className="ov-period"
             onClick={() => onPeriod(period === "30d" ? "7d" : "30d")}
-            style={{ alignSelf: "flex-start", display: "inline-flex", alignItems: "center", height: 22, padding: "0 8px", border: 0, borderRadius: 6, background: "var(--surface-selected)", cursor: "pointer", font: "500 12px/1 var(--font-mono)", color: "var(--text-body)" }}
+            style={{ display: "inline-flex", alignItems: "center", justifySelf: "start", minHeight: 22, padding: "0 8px", border: 0, borderRadius: 6, background: "var(--surface-selected)", cursor: "pointer", font: "500 12px/1 var(--font-mono)", color: "var(--text-body)" }}
           >
             {PERIOD_LABEL[o.period]}
           </button>
@@ -211,7 +216,7 @@ export function OverviewView({ o, name, period, onPeriod, now }: { o: Overview; 
         )}
       </section>
 
-      <div style={{ display: "grid", gridTemplateColumns: "minmax(0,1.4fr) minmax(0,1fr)", gap: 14 }}>
+      <div className="r-grid" style={{ ...gridCols("minmax(0,1.4fr) minmax(0,1fr)", { md: "minmax(0,1fr)" }), gap: 14 }}>
         <section aria-label="Déploiements récents" style={{ ...card, borderRadius: 18, overflow: "hidden" }}>
           <div style={{ display: "flex", alignItems: "center", padding: "16px 20px" }}>
             <span style={{ font: "600 14px/1 var(--font-sans)", color: "var(--text-strong)" }}>Déploiements récents</span>
@@ -228,7 +233,8 @@ export function OverviewView({ o, name, period, onPeriod, now }: { o: Overview; 
                 onMouseEnter={() => setH(d.id)}
                 onMouseLeave={() => setH(null)}
                 onClick={() => void navigate({ to: "/deployments/$deploymentId", params: { deploymentId: d.id } })}
-                style={{ display: "grid", gridTemplateColumns: "minmax(0,1fr) 110px 90px", gap: 16, alignItems: "center", padding: "14px 20px", borderTop: hair, background: h === d.id ? "var(--surface-raised)" : "transparent", cursor: "pointer" }}
+                className="r-grid ov-row"
+                style={{ ...gridCols("minmax(0,1fr) 110px 90px", { sm: "minmax(0,1fr) auto auto" }), columnGap: "var(--ov-gap, 16px)", rowGap: 16, alignItems: "center", padding: "14px 20px", borderTop: hair, background: h === d.id ? "var(--surface-raised)" : "transparent", cursor: "pointer" }}
               >
                 <div style={{ display: "flex", alignItems: "center", gap: 14, minWidth: 0 }}>
                   <span style={{ width: 40, height: 40, borderRadius: 10, flex: "none", display: "flex", alignItems: "center", justifyContent: "center", background: "var(--surface-selected)" }}>
