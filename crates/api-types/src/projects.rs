@@ -100,15 +100,13 @@ pub struct UpdateProject {
 /// Dernier deploiement termine du projet, quand il a echoue (une annulation
 /// ne compte pas). Sert a nommer l'echec (« Échec du build » seulement si
 /// c'est le build) et a le signaler quand une version precedente reste en
-/// ligne.
+/// ligne. Seule l'etape est exposee : l'identifiant et la date du
+/// deploiement relevent du droit de lecture des deploiements.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct LastFailure {
-    pub deployment_id: String,
     /// Etape en echec ; absente si le deploiement a echoue avant toute etape
     /// (aucun serveur, variables, image introuvable…).
     pub stage: Option<DeploymentStage>,
-    /// RFC 3339.
-    pub finished_at: Option<String>,
 }
 
 /// Ligne de `GET /api/projects`.

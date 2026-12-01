@@ -2504,12 +2504,10 @@ export interface components {
          * @description Dernier deploiement termine du projet, quand il a echoue (une annulation
          *     ne compte pas). Sert a nommer l'echec (« Échec du build » seulement si
          *     c'est le build) et a le signaler quand une version precedente reste en
-         *     ligne.
+         *     ligne. Seule l'etape est exposee : l'identifiant et la date du
+         *     deploiement relevent du droit de lecture des deploiements.
          */
         LastFailure: {
-            deployment_id: string;
-            /** @description RFC 3339. */
-            finished_at?: string | null;
             stage?: components["schemas"]["DeploymentStage"] | null;
         };
         /** @description Message du flux `GET /api/ws/metrics` : une mesure recue de l'agent. */

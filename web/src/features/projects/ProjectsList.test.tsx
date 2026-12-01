@@ -5,6 +5,7 @@ import { setupServer } from "msw/node";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 
 import { ToastProvider } from "@/design-system";
+import { POLL_MS } from "@/features/deployments/api";
 import { setCsrfToken } from "@/lib/api/csrf";
 import { PROJECT_SUMMARIES } from "@/mocks/fixtures/projects";
 
@@ -61,9 +62,9 @@ const shown = () => [...document.querySelectorAll("[data-project]")].map((r) => 
 it("R63 : un échec avant ou pendant le build n'est plus « Pas encore déployé », libellé selon l'étape", async () => {
   renderList();
   await screen.findByText("trading-signals");
-  // Refus de la politique Compose au premier déploiement (étape build).
+  // Refus de la politique Compose au premier déploiement (signalé par l'agent à l'étape start).
   const trading = within(rowOf("trading-signals"));
-  expect(trading.getByText("Échec du build")).toBeInTheDocument();
+  expect(trading.getByText("Échec du démarrage")).toBeInTheDocument();
   expect(trading.queryByText("Pas encore déployé")).not.toBeInTheDocument();
   // Échec avant toute étape : libellé générique, jamais « build ».
   expect(within(rowOf("status-page")).getByText("Échec du déploiement")).toBeInTheDocument();
@@ -112,18 +113,24 @@ it("un onglet vide reste visible avec 0 et affiche « Aucun projet dans cette vu
 });
 
 it("la liste est relue tant qu'un déploiement est en cours : l'échec apparaît sans recharger", async () => {
-  const fresh = { ...PROJECT_SUMMARIES[6]!, status: "building" as const, last_failure: null };
-  projects = [fresh];
-  renderList();
-  await screen.findByText("trading-signals");
-  expect(within(rowOf("trading-signals")).getByText("Build en cours")).toBeInTheDocument();
-  projects = [PROJECT_SUMMARIES[6]!];
-  await waitFor(() => expect(within(rowOf("trading-signals")).getByText("Échec du build")).toBeInTheDocument(), { timeout: 5000 });
-  const calls = listCalls;
-  // Plus rien en cours : plus de relecture.
-  await new Promise((r) => setTimeout(r, 3500));
-  expect(listCalls).toBe(calls);
-}, 12_000);
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    const failed = PROJECT_SUMMARIES.find((p) => p.name === "trading-signals")!;
+    projects = [{ ...failed, status: "building", last_failure: null }];
+    renderList();
+    await screen.findByText("trading-signals");
+    expect(within(rowOf("trading-signals")).getByText("Build en cours")).toBeInTheDocument();
+    projects = [failed];
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await waitFor(() => expect(within(rowOf("trading-signals")).getByText("Échec du démarrage")).toBeInTheDocument());
+    const calls = listCalls;
+    // Plus rien en cours : plus de relecture.
+    await vi.advanceTimersByTimeAsync(POLL_MS * 3);
+    expect(listCalls).toBe(calls);
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 it("fermer la modale de création relit la liste (le premier déploiement part après la création)", async () => {
   renderList();

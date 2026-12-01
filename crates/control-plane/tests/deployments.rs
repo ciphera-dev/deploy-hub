@@ -2491,10 +2491,12 @@ async fn project_row(state: &AppState, project: Uuid) -> Value {
 }
 
 /// R63 : un projet Compose dont le premier deploiement est refuse par la
-/// politique Compose (etape build) n'est plus « jamais deploye ».
+/// politique Compose n'est plus « jamais deploye ». L'agent reverifie
+/// l'ensemble Compose au demarrage et signale le refus (« Compose : … ») a
+/// l'etape `start` (crates/agent/src/deploy.rs, `DeployError::Compose`).
 #[tokio::test]
 async fn compose_refusal_marks_the_project_failed_not_never_deployed() {
-    let env = Env::new().await;
+    let mut env = Env::new().await;
     let (p, environment) = project(
         &env.state,
         json!({
@@ -2523,12 +2525,16 @@ async fn compose_refusal_marks_the_project_failed_not_never_deployed() {
         .await
         .unwrap();
     assert_eq!(project_row(&env.state, p).await["status"], "building");
-    env.progress(id, Stage::Clone, StageStatus::Started).await;
-    env.progress(id, Stage::Clone, StageStatus::Succeeded).await;
-    env.progress(id, Stage::Build, StageStatus::Started).await;
+    for stage in [Stage::Clone, Stage::Build] {
+        env.progress(id, stage, StageStatus::Started).await;
+        env.progress(id, stage, StageStatus::Succeeded).await;
+    }
+    env.build_ok(id).await;
+    env.orders();
+    env.progress(id, Stage::Start, StageStatus::Started).await;
     env.progress(
         id,
-        Stage::Build,
+        Stage::Start,
         StageStatus::Failed {
             message: "Compose : networks refusé (réseau externe)".into(),
         },
@@ -2538,9 +2544,7 @@ async fn compose_refusal_marks_the_project_failed_not_never_deployed() {
 
     let row = project_row(&env.state, p).await;
     assert_eq!(row["status"], "failed");
-    assert_eq!(row["last_failure"]["deployment_id"], id.to_string());
-    assert_eq!(row["last_failure"]["stage"], "build");
-    assert!(row["last_failure"]["finished_at"].is_string());
+    assert_eq!(row["last_failure"], json!({ "stage": "start" }));
 }
 
 /// R63 : un deploiement qui echoue avant toute etape (aucun serveur) rend
@@ -2559,8 +2563,7 @@ async fn failure_before_any_stage_is_a_failure_without_stage() {
     assert_eq!(env.status(id).await, "failed");
     let row = project_row(&env.state, p).await;
     assert_eq!(row["status"], "failed");
-    assert_eq!(row["last_failure"]["deployment_id"], id.to_string());
-    assert_eq!(row["last_failure"]["stage"], Value::Null);
+    assert_eq!(row["last_failure"], json!({ "stage": null }));
 }
 
 /// R63 : l'echec d'une nouvelle version laisse le projet en ligne (l'ancienne
@@ -2588,8 +2591,7 @@ async fn failed_new_version_keeps_running_but_is_reported() {
     .await;
     let row = project_row(&env.state, p).await;
     assert_eq!(row["status"], "running", "l'ancienne version sert");
-    assert_eq!(row["last_failure"]["deployment_id"], v2.to_string());
-    assert_eq!(row["last_failure"]["stage"], "image");
+    assert_eq!(row["last_failure"], json!({ "stage": "image" }));
 
     env.run_jobs().await;
     env.orders();
@@ -2598,4 +2600,111 @@ async fn failed_new_version_keeps_running_but_is_reported() {
         project_row(&env.state, p).await["last_failure"],
         Value::Null
     );
+}
+
+/// R63 : un rollback rate est signale comme tout deploiement en echec ; un
+/// rollback reussi ensuite l'efface.
+#[tokio::test]
+async fn failed_rollback_is_reported_then_cleared_by_a_successful_one() {
+    let mut env = Env::new().await;
+    let (p, _) = image_project(&env.state, "web").await;
+    let v1 = successful_deploy(&mut env, p).await;
+    successful_deploy(&mut env, p).await;
+    env.run_jobs().await;
+    env.orders();
+
+    let rb = rollback_to(&env.state, v1).await;
+    env.run_jobs().await;
+    env.orders();
+    env.progress(rb, Stage::Start, StageStatus::Started).await;
+    env.progress(
+        rb,
+        Stage::Start,
+        StageStatus::Failed {
+            message: "demarrage impossible".into(),
+        },
+    )
+    .await;
+    assert_eq!(env.status(rb).await, "failed");
+    let row = project_row(&env.state, p).await;
+    assert_eq!(row["status"], "running", "v2 sert toujours");
+    assert_eq!(row["last_failure"], json!({ "stage": "start" }));
+
+    env.run_jobs().await;
+    env.orders();
+    let rb = rollback_to(&env.state, v1).await;
+    env.run_jobs().await;
+    env.orders();
+    env.deploy_ok(rb).await;
+    assert_eq!(env.status(rb).await, "success");
+    let row = project_row(&env.state, p).await;
+    assert_eq!(row["status"], "running");
+    assert_eq!(row["last_failure"], Value::Null);
+}
+
+/// R63 : une annulation n'est pas un echec. Annulation seule : « jamais
+/// deploye » ; annulation apres un echec : l'echec reste signale.
+#[tokio::test]
+async fn cancellation_is_not_a_failure_and_does_not_hide_one() {
+    let mut env = Env::new().await;
+    let (p, _) = image_project(&env.state, "web").await;
+
+    // En file puis annule, sans autre tentative.
+    let first = deploy(&env.state, p).await;
+    cancel_queued(&env.state, first).await;
+    let row = project_row(&env.state, p).await;
+    assert_eq!(row["status"], "none", "annulation seule");
+    assert_eq!(row["last_failure"], Value::Null);
+
+    // Echec, puis un nouveau deploiement annule en file : l'echec reste.
+    let failed = deploy(&env.state, p).await;
+    env.run_jobs().await;
+    env.orders();
+    env.progress(failed, Stage::Image, StageStatus::Started)
+        .await;
+    env.progress(
+        failed,
+        Stage::Image,
+        StageStatus::Failed {
+            message: "pull refuse".into(),
+        },
+    )
+    .await;
+    assert_eq!(env.status(failed).await, "failed");
+    let next = deploy(&env.state, p).await;
+    cancel_queued(&env.state, next).await;
+    let row = project_row(&env.state, p).await;
+    assert_eq!(row["status"], "failed");
+    assert_eq!(row["last_failure"], json!({ "stage": "image" }));
+}
+
+/// Rollback vers `target` par l'API (developer) ; renvoie le nouveau
+/// deploiement.
+async fn rollback_to(state: &AppState, target: Uuid) -> Uuid {
+    let dev = login(state, "developer").await;
+    let r = send(
+        state,
+        &dev,
+        "POST",
+        &format!("/api/deployments/{target}/rollback"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+    Uuid::parse_str(r.json()["id"].as_str().unwrap()).unwrap()
+}
+
+/// Annule un deploiement en file (annulation immediate).
+async fn cancel_queued(state: &AppState, id: Uuid) {
+    let dev = login(state, "developer").await;
+    let r = send(
+        state,
+        &dev,
+        "POST",
+        &format!("/api/deployments/{id}/cancel"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(r.json()["status"], "cancelled");
 }

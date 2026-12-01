@@ -14,7 +14,7 @@ it("timeAgo : unités françaises", () => {
   expect(timeAgo("pas une date", NOW)).toBe("—");
 });
 
-const fail = (stage: "clone" | "build" | "image" | "start" | "healthcheck" | "switch" | null) => ({ deployment_id: "d", stage, finished_at: null });
+const fail = (stage: "clone" | "build" | "image" | "start" | "healthcheck" | "switch" | null) => ({ stage });
 
 it("statusLabel : un échec est nommé d'après son étape, « build » seulement si c'est le build", () => {
   expect(statusLabel({ status: "failed", last_failure: fail("build") })).toBe("Échec du build");
