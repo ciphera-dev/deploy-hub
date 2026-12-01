@@ -11,7 +11,8 @@ export function Toast({ message, style }: ToastProps) {
   return (
     <div
       role="status"
-      style={{ position: "fixed", bottom: 24, right: 24, zIndex: 60, padding: "10px 14px", borderRadius: "var(--radius-md)", background: "var(--surface-tooltip)", boxShadow: "var(--shadow-tooltip)", font: "400 12px/1 var(--font-sans)", color: "var(--text-strong)", display: "flex", alignItems: "center", gap: 8, ...style }}
+      className="r-toast"
+      style={{ position: "fixed", zIndex: 60, padding: "10px 14px", borderRadius: "var(--radius-md)", background: "var(--surface-tooltip)", boxShadow: "var(--shadow-tooltip)", font: "400 12px/1.35 var(--font-sans)", color: "var(--text-strong)", display: "flex", alignItems: "center", gap: 8, ...style }}
     >
       <Icon name="Check" size={12} color="var(--green-500)" />
       {message}

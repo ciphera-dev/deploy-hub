@@ -11,6 +11,7 @@
 
 /* Onglets des indicateurs du graphe. */
 .ov-kpis { display: flex; align-items: stretch; }
+.ov-kpis__tabs { display: flex; align-items: stretch; min-width: 0; }
 .ov-kpi { padding: 4px 28px; border-left: 1px solid var(--border-subtle); }
 .ov-kpi:first-child { padding-left: 0; border-left: 0; }
 .ov-kpi__value { display: flex; align-items: baseline; flex-wrap: wrap; column-gap: 10px; row-gap: 4px; }
@@ -27,10 +28,11 @@
   .ov-stat__label { white-space: normal; }
 
   /* Trois indicateurs cote a cote, la periode sur sa propre ligne. */
-  .ov-kpis { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px 12px; }
+  .ov-kpis { flex-direction: column; gap: 14px; }
+  .ov-kpis__tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
   .ov-kpi { padding: 0; border-left: 0; min-width: 0; }
   .ov-kpi__total { font-size: 20px !important; }
-  .ov-period { grid-column: 1 / -1; grid-row: 1; margin-left: 0; }
+  .ov-period { order: -1; margin-left: 0; }
 }
 
 @media (max-width: 767.98px) {

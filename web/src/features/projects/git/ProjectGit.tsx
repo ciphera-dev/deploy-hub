@@ -36,7 +36,7 @@ const SOON = "Bientôt disponible";
 
 function Section({ title, desc, children, last }: { title: string; desc: string; children: ReactNode; last?: boolean }) {
   return (
-    <section aria-label={title} className="r-grid" style={{ ...gridCols("260px minmax(0,640px)", { md: "200px minmax(0,1fr)" }), gap: "16px 32px", padding: "28px 12px", borderBottom: last ? "none" : hair }}>
+    <section aria-label={title} className="r-grid" style={{ ...gridCols("260px minmax(0,640px)", { md: "200px minmax(0,1fr)" }), gap: "16px 40px", padding: "28px 12px", borderBottom: last ? "none" : hair }}>
       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
         <h2 style={{ margin: 0, font: "500 14px/1.2 var(--font-sans)", color: "var(--text-strong)" }}>{title}</h2>
         <span style={{ font: "400 12px/1.5 var(--font-sans)", color: "var(--text-subtle)", textWrap: "pretty" }}>{desc}</span>
@@ -214,7 +214,7 @@ function GitForm({ project, saved }: { project: Project; saved: GitSettings }) {
             </span>
             <div style={{ display: "flex", flexDirection: "column", gap: 7, flex: "1 1 180px", minWidth: 0 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                <span style={{ minWidth: 0, overflowWrap: "anywhere", font: "500 14px/1.2 var(--font-sans)", color: "var(--text-strong)" }}>{rest.length ? rest.join("/") : owner}</span>
+                <span className="r-lh" style={{ minWidth: 0, overflowWrap: "anywhere", font: "500 14px/1 var(--font-sans)", color: "var(--text-strong)" }}>{rest.length ? rest.join("/") : owner}</span>
                 <a href={`https://github.com/${saved.repository}`} target="_blank" rel="noreferrer noopener" aria-label="Ouvrir le dépôt sur GitHub" style={{ display: "flex", color: "var(--text-muted)" }}>
                   <Icon name="ArrowUpRight" size={13} />
                 </a>
@@ -236,7 +236,7 @@ function GitForm({ project, saved }: { project: Project; saved: GitSettings }) {
               Déconnecter
             </Button>
           </div>
-          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px 10px", padding: "12px 16px", borderTop: hair, background: "var(--surface-raised)", font: "400 12px/1.3 var(--font-sans)", color: "var(--text-subtle)" }}>
+          <div className="r-lh" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px 10px", padding: "12px 16px", borderTop: hair, background: "var(--surface-raised)", font: "400 12px/1 var(--font-sans)", color: "var(--text-subtle)" }}>
             <Icon name="GitCommitHorizontal" size={13} />
             Dernier commit déployé sur {mono(saved.branch, "var(--text-body)")}
             <span style={{ flex: 1 }} />

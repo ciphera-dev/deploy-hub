@@ -106,7 +106,7 @@ export function ProjectOverview({ project, overview }: { project: Project; overv
                   <Icon name="Globe" size={13} color="var(--text-body)" />
                 </span>
                 <div style={{ display: "flex", flexDirection: "column", gap: 5, minWidth: 0 }}>
-                  <span style={{ font: "500 13px/1.2 var(--font-sans)", color: "var(--text-strong)", overflowWrap: "anywhere" }}>{s.name}</span>
+                  <span className="r-lh" style={{ font: "500 13px/1 var(--font-sans)", color: "var(--text-strong)", overflowWrap: "anywhere" }}>{s.name}</span>
                   <span style={{ ...lbl, fontSize: 11 }}>{imageLabel(project)}</span>
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>

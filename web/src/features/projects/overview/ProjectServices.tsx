@@ -116,7 +116,7 @@ function ServiceCard({ project, s, canDeploy, onLogs, onDone }: { project: Proje
         </span>
         <div style={{ display: "flex", flexDirection: "column", gap: 7, flex: 1, minWidth: 0 }}>
           <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-            <span style={{ minWidth: 0, overflowWrap: "anywhere", font: "500 15px/1.15 var(--font-sans)", color: "var(--text-strong)" }}>{s.name}</span>
+            <span className="r-lh" style={{ minWidth: 0, overflowWrap: "anywhere", font: "500 15px/1 var(--font-sans)", color: "var(--text-strong)" }}>{s.name}</span>
             <Badge>Application</Badge>
             {s.runs_as_root && (
               <button type="button" aria-label="S'exécute en root : ouvrir les réglages de sécurité" title="S'exécute en root. Réglages de sécurité" onClick={() => setSecurity(true)} style={{ border: 0, padding: 0, background: "transparent", cursor: canWrite ? "pointer" : "default" }} disabled={!canWrite}>

@@ -180,7 +180,7 @@ export function OverviewView({ o, name, period, onPeriod, now }: { o: Overview; 
 
       <section aria-label="Indicateurs" className="ov-section" style={{ ...card, borderRadius: 18, padding: "20px 22px 18px", display: "flex", flexDirection: "column", gap: 20 }}>
         <div className="ov-kpis">
-          <div role="tablist" aria-label="Indicateur affiché" style={{ display: "contents" }}>
+          <div role="tablist" aria-label="Indicateur affiché" className="ov-kpis__tabs">
             {(Object.entries(MET) as [Metric, MetricView][]).map(([k, v]) => {
               const on = m === k;
               const change = kpiChange(v.series);

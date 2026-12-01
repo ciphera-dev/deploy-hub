@@ -304,7 +304,7 @@ function ProjectLogViewer({ project, containers }: { project: string; containers
           </div>
           <div style={{ padding: "14px 16px 10px", borderBottom: hair, display: "flex", flexDirection: "column", gap: 8 }}>
             <Histogram logs={scoped} />
-            <div style={{ display: "flex", justifyContent: "space-between", gap: 8, font: "400 11px/1.3 var(--font-sans)", color: "var(--text-faint)" }}>
+            <div className="r-lh" style={{ display: "flex", justifyContent: "space-between", gap: 8, font: "400 11px/1 var(--font-sans)", color: "var(--text-faint)" }}>
               <span>{scoped[0]?.ts.slice(0, 5) || "—"}</span>
               <span>
                 {shown.length} lignes affichées · {sel === ALL ? "tous les conteneurs" : sel}

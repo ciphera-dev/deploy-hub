@@ -300,7 +300,7 @@ function GlobalVariables() {
             <WideButton icon="Plus" label="Nouvelle variable" onClick={() => setModal({ type: "edit" })} solid />
           </span>
         </div>
-        <div className="r-grid r-cells" style={gridCols("repeat(4,minmax(0,1fr))", { sm: "repeat(2,minmax(0,1fr))" })}>
+        <div className="r-grid r-cells" style={{ ...gridCols("repeat(4,minmax(0,1fr))", { sm: "repeat(2,minmax(0,1fr))" }), ["--r-cell-line" as string]: "rgba(255,255,255,.06)" }}>
           {stats.map(([k, v, ic]) => (
             <div key={k} className="r-cell" style={{ display: "flex", flexDirection: "column", gap: 9, padding: "16px 20px", minWidth: 0 }}>
               <span style={{ display: "flex", alignItems: "center", gap: 6, ...lbl, lineHeight: 1.25 }}>

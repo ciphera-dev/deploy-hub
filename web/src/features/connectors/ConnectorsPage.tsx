@@ -206,7 +206,7 @@ function ConfigDrawer({ status, onClose, onDisconnect }: { status: GithubStatus;
   const { dot, label } = rowStatus(summary);
   return (
     <div style={{ position: "fixed", inset: 0, zIndex: 70, display: "flex", justifyContent: "flex-end", background: "rgba(0,0,0,.5)", backdropFilter: "blur(2px)" }} onClick={onClose}>
-      <div role="dialog" aria-label="Configuration de GitHub" onClick={(e) => e.stopPropagation()} style={{ width: "min(440px, 100vw)", height: "100%", display: "flex", flexDirection: "column", background: "#0c0c0f", borderLeft: "1px solid rgba(255,255,255,.08)", boxShadow: "-24px 0 60px rgba(0,0,0,.5)", animation: "drawerIn .3s cubic-bezier(.2,.8,.2,1)" }}>
+      <div role="dialog" aria-label="Configuration de GitHub" onClick={(e) => e.stopPropagation()} style={{ width: "min(440px, 100vw)", height: "100%", boxSizing: "border-box", paddingBottom: "env(safe-area-inset-bottom)", display: "flex", flexDirection: "column", background: "#0c0c0f", borderLeft: "1px solid rgba(255,255,255,.08)", boxShadow: "-24px 0 60px rgba(0,0,0,.5)", animation: "drawerIn .3s cubic-bezier(.2,.8,.2,1)" }}>
         <div style={{ position: "relative", padding: "22px 20px 18px", background: "radial-gradient(120% 100% at 0% 0%,rgba(" + C + ",.18),transparent 60%)", borderBottom: line }}>
           <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
             <Mark c={github} size={48} />
@@ -513,7 +513,7 @@ export function ConnectorsPage({ search, clearSearch }: ConnectorsPageProps) {
       <div className="conn-how" style={{ ...box, display: "flex", flexDirection: "column", gap: 18 }}>
         <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
           <span style={{ font: "600 16px/1 var(--font-sans)", color: "var(--text-strong)" }}>Comment ça marche</span>
-          <span style={{ font: "400 13px/1.4 var(--font-sans)", color: "var(--text-muted)" }}>Choisissez, autorisez, c'est synchronisé.</span>
+          <span className="r-lh" style={{ font: "400 13px/1 var(--font-sans)", color: "var(--text-muted)" }}>Choisissez, autorisez, c'est synchronisé.</span>
         </div>
         <div className="r-grid" style={{ ...gridCols("repeat(3,minmax(0,1fr))"), gap: 12 }}>
           {STEPS.map(([ic, t, d], i) => (
@@ -532,7 +532,7 @@ export function ConnectorsPage({ search, clearSearch }: ConnectorsPageProps) {
         <div style={{ display: "flex", gap: 12, padding: "14px 16px", borderRadius: 12, background: "rgba(139,92,246,.08)", border: "1px solid rgba(139,92,246,.18)" }}>
           <Icon name="ShieldCheck" size={16} color="#c4b5fd" />
           <span style={{ display: "flex", flexDirection: "column", gap: 5, minWidth: 0 }}>
-            <span style={{ font: "600 13px/1.3 var(--font-sans)", color: "var(--text-strong)" }}>Vos identifiants restent chiffrés.</span>
+            <span className="r-lh" style={{ font: "600 13px/1 var(--font-sans)", color: "var(--text-strong)" }}>Vos identifiants restent chiffrés.</span>
             <span style={{ font: "400 12px/1.5 var(--font-sans)", color: "var(--text-muted)" }}>Clés et secrets sont chiffrés avec age côté serveur, jamais renvoyés par l'API, et peuvent être révoqués à tout moment.</span>
           </span>
         </div>

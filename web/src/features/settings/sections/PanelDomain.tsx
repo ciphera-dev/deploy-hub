@@ -22,7 +22,7 @@ function AccessCards() {
             <Icon name={ic} size={18} color="var(--text-strong)" />
           </span>
           <span style={{ display: "flex", flexDirection: "column", gap: 7, flex: 1, minWidth: 0 }}>
-            <span style={{ font: "600 14px/1.2 var(--font-sans)", color: "var(--text-strong)" }}>{t}</span>
+            <span className="r-lh" style={{ font: "600 14px/1 var(--font-sans)", color: "var(--text-strong)" }}>{t}</span>
             <span style={{ font: "400 12px/1.4 var(--font-sans)", color: "var(--text-subtle)" }}>{d}</span>
           </span>
           <span style={{ width: 18, height: 18, borderRadius: 99, flex: "none", border: "2px solid " + (on ? "#8b7cf6" : "var(--border-strong)"), display: "flex", alignItems: "center", justifyContent: "center" }}>

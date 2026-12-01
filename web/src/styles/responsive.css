@@ -16,10 +16,10 @@
 .r-page { padding: var(--pad, 20px 32px 48px 34px); min-width: 0; }
 @media (max-width: 767.98px) { .r-page { padding: var(--pad-sm, 16px 8px 32px); } }
 
-/* Cellules separees par un filet, quel que soit le nombre de colonnes (la derniere complete sa ligne). */
-.r-cells { gap: 1px; background: var(--border-subtle); }
-.r-cell { background: var(--surface-app); }
-.r-cell:last-child { grid-column-end: -1; }
+/* Cellules separees par un filet, quel que soit le nombre de colonnes : le filet est l'ombre de chaque
+   cellule (elle couvre l'ecart de 1 px), une case vide en fin de grille garde le fond de la carte. */
+.r-cells { gap: 1px; overflow: hidden; }
+.r-cell { box-shadow: 0 0 0 1px var(--r-cell-line, var(--border-subtle)); }
 
 /* Navigation laterale (parametres, profil) : rangee qui defile au-dessus du contenu sous 1024 px
    (sous 1280 px avec .r-subnav--lg, quand le contenu a besoin de toute la largeur). */
@@ -55,13 +55,9 @@
 }
 
 @media (max-width: 1023.98px) {
-  .r-wrap-md { flex-wrap: wrap; }
   .r-hide-md { display: none !important; }
 }
 @media (max-width: 767.98px) {
-  .r-wrap-sm { flex-wrap: wrap; }
-  /* Ligne qui s'empile : chaque enfant prend toute la largeur. */
-  .r-stack-sm { flex-direction: column; align-items: stretch !important; }
   .r-hide-sm { display: none !important; }
   .r-full-sm { width: 100% !important; max-width: none !important; }
   .r-left-sm { justify-content: flex-start !important; }
@@ -69,8 +65,23 @@
   .r-span-sm { grid-column: 1 / -1; }
   /* Cible tactile des champs du design system : 44 px au moins. */
   .r-field { height: 44px !important; }
-  /* Champs a 16 px : en dessous, iOS zoome la page au focus. */
+}
+/* Champs a 16 px sur mobile et sur les tablettes tactiles (iPad compris) :
+   en dessous, Safari zoome la page au focus. */
+@media (max-width: 767.98px), (hover: none) and (pointer: coarse) {
   input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]),
   textarea,
   select { font-size: 16px !important; }
 }
+
+/* Pastille de confirmation : au-dessus de la barre d'onglets mobile et de la zone sure. */
+.r-toast { bottom: calc(24px + env(safe-area-inset-bottom)); right: 24px; max-width: calc(100vw - 48px); }
+@media (max-width: 767.98px) { .r-toast { bottom: calc(64px + 12px + env(safe-area-inset-bottom)); right: 16px; max-width: calc(100vw - 32px); } }
+
+/* Hauteur de ligne plus large sous 768 px, pour les libelles qui passent a la ligne ;
+   le bureau garde la valeur d'origine du style en ligne. */
+@media (max-width: 767.98px) { .r-lh { line-height: 1.3 !important; } }
+
+/* Barres d'onglets a defilement horizontal : l'anneau de focus est dessine a l'interieur
+   pour ne pas etre coupe par le conteneur qui defile. */
+[role="tablist"] :focus-visible, .proj-subtabs :focus-visible, .logs-levels :focus-visible, .r-subnav :focus-visible { outline-offset: -2px; }

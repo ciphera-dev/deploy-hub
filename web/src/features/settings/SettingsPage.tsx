@@ -65,7 +65,7 @@ function Header({ section, readOnly }: { section: SectionKey; readOnly: boolean 
           <img src={cipheraIcon} alt="" style={{ width: 28, filter: "invert(1)" }} />
         </span>
         <span style={{ display: "flex", flexDirection: "column", gap: 8, flex: "1 1 160px", minWidth: 0 }}>
-          <span style={{ font: "600 18px/1.15 var(--font-sans)", color: "var(--text-strong)", overflowWrap: "anywhere" }}>{g?.name ?? "Paramètres"}</span>
+          <span className="r-lh" style={{ font: "600 18px/1 var(--font-sans)", color: "var(--text-strong)", overflowWrap: "anywhere" }}>{g?.name ?? "Paramètres"}</span>
           <span style={lbl}>{g ? [g.slug, g.timezone].filter(Boolean).join(" · ") : " "}</span>
         </span>
         {section !== "danger" && section !== "team" && (

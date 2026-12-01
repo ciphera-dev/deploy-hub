@@ -189,14 +189,14 @@ function Sessions() {
                 {x.current && <span style={{ position: "absolute", right: -2, top: -2, width: 10, height: 10, borderRadius: 99, background: "var(--green-500)", boxShadow: "0 0 0 2px var(--surface-app)" }} />}
               </span>
               <span style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
-                <span style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, font: "500 13px/1.2 var(--font-sans)", color: "var(--text-strong)" }}>
+                <span className="r-lh" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, font: "500 13px/1 var(--font-sans)", color: "var(--text-strong)" }}>
                   {agent.device}
                   {x.current && <Pill ok>Cet appareil</Pill>}
                 </span>
                 <span style={{ font: "400 12px/1 var(--font-sans)", color: "var(--text-subtle)" }}>{agent.browser}</span>
               </span>
               <span className="prof-session__ip" style={{ font: "400 11px/1 var(--font-mono)", color: "var(--text-subtle)", overflow: "hidden", textOverflow: "ellipsis" }}>{x.ip ?? "—"}</span>
-              <span className="prof-session__seen" style={{ font: "400 12px/1.2 var(--font-sans)", color: x.current ? "var(--green-500)" : "var(--text-muted)" }}>{x.current ? "Active maintenant" : since(x.last_seen_at)}</span>
+              <span className="prof-session__seen r-lh" style={{ font: "400 12px/1 var(--font-sans)", color: x.current ? "var(--green-500)" : "var(--text-muted)" }}>{x.current ? "Active maintenant" : since(x.last_seen_at)}</span>
               {x.current ? (
                 <span />
               ) : (

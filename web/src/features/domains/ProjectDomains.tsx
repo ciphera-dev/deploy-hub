@@ -145,7 +145,7 @@ function DomainRow({ d, nodeIp, nodeIp6, open, onToggle, act, busy, canWrite }: 
               {d.generated && <Badge>Généré</Badge>}
               {httpOnly && <HttpOnlyBadge />}
             </div>
-            <span style={{ ...lbl, fontSize: 11, lineHeight: 1.4, overflowWrap: "anywhere" }}>
+            <span className="r-lh" style={{ ...lbl, fontSize: 11, overflowWrap: "anywhere" }}>
               {d.redirect ? (
                 <>
                   Redirection 308 → <span style={{ color: "var(--text-body)" }}>{d.redirect_to ?? "—"}</span>
@@ -169,7 +169,7 @@ function DomainRow({ d, nodeIp, nodeIp6, open, onToggle, act, busy, canWrite }: 
             </span>
           )}
         </div>
-        <span className="dom-c-renew" style={{ ...lbl, fontSize: 11, lineHeight: 1.3 }}>{d.cert_expires_at && days != null ? "Renouv. auto · " + days + " j" : d.cert_status === "issuing" ? "ACME HTTP-01…" : d.generated ? "Nouvelle tentative chaque jour" : "Vérification DNS"}</span>
+        <span className="dom-c-renew r-lh" style={{ ...lbl, fontSize: 11 }}>{d.cert_expires_at && days != null ? "Renouv. auto · " + days + " j" : d.cert_status === "issuing" ? "ACME HTTP-01…" : d.generated ? "Nouvelle tentative chaque jour" : "Vérification DNS"}</span>
         <div className="dom-c-actions" style={{ display: "flex", gap: 2, justifyContent: "flex-end" }} onClick={(e) => e.stopPropagation()}>
           {canWrite && !d.generated && <IconButton size={28} variant="ghost" icon={busy ? "Loader" : "RefreshCw"} label="Vérifier" disabled={busy} onClick={() => act("verify", d)} style={busy ? { animation: "spin 1s linear infinite" } : undefined} />}
           <Menu items={items} label={`Actions pour ${d.host}`} width={230} />
@@ -194,7 +194,7 @@ function DomainRow({ d, nodeIp, nodeIp6, open, onToggle, act, busy, canWrite }: 
                 ["Protocoles", httpOnly ? "HTTP/1.1" : "TLS 1.2 · TLS 1.3"],
                 ["HSTS", "Désactivé"],
               ].map(([k, v]) => (
-                <div key={k} style={{ display: "flex", justifyContent: "space-between", gap: 12, font: "400 12px/1.3 var(--font-sans)" }}>
+                <div key={k} className="r-lh" style={{ display: "flex", justifyContent: "space-between", gap: 12, font: "400 12px/1 var(--font-sans)" }}>
                   <span style={{ color: "var(--text-muted)" }}>{k}</span>
                   <span style={{ color: "var(--text-strong)" }}>{v}</span>
                 </div>
