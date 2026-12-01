@@ -22,7 +22,7 @@ use proto::NodeMetrics;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use super::{Sample, names, point, sort_containers};
+use super::{Sample, names, point, round_cpu, sort_containers};
 use crate::domain::metrics::{rate, valid_component_name};
 
 /// Flux ouverts au plus sur l'instance.
@@ -244,7 +244,12 @@ impl MetricsHub {
             tracing::warn!(error = %e, %server, "conteneurs de la mesure en direct non nommes");
             HashMap::new()
         });
-        let usage = |d: Uuid, s: Uuid, name: Option<&str>, cpu: f32, mem: u64, running: bool| {
+        let usage = |d: Uuid,
+                     s: Uuid,
+                     name: Option<&str>,
+                     cpu: Option<f32>,
+                     mem: Option<u64>,
+                     running: bool| {
             let (project, project_name, service_name) = named.get(&(d, s))?;
             Some(ContainerUsage {
                 project_id: project.to_string(),
@@ -257,8 +262,8 @@ impl MetricsHub {
                 } else {
                     ContainerRole::Served
                 },
-                cpu_percent: (f64::from(cpu) * 10.0).round() / 10.0,
-                mem_used_bytes: int(mem),
+                cpu_percent: cpu.map(round_cpu),
+                mem_used_bytes: mem.map(int),
                 running,
             })
         };
@@ -271,8 +276,8 @@ impl MetricsHub {
                     c.deployment_id.0,
                     c.service_id.0,
                     None,
-                    c.cpu_percent,
-                    c.mem_used_bytes,
+                    Some(c.cpu_percent),
+                    Some(c.mem_used_bytes),
                     c.running,
                 )
             })

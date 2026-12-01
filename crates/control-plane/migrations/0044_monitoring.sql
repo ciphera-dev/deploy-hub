@@ -15,8 +15,10 @@ CREATE TABLE component_metrics_raw (
     -- Nom du service dans le fichier Compose.
     name             text        NOT NULL CHECK (char_length(name) BETWEEN 1 AND 128),
     at               timestamptz NOT NULL,
-    cpu_percent      real        NOT NULL,
-    mem_used_bytes   bigint      NOT NULL,
+    -- Absents : consommation non lue a temps par l'agent (mesure
+    -- indisponible, jamais un faux 0).
+    cpu_percent      real,
+    mem_used_bytes   bigint,
     running          boolean     NOT NULL
 );
 CREATE INDEX component_metrics_raw_server_at ON component_metrics_raw (server_id, at DESC);

@@ -91,9 +91,11 @@ pub struct ContainerUsage {
     /// Nom affiche : service Ciphera (conteneur servi) ou service Compose.
     pub name: String,
     pub role: ContainerRole,
-    /// CPU en pourcentage d'un coeur (100 = un coeur plein).
-    pub cpu_percent: f64,
-    pub mem_used_bytes: i64,
+    /// CPU en pourcentage d'un coeur (100 = un coeur plein). Absent : mesure
+    /// indisponible (service Compose non lu a temps par l'agent).
+    pub cpu_percent: Option<f64>,
+    /// Memoire utilisee (absente comme `cpu_percent`).
+    pub mem_used_bytes: Option<i64>,
     /// En marche (faux : arrete, en echec ou disparu).
     pub running: bool,
 }

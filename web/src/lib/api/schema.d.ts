@@ -2019,11 +2019,15 @@ export interface components {
         ContainerUsage: {
             /**
              * Format: double
-             * @description CPU en pourcentage d'un coeur (100 = un coeur plein).
+             * @description CPU en pourcentage d'un coeur (100 = un coeur plein). Absent : mesure
+             *     indisponible (service Compose non lu a temps par l'agent).
              */
-            cpu_percent: number;
-            /** Format: int64 */
-            mem_used_bytes: number;
+            cpu_percent?: number | null;
+            /**
+             * Format: int64
+             * @description Memoire utilisee (absente comme `cpu_percent`).
+             */
+            mem_used_bytes?: number | null;
             /** @description Nom affiche : service Ciphera (conteneur servi) ou service Compose. */
             name: string;
             project_id: string;

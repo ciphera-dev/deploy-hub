@@ -177,8 +177,11 @@ pub async fn record(db: &PgPool, server: Uuid, m: &NodeMetrics, at: f64) -> sqlx
         let deployments: Vec<Uuid> = components.iter().map(|c| c.deployment_id.0).collect();
         let services: Vec<Uuid> = components.iter().map(|c| c.service_id.0).collect();
         let names: Vec<&str> = components.iter().map(|c| c.name.as_str()).collect();
-        let cpu: Vec<f32> = components.iter().map(|c| c.cpu_percent).collect();
-        let mem: Vec<i64> = components.iter().map(|c| int(c.mem_used_bytes)).collect();
+        let cpu: Vec<Option<f32>> = components.iter().map(|c| c.cpu_percent).collect();
+        let mem: Vec<Option<i64>> = components
+            .iter()
+            .map(|c| c.mem_used_bytes.map(int))
+            .collect();
         let running: Vec<bool> = components.iter().map(|c| c.running).collect();
         // Meme regle que les conteneurs servis : deploiement de ce serveur,
         // service de son environnement.

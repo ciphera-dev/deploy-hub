@@ -6703,19 +6703,24 @@
           "service_name",
           "name",
           "role",
-          "cpu_percent",
-          "mem_used_bytes",
           "running"
         ],
         "properties": {
           "cpu_percent": {
-            "type": "number",
+            "type": [
+              "number",
+              "null"
+            ],
             "format": "double",
-            "description": "CPU en pourcentage d'un coeur (100 = un coeur plein)."
+            "description": "CPU en pourcentage d'un coeur (100 = un coeur plein). Absent : mesure\nindisponible (service Compose non lu a temps par l'agent)."
           },
           "mem_used_bytes": {
-            "type": "integer",
-            "format": "int64"
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Memoire utilisee (absente comme `cpu_percent`)."
           },
           "name": {
             "type": "string",

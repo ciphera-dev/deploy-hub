@@ -125,8 +125,8 @@ fn with_stack(mut m: NodeMetrics, (_, d, s): (Uuid, DeploymentId, ServiceId)) ->
             deployment_id: d,
             service_id: s,
             name: name.into(),
-            cpu_percent: cpu,
-            mem_used_bytes: if running { 512 << 20 } else { 0 },
+            cpu_percent: Some(cpu),
+            mem_used_bytes: Some(if running { 512 << 20 } else { 0 }),
             running,
         });
     }
@@ -650,8 +650,8 @@ async fn foreign_deployments_and_invalid_component_names_are_not_stored() {
         deployment_id,
         service_id,
         name: name.into(),
-        cpu_percent: 1.0,
-        mem_used_bytes: 1,
+        cpu_percent: Some(1.0),
+        mem_used_bytes: Some(1),
         running: true,
     };
     // Envoye par le serveur B pour un deploiement du serveur A : rejete.
@@ -675,4 +675,33 @@ async fn foreign_deployments_and_invalid_component_names_are_not_stored() {
         .await
         .unwrap();
     assert_eq!(names, ["worker"]);
+}
+
+/// Service Compose non lu a temps par l'agent : enregistre sans
+/// consommation, rendu `null` (jamais 0) et classe apres les mesures.
+#[tokio::test]
+async fn components_without_usage_are_null_and_listed_last() {
+    let (state, _pg) = common::state().await;
+    let srv = server(&state, "edge-1").await;
+    let shop = project(&state, srv, "shop").await;
+    let mut m = with_stack(sample(10.0, 0, 0), shop);
+    m.components.push(ComponentMetrics {
+        deployment_id: shop.1,
+        service_id: shop.2,
+        name: "worker".into(),
+        cpu_percent: None,
+        mem_used_bytes: None,
+        running: true,
+    });
+    assert!(metrics::record(&state.db, srv, &m, now()).await.unwrap());
+    let viewer = login(&state, "viewer").await;
+    let (status, body) = get(&state, &viewer, "/api/metrics?range=15m").await;
+    assert_eq!(status, 200, "{body}");
+    let list = body["containers"].as_array().unwrap();
+    let last = list.last().unwrap();
+    assert_eq!(last["name"], "worker");
+    assert_eq!(last["cpu_percent"], Value::Null);
+    assert_eq!(last["mem_used_bytes"], Value::Null);
+    assert_eq!(last["running"], true);
+    assert_eq!(list[0]["name"], "postgres");
 }

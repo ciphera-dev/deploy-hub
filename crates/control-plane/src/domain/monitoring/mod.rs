@@ -251,7 +251,16 @@ pub async fn containers(
     at: f64,
     project: Option<Uuid>,
 ) -> sqlx::Result<Vec<ContainerUsage>> {
-    type Row = (Uuid, String, Uuid, String, Option<String>, f32, i64, bool);
+    type Row = (
+        Uuid,
+        String,
+        Uuid,
+        String,
+        Option<String>,
+        Option<f32>,
+        Option<i64>,
+        bool,
+    );
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT p.id, p.name, s.id, s.name, x.component, x.cpu_percent, x.mem_used_bytes, x.running \
          FROM ( \
@@ -285,7 +294,7 @@ pub async fn containers(
                 },
                 name: component.unwrap_or_else(|| sname.clone()),
                 service_name: sname,
-                cpu_percent: (f64::from(cpu) * 10.0).round() / 10.0,
+                cpu_percent: cpu.map(round_cpu),
                 mem_used_bytes: mem,
                 running,
             },
@@ -295,11 +304,23 @@ pub async fn containers(
     Ok(out)
 }
 
-/// Les plus gourmands en CPU d'abord, puis en memoire, puis par nom.
+/// CPU d'un conteneur arrondi a une decimale.
+pub fn round_cpu(cpu: f32) -> f64 {
+    (f64::from(cpu) * 10.0).round() / 10.0
+}
+
+/// Les plus gourmands en CPU d'abord, puis en memoire, puis par nom ; les
+/// mesures indisponibles en dernier (jamais classees comme un 0).
 pub fn sort_containers(list: &mut [ContainerUsage]) {
     list.sort_by(|a, b| {
-        b.cpu_percent
-            .total_cmp(&a.cpu_percent)
+        a.cpu_percent
+            .is_none()
+            .cmp(&b.cpu_percent.is_none())
+            .then(
+                b.cpu_percent
+                    .unwrap_or(0.0)
+                    .total_cmp(&a.cpu_percent.unwrap_or(0.0)),
+            )
             .then(b.mem_used_bytes.cmp(&a.mem_used_bytes))
             .then_with(|| (&a.project_name, &a.name).cmp(&(&b.project_name, &b.name)))
     });
