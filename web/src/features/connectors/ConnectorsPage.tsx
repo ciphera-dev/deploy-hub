@@ -4,6 +4,7 @@ import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 
 import { KEEP_PAGE_ON_REFETCH_ERROR } from "@/app/query-client";
 import cipheraIcon from "@/assets/brand/ciphera-icon.svg";
 import { Badge, Button, Icon, IconButton, Modal, StatusDot, Switch, useToast, type IconName } from "@/design-system";
+import { gridCols, pagePad } from "@/lib/responsive";
 
 import { completeGithubManifest, disconnectGithub, fetchGithubStatus, GITHUB_STATUS_QUERY_KEY, startGithubManifest, type GithubStatus } from "./api";
 import { CATS, LIB, rgb, type Connector } from "./catalog";
@@ -209,7 +210,7 @@ function ConfigDrawer({ status, onClose, onDisconnect }: { status: GithubStatus;
         <div style={{ position: "relative", padding: "22px 20px 18px", background: "radial-gradient(120% 100% at 0% 0%,rgba(" + C + ",.18),transparent 60%)", borderBottom: line }}>
           <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
             <Mark c={github} size={48} />
-            <span style={{ display: "flex", flexDirection: "column", gap: 7, flex: 1 }}>
+            <span style={{ display: "flex", flexDirection: "column", gap: 7, flex: 1, minWidth: 0 }}>
               <span style={{ font: "600 17px/1 var(--font-sans)", color: "var(--text-strong)" }}>{github.n}</span>
               <StatusDot status={dot} label={label + " · " + (app?.owner ?? "")} />
             </span>
@@ -459,17 +460,17 @@ export function ConnectorsPage({ search, clearSearch }: ConnectorsPageProps) {
   };
 
   return (
-    <div style={{ padding: "20px 32px 40px 34px", display: "flex", flexDirection: "column", gap: 16 }}>
-      <div style={{ ...box, display: "grid", gridTemplateColumns: "minmax(0,1.1fr) minmax(0,1fr)", gap: 32, alignItems: "center", padding: "32px 32px 32px 36px", position: "relative", overflow: "hidden", isolation: "isolate" }}>
+    <div className="r-page" style={{ ...pagePad("20px 32px 40px 34px"), display: "flex", flexDirection: "column", gap: 16 }}>
+      <div className="r-grid conn-hero" style={{ ...box, ...gridCols("minmax(0,1.1fr) minmax(0,1fr)", { md: "minmax(0,1fr)" }), gap: 32, alignItems: "center", position: "relative", overflow: "hidden", isolation: "isolate" }}>
         <span style={{ position: "absolute", inset: 0, zIndex: -1, background: "radial-gradient(60% 90% at 100% 0%,rgba(139,92,246,.10),transparent 70%)" }} />
         <div style={{ display: "flex", flexDirection: "column", gap: 16, alignItems: "flex-start" }}>
           <span style={{ display: "flex", alignItems: "center", gap: 6, height: 24, padding: "0 10px", borderRadius: 99, background: "rgba(167,139,250,.10)", border: "1px solid rgba(167,139,250,.22)", font: "500 11px/1 var(--font-sans)", color: "#c4b5fd" }}>
             <Icon name="PlugZap" size={12} />
             {nOn} {nOn > 1 ? "connectés" : "connecté"} sur {LIB.length}
           </span>
-          <span style={{ font: "600 30px/1.15 var(--font-sans)", color: "var(--text-strong)", letterSpacing: "-0.02em", textWrap: "balance" }}>Connectez vos outils à votre infrastructure</span>
+          <span className="conn-hero__title" style={{ font: "600 30px/1.15 var(--font-sans)", color: "var(--text-strong)", letterSpacing: "-0.02em", textWrap: "balance" }}>Connectez vos outils à votre infrastructure</span>
           <span style={{ font: "400 14px/1.6 var(--font-sans)", color: "var(--text-muted)", maxWidth: 480, textWrap: "pretty" }}>Reliez vos dépôts, votre DNS, votre sécurité et vos modèles d'IA. Ciphera synchronise tout en arrière-plan, sans configuration manuelle.</span>
-          <div style={{ display: "flex", gap: 8, marginTop: 4, minHeight: 38 }}>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 4, minHeight: 38 }}>
             {!statusQuery.isPending && <HeaderAction key={!allConnected ? "add" : needsInstall ? "install" : suspended ? "suspended" : "done"} allConnected={allConnected} installUrl={needsInstall ? status?.app?.install_url : undefined} manageUrl={suspended?.manage_url} onAdd={() => setConnecting(true)} />}
           </div>
         </div>
@@ -509,12 +510,12 @@ export function ConnectorsPage({ search, clearSearch }: ConnectorsPageProps) {
           </div>
         </div>
       </div>
-      <div style={{ ...box, padding: "26px 28px 28px", display: "flex", flexDirection: "column", gap: 18 }}>
+      <div className="conn-how" style={{ ...box, display: "flex", flexDirection: "column", gap: 18 }}>
         <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
           <span style={{ font: "600 16px/1 var(--font-sans)", color: "var(--text-strong)" }}>Comment ça marche</span>
-          <span style={{ font: "400 13px/1 var(--font-sans)", color: "var(--text-muted)" }}>Choisissez, autorisez, c'est synchronisé.</span>
+          <span style={{ font: "400 13px/1.4 var(--font-sans)", color: "var(--text-muted)" }}>Choisissez, autorisez, c'est synchronisé.</span>
         </div>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(3,minmax(0,1fr))", gap: 12 }}>
+        <div className="r-grid" style={{ ...gridCols("repeat(3,minmax(0,1fr))"), gap: 12 }}>
           {STEPS.map(([ic, t, d], i) => (
             <div key={t} style={{ display: "flex", flexDirection: "column", gap: 14, padding: 18, borderRadius: 14, background: "rgba(255,255,255,.03)", border: "1px solid rgba(255,255,255,.05)" }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
@@ -530,8 +531,8 @@ export function ConnectorsPage({ search, clearSearch }: ConnectorsPageProps) {
         </div>
         <div style={{ display: "flex", gap: 12, padding: "14px 16px", borderRadius: 12, background: "rgba(139,92,246,.08)", border: "1px solid rgba(139,92,246,.18)" }}>
           <Icon name="ShieldCheck" size={16} color="#c4b5fd" />
-          <span style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-            <span style={{ font: "600 13px/1 var(--font-sans)", color: "var(--text-strong)" }}>Vos identifiants restent chiffrés.</span>
+          <span style={{ display: "flex", flexDirection: "column", gap: 5, minWidth: 0 }}>
+            <span style={{ font: "600 13px/1.3 var(--font-sans)", color: "var(--text-strong)" }}>Vos identifiants restent chiffrés.</span>
             <span style={{ font: "400 12px/1.5 var(--font-sans)", color: "var(--text-muted)" }}>Clés et secrets sont chiffrés avec age côté serveur, jamais renvoyés par l'API, et peuvent être révoqués à tout moment.</span>
           </span>
         </div>
@@ -563,7 +564,7 @@ export function ConnectorsPage({ search, clearSearch }: ConnectorsPageProps) {
           })}
         </div>
         <span style={{ flex: 1 }} />
-        <div style={{ display: "flex", alignItems: "center", gap: 8, height: 34, padding: "0 12px", width: 240, borderRadius: 10, border: "1px solid rgba(255,255,255,.08)", background: "rgba(255,255,255,.02)" }}>
+        <div className="r-full-sm" style={{ display: "flex", alignItems: "center", gap: 8, height: 34, padding: "0 12px", width: 240, borderRadius: 10, border: "1px solid rgba(255,255,255,.08)", background: "rgba(255,255,255,.02)" }}>
           <Icon name="Search" size={14} color="var(--text-subtle)" />
           <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Rechercher un service" aria-label="Rechercher un service" style={{ flex: 1, minWidth: 0, background: "transparent", border: 0, outline: "none", color: "var(--text-strong)", font: "400 13px/1 var(--font-sans)" }} />
         </div>
@@ -587,7 +588,7 @@ export function ConnectorsPage({ search, clearSearch }: ConnectorsPageProps) {
       {!status?.connected && statusQuery.isSuccess && <div style={{ padding: "12px 0", textAlign: "center", ...lbl }}>Aucun connecteur actif.</div>}
       {statusQuery.isError && <div role="alert" style={{ padding: "12px 0", textAlign: "center", ...lbl }}>État des connecteurs indisponible.</div>}
       {available.length > 0 && (
-        <section style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(260px,1fr))", gap: 12 }}>
+        <section style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(min(260px,100%),1fr))", gap: 12 }}>
           {available.map((c) => (
             <ConnectorCard key={c.id} c={c} connected={false} onConnect={c.id === "github" ? () => setConnecting(true) : undefined} />
           ))}

@@ -12,3 +12,12 @@
   .conn-grid { grid-template-columns: minmax(0,1fr); row-gap: 10px; }
   .conn-grid-head { display: none !important; }
 }
+
+/* En-tete et « Comment ca marche » (R68) : une colonne sous 1024 px, marges reduites sur mobile. */
+.conn-hero { padding: 32px 32px 32px 36px; }
+.conn-how { padding: 26px 28px 28px; }
+@media (max-width: 767.98px) {
+  .conn-hero { padding: 22px 18px; gap: 22px !important; }
+  .conn-hero__title { font-size: 24px !important; }
+  .conn-how { padding: 20px 16px; }
+}
