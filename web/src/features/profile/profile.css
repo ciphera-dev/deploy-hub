@@ -1,0 +1,18 @@
+/* Profil (R68) : navigation a gauche sur le bureau, en rangee au-dessus du contenu sous 1024 px. */
+.prof-nav { padding: 20px 12px; border-right: 1px solid var(--border-subtle); }
+@media (max-width: 1023.98px) {
+  .prof-nav { padding: 10px 8px; border-right: 0; border-bottom: 1px solid var(--border-subtle); }
+}
+@media (max-width: 767.98px) {
+  .prof-row { padding: 12px 12px 12px 16px !important; }
+}
+
+/* Sessions actives (ProfileSecurity) sur mobile : IP et activite sous l'appareil. */
+@media (max-width: 767.98px) {
+  .prof-session { row-gap: 6px !important; }
+  .prof-session > :nth-child(1) { grid-column: 1; grid-row: 1 / 4; align-self: start; }
+  .prof-session > :nth-child(2) { grid-column: 2; grid-row: 1; }
+  .prof-session__ip { grid-column: 2; grid-row: 2; }
+  .prof-session__seen { grid-column: 2; grid-row: 3; }
+  .prof-session > :nth-child(5) { grid-column: 3; grid-row: 1 / 4; }
+}

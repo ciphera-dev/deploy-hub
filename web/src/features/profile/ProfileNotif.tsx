@@ -102,7 +102,7 @@ export function ProfileNotif({ email }: { email: string }) {
           L'envoi d'e-mails n'est pas configuré sur cette instance (Paramètres › Notifications) : vos préférences seront appliquées dès qu'il le sera.
         </div>
       )}
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(200px,1fr))", gap: 12 }}>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(min(200px,100%),1fr))", gap: 12 }}>
         <div style={{ ...card, padding: 18, display: "flex", flexDirection: "column", gap: 14, opacity: view.email_enabled ? 1 : 0.6, transition: "opacity .2s" }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
             <Tile icon="Mail" size={40} />

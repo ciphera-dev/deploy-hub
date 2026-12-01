@@ -4,11 +4,13 @@ import { useState, type ReactNode } from "react";
 import { Button, Icon, Modal, TextField, useToast, type IconName } from "@/design-system";
 import { fetchMe, ME_QUERY_KEY, type Me } from "@/features/auth/api";
 import { ROLE_NAMES } from "@/features/auth/InviteAccept";
+import { gridCols, pagePad } from "@/lib/responsive";
 
 import { updateProfile, type ProfileUpdate } from "./api";
 import { ProfileAvatar } from "./Avatar";
 import { ProfileNotif } from "./ProfileNotif";
 import { ProfileSecurity } from "./ProfileSecurity";
+import "./profile.css";
 import { Alert, card, Card, hair } from "./ui";
 
 // ProfilePage.jsx. Retires de la maquette : le bloc « Sécurité » redondant
@@ -17,6 +19,9 @@ import { Alert, card, Card, hair } from "./ui";
 // recuperation et les compteurs du bandeau (aucune donnee en v0.1).
 
 type Tab = "info" | "security" | "notif";
+/** Ligne de reglage : intitule, valeur, actions ; intitule au-dessus sur mobile. */
+const ROW_COLS = gridCols("220px minmax(0,1fr) 76px", { md: "160px minmax(0,1fr) auto", sm: "minmax(0,1fr) auto" });
+
 const SUB: [Tab, IconName, string][] = [
   ["info", "UserRound", "Informations du compte"],
   ["security", "ShieldCheck", "Sécurité"],
@@ -80,8 +85,8 @@ function Row({ label, value, onSave, type = "text", list, render, last }: RowPro
     if (await onSave(v)) setEditing(false);
   };
   return (
-    <div style={{ display: "grid", gridTemplateColumns: "220px minmax(0,1fr) 76px", gap: 16, alignItems: "center", minHeight: 58, padding: "0 16px 0 20px", borderBottom: last ? "none" : hair }}>
-      <span style={{ font: "400 13px/1 var(--font-sans)", color: "var(--text-muted)", whiteSpace: "nowrap" }}>{label}</span>
+    <div className="r-grid prof-row" style={{ ...ROW_COLS, gap: "8px 16px", alignItems: "center", minHeight: 58, padding: "0 16px 0 20px", borderBottom: last ? "none" : hair }}>
+      <span className="r-span-sm" style={{ font: "400 13px/1 var(--font-sans)", color: "var(--text-muted)", whiteSpace: "nowrap" }}>{label}</span>
       {editing ? (
         <input
           autoFocus
@@ -176,22 +181,22 @@ function Info({ me }: { me: Me }) {
           <div style={{ position: "absolute", inset: 0, backgroundImage: "linear-gradient(rgba(255,255,255,.045) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.045) 1px,transparent 1px)", backgroundSize: "28px 28px", maskImage: "linear-gradient(180deg,rgba(0,0,0,.9),transparent)", WebkitMaskImage: "linear-gradient(180deg,rgba(0,0,0,.9),transparent)" }} />
           <div style={{ position: "absolute", inset: 0, background: "linear-gradient(180deg,transparent 55%,var(--surface-app))" }} />
         </div>
-        <div style={{ display: "flex", alignItems: "flex-end", gap: 18, padding: "0 22px 20px", marginTop: -46, position: "relative" }}>
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "flex-end", gap: 18, padding: "0 22px 20px", marginTop: -46, position: "relative" }}>
           <span style={{ position: "relative", padding: 4, borderRadius: 99, background: "var(--surface-app)" }}>
             <ProfileAvatar name={name} src={me.avatar_url} size={88} editable />
             <span style={{ position: "absolute", right: 2, bottom: 2, width: 28, height: 28, borderRadius: 99, background: "#ededed", color: "#0b0b0b", display: "flex", alignItems: "center", justifyContent: "center", boxShadow: "0 0 0 3px var(--surface-app)", pointerEvents: "none" }}>
               <Icon name="Camera" size={13} />
             </span>
           </span>
-          <div style={{ display: "flex", flexDirection: "column", gap: 9, flex: 1, minWidth: 0, paddingBottom: 6 }}>
-            <span style={{ display: "flex", alignItems: "center", gap: 10 }}>
-              <span style={{ font: "600 22px/1.1 var(--font-sans)", color: "var(--text-strong)", letterSpacing: "-0.01em" }}>{name}</span>
+          <div style={{ display: "flex", flexDirection: "column", gap: 9, flex: "1 1 200px", minWidth: 0, paddingBottom: 6 }}>
+            <span style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10 }}>
+              <span style={{ minWidth: 0, overflowWrap: "anywhere", font: "600 22px/1.1 var(--font-sans)", color: "var(--text-strong)", letterSpacing: "-0.01em" }}>{name}</span>
               <span style={{ display: "flex", alignItems: "center", gap: 5, height: 22, padding: "0 9px", borderRadius: 99, background: "rgba(229,180,84,.12)", border: "1px solid rgba(229,180,84,.3)", color: "#e5b454", font: "500 11px/1 var(--font-sans)" }}>
                 {me.role === "owner" && <Icon name="Crown" size={11} />}
                 {role}
               </span>
             </span>
-            <span style={{ display: "flex", alignItems: "center", gap: 6, font: "400 13px/1 var(--font-sans)", color: "var(--text-subtle)" }}>
+            <span style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, overflowWrap: "anywhere", font: "400 13px/1.3 var(--font-sans)", color: "var(--text-subtle)" }}>
               <Icon name="Mail" size={13} />
               {me.email}
             </span>
@@ -221,7 +226,7 @@ function Info({ me }: { me: Me }) {
               aria-label="Langue"
               value={me.language}
               onChange={(e) => void save({ language: e.target.value })}
-              style={{ height: 34, padding: "0 10px", borderRadius: 9, border: "1px solid var(--border-strong)", background: "var(--surface-control)", color: "var(--text-strong)", colorScheme: "dark", width: 200, font: "400 13px/1 var(--font-sans)", outline: "none" }}
+              style={{ height: 34, padding: "0 10px", borderRadius: 9, border: "1px solid var(--border-strong)", background: "var(--surface-control)", color: "var(--text-strong)", colorScheme: "dark", width: 200, maxWidth: "100%", font: "400 13px/1 var(--font-sans)", outline: "none" }}
             >
               {LANGUAGES.map(([value, label]) => (
                 <option key={value} value={value}>
@@ -259,9 +264,9 @@ export function ProfilePage() {
   const [tab, setTab] = useState<Tab>("info");
   const account = typeof me.data === "object" && me.data !== null ? me.data : null;
   return (
-    <div style={{ display: "grid", gridTemplateColumns: "240px minmax(0,1fr)", minHeight: "100%" }}>
-      <nav aria-label="Profil" style={{ padding: "20px 12px", borderRight: hair, display: "flex", flexDirection: "column", gap: 4 }}>
-        <span style={{ padding: "0 10px 12px", font: "500 12px/1 var(--font-sans)", color: "var(--text-subtle)" }}>Profil</span>
+    <div className="r-grid" style={{ ...gridCols("240px minmax(0,1fr)", { md: "minmax(0,1fr)" }), minHeight: "100%" }}>
+      <nav aria-label="Profil" className="r-subnav prof-nav" style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+        <span className="r-hide-md" style={{ padding: "0 10px 12px", font: "500 12px/1 var(--font-sans)", color: "var(--text-subtle)" }}>Profil</span>
         {SUB.map(([key, icon, label]) => {
           const on = key === tab;
           return (
@@ -280,7 +285,7 @@ export function ProfilePage() {
           );
         })}
       </nav>
-      <div style={{ padding: "28px 40px 48px", display: "flex", flexDirection: "column", gap: 18, maxWidth: 960, width: "100%", margin: "0 auto", boxSizing: "border-box" }}>
+      <div className="r-page" style={{ ...pagePad("28px 40px 48px"), display: "flex", flexDirection: "column", gap: 18, maxWidth: 960, width: "100%", margin: "0 auto", boxSizing: "border-box" }}>
         {tab === "info" && account && <Info me={account} />}
         {tab === "security" && <ProfileSecurity />}
         {tab === "notif" && <ProfileNotif email={account?.email ?? ""} />}

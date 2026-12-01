@@ -3,6 +3,7 @@ import { useState } from "react";
 
 import { Button, Icon, Modal, TextField, useToast, type IconName } from "@/design-system";
 import { fetchMe, ME_QUERY_KEY } from "@/features/auth/api";
+import { gridCols } from "@/lib/responsive";
 
 import { changePassword, listSessions, revokeSession, SESSIONS_QUERY_KEY, type SessionInfo } from "./api";
 import { SecurityKeyCard } from "./security/SecurityKeyCard";
@@ -109,6 +110,9 @@ function PasswordCard({ onChanged }: { onChanged: () => void }) {
 }
 
 /** Appareil et navigateur lus dans le User-Agent (approximation pour l'affichage). */
+/** Session : appareil, IP, activite, action ; IP et activite sous l'appareil sur mobile (profile.css). */
+const SESSION_COLS = gridCols("44px minmax(0,1.3fr) minmax(0,1fr) 130px 40px", { sm: "44px minmax(0,1fr) 40px" });
+
 export function describeAgent(ua: string | null | undefined): { icon: IconName; device: string; browser: string } {
   const s = ua ?? "";
   const icon: IconName = /iPhone|Android.*Mobile|Mobile/.test(s) ? "Smartphone" : /Macintosh|Mac OS X|CrOS|Linux|X11/.test(s) && !/Android/.test(s) ? "Laptop" : "Monitor";
@@ -179,20 +183,20 @@ function Sessions() {
         {list.map((x, i) => {
           const agent = describeAgent(x.user_agent);
           return (
-            <li key={x.id} style={{ display: "grid", gridTemplateColumns: "44px minmax(0,1.3fr) minmax(0,1fr) 130px 40px", gap: 14, alignItems: "center", padding: "14px 16px 14px 18px", borderTop: i ? hair : "none" }}>
+            <li key={x.id} className="r-grid prof-session" style={{ ...SESSION_COLS, gap: 14, alignItems: "center", padding: "14px 16px 14px 18px", borderTop: i ? hair : "none" }}>
               <span style={{ position: "relative", width: 44, height: 44, borderRadius: 12, display: "flex", alignItems: "center", justifyContent: "center", background: "var(--surface-raised)", border: "1px solid var(--border-default)" }}>
                 <Icon name={agent.icon} size={18} color="var(--text-body)" />
                 {x.current && <span style={{ position: "absolute", right: -2, top: -2, width: 10, height: 10, borderRadius: 99, background: "var(--green-500)", boxShadow: "0 0 0 2px var(--surface-app)" }} />}
               </span>
               <span style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
-                <span style={{ display: "flex", alignItems: "center", gap: 8, font: "500 13px/1 var(--font-sans)", color: "var(--text-strong)" }}>
+                <span style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, font: "500 13px/1.2 var(--font-sans)", color: "var(--text-strong)" }}>
                   {agent.device}
                   {x.current && <Pill ok>Cet appareil</Pill>}
                 </span>
                 <span style={{ font: "400 12px/1 var(--font-sans)", color: "var(--text-subtle)" }}>{agent.browser}</span>
               </span>
-              <span style={{ font: "400 11px/1 var(--font-mono)", color: "var(--text-subtle)", overflow: "hidden", textOverflow: "ellipsis" }}>{x.ip ?? "—"}</span>
-              <span style={{ font: "400 12px/1 var(--font-sans)", color: x.current ? "var(--green-500)" : "var(--text-muted)" }}>{x.current ? "Active maintenant" : since(x.last_seen_at)}</span>
+              <span className="prof-session__ip" style={{ font: "400 11px/1 var(--font-mono)", color: "var(--text-subtle)", overflow: "hidden", textOverflow: "ellipsis" }}>{x.ip ?? "—"}</span>
+              <span className="prof-session__seen" style={{ font: "400 12px/1.2 var(--font-sans)", color: x.current ? "var(--green-500)" : "var(--text-muted)" }}>{x.current ? "Active maintenant" : since(x.last_seen_at)}</span>
               {x.current ? (
                 <span />
               ) : (
@@ -235,7 +239,7 @@ export function ProfileSecurity() {
           <span style={{ font: "600 17px/1.2 var(--font-sans)", color: "var(--text-strong)" }}>{score >= 90 ? "Compte très bien protégé" : score >= 70 ? "Bonne protection" : "Protection à renforcer"}</span>
           <span style={{ font: "400 12px/1.45 var(--font-sans)", color: "var(--text-subtle)" }}>Activez toutes les méthodes pour atteindre 100.</span>
         </div>
-        <ul style={{ flex: "1 1 320px", minWidth: 0, display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(200px,1fr))", gap: 8, listStyle: "none", margin: 0, padding: 0 }}>
+        <ul style={{ flex: "1 1 320px", minWidth: 0, display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(min(200px,100%),1fr))", gap: 8, listStyle: "none", margin: 0, padding: 0 }}>
           {checks.map(([t, ok]) => (
             <li key={t} style={{ display: "flex", alignItems: "center", gap: 10, height: 40, padding: "0 12px", borderRadius: 10, background: "var(--surface-raised)" }}>
               <span style={{ width: 18, height: 18, borderRadius: 99, flex: "none", display: "flex", alignItems: "center", justifyContent: "center", background: ok ? "var(--green-500)" : "transparent", border: ok ? "none" : "1.5px dashed var(--gray-500)" }}>{ok && <Icon name="Check" size={11} color="#0b0b0b" />}</span>
@@ -245,7 +249,7 @@ export function ProfileSecurity() {
         </ul>
       </div>
       <Title t="Méthodes de connexion" d="Combinez-les pour sécuriser l'accès à la plateforme." />
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(220px,1fr))", gap: 12, alignItems: "stretch" }}>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(min(220px,100%),1fr))", gap: 12, alignItems: "stretch" }}>
         <PasswordCard
           onChanged={() => {
             void queryClient.invalidateQueries({ queryKey: SESSIONS_QUERY_KEY });
