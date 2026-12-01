@@ -182,6 +182,15 @@ const typeCode = (code: string) => {
 };
 
 it("double authentification : le code TOTP est verifie puis le tableau de bord s'ouvre", async () => {
+  // Comme le vrai serveur, /api/me renvoie le jeton de la session courante : celui emis par la
+  // verification une fois le code accepte (sinon le tableau de bord, en lisant /api/me,
+  // reposerait l'ancien jeton de la fixture, selon l'ordre des reponses).
+  let issued = ME.csrf_token;
+  factorReply = () => {
+    issued = "csrf-3";
+    return HttpResponse.json({ csrf_token: "csrf-3" });
+  };
+  server.use(http.get("*/api/me", () => HttpResponse.json({ ...ME, csrf_token: issued })));
   const { router } = await reachCodeStep();
   // Ni validation simulee, ni appareil de confiance ; pas de cle de securite sans passkey sur le compte.
   expect(screen.queryByText("Simuler la validation")).not.toBeInTheDocument();
