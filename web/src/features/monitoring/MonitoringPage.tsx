@@ -138,7 +138,7 @@ export function MonitoringView({ data, range, onRange, onServer, live, refreshFa
   }, [containersAll]);
   const containers = useMemo(() => {
     const list = containersAll.filter((c) => !project || c.project_id === project);
-    return [...list].sort((a, b) => (sortBy === "cpu" ? b.cpu_percent - a.cpu_percent || b.mem_used_bytes - a.mem_used_bytes : b.mem_used_bytes - a.mem_used_bytes || b.cpu_percent - a.cpu_percent));
+    return [...list].sort((a, b) => byUsage(a, b, sortBy));
   }, [containersAll, project, sortBy]);
 
   if (!srv) {
@@ -416,8 +416,25 @@ function State({ running }: { running: boolean }) {
   );
 }
 
+/**
+ * Tri du tableau : valeur décroissante (CPU ou mémoire), puis l'autre ; une mesure indisponible
+ * (`null`) passe en dernier, jamais classée comme un 0.
+ */
+function byUsage(a: ContainerUsage, b: ContainerUsage, by: "cpu" | "mem"): number {
+  const keys = by === "cpu" ? (["cpu_percent", "mem_used_bytes"] as const) : (["mem_used_bytes", "cpu_percent"] as const);
+  for (const k of keys) {
+    const x = a[k];
+    const y = b[k];
+    if ((x == null) !== (y == null)) return x == null ? 1 : -1;
+    if (x != null && y != null && x !== y) return y - x;
+  }
+  return 0;
+}
+
 function ContainerRow({ c, rank }: { c: ContainerUsage; rank: number }) {
-  const mem = c.running ? formatBytes(c.mem_used_bytes) : "—";
+  // En marche mais non lu à temps par l'agent : « — », jamais 0.
+  const unknown = c.running && c.cpu_percent == null;
+  const mem = c.running && c.mem_used_bytes != null ? formatBytes(c.mem_used_bytes) : "—";
   return (
     <tr className={c.running ? undefined : "mon-row--off"}>
       <td>{mono(rank, "var(--text-subtle)", 11)}</td>
@@ -436,10 +453,17 @@ function ContainerRow({ c, rank }: { c: ContainerUsage; rank: number }) {
         </span>
       </td>
       <td>
-        <span className="mon-cell-cpu">
-          <Bar v={Math.min(100, c.cpu_percent)} />
-          {mono(formatPercent(c.cpu_percent), "var(--text-body)", 11)}
-        </span>
+        {unknown ? (
+          <span className="mon-cell-cpu" title="Mesure indisponible : l'agent n'a pas pu lire ce conteneur à temps.">
+            {mono("—", "var(--text-muted)", 11)}
+            <span style={{ ...lbl, fontSize: 11 }}>Mesure indisponible</span>
+          </span>
+        ) : (
+          <span className="mon-cell-cpu">
+            <Bar v={Math.min(100, c.cpu_percent ?? 0)} />
+            {mono(formatPercent(c.cpu_percent), "var(--text-body)", 11)}
+          </span>
+        )}
         {/* Mobile : colonne Mémoire masquée, mémoire sous le CPU. */}
         <span className="mon-only-narrow mon-cell-mem">Mémoire {mono(mem, "var(--text-muted)", 11)}</span>
       </td>

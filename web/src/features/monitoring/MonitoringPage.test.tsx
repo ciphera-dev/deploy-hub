@@ -102,12 +102,19 @@ it("serveur en direct : cartes, graphique, conteneurs les plus gourmands et stoc
   expect(within(rows[0]!).getByText("web")).toBeInTheDocument();
   expect(within(rows[1]!).getByText("postgres")).toBeInTheDocument();
   expect(within(rows[1]!).getByText("Compose")).toBeInTheDocument();
-  const lastRow = rows[rows.length - 1]!;
-  expect(within(lastRow).getAllByText("Arrêté").length).toBe(2);
+  const stopped = rows.find((r) => within(r).queryByText("mariadb"))!;
+  expect(within(stopped).getAllByText("Arrêté").length).toBe(2);
   // Mobile : état repris à côté du nom (colonne État masquée sous 768 px).
-  expect(lastRow.querySelector(".mon-cell-state")).toHaveTextContent("Arrêté");
+  expect(stopped.querySelector(".mon-cell-state")).toHaveTextContent("Arrêté");
+  // Service non lu à temps par l'agent : « Mesure indisponible », jamais 0 %, classé en dernier.
+  const lastRow = rows[rows.length - 1]!;
+  expect(within(lastRow).getByText("queue")).toBeInTheDocument();
+  expect(within(lastRow).getByText("Mesure indisponible")).toBeInTheDocument();
+  expect(within(lastRow).queryByText("0 %")).toBeNull();
   fireEvent.click(within(top).getByRole("button", { name: "Mémoire" }));
-  expect(within(within(top).getAllByRole("row")[1]!).getByText("postgres")).toBeInTheDocument();
+  const byMem = within(top).getAllByRole("row").slice(1);
+  expect(within(byMem[0]!).getByText("postgres")).toBeInTheDocument();
+  expect(within(byMem[byMem.length - 1]!).getByText("queue")).toBeInTheDocument();
 
   const storage = screen.getByRole("region", { name: "Stockage" });
   expect(within(storage).getByText(/Libre/)).toBeInTheDocument();

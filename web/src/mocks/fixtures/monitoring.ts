@@ -46,7 +46,8 @@ export function metricsPoint(i: number, t: number, load = 1): MetricsPoint {
   };
 }
 
-const c = (project: string, projectName: string, service: string, name: string, role: ContainerUsage["role"], cpu: number, mem: number, running = true): ContainerUsage => ({
+// cpu/mem `null` : service non lu à temps par l'agent (mesure indisponible).
+const c = (project: string, projectName: string, service: string, name: string, role: ContainerUsage["role"], cpu: number | null, mem: number | null, running = true): ContainerUsage => ({
   project_id: project,
   project_name: projectName,
   service_id: service,
@@ -72,7 +73,14 @@ export function monitoringContainers(tick = 0): ContainerUsage[] {
     c(API, "billing-api", "00000000-0000-4000-8000-00000000c003", "billing-api", "served", j(12.8), 512 * MIB),
     c(BLOG, "blog", "00000000-0000-4000-8000-00000000c002", "blog", "served", j(2.3), 148 * MIB),
     c(BLOG, "blog", "00000000-0000-4000-8000-00000000c002", "mariadb", "component", 0, 0, false),
-  ].sort((a, b) => b.cpu_percent - a.cpu_percent);
+    c(API, "billing-api", "00000000-0000-4000-8000-00000000c003", "queue", "component", null, null),
+  ].sort(byCpu);
+}
+
+/** Tri du plan de contrôle : CPU décroissant, mesures indisponibles en dernier. */
+function byCpu(a: ContainerUsage, b: ContainerUsage): number {
+  if ((a.cpu_percent == null) !== (b.cpu_percent == null)) return a.cpu_percent == null ? 1 : -1;
+  return (b.cpu_percent ?? 0) - (a.cpu_percent ?? 0);
 }
 
 /** Réponse de GET /api/metrics pour `server` (local par défaut) sur `range`. */

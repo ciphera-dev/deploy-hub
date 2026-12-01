@@ -43,7 +43,9 @@
 
 .mon-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
 .mon-kpi { padding: 16px 18px; display: flex; flex-direction: column; gap: 14px; }
-.mon-kpi--stale .mon-kpi__value, .mon-kpi--stale .mon-ticks { opacity: .55; }
+/* Mesures perimees : seuls les reperes graphiques (jauges, barres, pastilles)
+   sont attenues ; le texte garde sa couleur (contraste AA). */
+.mon-kpi--stale .mon-ticks { opacity: .45; }
 .mon-kpi__head { display: flex; align-items: center; gap: 8px; font: 400 12px/1 var(--font-sans); color: var(--text-muted); }
 .mon-kpi__value { font: 500 19px/1.2 var(--font-sans); color: var(--text-strong); letter-spacing: -0.01em; overflow-wrap: anywhere; }
 .mon-ticks { display: flex; gap: 2px; height: 22px; }
@@ -75,8 +77,8 @@
 .mon-table td { padding: 11px 18px; border-top: 1px solid var(--border-subtle); vertical-align: middle; }
 .mon-table--compact th, .mon-table--compact td { padding: 7px 12px 7px 0; font-family: var(--font-mono); }
 .mon-table tbody th { font-family: var(--font-mono); color: var(--text-body); }
-.mon-row--off td { opacity: .6; }
-.mon-panel--stale .mon-table tbody { opacity: .55; }
+.mon-row--off .mon-bar { opacity: .45; }
+.mon-panel--stale .mon-bar, .mon-panel--stale .mon-state > span:first-child { opacity: .45; }
 .mon-only-narrow { display: none; }
 .mon-cell-name { display: inline-flex; align-items: center; gap: 8px; }
 .mon-cell-cpu { display: flex; align-items: center; gap: 8px; min-width: 120px; }
