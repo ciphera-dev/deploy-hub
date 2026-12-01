@@ -112,8 +112,8 @@ export function SettingsPage({ section }: { section: SectionKey }) {
   return (
     <div className="r-page" style={{ ...pagePad("20px 32px 40px 34px"), display: "flex", flexDirection: "column", gap: 20 }}>
       <Header section={current.key} readOnly={current.key === "notifications" && role !== null && role !== "owner"} />
-      <div className="r-grid" style={{ ...gridCols("220px minmax(0,1fr)", { md: "minmax(0,1fr)" }), gap: 24, alignItems: "start" }}>
-        <nav aria-label="Sections des paramètres" className="r-subnav" style={{ position: "sticky", top: 12, display: "flex", flexDirection: "column", gap: 2 }}>
+      <div className="r-grid" style={{ ...gridCols("220px minmax(0,1fr)", { lg: "minmax(0,1fr)" }), gap: 24, alignItems: "start" }}>
+        <nav aria-label="Sections des paramètres" className="r-subnav r-subnav--lg" style={{ position: "sticky", top: 12, display: "flex", flexDirection: "column", gap: 2 }}>
           {visible.map((s) => {
             const on = s.key === current.key;
             return (

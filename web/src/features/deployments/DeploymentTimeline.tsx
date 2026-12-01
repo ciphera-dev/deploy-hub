@@ -1,7 +1,6 @@
 import type { CSSProperties } from "react";
 
 import { Icon, type IconName } from "@/design-system";
-import { gridCols } from "@/lib/responsive";
 
 import type { Deployment, DeploymentStatus } from "./api";
 import "./deployments.css";
@@ -45,8 +44,8 @@ export function DeploymentTimeline({ deployment: d }: { deployment: Deployment }
   const failedStep = failedStage ? stageState(d, failedStage.key).step : undefined;
   const cause = d.status === "failed" ? (failedStep?.message ?? d.error) : null;
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-      <ol aria-label="Étapes du déploiement" className="r-grid" style={{ margin: 0, padding: 0, listStyle: "none", ...gridCols(`repeat(${STAGES.length},minmax(0,1fr))`, { sm: "repeat(3,minmax(0,1fr))" }), gap: "14px 4px" }}>
+    <div className="dep-tl" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+      <ol aria-label="Étapes du déploiement" className="dep-tl__steps" style={{ margin: 0, padding: 0, listStyle: "none", ["--n" as string]: STAGES.length, gap: "14px 4px" }}>
         {STAGES.map((s) => {
           const { state, step } = stageState(d, s.key);
           const color = state === "failed" ? "var(--red-500)" : state === "done" ? "var(--viz-1)" : state === "running" ? "var(--gray-900)" : state === "cancelled" ? "var(--viz-3)" : "var(--viz-4)";

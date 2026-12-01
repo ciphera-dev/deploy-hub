@@ -81,7 +81,7 @@ export function ProjectsList({ open }: { open: (id: string) => void }) {
           <span style={{ font: "600 18px/1.2 var(--font-sans)", color: "var(--text-strong)" }}>Déployez un dépôt en quelques secondes</span>
           <span style={{ font: "400 13px/1.55 var(--font-sans)", color: "var(--text-muted)", maxWidth: 520 }}>Importez depuis GitHub : Ciphera détecte le framework, construit l'image et la déploie sur vos serveurs.</span>
         </span>
-        <div style={{ position: "relative", display: "flex", alignItems: "center", gap: 12 }}>
+        <div style={{ position: "relative", display: "flex", flexWrap: "wrap", alignItems: "center", gap: 12 }}>
           <span style={{ display: "flex" }}>
             {[githubMark, supabaseMark, cloudflareMark].map((src, i) => (
               <span key={i} style={{ marginLeft: i ? -8 : 0, width: 34, height: 34, borderRadius: 10, display: "flex", alignItems: "center", justifyContent: "center", background: "#16161a", border: "1px solid rgba(255,255,255,.12)", boxShadow: "0 0 0 3px #0c0c0f" }}>

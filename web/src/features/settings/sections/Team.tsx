@@ -400,9 +400,9 @@ function MembersView({ me, members, invitations }: { me: { id: string; role: str
 
 /** Onglet non disponible : visible mais desactive, badge v0.2 (comme « Nouveau projet »). */
 function TabRow({ count }: { count: number }) {
-  const tab: CSSProperties = { height: 38, padding: 0, background: "none", border: 0, marginBottom: -1, font: "500 13px/1 var(--font-sans)", display: "flex", alignItems: "center", gap: 6 };
+  const tab: CSSProperties = { flex: "none", whiteSpace: "nowrap", height: 38, padding: 0, background: "none", border: 0, font: "500 13px/1 var(--font-sans)", display: "flex", alignItems: "center", gap: 6 };
   return (
-    <div role="tablist" style={{ display: "flex", gap: 22, borderBottom: "1px solid var(--border-subtle)", paddingLeft: 12 }}>
+    <div role="tablist" style={{ display: "flex", gap: 22, boxShadow: "inset 0 -1px 0 var(--border-subtle)", paddingLeft: 12, overflowX: "auto", scrollbarWidth: "none" }}>
       <button role="tab" type="button" aria-selected tabIndex={0} style={{ ...tab, borderBottom: "1px solid var(--gray-950)", color: "var(--text-strong)", cursor: "pointer" }}>
         Membres
         <span style={{ font: "400 11px/1 var(--font-sans)", color: "var(--text-faint)" }}>{count}</span>

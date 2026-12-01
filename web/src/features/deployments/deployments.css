@@ -57,3 +57,11 @@
   .dep-c-status { grid-column: 2; grid-row: 3; }
   .dep-c-actions { grid-column: 3; grid-row: 3; }
 }
+
+/* Chronologie (DeploymentTimeline) : une colonne par etape, trois par ligne quand son conteneur est etroit
+   (detail a cote de la liste, telephone), quelle que soit la largeur de l'ecran. */
+.dep-tl { container-type: inline-size; }
+.dep-tl__steps { display: grid; grid-template-columns: repeat(var(--n), minmax(0, 1fr)); }
+@container (max-width: 600px) {
+  .dep-tl__steps { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}

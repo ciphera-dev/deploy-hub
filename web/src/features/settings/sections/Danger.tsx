@@ -190,12 +190,12 @@ function DangerRows({ zone }: { zone: DangerZone }) {
     <>
       <div style={{ borderRadius: 16, border: "1px solid rgba(248,113,113,.3)", background: "rgba(248,113,113,.03)", overflow: "hidden" }}>
         {rows.map(({ t, d, action }, i) => (
-          <div key={t} style={{ display: "flex", alignItems: "center", gap: 16, padding: "18px 20px", borderTop: i ? "1px solid rgba(248,113,113,.15)" : "none" }}>
-            <span style={{ display: "flex", flexDirection: "column", gap: 6, flex: 1 }}>
-              <span style={{ font: "500 13px/1 var(--font-sans)", color: "var(--text-strong)" }}>{t}</span>
+          <div key={t} style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 16, padding: "18px 20px", borderTop: i ? "1px solid rgba(248,113,113,.15)" : "none" }}>
+            <span style={{ display: "flex", flexDirection: "column", gap: 6, flex: "1 1 220px", minWidth: 0 }}>
+              <span style={{ font: "500 13px/1.3 var(--font-sans)", color: "var(--text-strong)" }}>{t}</span>
               <span style={{ ...lbl, lineHeight: 1.4 }}>{d}</span>
             </span>
-            <span style={{ display: "flex", alignItems: "center", gap: 10 }}>{action}</span>
+            <span style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10 }}>{action}</span>
           </div>
         ))}
       </div>

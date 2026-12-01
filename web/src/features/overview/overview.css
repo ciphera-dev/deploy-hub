@@ -4,7 +4,7 @@
 .ov-hero { padding: 26px 28px; }
 
 /* Indicateurs de l'accueil : trois chiffres separes par un filet. */
-.ov-stats { display: flex; align-items: flex-start; margin-top: 8px; }
+.ov-stats { display: flex; flex-wrap: wrap; align-items: flex-start; row-gap: 14px; margin-top: 8px; }
 .ov-stat { display: flex; flex-direction: column; gap: 9px; padding: 0 24px; border-left: 1px solid var(--border-subtle); }
 .ov-stat:first-child { padding-left: 0; border-left: 0; }
 .ov-stat__label { white-space: nowrap; }
