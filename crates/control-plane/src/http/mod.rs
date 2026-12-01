@@ -29,4 +29,5 @@ pub mod team;
 pub mod update;
 pub mod variables;
 pub mod webauthn;
+pub mod workspace;
 pub mod ws_logs;

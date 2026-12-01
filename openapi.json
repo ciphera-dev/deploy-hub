@@ -6059,6 +6059,238 @@
         ]
       }
     },
+    "/api/workspace": {
+      "get": {
+        "tags": [
+          "workspace"
+        ],
+        "summary": "Espace courant (seul espace de l'instance).",
+        "operationId": "get_workspace",
+        "responses": {
+          "200": {
+            "description": "Espace courant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Workspace"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Instance non configuree"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "workspace"
+        ],
+        "summary": "Modifie le nom, la couleur d'avatar ou les couleurs du dashboard.",
+        "operationId": "patch_workspace",
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Jeton CSRF de la session (obligatoire)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateWorkspace"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Espace enregistre",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Workspace"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Administrateur requis, ou jeton CSRF absent ou invalide"
+          },
+          "404": {
+            "description": "Instance non configuree"
+          },
+          "422": {
+            "description": "`validation_failed` (nom, couleur, theme, champ inconnu)"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/api/workspace/avatar": {
+      "get": {
+        "tags": [
+          "workspace"
+        ],
+        "summary": "Avatar de l'espace : PNG 256x256 re-encode par le serveur.",
+        "operationId": "get_workspace_avatar",
+        "responses": {
+          "200": {
+            "description": "Image PNG",
+            "content": {
+              "image/png": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Inchange (`If-None-Match`)"
+          },
+          "404": {
+            "description": "Aucun avatar"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "workspace"
+        ],
+        "summary": "Remplace l'avatar de l'espace : PNG, JPEG ou WebP de 512 Kio et\n1024 x 1024 au plus (format lu dans les octets) ; recadre, reduit et\nre-encode en PNG (metadonnees retirees).",
+        "operationId": "put_workspace_avatar",
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Jeton CSRF de la session (obligatoire)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "Image PNG, JPEG ou WebP",
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Avatar enregistre",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceAvatarUpdated"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Administrateur requis, ou jeton CSRF absent ou invalide"
+          },
+          "404": {
+            "description": "Instance non configuree"
+          },
+          "413": {
+            "description": "Plus de 512 Kio"
+          },
+          "415": {
+            "description": "Format autre que PNG, JPEG ou WebP"
+          },
+          "422": {
+            "description": "Image illisible ou plus grande que 1024 x 1024"
+          },
+          "429": {
+            "description": "Trop d'envois ; en-tete Retry-After"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "workspace"
+        ],
+        "summary": "Supprime l'avatar de l'espace (retour a la pastille de couleur).",
+        "operationId": "delete_workspace_avatar",
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Jeton CSRF de la session (obligatoire)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Avatar supprime (ou absent)"
+          },
+          "403": {
+            "description": "Administrateur requis, ou jeton CSRF absent ou invalide"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/api/ws/logs": {
       "get": {
         "tags": [
@@ -10070,6 +10302,19 @@
           }
         }
       },
+      "ThemePreset": {
+        "type": "string",
+        "description": "Prereglage des couleurs du dashboard (liste fermee).",
+        "enum": [
+          "default",
+          "ocean",
+          "aurore",
+          "braise",
+          "foret",
+          "mono",
+          "custom"
+        ]
+      },
       "TotpConfirmed": {
         "type": "object",
         "description": "Reponse de `POST /api/me/mfa/totp/confirm`. La session a tourne : nouveau\ncookie et nouveau jeton CSRF.",
@@ -10571,6 +10816,40 @@
         },
         "additionalProperties": false
       },
+      "UpdateWorkspace": {
+        "type": "object",
+        "description": "Corps de `PATCH /api/workspace` (champs absents : inchanges).",
+        "properties": {
+          "avatar_color": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "0 a 3.",
+            "maximum": 3,
+            "minimum": 0
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "1 a 100 caracteres, sans caractere de controle."
+          },
+          "theme": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WorkspaceTheme"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
       "VariablesStatus": {
         "type": "object",
         "description": "Etat de l'environnement : une modification (suppressions comprises) attend\nun deploiement.",
@@ -10708,6 +10987,95 @@
             "description": "Adresse publique du panneau a laquelle les passkeys fonctionnent,\nquand elles sont indisponibles depuis cet hote pour cette seule raison."
           }
         }
+      },
+      "Workspace": {
+        "type": "object",
+        "description": "Reponse de `GET|PATCH /api/workspace`.",
+        "required": [
+          "id",
+          "name",
+          "members",
+          "avatar_color",
+          "theme",
+          "can_edit"
+        ],
+        "properties": {
+          "avatar_color": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Pastille de l'avatar sans image (0 a 3).",
+            "minimum": 0
+          },
+          "avatar_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "URL (meme origine, versionnee) de l'image de l'avatar."
+          },
+          "can_edit": {
+            "type": "boolean",
+            "description": "Le compte connecte peut modifier l'espace (administrateur ou\nproprietaire)."
+          },
+          "id": {
+            "type": "string",
+            "description": "Identifiant de l'instance."
+          },
+          "members": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Comptes de l'organisation."
+          },
+          "name": {
+            "type": "string"
+          },
+          "slug": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Identifiant court de l'organisation (Parametres › General)."
+          },
+          "theme": {
+            "$ref": "#/components/schemas/WorkspaceTheme"
+          }
+        }
+      },
+      "WorkspaceAvatarUpdated": {
+        "type": "object",
+        "description": "Reponse de `PUT /api/workspace/avatar`.",
+        "required": [
+          "avatar_url"
+        ],
+        "properties": {
+          "avatar_url": {
+            "type": "string",
+            "description": "URL (meme origine, versionnee) de l'avatar re-encode."
+          }
+        }
+      },
+      "WorkspaceTheme": {
+        "type": "object",
+        "description": "Couleurs du dashboard.",
+        "required": [
+          "preset"
+        ],
+        "properties": {
+          "colors": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "`custom` seulement (absent sinon) : exactement deux couleurs\n`#rrggbb` en minuscules (gauche, droite)."
+          },
+          "preset": {
+            "$ref": "#/components/schemas/ThemePreset"
+          }
+        },
+        "additionalProperties": false
       }
     },
     "securitySchemes": {

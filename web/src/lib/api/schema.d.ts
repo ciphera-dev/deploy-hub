@@ -1750,6 +1750,47 @@ export interface paths {
         patch: operations["update_global_variable"];
         trace?: never;
     };
+    "/api/workspace": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Espace courant (seul espace de l'instance). */
+        get: operations["get_workspace"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Modifie le nom, la couleur d'avatar ou les couleurs du dashboard. */
+        patch: operations["patch_workspace"];
+        trace?: never;
+    };
+    "/api/workspace/avatar": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Avatar de l'espace : PNG 256x256 re-encode par le serveur. */
+        get: operations["get_workspace_avatar"];
+        /**
+         * Remplace l'avatar de l'espace : PNG, JPEG ou WebP de 512 Kio et
+         *     1024 x 1024 au plus (format lu dans les octets) ; recadre, reduit et
+         *     re-encode en PNG (metadonnees retirees).
+         */
+        put: operations["put_workspace_avatar"];
+        post?: never;
+        /** Supprime l'avatar de l'espace (retour a la pastille de couleur). */
+        delete: operations["delete_workspace_avatar"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ws/logs": {
         parameters: {
             query?: never;
@@ -3472,6 +3513,11 @@ export interface components {
             two_factor: boolean;
         };
         /**
+         * @description Prereglage des couleurs du dashboard (liste fermee).
+         * @enum {string}
+         */
+        ThemePreset: "default" | "ocean" | "aurore" | "braise" | "foret" | "mono" | "custom";
+        /**
          * @description Reponse de `POST /api/me/mfa/totp/confirm`. La session a tourne : nouveau
          *     cookie et nouveau jeton CSRF.
          */
@@ -3669,6 +3715,17 @@ export interface components {
              */
             run_as?: string | null;
         };
+        /** @description Corps de `PATCH /api/workspace` (champs absents : inchanges). */
+        UpdateWorkspace: {
+            /**
+             * Format: int32
+             * @description 0 a 3.
+             */
+            avatar_color?: number | null;
+            /** @description 1 a 100 caracteres, sans caractere de controle. */
+            name?: string | null;
+            theme?: components["schemas"]["WorkspaceTheme"] | null;
+        };
         /**
          * @description Etat de l'environnement : une modification (suppressions comprises) attend
          *     un deploiement.
@@ -3737,6 +3794,46 @@ export interface components {
              *     quand elles sont indisponibles depuis cet hote pour cette seule raison.
              */
             public_url?: string | null;
+        };
+        /** @description Reponse de `GET|PATCH /api/workspace`. */
+        Workspace: {
+            /**
+             * Format: int32
+             * @description Pastille de l'avatar sans image (0 a 3).
+             */
+            avatar_color: number;
+            /** @description URL (meme origine, versionnee) de l'image de l'avatar. */
+            avatar_url?: string | null;
+            /**
+             * @description Le compte connecte peut modifier l'espace (administrateur ou
+             *     proprietaire).
+             */
+            can_edit: boolean;
+            /** @description Identifiant de l'instance. */
+            id: string;
+            /**
+             * Format: int64
+             * @description Comptes de l'organisation.
+             */
+            members: number;
+            name: string;
+            /** @description Identifiant court de l'organisation (Parametres › General). */
+            slug?: string | null;
+            theme: components["schemas"]["WorkspaceTheme"];
+        };
+        /** @description Reponse de `PUT /api/workspace/avatar`. */
+        WorkspaceAvatarUpdated: {
+            /** @description URL (meme origine, versionnee) de l'avatar re-encode. */
+            avatar_url: string;
+        };
+        /** @description Couleurs du dashboard. */
+        WorkspaceTheme: {
+            /**
+             * @description `custom` seulement (absent sinon) : exactement deux couleurs
+             *     `#rrggbb` en minuscules (gauche, droite).
+             */
+            colors?: string[] | null;
+            preset: components["schemas"]["ThemePreset"];
         };
     };
     responses: never;
@@ -9119,6 +9216,213 @@ export interface operations {
             };
             /** @description Cle, valeur, environnements ou projets invalides, secret pour tous les projets, ou portee qui recoupe une autre globale de la meme cle */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_workspace: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Espace courant */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Workspace"];
+                };
+            };
+            /** @description Instance non configuree */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    patch_workspace: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Jeton CSRF de la session (obligatoire) */
+                "X-CSRF-Token"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateWorkspace"];
+            };
+        };
+        responses: {
+            /** @description Espace enregistre */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Workspace"];
+                };
+            };
+            /** @description Administrateur requis, ou jeton CSRF absent ou invalide */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Instance non configuree */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `validation_failed` (nom, couleur, theme, champ inconnu) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_workspace_avatar: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Image PNG */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/png": number[];
+                };
+            };
+            /** @description Inchange (`If-None-Match`) */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Aucun avatar */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    put_workspace_avatar: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Jeton CSRF de la session (obligatoire) */
+                "X-CSRF-Token"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        /** @description Image PNG, JPEG ou WebP */
+        requestBody: {
+            content: {
+                "application/octet-stream": number[];
+            };
+        };
+        responses: {
+            /** @description Avatar enregistre */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceAvatarUpdated"];
+                };
+            };
+            /** @description Administrateur requis, ou jeton CSRF absent ou invalide */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Instance non configuree */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Plus de 512 Kio */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Format autre que PNG, JPEG ou WebP */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Image illisible ou plus grande que 1024 x 1024 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Trop d'envois ; en-tete Retry-After */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    delete_workspace_avatar: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Jeton CSRF de la session (obligatoire) */
+                "X-CSRF-Token"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Avatar supprime (ou absent) */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Administrateur requis, ou jeton CSRF absent ou invalide */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };

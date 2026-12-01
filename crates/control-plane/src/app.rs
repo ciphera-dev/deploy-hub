@@ -11,7 +11,7 @@ use crate::http::{
     auth, deploy_hooks, deployments, domains, email_verification, health, invitations,
     ip_allowlist, me, mfa, monitoring, notifications, organization, overview, panel_domain,
     password_reset, project_git, project_overview, projects, security_headers, settings, setup,
-    team, update, variables, webauthn, ws_logs,
+    team, update, variables, webauthn, workspace, ws_logs,
 };
 use crate::{embed, state::AppState};
 
@@ -42,6 +42,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(panel_domain::routes())
         .merge(settings::routes())
         .merge(organization::routes())
+        .merge(workspace::routes())
         .merge(update::routes())
         .merge(ws_logs::routes())
         .merge(github::routes())

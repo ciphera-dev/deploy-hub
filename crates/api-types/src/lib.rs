@@ -25,6 +25,7 @@ pub mod system;
 pub mod team;
 pub mod variables;
 pub mod webauthn;
+pub mod workspace;
 
 use utoipa::OpenApi;
 
@@ -154,6 +155,11 @@ use utoipa::OpenApi;
         settings::get_danger_zone,
         settings::export_organization,
         settings::delete_organization,
+        workspace::get_workspace,
+        workspace::patch_workspace,
+        workspace::get_workspace_avatar,
+        workspace::put_workspace_avatar,
+        workspace::delete_workspace_avatar,
         system::get_system_version,
         system::request_update
     ),
@@ -313,6 +319,11 @@ use utoipa::OpenApi;
         settings::RemainingProject,
         settings::GithubAppNotice,
         settings::OrganizationDeleted,
+        workspace::ThemePreset,
+        workspace::WorkspaceTheme,
+        workspace::Workspace,
+        workspace::UpdateWorkspace,
+        workspace::WorkspaceAvatarUpdated,
         system::SystemVersion,
         system::RequestUpdate,
         system::UpdateRequested
@@ -735,6 +746,15 @@ mod tests {
                 .unwrap();
         assert!(!format!("{del:?}").contains("test-password-value"));
         assert!(serde_json::from_str::<settings::UpdateOrgSecurity>(r#"{"x":1}"#).is_err());
+    }
+
+    #[test]
+    fn openapi_has_workspace_endpoints() {
+        let doc = openapi();
+        let ws = &doc.paths.paths["/api/workspace"];
+        assert!(ws.get.is_some() && ws.patch.is_some());
+        let avatar = &doc.paths.paths["/api/workspace/avatar"];
+        assert!(avatar.get.is_some() && avatar.put.is_some() && avatar.delete.is_some());
     }
 
     #[test]

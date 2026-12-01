@@ -6,10 +6,14 @@
 //! plus `MAX_CONCURRENT` decodages tournent en meme temps. L'image est orientee, recadree au centre, reduite a
 //! `SIZE` x `SIZE` puis re-encodee en PNG : aucune metadonnee d'origine (EXIF,
 //! XMP, ICC, commentaires) ne survit, seuls les pixels sont gardes.
+//!
+//! Deux jeux de limites ([`Bounds`]) : l'avatar d'un compte ([`USER`]) et
+//! celui de l'espace ([`WORKSPACE`], plus strict). Les decodages des deux
+//! partagent le meme plafond de simultaneite ([`SLOTS`]).
 
 use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use image::imageops::FilterType;
@@ -36,6 +40,31 @@ pub const MAX_UPLOADS: usize = 5;
 /// Fenetre glissante de la limite par compte.
 pub const UPLOAD_WINDOW: Duration = Duration::from_secs(60);
 
+/// Limites d'un envoi : taille du fichier, puis dimensions lues dans
+/// l'en-tete (avant tout decodage des pixels).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bounds {
+    pub max_bytes: usize,
+    pub max_dimension: u32,
+}
+
+/// Avatar d'un compte (Profil).
+pub const USER: Bounds = Bounds {
+    max_bytes: MAX_BYTES,
+    max_dimension: MAX_DIMENSION,
+};
+
+/// Avatar de l'espace (fenetre « Modifier l'espace ») : 512 Kio, 1024 x 1024.
+pub const WORKSPACE: Bounds = Bounds {
+    max_bytes: api_types::workspace::WORKSPACE_AVATAR_MAX_BYTES,
+    max_dimension: api_types::workspace::WORKSPACE_AVATAR_MAX_DIMENSION,
+};
+
+/// Decodages d'avatar simultanes, comptes et espace confondus (jeton tenu
+/// jusqu'a la fin du calcul).
+pub static SLOTS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT)));
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum AvatarError {
     /// Ni PNG, ni JPEG, ni WebP (SVG, GIF, texte...).
@@ -59,13 +88,22 @@ pub async fn process_limited(
     slots: Arc<Semaphore>,
     bytes: impl AsRef<[u8]> + Send + 'static,
 ) -> Result<Result<Vec<u8>, AvatarError>, tokio::task::JoinError> {
+    process_limited_with(slots, bytes, USER).await
+}
+
+/// [`process_limited`] avec les limites `bounds`.
+pub async fn process_limited_with(
+    slots: Arc<Semaphore>,
+    bytes: impl AsRef<[u8]> + Send + 'static,
+    bounds: Bounds,
+) -> Result<Result<Vec<u8>, AvatarError>, tokio::task::JoinError> {
     let permit = slots
         .acquire_owned()
         .await
         .expect("le semaphore des avatars n'est jamais ferme");
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        process(bytes.as_ref())
+        process_with(bytes.as_ref(), bounds)
     })
     .await
 }
@@ -99,10 +137,10 @@ impl UploadLimiter {
     }
 }
 
-fn limits() -> Limits {
+fn limits(max_dimension: u32) -> Limits {
     let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_DIMENSION);
-    limits.max_image_height = Some(MAX_DIMENSION);
+    limits.max_image_width = Some(max_dimension);
+    limits.max_image_height = Some(max_dimension);
     limits.max_alloc = Some(MAX_ALLOC);
     limits
 }
@@ -110,15 +148,21 @@ fn limits() -> Limits {
 /// Decode, oriente, recadre et re-encode l'image en PNG `SIZE` x `SIZE`.
 /// Calcul couteux : a appeler hors de la boucle asynchrone (`spawn_blocking`).
 pub fn process(bytes: &[u8]) -> Result<Vec<u8>, AvatarError> {
-    if bytes.len() > MAX_BYTES {
+    process_with(bytes, USER)
+}
+
+/// [`process`] avec les limites `bounds` (taille, puis dimensions lues dans
+/// l'en-tete avant le decodage des pixels).
+pub fn process_with(bytes: &[u8], bounds: Bounds) -> Result<Vec<u8>, AvatarError> {
+    if bytes.len() > bounds.max_bytes {
         return Err(AvatarError::Invalid);
     }
     let format = sniff(bytes)?;
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
-    reader.limits(limits());
+    reader.limits(limits(bounds.max_dimension));
     let mut decoder = reader.into_decoder().map_err(|_| AvatarError::Invalid)?;
     let (width, height) = decoder.dimensions();
-    if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+    if width == 0 || height == 0 || width > bounds.max_dimension || height > bounds.max_dimension {
         return Err(AvatarError::Invalid);
     }
     // Orientation EXIF lue avant de jeter les metadonnees (photo de telephone).
@@ -220,9 +264,51 @@ mod tests {
         assert_eq!(sniff(&png), Ok(ImageFormat::Png));
         // Refus a la lecture de l'en-tete : aucun decodeur n'est construit.
         let mut reader = ImageReader::with_format(Cursor::new(&png), ImageFormat::Png);
-        reader.limits(limits());
+        reader.limits(limits(MAX_DIMENSION));
         assert!(reader.into_decoder().is_err());
         assert_eq!(process(&png), Err(AvatarError::Invalid));
+        assert_eq!(process_with(&png, WORKSPACE), Err(AvatarError::Invalid));
+    }
+
+    #[test]
+    fn workspace_bounds_are_stricter() {
+        assert_eq!(WORKSPACE.max_bytes, 512 * 1024);
+        assert_eq!(WORKSPACE.max_dimension, 1024);
+        // 1024 accepte, 1025 refuse a la lecture de l'en-tete.
+        assert!(process_with(&encode(ImageFormat::Png, 1024, 1), WORKSPACE).is_ok());
+        assert_eq!(
+            process_with(&encode(ImageFormat::Png, 1025, 1), WORKSPACE),
+            Err(AvatarError::Invalid)
+        );
+        assert_eq!(
+            process_with(&encode(ImageFormat::Png, 1, 1025), WORKSPACE),
+            Err(AvatarError::Invalid)
+        );
+        // Accepte pour un compte, refuse pour l'espace.
+        assert!(process(&encode(ImageFormat::Png, 2000, 1)).is_ok());
+        // Taille : refus avant toute lecture du format.
+        let mut big = encode(ImageFormat::Png, 1, 1);
+        big.resize(WORKSPACE.max_bytes + 1, 0);
+        assert_eq!(process_with(&big, WORKSPACE), Err(AvatarError::Invalid));
+        // WebP et JPEG passent aussi, re-encodes en PNG.
+        for format in [ImageFormat::WebP, ImageFormat::Jpeg] {
+            let out = process_with(&encode(format, 64, 32), WORKSPACE).unwrap();
+            assert_eq!(image::guess_format(&out).unwrap(), ImageFormat::Png);
+        }
+    }
+
+    #[test]
+    fn polyglot_payload_does_not_survive() {
+        // PNG valide suivi d'un document HTML : seuls les pixels sont gardes.
+        let mut poly = encode(ImageFormat::Png, 8, 8);
+        poly.extend_from_slice(b"<html><script>alert(1)</script></html>");
+        let out = process_with(&poly, WORKSPACE).unwrap();
+        assert!(!out.windows(7).any(|w| w == b"<script"));
+        // GIF/HTML : refuse des la signature.
+        assert_eq!(
+            process_with(b"GIF89a/*<script>alert(1)</script>*/", WORKSPACE),
+            Err(AvatarError::Unsupported)
+        );
     }
 
     #[test]

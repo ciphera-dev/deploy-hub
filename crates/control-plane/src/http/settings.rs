@@ -71,11 +71,25 @@ pub(crate) fn invalid(message: impl Into<String>) -> ApiError {
     ApiError::new(422, "validation_failed", message)
 }
 
+/// Nom de l'organisation (Parametres › General et fenetre « Modifier
+/// l'espace ») : espaces de bord retires, 1 a 100 caracteres, aucun
+/// caractere de controle.
+pub(crate) fn org_name(raw: &str) -> Result<String, ApiError> {
+    let name = raw.trim();
+    if name.is_empty()
+        || name.chars().count() > MAX_NAME_CHARS
+        || name.chars().any(char::is_control)
+    {
+        return Err(invalid("Nom de l'organisation : 1 à 100 caractères."));
+    }
+    Ok(name.to_string())
+}
+
 fn db(context: &'static str) -> impl Fn(sqlx::Error) -> ApiError {
     move |e| internal(context, e)
 }
 
-fn not_configured() -> ApiError {
+pub(crate) fn not_configured() -> ApiError {
     ApiError::new(404, "not_found", "Instance non configurée.")
 }
 
@@ -144,16 +158,7 @@ async fn update_general(
     input: Result<Json<UpdateGeneralSettings>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let input = body(input)?;
-    let name = match input.name.as_deref().map(str::trim) {
-        Some(name)
-            if name.is_empty()
-                || name.chars().count() > MAX_NAME_CHARS
-                || name.chars().any(char::is_control) =>
-        {
-            return Err(invalid("Nom de l'organisation : 1 à 100 caractères."));
-        }
-        other => other.map(str::to_string),
-    };
+    let name = input.name.as_deref().map(org_name).transpose()?;
     if input.slug.as_deref().is_some_and(|s| !validate_slug(s)) {
         return Err(invalid(
             "Identifiant : lettres minuscules, chiffres et tirets (50 caractères au plus).",

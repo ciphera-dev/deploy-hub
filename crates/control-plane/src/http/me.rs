@@ -13,7 +13,7 @@
 //! desactivation de la TOTP). Ni mot de passe, ni adresse e-mail, ni jeton ne
 //! sont journalises ou ecrits dans l'audit.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 use std::time::Instant;
 
 use api_types::auth::Me;
@@ -32,7 +32,6 @@ use axum::{Json, Router};
 use serde_json::json;
 use shared::error::ApiError;
 use sqlx::PgConnection;
-use tokio::sync::Semaphore;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -65,9 +64,6 @@ pub fn default_prefs(role: &str) -> NotificationPrefs {
     }
 }
 
-/// Decodages d'avatar simultanes (jeton tenu jusqu'a la fin du calcul).
-static AVATAR_SLOTS: LazyLock<Arc<Semaphore>> =
-    LazyLock::new(|| Arc::new(Semaphore::new(avatar::MAX_CONCURRENT)));
 /// Envois d'avatar a decoder, par compte.
 static AVATAR_UPLOADS: LazyLock<UploadLimiter> = LazyLock::new(UploadLimiter::default);
 
@@ -539,7 +535,7 @@ pub(crate) async fn notify_old_address(state: &AppState, old_email: &str) {
 }
 
 /// Version demandee (`?v=`) dans l'URL de l'avatar.
-fn requested_version(uri: &Uri) -> Option<i64> {
+pub(crate) fn requested_version(uri: &Uri) -> Option<i64> {
     uri.query()?
         .split('&')
         .find_map(|pair| pair.strip_prefix("v="))?
@@ -619,7 +615,7 @@ async fn put_avatar(
             .insert(header::RETRY_AFTER, retry_after.into());
         return Ok(res);
     }
-    let png = avatar::process_limited(AVATAR_SLOTS.clone(), bytes)
+    let png = avatar::process_limited(avatar::SLOTS.clone(), bytes)
         .await
         .map_err(|e| internal("traitement de l'avatar", e))?
         .map_err(|e| match e {
