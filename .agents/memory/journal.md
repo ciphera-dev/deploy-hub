@@ -544,3 +544,7 @@ Chaque entrée indique l'agent qui l'a écrite.
 ## 2026-12-01 — Session v0.1-sdd — claude-code (orchestrateur) — Task R63 : Statut réel des projets et onglets de la liste
 - fait : `last_failure` (étape de l'échec du dernier déploiement terminé) dans la liste et le détail des projets ; onglets Tous · En ligne · En cours · En erreur · Arrêtés · Jamais déployés ; liste et en-tête relus pendant un build, au lancement et à la fin d'un déploiement ; libellés d'échec par étape ; mise en page mobile
 - résultat : Revue opus spec ✅ qualité ✅ après un tour ; clippy 0, Rust store 12 / deployments 47 / project_overview 7 / projects 9, vitest 423/423, OpenAPI à jour ; e2e et suite Rust complète laissés à la CI
+
+## 2026-12-01 — Session v0.1-sdd — claude-code (orchestrateur) — Task R64 : Connecteur GitHub, état réel de l'installation
+- fait : `installations[]` et `installations_state` dans le statut du connecteur (lecture de `GET /app/installations`, cache d'instance de 20 s vidé par les webhooks signés) ; ligne, tiroir et en-tête de la page Connecteurs selon l'installation (à installer, tous les dépôts, N dépôts, plusieurs comptes, suspendue, non vérifié) ; pastille « Tous les connecteurs disponibles sont connectés »
+- résultat : Revue sécurité opus : spec ✅, qualité ✅ après un tour (1 Important corrigé) ; lib github 31, tests/github 43, authz_matrix 10, clippy 0, vitest 437/437 sur l'état fusionné, OpenAPI à jour ; vrai GitHub et e2e non vérifiés
