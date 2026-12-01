@@ -139,7 +139,7 @@ export function ProjectsList({ open }: { open: (id: string) => void }) {
                     <Icon name={x.build ? FW[x.build.kind] : "Container"} size={18} color="var(--text-strong)" />
                   </span>
                   <div style={{ display: "flex", flexDirection: "column", gap: 7, minWidth: 0 }}>
-                    <span style={{ flex: "none", whiteSpace: "nowrap" }}>{mono(x.name, "var(--text-strong)", 13)}</span>
+                    <span title={x.name} style={{ minWidth: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{mono(x.name, "var(--text-strong)", 13)}</span>
                     <span style={{ ...lbl, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{detail}</span>
                   </div>
                 </div>

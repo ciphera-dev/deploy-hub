@@ -182,6 +182,8 @@
   .ws-modal__visibility { flex-basis: 100%; }
   .ws-modal__footer > button { flex: 1 1 0; justify-content: center; }
 }
+/* Tres petits ecrans (320 px) : deux palettes par ligne, noms entiers. */
+@media (max-width: 359.98px) { .ws-themes { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
 /* Focus clavier lisible sur fond sombre : en-tete et barre d'onglets. */
 .app-header :focus-visible, .app-tabbar__item:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }

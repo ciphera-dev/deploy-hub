@@ -52,7 +52,7 @@ function DnsTable({ host, nodeIp, nodeIp6, dns }: { host: string; nodeIp: string
   const records = dnsRecords(host, nodeIp, nodeIp6);
   const dot = dnsDot(dns);
   return (
-    <div className="r-table" style={{ ...tableMin(520), border: "1px solid var(--border-default)", borderRadius: "var(--radius-lg)", overflow: "hidden" }}>
+    <div className="r-table r-table--always" style={{ ...tableMin(520), border: "1px solid var(--border-default)", borderRadius: "var(--radius-lg)", overflow: "hidden" }}>
       <div style={{ ...DNS_COLS, gap: 12, padding: "10px 14px", borderBottom: hair, ...lbl }}>
         <span>Type</span>
         <span>Nom</span>
@@ -145,7 +145,7 @@ function DomainRow({ d, nodeIp, nodeIp6, open, onToggle, act, busy, canWrite }: 
               {d.generated && <Badge>Généré</Badge>}
               {httpOnly && <HttpOnlyBadge />}
             </div>
-            <span className="r-lh" style={{ ...lbl, fontSize: 11, overflowWrap: "anywhere" }}>
+            <span style={{ ...lbl, fontSize: 11, lineHeight: 1.4, overflowWrap: "anywhere" }}>
               {d.redirect ? (
                 <>
                   Redirection 308 → <span style={{ color: "var(--text-body)" }}>{d.redirect_to ?? "—"}</span>

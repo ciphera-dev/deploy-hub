@@ -49,6 +49,9 @@
 }
 
 /* Tableau a colonnes fixes : defile a l'interieur de sa carte sous 1024 px (--minw : largeur utile des lignes). */
+/* --always : aussi sur bureau, pour un tableau place dans une colonne etroite (detail d'un domaine a 1024 px). */
+.r-table--always { overflow-x: auto !important; overscroll-behavior-x: contain; }
+.r-table--always > * { min-width: var(--minw, 640px); }
 @media (max-width: 1023.98px) {
   .r-table { overflow-x: auto !important; overscroll-behavior-x: contain; -webkit-overflow-scrolling: touch; }
   .r-table > * { min-width: var(--minw, 640px); }
