@@ -1,12 +1,14 @@
-/* Domaines d'un projet (ProjectDomains) sur mobile : domaine et actions, puis
-   HTTPS, puis certificat et renouvellement ; detail ouvert sans retrait. */
-@media (max-width: 767.98px) {
+/* Domaines d'un projet (ProjectDomains) sous 1024 px : domaine et actions, puis
+   HTTPS, puis certificat et renouvellement ; detail ouvert sans retrait sur mobile. */
+@media (max-width: 1023.98px) {
   .dom-row { gap: 10px 12px !important; }
   .dom-c-main { grid-column: 1; grid-row: 1; }
   .dom-c-actions { grid-column: 2; grid-row: 1; }
   .dom-c-tls { grid-column: 1 / -1; grid-row: 2; padding-left: 42px; }
   .dom-c-cert { grid-column: 1; grid-row: 3; padding-left: 42px; }
   .dom-c-renew { grid-column: 2; grid-row: 3; text-align: right; }
+}
+@media (max-width: 767.98px) {
   .dom-open { padding: 0 12px 20px !important; }
   .dom-arrow { padding-top: 0 !important; transform: rotate(90deg); }
 }

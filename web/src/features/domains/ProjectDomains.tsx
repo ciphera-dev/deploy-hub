@@ -28,8 +28,8 @@ import { HttpOnlyBadge } from "./HttpOnlyBadge";
 
 const hair = "1px solid var(--border-subtle)";
 const lbl: CSSProperties = { font: "400 12px/1 var(--font-sans)", color: "var(--text-subtle)" };
-// Mobile : domaine et actions, puis HTTPS, puis certificat et renouvellement (domains.css).
-const COLS = gridCols("minmax(0,1.6fr) minmax(0,1fr) minmax(0,1.1fr) 150px 96px", { sm: "minmax(0,1fr) auto" });
+// Sous 1024 px : domaine et actions, puis HTTPS, puis certificat et renouvellement (domains.css).
+const COLS = gridCols("minmax(0,1.6fr) minmax(0,1fr) minmax(0,1.1fr) 150px 96px", { md: "minmax(0,1fr) auto", sm: "minmax(0,1fr) auto" });
 const DNS_COLS: CSSProperties = { display: "grid", gridTemplateColumns: "80px 140px minmax(0,1fr) 110px" };
 const CF = "#f38020";
 const WRITERS = ["developer", "ops", "admin", "owner"];
@@ -145,7 +145,7 @@ function DomainRow({ d, nodeIp, nodeIp6, open, onToggle, act, busy, canWrite }: 
               {d.generated && <Badge>Généré</Badge>}
               {httpOnly && <HttpOnlyBadge />}
             </div>
-            <span style={{ ...lbl, fontSize: 11 }}>
+            <span style={{ ...lbl, fontSize: 11, lineHeight: 1.4, overflowWrap: "anywhere" }}>
               {d.redirect ? (
                 <>
                   Redirection 308 → <span style={{ color: "var(--text-body)" }}>{d.redirect_to ?? "—"}</span>
@@ -548,7 +548,7 @@ export function ProjectDomains({ project }: { project: Project }) {
         )}
       </div>
       <div style={{ borderTop: hair }}>
-        <div className="r-grid r-hide-sm" style={{ ...COLS, gap: 16, padding: "12px 12px", borderBottom: hair, ...lbl }}>
+        <div className="r-grid r-hide-md" style={{ ...COLS, gap: 16, padding: "12px 12px", borderBottom: hair, ...lbl }}>
           <span>Domaine / chemin</span>
           <span>HTTPS</span>
           <span>Certificat</span>

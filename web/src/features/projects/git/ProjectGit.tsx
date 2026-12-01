@@ -301,7 +301,7 @@ function GitForm({ project, saved }: { project: Project; saved: GitSettings }) {
         <Field label="Secret de signature" hint="Géré par la GitHub App : chiffré, jamais réaffiché.">
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
             <div style={{ ...field, flex: "1 1 200px", display: "flex", alignItems: "center", gap: 4, paddingRight: 2 }}>
-              <span style={{ flex: 1, minWidth: 0, overflow: "hidden" }}>{"•".repeat(24)}</span>
+              <span style={{ flex: 1, minWidth: 0, overflow: "hidden", whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{"•".repeat(24)}</span>
               <IconButton size={28} variant="ghost" icon="Eye" label="Afficher" disabled />
             </div>
             <Button icon="RefreshCw" disabled title={SOON}>
