@@ -1,0 +1,42 @@
+/* Mise en page responsive du panneau (R68) : utilitaires partages par les ecrans.
+   Points de rupture de l'ossature (app/layout/useMedia.ts) : mobile < 768 px,
+   tablette < 1024 px. Les ecrans posent leurs valeurs du bureau en variables CSS
+   (style inline) et la classe choisit celle de la largeur courante : aucune
+   valeur magique par page dans les media queries.
+   Les `!important` ne servent qu'a reprendre la main sur un style inline. */
+
+/* Grille : --cols (bureau), --cols-md (tablette, sinon --cols), --cols-sm (mobile, une colonne par defaut). */
+.r-grid { display: grid; grid-template-columns: var(--cols); }
+@media (max-width: 1023.98px) { .r-grid { grid-template-columns: var(--cols-md, var(--cols)); } }
+@media (max-width: 767.98px) { .r-grid { grid-template-columns: var(--cols-sm, minmax(0, 1fr)); } }
+
+/* Marges d'une page du panneau : --pad (bureau), 16 px / 8 px sur mobile (la carte du shell borde deja l'ecran). */
+.r-page { padding: var(--pad, 20px 32px 48px 34px); min-width: 0; }
+@media (max-width: 767.98px) { .r-page { padding: var(--pad-sm, 16px 8px 32px); } }
+
+/* Tableau a colonnes fixes : defile a l'interieur de sa carte sur mobile (--minw : largeur utile des lignes). */
+@media (max-width: 767.98px) {
+  .r-table { overflow-x: auto !important; overscroll-behavior-x: contain; -webkit-overflow-scrolling: touch; }
+  .r-table > * { min-width: var(--minw, 640px); }
+}
+
+@media (max-width: 1023.98px) {
+  .r-wrap-md { flex-wrap: wrap; }
+  .r-hide-md { display: none !important; }
+}
+@media (max-width: 767.98px) {
+  .r-wrap-sm { flex-wrap: wrap; }
+  /* Ligne qui s'empile : chaque enfant prend toute la largeur. */
+  .r-stack-sm { flex-direction: column; align-items: stretch !important; }
+  .r-hide-sm { display: none !important; }
+  .r-full-sm { width: 100% !important; max-width: none !important; }
+  .r-left-sm { justify-content: flex-start !important; }
+  /* Cellule de grille sur toute la largeur. */
+  .r-span-sm { grid-column: 1 / -1; }
+  /* Cible tactile des champs du design system : 44 px au moins. */
+  .r-field { height: 44px !important; }
+  /* Champs a 16 px : en dessous, iOS zoome la page au focus. */
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]),
+  textarea,
+  select { font-size: 16px !important; }
+}

@@ -34,6 +34,7 @@ export function TextField({ label, hint, value, defaultValue, placeholder, onCha
         onChange={(e) => onChange?.(e.target.value)}
         onFocus={() => setF(true)}
         onBlur={() => setF(false)}
+        className="r-field"
         style={{ height: 36, padding: "0 12px", borderRadius: "var(--radius-md)", background: "var(--surface-control)", border: "1px solid " + (fc ? "var(--gray-500)" : "var(--border-strong)"), boxShadow: "var(--shadow-control)", color: "var(--text-strong)", font: "400 13px/1 " + (mono ? "var(--font-mono)" : "var(--font-sans)"), outline: "none" }}
       />
       {hint && <span id={hintId} style={{ font: "400 11px/1.4 var(--font-sans)", color: "var(--text-faint)" }}>{hint}</span>}

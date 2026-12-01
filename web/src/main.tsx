@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { AppProviders } from "@/app/providers";
 import { applyCspNonce } from "@/lib/csp-nonce";
 import "@/styles/index.css";
+import "@/styles/responsive.css";
 
 async function demarrer() {
   // MSW uniquement en developpement et sur demande explicite.
