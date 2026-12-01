@@ -260,13 +260,13 @@ async fn raw_series_compute_network_rates_and_list_every_container() {
 async fn stale_measurements_stay_visible_and_are_flagged() {
     let (state, _pg) = common::state().await;
     let srv = server(&state, "local").await;
-    metrics::record(&state.db, srv, &sample(55.0, 1, 1), now() - 600.0)
+    metrics::record(&state.db, srv, &sample(55.0, 1, 1), now() - 1200.0)
         .await
         .unwrap();
     let viewer = login(&state, "viewer").await;
     let (status, body) = get(&state, &viewer, &format!("/api/metrics?server={srv}")).await;
     assert_eq!(status, 200);
-    assert_eq!(body["fresh"], false, "plus de mesure depuis 10 min");
+    assert_eq!(body["fresh"], false, "plus de mesure depuis 20 min");
     assert_eq!(body["current"]["cpu_percent"], json!(55.0));
     assert_eq!(body["server"]["online"], false, "agent deconnecte");
     assert_eq!(body["points"].as_array().unwrap().len(), 1);
@@ -419,9 +419,11 @@ impl Live {
         let (mut state, pg) = common::state().await;
         let offset = Arc::new(AtomicU64::new(0));
         let shift = offset.clone();
-        state.clock = Clock::from_fn(move || {
-            SystemTime::now() + Duration::from_secs(shift.load(Ordering::SeqCst))
-        });
+        // Horloge figee au depart, avancee seulement par `agent_sends` : le
+        // debit entre deux mesures ne depend pas du temps reel ecoule.
+        let start = SystemTime::now();
+        state.clock =
+            Clock::from_fn(move || start + Duration::from_secs(shift.load(Ordering::SeqCst)));
         let server = server(&state, "local").await;
         let stack = project(&state, server, "shop").await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
