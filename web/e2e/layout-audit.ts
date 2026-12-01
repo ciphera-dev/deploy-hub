@@ -16,7 +16,15 @@ export function layoutIssues(isMobile: boolean): string[] {
     const label = el.getAttribute("aria-label") ?? (el.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 50);
     return `<${el.tagName.toLowerCase()}> « ${label} »`;
   };
-  const hiddenForAll = (el: Element) => Boolean(el.closest("[aria-hidden='true'], [inert], .sr-only"));
+  // Masque pour tous, ou reserve aux lecteurs d'ecran (boite de 1 px qui coupe son contenu, quelle que soit la classe).
+  const srOnly = (el: Element) => {
+    for (let p: Element | null = el; p; p = p.parentElement) {
+      const s = css(p);
+      if (s.overflow !== "visible" && parseFloat(s.width) <= 1 && parseFloat(s.height) <= 1) return true;
+    }
+    return false;
+  };
+  const hiddenForAll = (el: Element) => Boolean(el.closest("[aria-hidden='true'], [inert], .sr-only")) || srOnly(el);
   // Rendu visible (le texte peut deborder d'une boite de largeur nulle : il se voit quand meme).
   const painted = (el: Element) => {
     for (let p: Element | null = el; p; p = p.parentElement) {
