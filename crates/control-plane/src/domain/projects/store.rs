@@ -1,8 +1,9 @@
 //! Acces SQL aux projets, environnements, services et sources Git.
 
+use api_types::deployments::DeploymentStage;
 use api_types::projects::{
-    Build, Environment, GitSource, ImageSource, Project, ProjectStatus, ProjectSummary, Service,
-    Source,
+    Build, Environment, GitSource, ImageSource, LastFailure, Project, ProjectStatus,
+    ProjectSummary, Service, Source,
 };
 use shared::ids::ServerId;
 use sqlx::{PgConnection, PgPool};
@@ -144,6 +145,10 @@ struct Row {
     active: bool,
     /// Statut du dernier deploiement termine (`success` ou `failed`).
     last_finished: Option<String>,
+    /// Ce dernier deploiement termine, son etape en echec et sa fin.
+    last_id: Option<Uuid>,
+    last_stage: Option<String>,
+    last_at: Option<String>,
     /// Deploiement servi de la production, son serveur, sa marque d'arret
     /// et l'etat de son conteneur remonte par l'agent.
     prod_id: Option<Uuid>,
@@ -162,8 +167,10 @@ fn select() -> String {
                 (SELECT count(*) FROM services s JOIN environments e ON e.id = s.environment_id WHERE e.project_id = p.id) AS services, \
                 EXISTS (SELECT 1 FROM deployments d WHERE d.project_id = p.id AND d.status = 'success') AS serving, \
                 EXISTS (SELECT 1 FROM deployments d WHERE d.project_id = p.id AND d.status IN ('queued', 'running')) AS active, \
-                (SELECT d.status FROM deployments d WHERE d.project_id = p.id AND d.status IN ('success', 'failed') \
-                 ORDER BY d.finished_at DESC NULLS LAST, d.number DESC LIMIT 1) AS last_finished, \
+                fin.status AS last_finished, fin.id AS last_id, \
+                (SELECT st.stage FROM deployment_stages st WHERE st.deployment_id = fin.id \
+                 AND st.status = 'failed' ORDER BY st.started_at DESC LIMIT 1) AS last_stage, \
+                to_char(fin.finished_at AT TIME ZONE 'UTC', {TS}) AS last_at, \
                 prod.id AS prod_id, prod.server_id AS prod_server, \
                 EXISTS (SELECT 1 FROM services s WHERE s.environment_id = prod.environment_id \
                         AND s.stopped_deployment = prod.id) AS prod_stopped, \
@@ -171,6 +178,9 @@ fn select() -> String {
                 to_char(p.created_at AT TIME ZONE 'UTC', {TS}) AS created_at, \
                 to_char(p.updated_at AT TIME ZONE 'UTC', {TS}) AS updated_at \
          FROM projects p LEFT JOIN git_sources g ON g.project_id = p.id \
+         LEFT JOIN LATERAL (SELECT d.id, d.status, d.finished_at FROM deployments d \
+              WHERE d.project_id = p.id AND d.status IN ('success', 'failed') \
+              ORDER BY d.finished_at DESC NULLS LAST, d.number DESC LIMIT 1) fin ON true \
          LEFT JOIN LATERAL (SELECT c.id, c.server_id, c.environment_id, c.container_running \
               FROM deployments c JOIN environments e ON e.id = c.environment_id \
               WHERE c.project_id = p.id AND e.name = '{PRODUCTION}' AND c.status = 'success' \
@@ -247,7 +257,36 @@ pub fn refine(status: ProjectStatus, production: Option<Production>) -> ProjectS
     }
 }
 
+/// Echec du dernier deploiement termine, s'il a echoue (une annulation ne
+/// compte pas) : signale meme quand une version precedente reste en ligne,
+/// pour ne pas taire l'echec ; une etape inconnue (echec avant toute etape)
+/// reste absente.
+pub fn last_failure(
+    last_finished: Option<&str>,
+    id: Option<Uuid>,
+    stage: Option<&str>,
+    at: Option<&str>,
+) -> Option<LastFailure> {
+    match (last_finished, id) {
+        (Some("failed"), Some(id)) => Some(LastFailure {
+            deployment_id: id.to_string(),
+            stage: stage.and_then(DeploymentStage::parse),
+            finished_at: at.map(str::to_string),
+        }),
+        _ => None,
+    }
+}
+
 impl Row {
+    fn last_failure(&self) -> Option<LastFailure> {
+        last_failure(
+            self.last_finished.as_deref(),
+            self.last_id,
+            self.last_stage.as_deref(),
+            self.last_at.as_deref(),
+        )
+    }
+
     fn status(&self, agents: &AgentRegistry) -> ProjectStatus {
         let production = self.prod_id.map(|_| Production {
             stopped: self.prod_stopped,
@@ -278,6 +317,7 @@ pub async fn list(
                 name: r.name.clone(),
                 environment: r.environment.clone().unwrap_or_else(|| PRODUCTION.into()),
                 status: r.status(agents),
+                last_failure: r.last_failure(),
                 source: r.source()?,
                 build: r.build()?,
                 services: u32::try_from(r.services).unwrap_or(u32::MAX),
@@ -318,6 +358,7 @@ pub async fn get(
         id: r.id.to_string(),
         name: r.name.clone(),
         status: r.status(agents),
+        last_failure: r.last_failure(),
         source: r.source()?,
         build: r.build()?,
         environments: environments
@@ -509,5 +550,32 @@ mod tests {
             project_status(false, false, Some("failed")),
             ProjectStatus::Failed
         );
+    }
+
+    #[test]
+    fn last_failure_names_the_failed_stage() {
+        let id = Uuid::nil();
+        let at = Some("2026-11-27T10:00:00.000Z");
+        // Jamais termine, ou dernier termine reussi : rien a signaler.
+        assert!(last_failure(None, None, None, None).is_none());
+        assert!(last_failure(Some("success"), Some(id), None, at).is_none());
+        // Echec avant toute etape (aucun serveur, variables...) : etape absente.
+        let f = last_failure(Some("failed"), Some(id), None, at).unwrap();
+        assert_eq!(f.stage, None);
+        assert_eq!(f.deployment_id, id.to_string());
+        assert_eq!(f.finished_at.as_deref(), at);
+        // Echec a une etape connue (refus de la politique Compose : build).
+        for (raw, stage) in [
+            ("clone", DeploymentStage::Clone),
+            ("build", DeploymentStage::Build),
+            ("start", DeploymentStage::Start),
+            ("healthcheck", DeploymentStage::Healthcheck),
+        ] {
+            let f = last_failure(Some("failed"), Some(id), Some(raw), at).unwrap();
+            assert_eq!(f.stage, Some(stage));
+        }
+        // Etape inconnue : ignoree plutot qu'inventee.
+        let f = last_failure(Some("failed"), Some(id), Some("autre"), at).unwrap();
+        assert_eq!(f.stage, None);
     }
 }

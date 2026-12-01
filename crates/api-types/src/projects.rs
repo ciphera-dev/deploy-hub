@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+use crate::deployments::DeploymentStage;
+
 /// Source Git : un depot GitHub et une branche.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -52,13 +54,16 @@ pub enum Build {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ProjectStatus {
-    /// Jamais deploye.
+    /// Jamais deploye : aucune tentative (ou seulement des annulations).
     None,
     /// Rien de servi, un deploiement en file ou en cours.
     Building,
-    /// Un deploiement sert, meme si le dernier a echoue.
+    /// Un deploiement sert, meme si le dernier a echoue (`last_failure`
+    /// le signale).
     Running,
-    /// Rien de servi, le dernier deploiement termine a echoue.
+    /// Rien de servi, le dernier deploiement termine a echoue, a n'importe
+    /// quelle etape (avant le clonage, politique Compose, build, demarrage,
+    /// sante...) : voir `last_failure`.
     Failed,
     /// La production est arretee depuis le panneau.
     Stopped,
@@ -92,6 +97,20 @@ pub struct UpdateProject {
     pub build: Option<Build>,
 }
 
+/// Dernier deploiement termine du projet, quand il a echoue (une annulation
+/// ne compte pas). Sert a nommer l'echec (« Échec du build » seulement si
+/// c'est le build) et a le signaler quand une version precedente reste en
+/// ligne.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct LastFailure {
+    pub deployment_id: String,
+    /// Etape en echec ; absente si le deploiement a echoue avant toute etape
+    /// (aucun serveur, variables, image introuvable…).
+    pub stage: Option<DeploymentStage>,
+    /// RFC 3339.
+    pub finished_at: Option<String>,
+}
+
 /// Ligne de `GET /api/projects`.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ProjectSummary {
@@ -100,6 +119,8 @@ pub struct ProjectSummary {
     /// Environnement affiche (`production` en v0.1).
     pub environment: String,
     pub status: ProjectStatus,
+    /// Echec du dernier deploiement termine (absent sinon).
+    pub last_failure: Option<LastFailure>,
     pub source: Source,
     /// Absent pour une source image.
     pub build: Option<Build>,
@@ -131,6 +152,8 @@ pub struct Project {
     pub id: String,
     pub name: String,
     pub status: ProjectStatus,
+    /// Echec du dernier deploiement termine (absent sinon).
+    pub last_failure: Option<LastFailure>,
     pub source: Source,
     pub build: Option<Build>,
     pub environments: Vec<Environment>,

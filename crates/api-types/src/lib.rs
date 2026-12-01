@@ -220,6 +220,7 @@ use utoipa::OpenApi;
         projects::Source,
         projects::Build,
         projects::ProjectStatus,
+        projects::LastFailure,
         projects::NewProject,
         projects::UpdateProject,
         projects::ProjectSummary,

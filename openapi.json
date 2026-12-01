@@ -7840,6 +7840,36 @@
           }
         }
       },
+      "LastFailure": {
+        "type": "object",
+        "description": "Dernier deploiement termine du projet, quand il a echoue (une annulation\nne compte pas). Sert a nommer l'echec (« Échec du build » seulement si\nc'est le build) et a le signaler quand une version precedente reste en\nligne.",
+        "required": [
+          "deployment_id"
+        ],
+        "properties": {
+          "deployment_id": {
+            "type": "string"
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "RFC 3339."
+          },
+          "stage": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DeploymentStage",
+                "description": "Etape en echec ; absente si le deploiement a echoue avant toute etape\n(aucun serveur, variables, image introuvable…)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
       "LiveMetrics": {
         "type": "object",
         "description": "Message du flux `GET /api/ws/metrics` : une mesure recue de l'agent.",
@@ -8791,6 +8821,17 @@
           "id": {
             "type": "string"
           },
+          "last_failure": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LastFailure",
+                "description": "Echec du dernier deploiement termine (absent sinon)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "name": {
             "type": "string"
           },
@@ -9034,6 +9075,17 @@
           },
           "id": {
             "type": "string"
+          },
+          "last_failure": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LastFailure",
+                "description": "Echec du dernier deploiement termine (absent sinon)."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "name": {
             "type": "string"

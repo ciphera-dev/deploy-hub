@@ -2500,6 +2500,18 @@ export interface components {
              */
             total?: number | null;
         };
+        /**
+         * @description Dernier deploiement termine du projet, quand il a echoue (une annulation
+         *     ne compte pas). Sert a nommer l'echec (« Échec du build » seulement si
+         *     c'est le build) et a le signaler quand une version precedente reste en
+         *     ligne.
+         */
+        LastFailure: {
+            deployment_id: string;
+            /** @description RFC 3339. */
+            finished_at?: string | null;
+            stage?: components["schemas"]["DeploymentStage"] | null;
+        };
         /** @description Message du flux `GET /api/ws/metrics` : une mesure recue de l'agent. */
         LiveMetrics: {
             containers: components["schemas"]["ContainerUsage"][];
@@ -2911,6 +2923,7 @@ export interface components {
             created_at: string;
             environments: components["schemas"]["Environment"][];
             id: string;
+            last_failure?: components["schemas"]["LastFailure"] | null;
             name: string;
             services: components["schemas"]["Service"][];
             source: components["schemas"]["Source"];
@@ -3003,6 +3016,7 @@ export interface components {
             /** @description Environnement affiche (`production` en v0.1). */
             environment: string;
             id: string;
+            last_failure?: components["schemas"]["LastFailure"] | null;
             name: string;
             /**
              * Format: int32

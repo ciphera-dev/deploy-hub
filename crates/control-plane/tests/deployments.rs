@@ -2460,3 +2460,142 @@ async fn cleanup_job_deduplicated() {
     .unwrap();
     assert_eq!(cleanups, 1);
 }
+
+/// Ligne du projet dans `GET /api/projects` et detail `GET /api/projects/{id}`
+/// (memes statut et echec).
+async fn project_row(state: &AppState, project: Uuid) -> Value {
+    let viewer = login(state, "viewer").await;
+    let list = send(state, &viewer, "GET", "/api/projects", None).await;
+    assert_eq!(list.status, 200, "{}", list.raw);
+    let row = list
+        .json()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == project.to_string())
+        .cloned()
+        .unwrap();
+    let detail = send(
+        state,
+        &viewer,
+        "GET",
+        &format!("/api/projects/{project}"),
+        None,
+    )
+    .await;
+    assert_eq!(detail.status, 200, "{}", detail.raw);
+    let d = detail.json();
+    assert_eq!(d["status"], row["status"], "liste et detail");
+    assert_eq!(d["last_failure"], row["last_failure"], "liste et detail");
+    row
+}
+
+/// R63 : un projet Compose dont le premier deploiement est refuse par la
+/// politique Compose (etape build) n'est plus « jamais deploye ».
+#[tokio::test]
+async fn compose_refusal_marks_the_project_failed_not_never_deployed() {
+    let env = Env::new().await;
+    let (p, environment) = project(
+        &env.state,
+        json!({
+            "name": "trading-signals",
+            "source": { "type": "git", "repository": "acme/trading-signals", "branch": "main" },
+            "build": { "kind": "compose", "path": "compose.yaml", "service": "web" }
+        }),
+    )
+    .await;
+    let row = project_row(&env.state, p).await;
+    assert_eq!(row["status"], "none", "jamais tente");
+    assert_eq!(row["last_failure"], Value::Null);
+
+    jobs::enqueue(
+        &env.state.db,
+        JobKind::Deploy,
+        json!({ "project_id": p, "environment_id": environment, "commit_sha": COMMIT }),
+        None,
+    )
+    .await
+    .unwrap();
+    env.run_jobs().await;
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM deployments WHERE project_id = $1")
+        .bind(p)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(project_row(&env.state, p).await["status"], "building");
+    env.progress(id, Stage::Clone, StageStatus::Started).await;
+    env.progress(id, Stage::Clone, StageStatus::Succeeded).await;
+    env.progress(id, Stage::Build, StageStatus::Started).await;
+    env.progress(
+        id,
+        Stage::Build,
+        StageStatus::Failed {
+            message: "Compose : networks refusé (réseau externe)".into(),
+        },
+    )
+    .await;
+    assert_eq!(env.status(id).await, "failed");
+
+    let row = project_row(&env.state, p).await;
+    assert_eq!(row["status"], "failed");
+    assert_eq!(row["last_failure"]["deployment_id"], id.to_string());
+    assert_eq!(row["last_failure"]["stage"], "build");
+    assert!(row["last_failure"]["finished_at"].is_string());
+}
+
+/// R63 : un deploiement qui echoue avant toute etape (aucun serveur) rend
+/// le projet en echec, sans etape nommee.
+#[tokio::test]
+async fn failure_before_any_stage_is_a_failure_without_stage() {
+    let env = Env::new().await;
+    let (p, _) = image_project(&env.state, "web").await;
+    sqlx::query("UPDATE servers SET revoked_at = now() WHERE id = $1")
+        .bind(env.server)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let id = deploy(&env.state, p).await;
+    env.run_jobs().await;
+    assert_eq!(env.status(id).await, "failed");
+    let row = project_row(&env.state, p).await;
+    assert_eq!(row["status"], "failed");
+    assert_eq!(row["last_failure"]["deployment_id"], id.to_string());
+    assert_eq!(row["last_failure"]["stage"], Value::Null);
+}
+
+/// R63 : l'echec d'une nouvelle version laisse le projet en ligne (l'ancienne
+/// sert) mais le signale ; un succes suivant l'efface.
+#[tokio::test]
+async fn failed_new_version_keeps_running_but_is_reported() {
+    let mut env = Env::new().await;
+    let (p, _) = image_project(&env.state, "web").await;
+    successful_deploy(&mut env, p).await;
+    let row = project_row(&env.state, p).await;
+    assert_eq!(row["status"], "running");
+    assert_eq!(row["last_failure"], Value::Null);
+
+    let v2 = deploy(&env.state, p).await;
+    env.run_jobs().await;
+    env.orders();
+    env.progress(v2, Stage::Image, StageStatus::Started).await;
+    env.progress(
+        v2,
+        Stage::Image,
+        StageStatus::Failed {
+            message: "image introuvable".into(),
+        },
+    )
+    .await;
+    let row = project_row(&env.state, p).await;
+    assert_eq!(row["status"], "running", "l'ancienne version sert");
+    assert_eq!(row["last_failure"]["deployment_id"], v2.to_string());
+    assert_eq!(row["last_failure"]["stage"], "image");
+
+    env.run_jobs().await;
+    env.orders();
+    successful_deploy(&mut env, p).await;
+    assert_eq!(
+        project_row(&env.state, p).await["last_failure"],
+        Value::Null
+    );
+}
