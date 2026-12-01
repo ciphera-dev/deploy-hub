@@ -195,6 +195,7 @@ jobs:
   # production, PostgreSQL et buildkitd lances par l'agent. Machine jetable.
   install-docker:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       # Libere du disque du runner (outils preinstalles inutiles ici) : la
       # cible de compilation du workspace est volumineuse
@@ -450,6 +451,7 @@ jobs:
   # (lue par les autres tests), mode riche et pseudo-terminal (sans root).
   install-display:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -460,6 +462,7 @@ jobs:
   # script de creation de la cle de production (bouchons, aucune vraie cle).
   release-scripts:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
