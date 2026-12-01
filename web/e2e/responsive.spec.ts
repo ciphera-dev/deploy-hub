@@ -91,6 +91,36 @@ const text = (value: string | RegExp) => async (page: Page) => {
   await expect(page.getByText(value).first()).toBeAttached();
 };
 
+async function openWorkspaceMenu(page: Page) {
+  await page.getByRole("button", { name: "Ciphera", exact: true }).first().click();
+  await expect(page.getByRole("dialog", { name: "Espaces" })).toBeVisible();
+}
+
+async function openWorkspaceEditor(page: Page) {
+  await openWorkspaceMenu(page);
+  await page.getByRole("button", { name: /^Modifier l'espace/ }).click();
+  const dialog = page.getByRole("dialog", { name: "Modifier l'espace" });
+  await expect(dialog).toBeVisible();
+  return dialog;
+}
+
+/**
+ * Agrandit la fenetre a la hauteur de tout le contenu : il defile dans <main>
+ * (et dans une fenetre ouverte), et ce qui est sous la ligne de flottaison
+ * doit aussi etre controle (chevauchements compris).
+ */
+async function fitToContent(page: Page) {
+  for (let i = 0; i < 3; i++) {
+    const extra = await page.evaluate(() =>
+      Math.max(0, ...Array.from(document.querySelectorAll("main, [role='dialog']")).map((m) => m.scrollHeight - m.clientHeight)),
+    );
+    if (extra <= 1) return;
+    const size = page.viewportSize()!;
+    await page.setViewportSize({ width: size.width, height: Math.min(8000, size.height + extra) });
+    await page.waitForTimeout(200);
+  }
+}
+
 const SCENARIOS: Scenario[] = [
   // Authentification et installation
   { name: "connexion", path: "/login", ready: heading("Connectez-vous à Ciphera") },
@@ -137,9 +167,36 @@ const SCENARIOS: Scenario[] = [
   { name: "projet-deploiements", path: `/projects/${P1}/deployments`, ready: heading("ciphera-web") },
   { name: "projet-journaux", path: `/projects/${P1}/logs`, ready: heading("ciphera-web") },
   { name: "projet-domaines", path: `/projects/${P1}/domains`, ready: text("app.example.com") },
+  {
+    name: "projet-domaine-ouvert",
+    path: `/projects/${P1}/domains`,
+    ready: text("app.example.com"),
+    act: async (page) => {
+      await page.getByTestId("domain-app.example.com").getByText("app.example.com").first().click();
+      await expect(page.getByText("Configuration DNS").first()).toBeVisible();
+    },
+  },
+  {
+    name: "projet-domaine-ajout",
+    path: `/projects/${P1}/domains`,
+    ready: text("app.example.com"),
+    act: async (page) => {
+      await page.getByRole("button", { name: "Ajouter un domaine" }).click();
+      await expect(page.getByRole("dialog", { name: "Ajouter un domaine" })).toBeVisible();
+    },
+  },
   { name: "projet-git", path: `/projects/${P1}/git`, ready: heading("ciphera-web") },
   { name: "projet-variables", path: `/projects/${P1}/variables`, ready: heading("ciphera-web") },
   { name: "deploiements", path: "/deployments", ready: text("Push sur main") },
+  {
+    name: "deploiement-deplie",
+    path: "/deployments",
+    ready: text("Push sur main"),
+    act: async (page) => {
+      await page.getByRole("button", { name: /^Détails de #/ }).first().click();
+      await expect(page.getByText("Clonage").first()).toBeVisible();
+    },
+  },
   { name: "deploiement", path: `/deployments/${D1}`, ready: text("Clonage") },
   { name: "monitoring", path: "/monitoring", ready: heading("Monitoring") },
   { name: "connecteurs", path: "/connectors", ready: text("GitHub") },
@@ -154,6 +211,15 @@ const SCENARIOS: Scenario[] = [
     },
   },
   { name: "variables", path: "/variables", ready: heading(/Variables/) },
+  {
+    name: "variable-globale-nouvelle",
+    path: "/variables",
+    ready: heading(/Variables/),
+    act: async (page) => {
+      await page.getByRole("button", { name: "Nouvelle variable" }).click();
+      await expect(page.getByRole("dialog", { name: "Nouvelle variable globale" })).toBeVisible();
+    },
+  },
   { name: "profil", path: "/profile", ready: text("kayron@example.com") },
   { name: "parametres-general", path: "/settings/general", ready: text("Organisation") },
   { name: "parametres-domaine", path: "/settings/panel-domain", ready: text("Domaine principal") },
@@ -161,6 +227,15 @@ const SCENARIOS: Scenario[] = [
   { name: "parametres-notifications", path: "/settings/notifications", ready: text("Serveur SMTP") },
   { name: "parametres-securite", path: "/settings/security", ready: heading("Paramètres") },
   { name: "parametres-equipe", path: "/settings/team", ready: text("Rôles et permissions") },
+  {
+    name: "parametres-equipe-invitation",
+    path: "/settings/team",
+    ready: text("Rôles et permissions"),
+    act: async (page) => {
+      await page.getByRole("button", { name: "Inviter", exact: true }).click();
+      await expect(page.getByRole("dialog", { name: "Inviter un membre" })).toBeVisible();
+    },
+  },
   { name: "parametres-danger", path: "/settings/danger", ready: text("Supprimer l'organisation") },
   { name: "raccourcis", path: "/shortcuts", ready: heading(/Raccourcis/) },
   { name: "page-introuvable", path: "/cette/page/nexiste/pas", ready: heading("Page introuvable") },
@@ -171,6 +246,18 @@ const SCENARIOS: Scenario[] = [
     act: async (page) => {
       await page.getByRole("button", { name: "Mon compte", exact: true }).click();
       await expect(page.getByRole("menu")).toBeVisible();
+    },
+  },
+  // Espace (R67) : menu « Espaces » de l'en-tete et fenetre « Modifier l'espace ».
+  { name: "menu-espaces", path: "/", ready: text("Déploiements récents"), act: openWorkspaceMenu },
+  { name: "modifier-espace", path: "/", ready: text("Déploiements récents"), act: async (page) => void (await openWorkspaceEditor(page)) },
+  {
+    name: "modifier-espace-personnalise",
+    path: "/",
+    ready: text("Déploiements récents"),
+    act: async (page) => {
+      const dialog = await openWorkspaceEditor(page);
+      await dialog.getByText("Personnalisé", { exact: true }).click();
     },
   },
   {
@@ -204,13 +291,9 @@ for (const width of WIDTHS) {
         await page.evaluate(() => document.fonts.ready);
         // Animations d'entree (fenetres, etapes) terminees avant de mesurer.
         await page.waitForTimeout(300);
+        await fitToContent(page);
         const issues = await page.evaluate(layoutIssues, mobile);
         if (SHOTS) {
-          // Capture de toute la page : le contenu defile dans <main>, la fenetre est agrandie d'autant.
-          const extra = await page.evaluate(() => Math.max(0, ...Array.from(document.querySelectorAll("main")).map((m) => m.scrollHeight - m.clientHeight)));
-          const size = page.viewportSize()!;
-          await page.setViewportSize({ width: size.width, height: Math.min(4000, size.height + extra) });
-          await page.waitForTimeout(200);
           mkdirSync(SHOTS, { recursive: true });
           await page.screenshot({ path: join(SHOTS, `${s.name}-${width}.png`) });
         }
