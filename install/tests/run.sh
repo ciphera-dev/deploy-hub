@@ -166,7 +166,7 @@ for entry in "${tools[@]}"; do
 	esac
 	dest="$work/srv/tools/$path"
 	mkdir -p "$(dirname "$dest")"
-	curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$dest" "https://github.com/$path" ||
+	curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$dest" "https://github.com/$path" ||
 		die "telechargement impossible : https://github.com/$path"
 	printf '%s  %s\n' "$sum" "$dest" | sha256sum -c --status - ||
 		die "SHA-256 de $path incorrect"
