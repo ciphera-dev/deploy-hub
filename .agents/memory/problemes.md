@@ -256,3 +256,9 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 ## 2026-11-30 — CI de main rouge depuis 8368bf9 (R66) sans être vue
 - e2e `shell.spec.ts:82` : deux boutons « Compte » (avatar de l'en-tête et barre latérale) depuis R66 ; nouveaux avis RustSec (cargo-audit, cargo-deny) parus après le 27/11 ; install-docker en erreur réseau (HTTP 618 sur le téléchargement de railpack).
 - Cause du retard : la CI de 8368bf9 n'a pas été surveillée après l'intégration de R66 (session coupée par manque de mémoire). Correction en cours : R69. Règle : surveiller la CI de chaque intégration avant d'en enchaîner une autre.
+
+## 2026-12-01 — Suivis de R65 (Monitoring), non bloquants
+- Rotation de l'ordre de lecture des conteneurs : un rang par mesure ; au-delà d'environ 70 conteneurs, un même conteneur peut rester non lu plus de 120 s (mesure périmée). Décaler du nombre de lectures abouties.
+- Un conteneur servi non lu dans le budget disparaît du tableau au lieu d'afficher « Mesure indisponible » (protocole sans valeur absente pour ce cas).
+- Ordre de mise à jour : le décodeur refuse les octets en trop, donc un agent v0.1.2 face à un plan de contrôle plus ancien voit ses mesures refusées. Mettre à jour le plan de contrôle avant les agents (à dire dans les notes de version).
+- Test Docker réel des services Compose (`deploy_it.rs`, Unix) jamais lancé en local : à confirmer par le job CI `agent-docker`.

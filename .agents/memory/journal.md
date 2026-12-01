@@ -532,3 +532,7 @@ Chaque entrée indique l'agent qui l'a écrite.
 ## 2026-11-30 23:37 — Session v0.1-sdd — claude-code (orchestrateur) — Task R69 : CI de main remise au vert
 - fait : Test e2e du menu du compte ciblé sur « Mon compte » ; exception datée et justifiée pour RUSTSEC-2026-0620 (curve25519-dalek 4.1.3 via age, backend AVX-512 nightly seulement)
 - résultat : cargo audit et cargo deny verts en local ; Playwright 8/8
+
+## 2026-12-01 01:54 — Session v0.1-sdd — claude-code (orchestrateur) — Task R65 : Page Monitoring fonctionnelle, métriques en direct
+- fait : API /api/metrics + WebSocket /api/ws/metrics, agent à 10 s, services Compose mesurés, page /monitoring (états périmés, mobile), onglet mobile Monitoring ; revue 2 tours
+- résultat : Revue spec ✅ qualité ✅ (2 Minor suivis dans problemes.md) ; tests Windows verts, test Docker réel à confirmer en CI
