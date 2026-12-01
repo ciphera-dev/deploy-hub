@@ -234,6 +234,142 @@ it("Retirer l'image enregistree la supprime a l'enregistrement", async () => {
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 });
 
+it("focus piege : Tab depuis le dernier element revient au premier, Maj+Tab depuis le premier va au dernier", async () => {
+  mount();
+  const dialog = await openEditor();
+  const close = within(dialog).getByRole("button", { name: "Fermer" });
+  const save = within(dialog).getByRole("button", { name: "Enregistrer" });
+  save.focus();
+  expect(save).toHaveFocus();
+  fireEvent.keyDown(save, { key: "Tab" });
+  await waitFor(() => expect(close).toHaveFocus());
+  fireEvent.keyDown(close, { key: "Tab", shiftKey: true });
+  await waitFor(() => expect(save).toHaveFocus());
+  // Le focus ne quitte jamais la fenetre.
+  expect(dialog.contains(document.activeElement)).toBe(true);
+});
+
+it("groupes radio : un seul arret de tabulation, fleches pour changer (apercu compris)", async () => {
+  mount();
+  const dialog = await openEditor();
+  const themes = within(dialog).getByRole("radiogroup", { name: "Couleurs du dashboard" });
+  const radios = within(themes).getAllByRole("radio");
+  expect(radios).toHaveLength(7);
+  // Un seul arret de tabulation pour tout le groupe (le groupe, ou l'element courant).
+  const stops = (group: HTMLElement, items: HTMLElement[]) => [group, ...items].filter((el) => el.tabIndex === 0).length;
+  expect(stops(themes, radios)).toBe(1);
+  expect(radios[0]).toHaveAttribute("aria-checked", "true");
+  radios[0]!.focus();
+  fireEvent.keyDown(radios[0]!, { key: "ArrowRight" });
+  await waitFor(() => expect(radios[1]).toHaveFocus());
+  await waitFor(() => expect(radios[1]).toHaveAttribute("aria-checked", "true"));
+  await waitFor(() => expect(glow()).toBe(OCEAN_GLOW));
+  const colors = within(dialog).getByRole("radiogroup", { name: "Couleur de l'avatar" });
+  const dots = within(colors).getAllByRole("radio");
+  expect(stops(colors, dots)).toBe(1);
+  dots[0]!.focus();
+  fireEvent.keyDown(dots[0]!, { key: "ArrowRight" });
+  await waitFor(() => expect(dots[1]).toHaveAttribute("aria-checked", "true"));
+});
+
+it("fermeture par X ou par un clic hors de la fenetre : theme enregistre rendu, rien d'envoye", async () => {
+  mount();
+  let dialog = await openEditor();
+  fireEvent.click(within(dialog).getByRole("radio", { name: /Océan/ }));
+  await waitFor(() => expect(glow()).toBe(OCEAN_GLOW));
+  fireEvent.click(within(dialog).getByRole("button", { name: "Fermer" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  await waitFor(() => expect(glow()).toBe(DEFAULT_GLOW));
+
+  dialog = await openEditor();
+  fireEvent.click(within(dialog).getByRole("radio", { name: /Aurore/ }));
+  await waitFor(() => expect(glow()).not.toBe(DEFAULT_GLOW));
+  const overlay = document.querySelector<HTMLElement>(".ws-modal__overlay")!;
+  fireEvent.pointerDown(overlay);
+  fireEvent.pointerUp(overlay);
+  fireEvent.click(overlay);
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  await waitFor(() => expect(glow()).toBe(DEFAULT_GLOW));
+  expect(patches).toEqual([]);
+});
+
+it("pendant l'enregistrement, ni Annuler, ni X, ni Echap ne ferment la fenetre", async () => {
+  let release: () => void = () => undefined;
+  server.use(
+    http.patch("*/api/workspace", async ({ request }) => {
+      const body = (await request.json()) as Record<string, unknown>;
+      patches.push(body);
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      workspace = { ...workspace, ...(body as object) };
+      return HttpResponse.json(workspace);
+    }),
+  );
+  mount();
+  const dialog = await openEditor();
+  fireEvent.click(within(dialog).getByRole("radio", { name: /Océan/ }));
+  fireEvent.click(within(dialog).getByRole("button", { name: "Enregistrer" }));
+  await waitFor(() => expect(patches).toHaveLength(1));
+  expect(within(dialog).getByRole("button", { name: "Annuler" })).toBeDisabled();
+  expect(within(dialog).getByRole("button", { name: "Fermer" })).toBeDisabled();
+  fireEvent.keyDown(dialog, { key: "Escape" });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Annuler" }));
+  expect(screen.getByRole("dialog", { name: "Modifier l'espace" })).toBeInTheDocument();
+  // L'apercu reste celui en cours d'enregistrement.
+  expect(glow()).toBe(OCEAN_GLOW);
+  release();
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  await waitFor(() => expect(glow()).toBe(OCEAN_GLOW));
+});
+
+it("PATCH reussi puis image refusee : message explicite, fenetre ouverte, second essai sans renvoyer le nom", async () => {
+  server.use(http.put("*/api/workspace/avatar", () => HttpResponse.json({ error: { code: "validation_failed", message: "Image trop petite ou trop allongée : 16 x 16 pixels au moins, rapport 4:1 au plus." } }, { status: 422 })));
+  mount();
+  const dialog = await openEditor();
+  fireEvent.change(within(dialog).getByLabelText("Nom de l'espace"), { target: { value: "Nord" } });
+  const png = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3])], "logo.png", { type: "image/png" });
+  fireEvent.change(within(dialog).getByLabelText("Choisir une image"), { target: { files: [png] } });
+  await waitFor(() => expect(dialog.querySelector<HTMLImageElement>(".ws-modal__avatar img")?.src).toMatch(/^data:image\/png;base64,/));
+  fireEvent.click(within(dialog).getByRole("button", { name: "Enregistrer" }));
+  const alert = await within(dialog).findByRole("alert");
+  expect(alert).toHaveTextContent("Nom et couleurs enregistrés. L'image n'a pas pu être enregistrée : Image trop petite ou trop allongée");
+  expect(screen.getByRole("dialog", { name: "Modifier l'espace" })).toBeInTheDocument();
+  expect(patches).toEqual([{ name: "Nord" }]);
+  expect(workspace.name).toBe("Nord");
+  // Le serveur accepte l'image au second essai : seul l'envoi de l'image repart.
+  server.resetHandlers();
+  await waitFor(() => expect(within(dialog).getByRole("button", { name: "Enregistrer" })).toBeEnabled());
+  fireEvent.click(within(dialog).getByRole("button", { name: "Enregistrer" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(patches).toEqual([{ name: "Nord" }]);
+  expect(uploads).toHaveLength(1);
+});
+
+it("erreur reseau : message « Serveur injoignable », fenetre ouverte", async () => {
+  server.use(http.patch("*/api/workspace", () => HttpResponse.error()));
+  mount();
+  const dialog = await openEditor();
+  fireEvent.change(within(dialog).getByLabelText("Nom de l'espace"), { target: { value: "Nord" } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Enregistrer" }));
+  expect(await within(dialog).findByRole("alert")).toHaveTextContent("Serveur injoignable. Réessayez.");
+  expect(screen.getByRole("dialog", { name: "Modifier l'espace" })).toBeInTheDocument();
+});
+
+it("403 : refus de role et jeton CSRF expire ne donnent pas le meme message", async () => {
+  patchReply = { status: 403, body: { error: { code: "csrf_invalid", message: "x" } } };
+  mount();
+  const dialog = await openEditor();
+  fireEvent.change(within(dialog).getByLabelText("Nom de l'espace"), { target: { value: "Nord" } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Enregistrer" }));
+  const alert = await within(dialog).findByRole("alert");
+  expect(alert).toHaveTextContent("Enregistrement impossible pour le moment. Réessayez.");
+  expect(alert).not.toHaveTextContent(/administrateurs/);
+  patchReply = { status: 403, body: { error: { code: "forbidden", message: "x" } } };
+  fireEvent.click(within(dialog).getByRole("button", { name: "Enregistrer" }));
+  await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent("Seuls les administrateurs et le propriétaire peuvent modifier l'espace."));
+});
+
 it("sous 768 px : l'espace et son crayon sont dans la feuille « Plus »", async () => {
   setViewport(390);
   mount();

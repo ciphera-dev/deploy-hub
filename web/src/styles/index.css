@@ -124,7 +124,8 @@
 .ws-modal__banner-blur { position: absolute; inset: -40px; width: calc(100% + 80px); height: calc(100% + 80px); object-fit: cover; filter: blur(40px) saturate(1.4); opacity: .55; }
 .ws-modal__banner-dots { position: absolute; inset: 0; background-image: radial-gradient(rgba(255,255,255,.12) 1px, transparent 1px); background-size: 12px 12px; mask-image: linear-gradient(180deg,#000,transparent); -webkit-mask-image: linear-gradient(180deg,#000,transparent); }
 .ws-modal__banner-fade { position: absolute; inset: 0; background: linear-gradient(180deg, transparent 30%, #0f0f11); }
-.ws-modal__eyebrow { position: absolute; top: 18px; left: 22px; margin: 0; font: 500 11px/1 var(--font-sans); letter-spacing: .08em; text-transform: uppercase; color: rgba(255,255,255,.75); }
+/* Intitule sur un voile sombre : contraste >= 4,5:1 sur tout bandeau (pastille jaune/orange, theme clair, image). */
+.ws-modal__eyebrow { position: absolute; top: 14px; left: 18px; margin: 0; padding: 5px 9px; border-radius: 99px; background: rgba(0,0,0,.6); font: 500 11px/1 var(--font-sans); letter-spacing: .08em; text-transform: uppercase; color: #fff; }
 .ws-modal__close { position: absolute; top: 14px; right: 14px; width: 30px; height: 30px; border-radius: 99px; border: 0; cursor: pointer; background: rgba(0,0,0,.35); color: #fff; display: flex; align-items: center; justify-content: center; }
 .ws-modal__identity { position: relative; margin-top: -40px; padding: 0 22px; display: flex; align-items: flex-end; gap: 16px; }
 .ws-modal__avatar { position: relative; flex: none; width: 80px; height: 80px; padding: 4px; border: 0; border-radius: 22px; background: #0f0f11; cursor: pointer; }
@@ -149,6 +150,8 @@
 .ws-drop__browse { flex: none; height: 30px; padding: 0 12px; border-radius: 8px; display: flex; align-items: center; border: 1px solid var(--border-strong); font: 500 12px/1 var(--font-sans); color: var(--text-body); }
 .ws-colors { display: flex; align-items: center; gap: 10px; margin-top: 2px; }
 .ws-colors__label { font: 400 12px/1 var(--font-sans); color: var(--text-subtle); }
+.ws-colors__group { display: flex; align-items: center; gap: 10px; }
+.ws-color:focus-visible, .ws-theme:focus-visible { outline: 2px solid #ededed; outline-offset: 2px; }
 .ws-color { width: 22px; height: 22px; border-radius: 99px; border: 0; padding: 0; cursor: pointer; transition: box-shadow .15s; }
 .ws-color[aria-checked="true"] { box-shadow: 0 0 0 2px #0f0f11, 0 0 0 4px #ededed; }
 .ws-themes { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
@@ -175,6 +178,9 @@
   .ws-drop__browse { display: none; }
   .ws-modal__body, .ws-modal__footer { padding-left: 16px; padding-right: 16px; }
   .ws-modal__identity { padding: 0 16px; }
+  /* Mention sur sa ligne, puis « Annuler » et « Enregistrer » cote a cote, a parts egales. */
+  .ws-modal__visibility { flex-basis: 100%; }
+  .ws-modal__footer > button { flex: 1 1 0; justify-content: center; }
 }
 
 /* Focus clavier lisible sur fond sombre : en-tete et barre d'onglets. */

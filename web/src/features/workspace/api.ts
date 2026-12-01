@@ -13,6 +13,7 @@ export const WORKSPACE_AVATAR_MAX_BYTES = 512 * 1024;
 export type Outcome = { ok: true } | { ok: false; message: string };
 
 const UNREACHABLE = "Serveur injoignable. Réessayez.";
+const FORBIDDEN = "Seuls les administrateurs et le propriétaire peuvent modifier l'espace.";
 
 function serverMessage(error: unknown): string | undefined {
   const message = (error as { error?: { message?: unknown } } | undefined)?.error?.message;
@@ -44,7 +45,8 @@ export async function updateWorkspace(body: UpdateWorkspace): Promise<SaveOutcom
   }
   if (result.data) return { ok: true, workspace: result.data };
   const { status } = result.response;
-  if (status === 403) return { ok: false, message: "Seuls les administrateurs et le propriétaire peuvent modifier l'espace." };
+  // 403 de role seulement : un 403 CSRF (jeton expire) n'est pas un refus de droits.
+  if (status === 403 && errorCode(result.error) === "forbidden") return { ok: false, message: FORBIDDEN };
   if (status === 422) return { ok: false, message: serverMessage(result.error) ?? "Valeur refusée." };
   return { ok: false, message: "Enregistrement impossible pour le moment. Réessayez." };
 }
@@ -113,7 +115,7 @@ export async function uploadWorkspaceAvatar(file: File): Promise<Outcome> {
   if (status === 413) return { ok: false, message: "L'image dépasse 512 Ko." };
   if (status === 415 || status === 422) return { ok: false, message: serverMessage(result.error) ?? "Image refusée." };
   if (status === 429) return { ok: false, message: serverMessage(result.error) ?? "Trop d'envois d'image. Réessayez dans une minute." };
-  if (status === 403 && errorCode(result.error) === "forbidden") return { ok: false, message: "Seuls les administrateurs et le propriétaire peuvent modifier l'espace." };
+  if (status === 403 && errorCode(result.error) === "forbidden") return { ok: false, message: FORBIDDEN };
   return { ok: false, message: "Envoi de l'image impossible pour le moment. Réessayez." };
 }
 
@@ -121,7 +123,9 @@ export async function uploadWorkspaceAvatar(file: File): Promise<Outcome> {
 export async function deleteWorkspaceAvatar(): Promise<Outcome> {
   try {
     const result = await api.DELETE("/api/workspace/avatar");
-    return result.response.ok ? { ok: true } : { ok: false, message: "Suppression de l'image impossible pour le moment. Réessayez." };
+    if (result.response.ok) return { ok: true };
+    if (result.response.status === 403 && errorCode(result.error) === "forbidden") return { ok: false, message: FORBIDDEN };
+    return { ok: false, message: "Suppression de l'image impossible pour le moment. Réessayez." };
   } catch {
     return { ok: false, message: UNREACHABLE };
   }

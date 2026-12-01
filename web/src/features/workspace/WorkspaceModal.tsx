@@ -1,4 +1,4 @@
-import { Dialog } from "radix-ui";
+import { Dialog, RadioGroup } from "radix-ui";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type DragEvent, type RefObject } from "react";
 
 import { Button, Icon } from "@/design-system";
@@ -137,14 +137,29 @@ export function WorkspaceModal({ workspace, onClose, onSaved, returnFocus }: Wor
     await onSaved(updated);
     setSaving(false);
     if (!avatar.ok) {
-      setError(avatar.message);
+      // Enregistrement partiel : Annuler ne defait plus le nom ni les couleurs, le dire.
+      setError(updated ? `Nom et couleurs enregistrés. L'image n'a pas pu être enregistrée : ${avatar.message}` : avatar.message);
       return;
     }
     onClose();
   };
+  // Pas de fermeture pendant l'enregistrement (X, overlay, Echap, Annuler) : la requete en vol
+  // appliquerait son theme apres la restauration du theme enregistre.
+  const close = () => {
+    if (!saving) onClose();
+  };
+
+  const themeChoices = [...PRESETS.map((p) => ({ id: p.id, name: p.name })), { id: "custom" as const, name: "Personnalisé" }];
+  const pickPreset = (id: string) => {
+    if (id === "custom") pickTheme({ preset: "custom", colors: [...custom] });
+    else {
+      const preset = PRESETS.find((p) => p.id === id);
+      if (preset) pickTheme({ preset: preset.id });
+    }
+  };
 
   return (
-    <Dialog.Root open onOpenChange={(open) => { if (!open) onClose(); }}>
+    <Dialog.Root open onOpenChange={(open) => { if (!open) close(); }}>
       <Dialog.Portal>
         <Dialog.Overlay className="ws-modal__overlay" />
         <Dialog.Content
@@ -163,7 +178,7 @@ export function WorkspaceModal({ workspace, onClose, onSaved, returnFocus }: Wor
           <Banner theme={theme} color={color} logo={logo} />
           <Dialog.Title className="ws-modal__eyebrow">Modifier l'espace</Dialog.Title>
           <Dialog.Close asChild>
-            <button type="button" className="ws-modal__close" aria-label="Fermer">
+            <button type="button" className="ws-modal__close" aria-label="Fermer" disabled={saving}>
               <Icon name="X" size={15} />
             </button>
           </Dialog.Close>
@@ -244,11 +259,16 @@ export function WorkspaceModal({ workspace, onClose, onSaved, returnFocus }: Wor
                 }}
               />
               {!logo && (
-                <div className="ws-colors" role="radiogroup" aria-label="Couleur de l'avatar">
-                  <span className="ws-colors__label">Ou une couleur</span>
-                  {Array.from({ length: AVATAR_COLORS }, (_, i) => (
-                    <button key={i} type="button" role="radio" aria-checked={color === i} aria-label={`Couleur ${i + 1}`} className={`ws-color ${gradClass(i)}`} onClick={() => setColor(i)} />
-                  ))}
+                <div className="ws-colors">
+                  <span className="ws-colors__label" aria-hidden="true">
+                    Ou une couleur
+                  </span>
+                  {/* Groupe radio (Radix) : un seul arret de tabulation, fleches pour changer. */}
+                  <RadioGroup.Root className="ws-colors__group" aria-label="Couleur de l'avatar" orientation="horizontal" value={String(color)} onValueChange={(v) => setColor(Number(v))}>
+                    {Array.from({ length: AVATAR_COLORS }, (_, i) => (
+                      <RadioGroup.Item key={i} value={String(i)} aria-label={`Couleur ${i + 1}`} className={`ws-color ${gradClass(i)}`} />
+                    ))}
+                  </RadioGroup.Root>
                 </div>
               )}
             </div>
@@ -263,21 +283,21 @@ export function WorkspaceModal({ workspace, onClose, onSaved, returnFocus }: Wor
                   </button>
                 )}
               </div>
-              <div className="ws-themes" role="radiogroup" aria-label="Couleurs du dashboard">
-                {[...PRESETS.map((p) => ({ id: p.id, name: p.name })), { id: "custom" as const, name: "Personnalisé" }].map((p) => {
+              <RadioGroup.Root className="ws-themes" aria-label="Couleurs du dashboard" value={theme.preset} onValueChange={pickPreset}>
+                {themeChoices.map((p) => {
                   const t: WorkspaceTheme = p.id === "custom" ? { preset: "custom", colors: [...custom] } : { preset: p.id };
                   const on = theme.preset === p.id;
                   return (
-                    <button key={p.id} type="button" role="radio" aria-checked={on} className="ws-theme" onClick={() => pickTheme(t)}>
+                    <RadioGroup.Item key={p.id} value={p.id} className="ws-theme">
                       <ThemeSwatch theme={t} />
                       <span className="ws-theme__name">
                         {on && <Icon name="Check" size={11} />}
                         {p.name}
                       </span>
-                    </button>
+                    </RadioGroup.Item>
                   );
                 })}
-              </div>
+              </RadioGroup.Root>
               {theme.preset === "custom" && (
                 <div className="ws-custom">
                   {([0, 1] as const).map((i) => (
@@ -307,7 +327,9 @@ export function WorkspaceModal({ workspace, onClose, onSaved, returnFocus }: Wor
               <Icon name="Users" size={13} />
               Visible par tous les membres
             </span>
-            <Button onClick={onClose}>Annuler</Button>
+            <Button disabled={saving} onClick={close}>
+              Annuler
+            </Button>
             <Button variant="inverse" disabled={!trimmed || saving} onClick={() => void save()}>
               {saving ? "Enregistrement…" : "Enregistrer"}
             </Button>
