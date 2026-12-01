@@ -266,6 +266,7 @@ export function ProjectVariables({ project }: { project: Project }) {
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       <div style={{ display: "flex", alignItems: "center", gap: 10, paddingLeft: 12 }}>
         <Tabs
+          label="Environnement des variables"
           tabs={envs.map((e) => ({ value: e, label: envLabel(e), count: e === env ? own.length : undefined }))}
           value={env}
           onChange={(e) => {

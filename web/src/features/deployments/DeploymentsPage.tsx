@@ -60,6 +60,7 @@ export function DeploymentsPage() {
       </div>
       <div style={{ paddingLeft: 12, marginTop: 6 }}>
         <Tabs
+          label="Filtrer les déploiements par état"
           tabs={[
             { value: "all", label: "Tous", count: count("all") },
             { value: "run", label: "En cours", count: count("run") },

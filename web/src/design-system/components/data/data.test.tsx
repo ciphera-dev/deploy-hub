@@ -96,4 +96,13 @@ describe("Tabs", () => {
     expect(onChange).toHaveBeenCalledWith("c");
     expect(document.activeElement).toBe(screen.getByRole("tab", { name: "c" }));
   });
+  it("le nom lu separe le libelle du compteur et la barre porte son nom", () => {
+    render(<Tabs tabs={tabs} value="a" label="Filtrer la liste" />);
+    expect(screen.getByRole("tablist", { name: "Filtrer la liste" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "B, 3" })).toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: "B3" })).not.toBeInTheDocument();
+    // Sans compteur, le nom reste le libelle seul ; l'affichage ne change pas.
+    expect(screen.getByRole("tab", { name: "a" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "B, 3" })).toHaveTextContent("B3");
+  });
 });

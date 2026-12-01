@@ -97,6 +97,7 @@ export function ProjectsList({ open }: { open: (id: string) => void }) {
 
       <div className="proj-tabs">
         <Tabs
+          label="Filtrer les projets par état"
           tabs={[{ value: "all", label: "Tous", count: all.length }, ...CATEGORIES.map((c) => ({ ...c, count: all.filter(inTab(c.value)).length }))]}
           value={tab}
           onChange={(v) => setTab(v as Filter)}

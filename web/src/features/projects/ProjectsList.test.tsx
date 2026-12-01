@@ -82,8 +82,10 @@ it("R63 : un échec avant ou pendant le build n'est plus « Pas encore déployé
 it("onglets d'après l'état réel, avec compteurs ; l'environnement reste une information de la ligne", async () => {
   renderList();
   await screen.findByText("ciphera-web");
-  const tabs = screen.getByRole("tablist");
-  expect(within(tabs).getAllByRole("tab").map((t) => t.textContent)).toEqual(["Tous12", "En ligne3", "En cours1", "En erreur5", "Arrêtés1", "Jamais déployés2"]);
+  const tabs = screen.getByRole("tablist", { name: "Filtrer les projets par état" });
+  // Nom lu par un lecteur d'ecran : libelle et compteur separes (« En ligne, 3 »), dans l'ordre.
+  const names = ["Tous, 12", "En ligne, 3", "En cours, 1", "En erreur, 5", "Arrêtés, 1", "Jamais déployés, 2"];
+  expect(within(tabs).getAllByRole("tab")).toEqual(names.map((name) => within(tabs).getByRole("tab", { name })));
   expect(within(tabs).queryByRole("tab", { name: /Production/ })).not.toBeInTheDocument();
   expect(within(rowOf("trading-signals")).getByText("production · Compose · main")).toBeInTheDocument();
   const pick = (name: RegExp) => fireEvent.click(within(tabs).getByRole("tab", { name }));
@@ -106,8 +108,7 @@ it("un onglet vide reste visible avec 0 et affiche « Aucun projet dans cette vu
   projects = PROJECT_SUMMARIES.filter((p) => p.status !== "stopped");
   renderList();
   await screen.findByText("ciphera-web");
-  const stopped = within(screen.getByRole("tablist")).getByRole("tab", { name: /Arrêtés/ });
-  expect(stopped.textContent).toBe("Arrêtés0");
+  const stopped = within(screen.getByRole("tablist")).getByRole("tab", { name: "Arrêtés, 0" });
   fireEvent.click(stopped);
   expect(screen.getByText("Aucun projet dans cette vue.")).toBeInTheDocument();
 });
