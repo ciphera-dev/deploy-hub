@@ -1,14 +1,58 @@
-import type { Build, ProjectStatus, Source } from "./api";
+import type { DeploymentStage } from "@/features/deployments/api";
+
+import type { Build, LastFailure, ProjectStatus, Source } from "./api";
 
 export const STATUS_VIEW: Record<ProjectStatus, { dot: "ok" | "error" | "pending" | "off"; label: string }> = {
   none: { dot: "off", label: "Pas encore déployé" },
   building: { dot: "pending", label: "Build en cours" },
   running: { dot: "ok", label: "En ligne" },
-  failed: { dot: "error", label: "Échec du build" },
+  failed: { dot: "error", label: "Échec du déploiement" },
   stopped: { dot: "off", label: "Arrêté" },
   unreachable: { dot: "error", label: "Serveur injoignable" },
   down: { dot: "error", label: "Hors ligne" },
 };
+
+/** Échec nommé d'après l'étape en cause : « Échec du build » seulement si c'est le build. */
+const FAILED_AT: Record<DeploymentStage, string> = {
+  clone: "Échec du clonage",
+  build: "Échec du build",
+  image: "Échec de l'image",
+  start: "Échec du démarrage",
+  healthcheck: "Échec du healthcheck",
+  switch: "Échec de la bascule",
+};
+
+/** Libellé d'un échec de déploiement ; générique si l'étape est inconnue (échec avant toute étape). */
+export const failureLabel = (failure: LastFailure | null | undefined): string => (failure?.stage ? FAILED_AT[failure.stage] : "Échec du déploiement");
+
+/** Libellé du statut d'un projet : un échec est nommé d'après son étape. */
+export function statusLabel(p: { status: ProjectStatus; last_failure?: LastFailure | null }): string {
+  return p.status === "failed" ? failureLabel(p.last_failure) : STATUS_VIEW[p.status].label;
+}
+
+/** Une version précédente sert encore alors que le dernier déploiement a échoué (indice à afficher). */
+export const failedBehindOnline = (p: { status: ProjectStatus; last_failure?: LastFailure | null }): boolean => p.status !== "failed" && p.status !== "building" && p.status !== "none" && !!p.last_failure;
+
+/** Onglets de la liste, d'après l'état réel (et non l'environnement). */
+export type ProjectCategory = "online" | "progress" | "error" | "stopped" | "never";
+
+export const CATEGORY_OF: Record<ProjectStatus, ProjectCategory> = {
+  running: "online",
+  building: "progress",
+  failed: "error",
+  down: "error",
+  unreachable: "error",
+  stopped: "stopped",
+  none: "never",
+};
+
+export const CATEGORIES: { value: ProjectCategory; label: string }[] = [
+  { value: "online", label: "En ligne" },
+  { value: "progress", label: "En cours" },
+  { value: "error", label: "En erreur" },
+  { value: "stopped", label: "Arrêtés" },
+  { value: "never", label: "Jamais déployés" },
+];
 
 export function buildLabel(build: Build | null | undefined): string {
   if (!build) return "Image";

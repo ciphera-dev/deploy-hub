@@ -11,7 +11,7 @@ export const SERVICE_STATE_VIEW: Record<ServiceState, { dot: "ok" | "error" | "p
   deploying: { dot: "pending", label: "Build en cours" },
   running: { dot: "ok", label: "En ligne" },
   stopped: { dot: "off", label: "Arrêté" },
-  failed: { dot: "error", label: "Échec du build" },
+  failed: { dot: "error", label: "Échec du déploiement" },
   unreachable: { dot: "error", label: "Serveur injoignable" },
   down: { dot: "error", label: "Hors ligne" },
 };

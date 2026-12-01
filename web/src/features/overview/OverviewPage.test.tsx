@@ -54,7 +54,7 @@ it("rendu à partir des fixtures de Pages2.jsx#OverviewV2 : en-tête, à traiter
   expect(within(hero).getByText("14")).toBeInTheDocument();
   const todo = within(hero).getByRole("region", { name: "À traiter" });
   expect(within(todo).getByText("billing-api")).toBeInTheDocument();
-  expect(within(todo).getByText("Dernier build en échec")).toBeInTheDocument();
+  expect(within(todo).getByText("Dernier déploiement en échec")).toBeInTheDocument();
   expect(within(todo).getByText("Agent injoignable")).toBeInTheDocument();
 
   const kpis = screen.getByRole("region", { name: "Indicateurs" });

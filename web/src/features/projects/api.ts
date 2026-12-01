@@ -8,6 +8,7 @@ export type NewProject = components["schemas"]["NewProject"];
 export type Source = components["schemas"]["Source"];
 export type Build = components["schemas"]["Build"];
 export type ProjectStatus = components["schemas"]["ProjectStatus"];
+export type LastFailure = components["schemas"]["LastFailure"];
 
 export const PROJECTS_QUERY_KEY = ["projects"] as const;
 export const projectQueryKey = (id: string) => ["projects", id] as const;

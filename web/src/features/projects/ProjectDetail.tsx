@@ -8,7 +8,7 @@ import { useDeploymentActions } from "@/features/deployments/useDeploymentAction
 import { projectQueryKey, type Project } from "./api";
 import { DeleteProjectModal, useCanDeleteProject } from "./DeleteProjectModal";
 import { restartProject } from "./git/api";
-import { sourceLabel, STATUS_VIEW } from "./format";
+import { failedBehindOnline, sourceLabel, statusLabel, STATUS_VIEW } from "./format";
 
 // Projects.jsx#ProjectDetail : en-tete et onglets. Les onglets deviennent des
 // routes enfants ; ceux dont l'ecran arrive plus tard sont portes mais
@@ -107,7 +107,13 @@ export function ProjectDetail({ project, children }: { project: Project; childre
               <Select options={environments} value={environments[0]} />
             </div>
             <div style={{ display: "flex", gap: 18, alignItems: "center", font: "400 12px/1 var(--font-sans)", color: "var(--text-subtle)" }}>
-              <StatusDot status={status.dot} label={status.label} />
+              <StatusDot status={status.dot} label={statusLabel(project)} />
+              {failedBehindOnline(project) && (
+                <span data-hint="last-failure" style={{ display: "flex", gap: 5, alignItems: "center", color: "#f87171" }}>
+                  <Icon name="TriangleExclamationPoint" size={12} color="#f87171" />
+                  Dernier déploiement en échec
+                </span>
+              )}
               <span style={{ display: "flex", gap: 6, alignItems: "center" }}>
                 <Icon name={project.source.type === "git" ? "GitBranch" : "Container"} size={13} />
                 <span style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}>{sourceLabel(project.source)}</span>

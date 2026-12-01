@@ -11,12 +11,19 @@ import { PROJECT_SUMMARIES } from "@/mocks/fixtures/projects";
 import { ProjectsList } from "./ProjectsList";
 
 let projects: typeof PROJECT_SUMMARIES;
-const server = setupServer(http.get("*/api/projects", () => HttpResponse.json(projects)));
+let listCalls = 0;
+const server = setupServer(
+  http.get("*/api/projects", () => {
+    listCalls += 1;
+    return HttpResponse.json(projects);
+  }),
+);
 
 beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 afterAll(() => server.close());
 beforeEach(() => {
   projects = PROJECT_SUMMARIES;
+  listCalls = 0;
   setCsrfToken("csrf-1");
 });
 afterEach(() => server.resetHandlers());
@@ -41,6 +48,7 @@ it("affiche une ligne par projet avec statut, build et branche", async () => {
   expect(web.getByText("production · Railpack · main")).toBeInTheDocument();
   expect(web.getByText("En ligne")).toBeInTheDocument();
   expect(within(rowOf("billing-api")).getByText("Échec du build")).toBeInTheDocument();
+  expect(within(rowOf("marketing-site")).getByText("Pas encore déployé")).toBeInTheDocument();
   expect(within(rowOf("dashboard-v2")).getByText("Build en cours")).toBeInTheDocument();
   expect(within(rowOf("marketing-site")).getByText("production · Compose · develop")).toBeInTheDocument();
   expect(within(rowOf("cache")).getByText("production · Image")).toBeInTheDocument();
@@ -48,26 +56,97 @@ it("affiche une ligne par projet avec statut, build et branche", async () => {
   expect(document.body.textContent).not.toContain("ciphera.app");
 });
 
-it("les onglets filtrent par erreur ; seul l'environnement production existe", async () => {
+const shown = () => [...document.querySelectorAll("[data-project]")].map((r) => r.getAttribute("data-project")).sort();
+
+it("R63 : un échec avant ou pendant le build n'est plus « Pas encore déployé », libellé selon l'étape", async () => {
+  renderList();
+  await screen.findByText("trading-signals");
+  // Refus de la politique Compose au premier déploiement (étape build).
+  const trading = within(rowOf("trading-signals"));
+  expect(trading.getByText("Échec du build")).toBeInTheDocument();
+  expect(trading.queryByText("Pas encore déployé")).not.toBeInTheDocument();
+  // Échec avant toute étape : libellé générique, jamais « build ».
+  expect(within(rowOf("status-page")).getByText("Échec du déploiement")).toBeInTheDocument();
+  // Ancienne version en ligne, nouvelle en échec : en ligne, avec l'indice.
+  const docs = within(rowOf("docs"));
+  expect(docs.getByText("En ligne")).toBeInTheDocument();
+  expect(docs.getByText("Dernier déploiement en échec")).toBeInTheDocument();
+  expect(within(rowOf("ciphera-web")).queryByText("Dernier déploiement en échec")).not.toBeInTheDocument();
+  expect(within(rowOf("billing-api")).queryByText("Dernier déploiement en échec")).not.toBeInTheDocument();
+  expect(within(rowOf("edge-proxy")).getByText("Serveur injoignable")).toBeInTheDocument();
+  expect(within(rowOf("mailer")).getByText("Hors ligne")).toBeInTheDocument();
+  expect(within(rowOf("metrics-worker")).getByText("Arrêté")).toBeInTheDocument();
+});
+
+it("onglets d'après l'état réel, avec compteurs ; l'environnement reste une information de la ligne", async () => {
   renderList();
   await screen.findByText("ciphera-web");
   const tabs = screen.getByRole("tablist");
-  expect(within(tabs).getAllByRole("tab").map((t) => t.textContent)).toEqual(["Tous6", "Production6", "En erreur1"]);
-  fireEvent.click(within(tabs).getByRole("tab", { name: /En erreur/ }));
-  expect(screen.getByText("billing-api")).toBeInTheDocument();
-  expect(screen.queryByText("ciphera-web")).not.toBeInTheDocument();
+  expect(within(tabs).getAllByRole("tab").map((t) => t.textContent)).toEqual(["Tous12", "En ligne3", "En cours1", "En erreur5", "Arrêtés1", "Jamais déployés2"]);
+  expect(within(tabs).queryByRole("tab", { name: /Production/ })).not.toBeInTheDocument();
+  expect(within(rowOf("trading-signals")).getByText("production · Compose · main")).toBeInTheDocument();
+  const pick = (name: RegExp) => fireEvent.click(within(tabs).getByRole("tab", { name }));
+  pick(/En ligne/);
+  expect(shown()).toEqual(["auth-service", "ciphera-web", "docs"]);
+  pick(/En cours/);
+  expect(shown()).toEqual(["dashboard-v2"]);
+  pick(/En erreur/);
+  expect(shown()).toEqual(["billing-api", "edge-proxy", "mailer", "status-page", "trading-signals"]);
+  pick(/Arrêtés/);
+  expect(shown()).toEqual(["metrics-worker"]);
+  pick(/Jamais déployés/);
+  expect(shown()).toEqual(["cache", "marketing-site"]);
+  expect(within(tabs).getByRole("tab", { name: /Jamais déployés/ })).toHaveAttribute("aria-selected", "true");
+  pick(/Tous/);
+  expect(shown()).toHaveLength(12);
+});
+
+it("un onglet vide reste visible avec 0 et affiche « Aucun projet dans cette vue. »", async () => {
+  projects = PROJECT_SUMMARIES.filter((p) => p.status !== "stopped");
+  renderList();
+  await screen.findByText("ciphera-web");
+  const stopped = within(screen.getByRole("tablist")).getByRole("tab", { name: /Arrêtés/ });
+  expect(stopped.textContent).toBe("Arrêtés0");
+  fireEvent.click(stopped);
+  expect(screen.getByText("Aucun projet dans cette vue.")).toBeInTheDocument();
+});
+
+it("la liste est relue tant qu'un déploiement est en cours : l'échec apparaît sans recharger", async () => {
+  const fresh = { ...PROJECT_SUMMARIES[6]!, status: "building" as const, last_failure: null };
+  projects = [fresh];
+  renderList();
+  await screen.findByText("trading-signals");
+  expect(within(rowOf("trading-signals")).getByText("Build en cours")).toBeInTheDocument();
+  projects = [PROJECT_SUMMARIES[6]!];
+  await waitFor(() => expect(within(rowOf("trading-signals")).getByText("Échec du build")).toBeInTheDocument(), { timeout: 5000 });
+  const calls = listCalls;
+  // Plus rien en cours : plus de relecture.
+  await new Promise((r) => setTimeout(r, 3500));
+  expect(listCalls).toBe(calls);
+}, 12_000);
+
+it("fermer la modale de création relit la liste (le premier déploiement part après la création)", async () => {
+  renderList();
+  await screen.findByText("ciphera-web");
+  const before = listCalls;
+  fireEvent.click(screen.getByRole("button", { name: "Importer un dépôt" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Annuler" }));
+  await waitFor(() => expect(listCalls).toBeGreaterThan(before));
 });
 
 it("déplier un projet en échec montre le bandeau, pas un projet en ligne", async () => {
   renderList();
   await screen.findByText("billing-api");
   fireEvent.click(screen.getByText("billing-api"));
-  expect(screen.getByText(/Le dernier build a échoué/)).toBeInTheDocument();
+  expect(screen.getByText("Le dernier déploiement a échoué à l'étape Build. Aucune version n'est en ligne.")).toBeInTheDocument();
   expect(screen.getByText("ciphera/billing")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Relancer" })).toBeDisabled();
   fireEvent.click(screen.getByText("ciphera-web"));
-  expect(screen.queryByText(/Le dernier build a échoué/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/Le dernier déploiement a échoué/)).not.toBeInTheDocument();
   expect(screen.getByText("ciphera/web")).toBeInTheDocument();
+  // En ligne malgré l'échec de la nouvelle version : le bandeau le dit.
+  fireEvent.click(screen.getByText("docs"));
+  expect(screen.getByText("Le dernier déploiement a échoué à l'étape Healthcheck. La version précédente reste en ligne.")).toBeInTheDocument();
 });
 
 it("« Gérer » ouvre le projet", async () => {
@@ -83,7 +162,7 @@ it("trie par nom au clic sur l'en-tête", async () => {
   const names = () => [...document.querySelectorAll("[data-project]")].map((r) => r.getAttribute("data-project"));
   expect(names()[0]).toBe("auth-service");
   fireEvent.click(screen.getByRole("button", { name: /Détails/ }));
-  expect(names()[0]).toBe("marketing-site");
+  expect(names()[0]).toBe("trading-signals");
 });
 
 it("liste vide : message, et l'import ouvre la modale", async () => {

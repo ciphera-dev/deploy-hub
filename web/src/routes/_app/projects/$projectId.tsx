@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { createFileRoute, Link, Outlet } from "@tanstack/react-router";
 
+import { POLL_MS } from "@/features/deployments/api";
 import { fetchProject, projectQueryKey } from "@/features/projects/api";
 import { ProjectDetail } from "@/features/projects/ProjectDetail";
 import { ApiError } from "@/lib/api/errors";
@@ -12,7 +13,8 @@ export const Route = createFileRoute("/_app/projects/$projectId")({
 
 function ProjectLayout() {
   const { projectId } = Route.useParams();
-  const project = useQuery({ queryKey: projectQueryKey(projectId), queryFn: () => fetchProject(projectId) });
+  // Relu tant qu'un déploiement est en cours : l'en-tête passe en ligne ou en échec sans recharger.
+  const project = useQuery({ queryKey: projectQueryKey(projectId), queryFn: () => fetchProject(projectId), refetchInterval: (q) => (q.state.data?.status === "building" ? POLL_MS : false) });
   if (project.isPending) return null;
   if (!project.data) {
     const missing = project.error instanceof ApiError && project.error.status === 404;

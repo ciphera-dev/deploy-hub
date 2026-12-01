@@ -5,21 +5,24 @@ import cloudflareMark from "@/assets/images/cloudflare/cloudflare-mark.png";
 import githubMark from "@/assets/images/connectors/github-mark.png";
 import supabaseMark from "@/assets/images/connectors/supabase-mark.png";
 import { Button, Icon, Menu, Tabs, type IconName } from "@/design-system";
+import { POLL_MS } from "@/features/deployments/api";
+import { stageLabel } from "@/features/deployments/format";
 
 import { fetchProjects, PROJECTS_QUERY_KEY, type ProjectSummary } from "./api";
-import { branchOf, buildLabel, sourceLabel, STATUS_VIEW, timeAgo } from "./format";
+import { branchOf, buildLabel, CATEGORIES, CATEGORY_OF, failedBehindOnline, sourceLabel, statusLabel, timeAgo, type ProjectCategory } from "./format";
 import { NewProjectModal } from "./NewProjectModal";
+import "./projects.css";
 
 // Pages2.jsx#ProjectsListV2. Differences avec la maquette, faute de donnees en
 // v0.1 : pas de colonne Domaine (aucun domaine tant que les domaines ne sont
 // pas branches), « Mis à jour » a la place de « Déployé », pas de serveur ;
-// onglets Preview et Staging retires (un seul environnement : production) ;
-// actions de menu sans endpoint desactivees.
+// onglets Preview et Staging retires (un seul environnement : production,
+// affiche dans la ligne et non comme filtre) ; onglets d'apres l'etat reel
+// (R63) ; actions de menu sans endpoint desactivees.
 
 const lbl: CSSProperties = { font: "400 12px/1 var(--font-sans)", color: "var(--text-subtle)" };
 const hair = "1px solid var(--border-subtle)";
 const card: CSSProperties = { borderRadius: "var(--radius-xl)", border: "1px solid var(--border-default)", background: "var(--surface-app)" };
-const COLS = "28px minmax(0,1.6fr) minmax(0,1fr) 120px 136px";
 
 const mono = (v: string, color = "var(--text-body)", size = 12) => <span style={{ font: `400 ${size}px/1 var(--font-mono)`, color, whiteSpace: "nowrap" }}>{v}</span>;
 
@@ -34,12 +37,14 @@ const ST_ICON = {
   down: ["CircleX", "#f87171"],
 } as const;
 
-type Filter = "all" | "Production" | "err";
+type Filter = "all" | ProjectCategory;
 type SortKey = "name" | "status" | "updated_at";
 
 export function ProjectsList({ open }: { open: (id: string) => void }) {
   const queryClient = useQueryClient();
-  const projects = useQuery({ queryKey: PROJECTS_QUERY_KEY, queryFn: fetchProjects });
+  // Relue tant qu'un deploiement est en cours : l'echec (ou la mise en ligne)
+  // apparait sans recharger la page.
+  const projects = useQuery({ queryKey: PROJECTS_QUERY_KEY, queryFn: fetchProjects, refetchInterval: (q) => (q.state.data?.some((p) => p.status === "building") ? POLL_MS : false) });
   const [tab, setTab] = useState<Filter>("all");
   const [expanded, setExpanded] = useState<string | null>(null);
   const [hover, setHover] = useState<string | null>(null);
@@ -47,13 +52,14 @@ export function ProjectsList({ open }: { open: (id: string) => void }) {
   const [creating, setCreating] = useState(false);
 
   const all = projects.data ?? [];
-  const FILTERS: Record<Filter, (p: ProjectSummary) => boolean> = {
-    all: () => true,
-    Production: (p) => p.environment === "production",
-    err: (p) => p.status === "failed" || p.status === "down" || p.status === "unreachable",
-  };
+  const inTab = (f: Filter) => (p: ProjectSummary) => f === "all" || CATEGORY_OF[p.status] === f;
   const key = (p: ProjectSummary) => (sort[0] === "status" ? p.status : p[sort[0]]);
-  const rows = all.filter(FILTERS[tab]).sort((x, y) => (key(x) > key(y) ? 1 : -1) * sort[1]);
+  const rows = all.filter(inTab(tab)).sort((x, y) => (key(x) > key(y) ? 1 : -1) * sort[1]);
+  const closeModal = () => {
+    setCreating(false);
+    // Le premier deploiement part apres la creation : statut relu a la fermeture.
+    void queryClient.invalidateQueries({ queryKey: PROJECTS_QUERY_KEY });
+  };
 
   const head = (k: SortKey, label: string) => (
     <button
@@ -67,10 +73,10 @@ export function ProjectsList({ open }: { open: (id: string) => void }) {
   );
 
   return (
-    <div style={{ padding: "20px 32px 40px 34px", display: "flex", flexDirection: "column", gap: 14 }}>
-      <div style={{ ...card, borderRadius: 18, position: "relative", overflow: "hidden", display: "flex", alignItems: "center", gap: 24, padding: "26px 28px" }}>
+    <div className="proj-page">
+      <div className="proj-hero" style={{ ...card, borderRadius: 18, position: "relative", overflow: "hidden" }}>
         <span style={{ position: "absolute", inset: 0, background: "radial-gradient(50% 140% at 100% 0%,rgba(139,124,246,.16),transparent 70%)", pointerEvents: "none" }} />
-        <span style={{ position: "relative", display: "flex", flexDirection: "column", gap: 10, flex: 1 }}>
+        <span style={{ position: "relative", display: "flex", flexDirection: "column", gap: 10, flex: "1 1 260px", minWidth: 0 }}>
           <span style={{ font: "600 18px/1.2 var(--font-sans)", color: "var(--text-strong)" }}>Déployez un dépôt en quelques secondes</span>
           <span style={{ font: "400 13px/1.55 var(--font-sans)", color: "var(--text-muted)", maxWidth: 520 }}>Importez depuis GitHub : Ciphera détecte le framework, construit l'image et la déploie sur vos serveurs.</span>
         </span>
@@ -88,25 +94,22 @@ export function ProjectsList({ open }: { open: (id: string) => void }) {
         </div>
       </div>
 
-      <div style={{ paddingLeft: 12, marginTop: 6 }}>
+      <div className="proj-tabs">
         <Tabs
-          tabs={[
-            { value: "all", label: "Tous", count: all.length },
-            { value: "Production", label: "Production", count: all.filter(FILTERS.Production).length },
-            { value: "err", label: "En erreur", count: all.filter(FILTERS.err).length },
-          ]}
+          tabs={[{ value: "all", label: "Tous", count: all.length }, ...CATEGORIES.map((c) => ({ ...c, count: all.filter(inTab(c.value)).length }))]}
           value={tab}
           onChange={(v) => setTab(v as Filter)}
+          style={{ minWidth: "max-content" }}
         />
       </div>
 
       <div style={{ ...card, overflow: "visible" }}>
-        <div style={{ display: "grid", gridTemplateColumns: COLS, gap: 16, padding: "14px 16px" }}>
-          <span />
+        <div className="proj-grid proj-grid--head">
+          <span className="proj-col-chevron" />
           {head("name", "Détails")}
-          {head("status", "Statut")}
-          {head("updated_at", "Mis à jour")}
-          <span />
+          <span className="proj-col-status">{head("status", "Statut")}</span>
+          <span className="proj-col-updated">{head("updated_at", "Mis à jour")}</span>
+          <span className="proj-col-actions" />
         </div>
         {projects.isSuccess && rows.length === 0 && (
           <div style={{ borderTop: hair, padding: "28px 16px", ...lbl }}>{all.length === 0 ? "Aucun projet pour l'instant." : "Aucun projet dans cette vue."}</div>
@@ -117,14 +120,18 @@ export function ProjectsList({ open }: { open: (id: string) => void }) {
           const [stIcon, stColor] = ST_ICON[x.status];
           const branch = branchOf(x.source);
           const detail = [x.environment, buildLabel(x.build), branch].filter(Boolean).join(" · ");
+          const behind = failedBehindOnline(x);
           const git = x.source.type === "git" ? x.source : null;
           return (
             <div key={x.id} data-project={x.name} style={{ borderTop: hair }} onMouseEnter={() => setHover(x.id)} onMouseLeave={() => setHover(null)}>
               <div
                 onClick={() => setExpanded(isOpen ? null : x.id)}
-                style={{ display: "grid", gridTemplateColumns: COLS, gap: 16, alignItems: "center", padding: "14px 16px", cursor: "pointer", background: hovered && !isOpen ? "var(--surface-raised)" : "transparent" }}
+                className="proj-grid"
+                style={{ cursor: "pointer", background: hovered && !isOpen ? "var(--surface-raised)" : "transparent" }}
               >
-                <Icon name="ChevronDown" size={15} color="var(--text-muted)" style={{ transform: isOpen ? "rotate(180deg)" : "none", transition: "transform var(--dur-fast)" }} />
+                <span className="proj-col-chevron" style={{ display: "flex" }}>
+                  <Icon name="ChevronDown" size={15} color="var(--text-muted)" style={{ transform: isOpen ? "rotate(180deg)" : "none", transition: "transform var(--dur-fast)" }} />
+                </span>
                 <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
                   <span style={{ width: 40, height: 40, borderRadius: 10, flex: "none", display: "flex", alignItems: "center", justifyContent: "center", background: "var(--surface-selected)" }}>
                     <Icon name={x.build ? FW[x.build.kind] : "Container"} size={18} color="var(--text-strong)" />
@@ -134,14 +141,22 @@ export function ProjectsList({ open }: { open: (id: string) => void }) {
                     <span style={{ ...lbl, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{detail}</span>
                   </div>
                 </div>
-                <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <span className="proj-col-status" style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
                   <Icon name={stIcon} size={16} color={stColor} />
-                  <span style={{ font: "400 13px/1.2 var(--font-sans)", color: "var(--text-body)" }}>{STATUS_VIEW[x.status].label}</span>
+                  <span style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
+                    <span style={{ font: "400 13px/1.2 var(--font-sans)", color: "var(--text-body)" }}>{statusLabel(x)}</span>
+                    {behind && (
+                      <span data-hint="last-failure" style={{ display: "flex", alignItems: "center", gap: 4, font: "400 11px/1.2 var(--font-sans)", color: "#f87171" }}>
+                        <Icon name="TriangleExclamationPoint" size={11} color="#f87171" />
+                        Dernier déploiement en échec
+                      </span>
+                    )}
+                  </span>
                 </span>
-                <span>
+                <span className="proj-col-updated">
                   <span style={{ display: "inline-flex", alignItems: "center", height: 22, padding: "0 8px", borderRadius: 6, background: "var(--surface-selected)", font: "500 12px/1 var(--font-mono)", color: "var(--text-body)" }}>{timeAgo(x.updated_at)}</span>
                 </span>
-                <div style={{ display: "flex", gap: 6, justifyContent: "flex-end", position: "relative" }} onClick={(e) => e.stopPropagation()}>
+                <div className="proj-col-actions" style={{ display: "flex", gap: 6, justifyContent: "flex-end", position: "relative" }} onClick={(e) => e.stopPropagation()}>
                   <Button size="sm" onClick={() => open(x.id)}>
                     Gérer
                   </Button>
@@ -166,16 +181,18 @@ export function ProjectsList({ open }: { open: (id: string) => void }) {
               </div>
               {isOpen && (
                 <div style={{ padding: "0 16px 16px" }}>
-                  {x.status === "failed" && (
-                    <div style={{ display: "flex", alignItems: "center", gap: 12, padding: "14px 18px", borderRadius: 12, background: "rgba(239,68,68,.05)", border: "1px solid rgba(239,68,68,.18)", marginBottom: 10 }}>
+                  {(x.status === "failed" || behind) && (
+                    <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 12, padding: "14px 18px", borderRadius: 12, background: "rgba(239,68,68,.05)", border: "1px solid rgba(239,68,68,.18)", marginBottom: 10 }}>
                       <Icon name="CircleX" size={15} color="#f87171" />
-                      <span style={{ flex: 1, font: "400 12px/1.4 var(--font-sans)", color: "var(--text-body)" }}>Le dernier build a échoué. La version précédente reste en ligne.</span>
+                      <span style={{ flex: "1 1 200px", font: "400 12px/1.4 var(--font-sans)", color: "var(--text-body)" }}>
+                        {x.last_failure?.stage ? `Le dernier déploiement a échoué à l'étape ${stageLabel(x.last_failure.stage)}.` : "Le dernier déploiement a échoué."} {!behind ? "Aucune version n'est en ligne." : x.status === "running" ? "La version précédente reste en ligne." : "La version précédente reste en place."}
+                      </span>
                       <Button size="sm" disabled title="Disponible avec les déploiements">
                         Relancer
                       </Button>
                     </div>
                   )}
-                  <div style={{ display: "grid", gridTemplateColumns: "repeat(4,minmax(0,1fr))", gap: 24, padding: "16px 22px 18px", borderRadius: 12, background: "var(--surface-raised)" }}>
+                  <div className="proj-facts">
                     {(
                       [
                         [x.source.type === "git" ? "Dépôt" : "Image", sourceLabel(x.source)],
@@ -199,9 +216,9 @@ export function ProjectsList({ open }: { open: (id: string) => void }) {
 
       {creating && (
         <NewProjectModal
-          onClose={() => setCreating(false)}
+          onClose={closeModal}
           onOpen={(id) => {
-            setCreating(false);
+            closeModal();
             open(id);
           }}
           onCreated={() => void queryClient.invalidateQueries({ queryKey: PROJECTS_QUERY_KEY })}

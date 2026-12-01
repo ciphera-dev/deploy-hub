@@ -23,7 +23,7 @@ export const PERIOD_LABEL: Record<OverviewPeriod, string> = { "7d": "7 derniers 
 
 /** Ligne « À traiter » : icône, couleur, description et écran cible. */
 export const ISSUE_VIEW: Record<OverviewIssue["kind"], { icon: IconName; color: string; label: string }> = {
-  project_failed: { icon: "CircleX", color: "#f87171", label: "Dernier build en échec" },
+  project_failed: { icon: "CircleX", color: "#f87171", label: "Dernier déploiement en échec" },
   project_down: { icon: "CircleX", color: "#f87171", label: "Service arrêté hors du panneau" },
   server_unreachable: { icon: "Unplug", color: "#e5b454", label: "Agent injoignable" },
 };

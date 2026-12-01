@@ -63,7 +63,7 @@ it("cartes rendues à partir des fixtures : état, image, réseau privé, CPU et
   expect(within(card("worker")).getByText("Arrêté")).toBeInTheDocument();
   expect(within(card("worker")).getByText("worker.internal")).toBeInTheDocument();
   expect(within(card("worker")).getAllByText("—")).toHaveLength(2);
-  expect(within(card("postgres")).getByText("Échec du build")).toBeInTheDocument();
+  expect(within(card("postgres")).getByText("Échec du déploiement")).toBeInTheDocument();
   // Onglet Services actif, avec le nombre de services du projet.
   const nav = screen.getByRole("navigation", { name: "Onglets du projet" });
   expect(within(nav).getByRole("link", { name: /Services/ })).toHaveAttribute("aria-current", "page");

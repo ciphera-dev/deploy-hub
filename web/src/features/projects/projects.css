@@ -1,0 +1,25 @@
+/* Liste des projets (Pages2.jsx#ProjectsListV2) : grille du bureau, repliee
+   sur mobile (< 768 px) sans debordement de la page. */
+
+.proj-page { padding: 20px 32px 40px 34px; display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.proj-hero { display: flex; align-items: center; flex-wrap: wrap; gap: 18px 24px; padding: 26px 28px; }
+
+/* Onglets : defilement horizontal propre quand ils ne tiennent pas. */
+.proj-tabs { padding-left: 12px; margin-top: 6px; overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+.proj-tabs::-webkit-scrollbar { display: none; }
+
+.proj-grid { display: grid; grid-template-columns: 28px minmax(0, 1.6fr) minmax(0, 1fr) 120px 136px; gap: 16px; align-items: center; padding: 14px 16px; }
+.proj-facts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 24px; padding: 16px 22px 18px; border-radius: 12px; background: var(--surface-raised); }
+
+@media (max-width: 767.98px) {
+  .proj-page { padding: 16px 16px 32px; }
+  .proj-hero { padding: 20px; }
+  .proj-tabs { padding-left: 0; margin-right: -16px; padding-right: 16px; }
+  /* Nom et actions sur une ligne, statut en dessous ; chevron et date masques. */
+  .proj-grid { grid-template-columns: minmax(0, 1fr) auto; gap: 10px 12px; }
+  .proj-col-chevron, .proj-col-updated { display: none !important; }
+  .proj-col-status { order: 1; grid-column: 1 / -1; padding-left: 52px; }
+  .proj-grid--head .proj-col-status { padding-left: 0; order: 0; grid-column: auto; }
+  .proj-grid--head .proj-col-actions { display: none; }
+  .proj-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; padding: 16px; }
+}
