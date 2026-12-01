@@ -613,6 +613,18 @@ async fn live_stream_checks_origin_server_limits_and_revocation() {
     drop(open);
     env.streams_drop_to(0).await;
 
+    // Serveur revoque pendant le flux : fermeture (1008), sans reconnexion.
+    let other = server(&env.state, "edge").await.to_string();
+    let mut ws = env.ws(&other, &viewer, Some(&origin)).await.unwrap();
+    sqlx::query("UPDATE servers SET revoked_at = now() WHERE id = $1::uuid")
+        .bind(&other)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    env.state.access.notify();
+    assert_eq!(ws.closed_with().await, Some(1008));
+    env.streams_drop_to(0).await;
+
     // Session supprimee : le flux se ferme (1008).
     let mut ws = env.ws(&id, &viewer, Some(&origin)).await.unwrap();
     sqlx::query("DELETE FROM sessions")
@@ -622,4 +634,45 @@ async fn live_stream_checks_origin_server_limits_and_revocation() {
     env.state.access.notify();
     assert_eq!(ws.closed_with().await, Some(1008));
     env.streams_drop_to(0).await;
+}
+
+/// Un agent ne peut pas faire enregistrer les services Compose d'un
+/// deploiement d'un autre serveur, ni des noms invalides (vide, plus de 128
+/// caracteres, caractere de controle).
+#[tokio::test]
+async fn foreign_deployments_and_invalid_component_names_are_not_stored() {
+    let (state, _pg) = common::state().await;
+    let a = server(&state, "edge-a").await;
+    let b = server(&state, "edge-b").await;
+    let (_, da, sa) = project(&state, a, "shop").await;
+    let mut m = sample(10.0, 0, 0);
+    let component = |deployment_id, service_id, name: &str| ComponentMetrics {
+        deployment_id,
+        service_id,
+        name: name.into(),
+        cpu_percent: 1.0,
+        mem_used_bytes: 1,
+        running: true,
+    };
+    // Envoye par le serveur B pour un deploiement du serveur A : rejete.
+    m.components.push(component(da, sa, "postgres"));
+    assert!(metrics::record(&state.db, b, &m, now()).await.unwrap());
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM component_metrics_raw")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(stored, 0, "deploiement d'un autre serveur");
+
+    // Serveur A : seul le nom valide est garde.
+    let mut m = sample(10.0, 0, 0);
+    let long = "x".repeat(129);
+    for name in ["", long.as_str(), "re\ndis", "worker"] {
+        m.components.push(component(da, sa, name));
+    }
+    assert!(metrics::record(&state.db, a, &m, now()).await.unwrap());
+    let names: Vec<String> = sqlx::query_scalar("SELECT name FROM component_metrics_raw")
+        .fetch_all(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(names, ["worker"]);
 }

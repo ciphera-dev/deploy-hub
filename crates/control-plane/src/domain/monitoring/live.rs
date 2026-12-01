@@ -31,6 +31,8 @@ pub const MAX_STREAMS: usize = 256;
 pub const MAX_STREAMS_PER_USER: usize = 8;
 /// Ecart minimal entre deux mesures diffusees d'un meme serveur (secondes).
 pub const LIVE_MIN_GAP: f64 = 5.0;
+/// Serveur sans mesure depuis plus longtemps (secondes) : oublie.
+pub const FORGET_AFTER: f64 = 3600.0;
 /// Messages en attente par lecteur avant perte des plus anciens.
 const CHANNEL: usize = 64;
 /// Conteneurs diffuses au plus par mesure.
@@ -170,6 +172,9 @@ impl MetricsHub {
     /// notee : ignoree.
     fn observe(&self, server: Uuid, m: &NodeMetrics, at: f64) -> Option<Sample> {
         let mut last = lock(&self.0.last);
+        // Serveurs muets depuis `FORGET_AFTER` (supprimes, revoques ou
+        // arretes) : oublies, la table reste bornee aux serveurs actifs.
+        last.retain(|_, l| at - l.at <= FORGET_AFTER);
         let previous = last.get(&server);
         if previous.is_some_and(|p| at <= p.at) {
             return None;
@@ -205,12 +210,21 @@ impl MetricsHub {
     }
 
     /// Diffuse la mesure `m` de l'agent `server` recue a `at` (secondes
-    /// Unix) aux flux ouverts. Projets et services lus en base (erreur :
-    /// mesure diffusee sans conteneurs).
-    pub async fn publish(&self, db: &sqlx::PgPool, server: Uuid, m: &NodeMetrics, at: f64) {
+    /// Unix) aux flux ouverts. La mesure est notee tout de suite (ordre et
+    /// debit) ; la lecture des projets et services en base et l'envoi se
+    /// font dans une tache a part : une base lente ne retarde pas les autres
+    /// messages de l'agent. Erreur de lecture : mesure diffusee sans
+    /// conteneurs.
+    pub fn publish(&self, db: &sqlx::PgPool, server: Uuid, m: &NodeMetrics, at: f64) {
         let Some(sample) = self.observe(server, m, at) else {
             return;
         };
+        let (hub, db, m) = (self.clone(), db.clone(), m.clone());
+        tokio::spawn(async move { hub.broadcast(&db, server, &m, sample).await });
+    }
+
+    /// Nomme les conteneurs de la mesure et la diffuse.
+    async fn broadcast(&self, db: &sqlx::PgPool, server: Uuid, m: &NodeMetrics, sample: Sample) {
         let pairs: Vec<(Uuid, Uuid)> = m
             .containers
             .iter()
@@ -339,6 +353,19 @@ mod tests {
         let next = hub.observe(s, &m(1010), 120.0).expect("diffusee");
         assert_eq!(next.rx, Some(100.0));
         assert_eq!(next.tx, Some(50.0));
+    }
+
+    #[test]
+    fn silent_servers_are_forgotten() {
+        let hub = MetricsHub::default();
+        let (old, active) = (Uuid::new_v4(), Uuid::new_v4());
+        hub.observe(old, &m(1000), 100.0);
+        hub.observe(active, &m(1000), 100.0 + FORGET_AFTER);
+        assert!(lock(&hub.0.last).contains_key(&old));
+        hub.observe(active, &m(2000), 101.0 + FORGET_AFTER);
+        let last = lock(&hub.0.last);
+        assert!(!last.contains_key(&old), "muet depuis plus d'une heure");
+        assert!(last.contains_key(&active));
     }
 
     #[test]

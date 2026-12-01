@@ -43,6 +43,8 @@ use crate::state::AppState;
 
 /// Periode d'envoi de l'agent (`ciphera_agent::metrics::INTERVAL`).
 pub const LIVE_INTERVAL_SECS: i64 = 10;
+/// Serveurs proposes au plus dans le selecteur.
+pub const MAX_SERVERS: i64 = 500;
 /// Taille maximale d'un message du client (il n'envoie rien d'utile).
 const MAX_CLIENT_MESSAGE: usize = 1024;
 
@@ -81,8 +83,9 @@ struct MetricsQuery {
 async fn servers(state: &AppState) -> Result<Vec<MetricsServer>, ApiError> {
     let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
         "SELECT id, name, kind FROM servers WHERE revoked_at IS NULL \
-         ORDER BY (kind = 'local') DESC, created_at, name",
+         ORDER BY (kind = 'local') DESC, created_at, name LIMIT $1",
     )
+    .bind(MAX_SERVERS)
     .fetch_all(&state.db)
     .await
     .map_err(db("liste des serveurs"))?;
@@ -246,6 +249,21 @@ async fn ws(
         .into_response())
 }
 
+/// Serveur toujours present et non revoque (erreur de lecture : non).
+async fn server_active(state: &AppState, server: Uuid) -> bool {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM servers WHERE id = $1 AND revoked_at IS NULL)")
+        .bind(server)
+        .fetch_one(&state.db)
+        .await
+        .unwrap_or(false)
+}
+
+/// Le flux peut continuer : droits du compte inchanges et serveur non
+/// revoque entre-temps (sinon fermeture 1008, sans reconnexion).
+async fn allowed(state: &AppState, access: &Access, server: Uuid) -> bool {
+    still_allowed(state, access, Resource::Servers).await && server_active(state, server).await
+}
+
 async fn send(socket: &mut WebSocket, message: &LiveMetrics) -> bool {
     let Ok(json) = serde_json::to_string(message) else {
         return false;
@@ -298,13 +316,13 @@ async fn stream(
                 Some(Ok(_)) => {}
             },
             changed = changes.changed() => {
-                if changed.is_err() || !still_allowed(&state, &access, Resource::Servers).await {
+                if changed.is_err() || !allowed(&state, &access, server).await {
                     revoked(&mut socket).await;
                     break;
                 }
             }
             _ = tick.tick() => {
-                if !still_allowed(&state, &access, Resource::Servers).await {
+                if !allowed(&state, &access, server).await {
                     revoked(&mut socket).await;
                     break;
                 }
