@@ -14,6 +14,21 @@
 .r-page { padding: var(--pad, 20px 32px 48px 34px); min-width: 0; }
 @media (max-width: 767.98px) { .r-page { padding: var(--pad-sm, 16px 8px 32px); } }
 
+/* Cellules separees par un filet, quel que soit le nombre de colonnes (la derniere complete sa ligne). */
+.r-cells { gap: 1px; background: var(--border-subtle); }
+.r-cell { background: var(--surface-app); }
+.r-cell:last-child { grid-column-end: -1; }
+
+/* Navigation laterale (parametres, profil) : rangee qui defile au-dessus du contenu sous 1024 px. */
+@media (max-width: 1023.98px) {
+  .r-subnav { position: static !important; flex-direction: row !important; overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; gap: 4px !important; }
+  .r-subnav::-webkit-scrollbar { display: none; }
+  .r-subnav > * { flex: none; white-space: nowrap; }
+}
+@media (max-width: 767.98px) {
+  .r-subnav > * { min-height: 44px; }
+}
+
 /* Tableau a colonnes fixes : defile a l'interieur de sa carte sur mobile (--minw : largeur utile des lignes). */
 @media (max-width: 767.98px) {
   .r-table { overflow-x: auto !important; overscroll-behavior-x: contain; -webkit-overflow-scrolling: touch; }
