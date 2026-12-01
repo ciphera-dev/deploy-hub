@@ -22,15 +22,16 @@ export function AdminStep({ value, onChange }: { value: AdminForm; onChange: (ne
   return (
     <>
       <StepHeading title="Compte administrateur" subtitle="Ce compte aura tous les droits sur l'instance." />
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
-        <SetupInput label="Prénom" value={value.first} onChange={set("first")} autoFocus />
-        <SetupInput label="Nom" value={value.last} onChange={set("last")} />
+      <div style={{ display: "grid", gridTemplateColumns: "minmax(0,1fr) minmax(0,1fr)", gap: 12 }}>
+        <SetupInput label="Prénom" value={value.first} onChange={set("first")} autoComplete="given-name" autoFocus />
+        <SetupInput label="Nom" value={value.last} onChange={set("last")} autoComplete="family-name" />
       </div>
-      <SetupInput label="E-mail" value={value.email} onChange={set("email")} placeholder="vous@entreprise.com" />
-      <SetupInput label="Mot de passe" type="password" value={value.pwd} onChange={set("pwd")} hint="12 caractères minimum." />
+      <SetupInput label="E-mail" type="email" autoComplete="email" value={value.email} onChange={set("email")} placeholder="vous@entreprise.com" />
+      <SetupInput label="Mot de passe" type="password" autoComplete="new-password" value={value.pwd} onChange={set("pwd")} hint="12 caractères minimum." />
       <SetupInput
         label="Confirmer le mot de passe"
         type="password"
+        autoComplete="new-password"
         value={value.pwd2}
         onChange={set("pwd2")}
         hint={value.pwd2 && value.pwd !== value.pwd2 ? "Les mots de passe ne correspondent pas." : "La double authentification sera proposée à la première connexion."}

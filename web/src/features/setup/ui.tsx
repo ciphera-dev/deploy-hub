@@ -15,10 +15,12 @@ export interface SetupInputProps {
   placeholder?: string;
   hint?: string;
   autoFocus?: boolean;
+  /** Indication au navigateur et aux gestionnaires de mots de passe (ex. "new-password") */
+  autoComplete?: string;
 }
 
 /** Champ de saisie de l'assistant (42 px, halo violet au focus), porte de install.html. */
-export function SetupInput({ label, value, onChange, type = "text", placeholder, hint, autoFocus }: SetupInputProps) {
+export function SetupInput({ label, value, onChange, type = "text", placeholder, hint, autoFocus, autoComplete }: SetupInputProps) {
   const [focused, setFocused] = useState(false);
   const id = useId();
   return (
@@ -32,6 +34,7 @@ export function SetupInput({ label, value, onChange, type = "text", placeholder,
         className="setup-field"
         autoFocus={autoFocus}
         type={type}
+        autoComplete={autoComplete}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         onFocus={() => setFocused(true)}
@@ -71,6 +74,7 @@ export function SetupButton({ children, onClick, disabled, ghost, icon }: SetupB
   return (
     <button
       type="button"
+      className="setup-button"
       onClick={onClick}
       disabled={disabled}
       style={{

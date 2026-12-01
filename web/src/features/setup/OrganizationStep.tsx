@@ -16,7 +16,7 @@ export function OrganizationStep({ name, region, onName, onRegion }: Organizatio
   return (
     <>
       <StepHeading title="Votre organisation" subtitle="Visible par les membres que vous inviterez." />
-      <SetupInput label="Nom de l'organisation" value={name} onChange={onName} placeholder="Ciphera" autoFocus hint={name.trim() ? "Identifiant : " + slugify(name) : undefined} />
+      <SetupInput label="Nom de l'organisation" value={name} onChange={onName} placeholder="Ciphera" autoComplete="organization" autoFocus hint={name.trim() ? "Identifiant : " + slugify(name) : undefined} />
       <RegionPicker region={region} onChange={onRegion} />
     </>
   );

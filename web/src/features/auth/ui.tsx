@@ -62,6 +62,7 @@ export function LoginInput({ label, value, onChange, type = "text", autoComplete
         {label}
       </label>
       <span
+        className="login-input"
         style={{
           display: "flex",
           alignItems: "center",

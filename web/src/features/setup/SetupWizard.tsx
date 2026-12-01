@@ -73,14 +73,18 @@ export function SetupWizard({ token }: SetupWizardProps) {
   };
 
   return (
-    <div style={{ minHeight: "100vh", display: "grid", gridTemplateColumns: "380px minmax(0,1fr)", padding: 12, boxSizing: "border-box", background: "var(--surface-page)" }}>
-      <aside style={{ borderRadius: 24, border: "1px solid var(--border-default)", background: "radial-gradient(70% 50% at 30% 20%,rgba(255,255,255,.06),transparent 70%),linear-gradient(170deg,#18181c,#0d0d10 70%)", padding: "32px 30px", display: "flex", flexDirection: "column" }}>
+    <div className="setup-layout" style={{ boxSizing: "border-box", background: "var(--surface-page)" }}>
+      <aside className="setup-aside" style={{ borderRadius: 24, border: "1px solid var(--border-default)", background: "radial-gradient(70% 50% at 30% 20%,rgba(255,255,255,.06),transparent 70%),linear-gradient(170deg,#18181c,#0d0d10 70%)", display: "flex", flexDirection: "column" }}>
         <CipheraLogo height={18} color="var(--text-strong)" style={{ alignSelf: "flex-start" }} />
-        <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 40 }}>
+        <div className="setup-aside__head" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <span style={{ font: "600 22px/1.2 var(--font-sans)", color: "var(--text-strong)" }}>Installation</span>
-          <span style={{ font: "400 13px/1.5 var(--font-sans)", color: "var(--text-muted)" }}>Configurez votre instance en quelques minutes.</span>
+          <span className="setup-aside__desc" style={{ font: "400 13px/1.5 var(--font-sans)", color: "var(--text-muted)" }}>Configurez votre instance en quelques minutes.</span>
+          {/* Mobile : la liste des etapes est masquee, l'etape en cours reste annoncee. */}
+          <span className="setup-aside__progress" style={{ font: "400 13px/1.4 var(--font-sans)", color: "var(--text-muted)" }}>
+            Étape {step + 1} sur {STEPS.length} : {STEPS[step]![0]}
+          </span>
         </div>
-        <ol aria-label="Étapes de l'installation" style={{ display: "flex", flexDirection: "column", marginTop: 32, padding: 0, listStyle: "none" }}>
+        <ol className="setup-steps" aria-label="Étapes de l'installation" style={{ display: "flex", flexDirection: "column", marginTop: 32, padding: 0, listStyle: "none" }}>
           {STEPS.map(([title, sub], i) => {
             const on = i === step;
             const done = i < step;
@@ -101,8 +105,8 @@ export function SetupWizard({ token }: SetupWizardProps) {
           })}
         </ol>
       </aside>
-      <main style={{ display: "flex", flexDirection: "column", overflow: "auto" }}>
-        <div style={{ flex: 1, display: "flex", justifyContent: "center", padding: "40px 40px" }}>
+      <main style={{ display: "flex", flexDirection: "column", overflow: "auto", minWidth: 0 }}>
+        <div className="setup-main" style={{ flex: 1, display: "flex", justifyContent: "center" }}>
           <div key={step} className="setup-step" style={{ width: "100%", maxWidth: 480, display: "flex", flexDirection: "column", gap: 18, margin: "auto 0" }}>
             {step === 0 && <ChecksStep token={token} onReady={setChecksReady} onClosed={goLogin} />}
             {step === 1 && <AdminStep value={admin} onChange={setAdmin} />}

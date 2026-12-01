@@ -66,3 +66,124 @@
 .login-alt:hover {
   background: var(--surface-raised);
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .login-step,
+  .login-shake {
+    animation: none;
+  }
+}
+
+/* Mise en page (AuthLayout) : deux colonnes sur grand ecran, une seule sur mobile. */
+.auth-layout {
+  height: 100vh;
+  height: 100dvh;
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+  padding: 12px;
+}
+
+.auth-brand {
+  padding: 34px 38px;
+}
+
+.auth-brand__body {
+  gap: 18px;
+}
+
+.auth-brand__title {
+  font: 600 40px/1.08 var(--font-sans);
+  letter-spacing: -0.03em;
+}
+
+.auth-steps {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.auth-step {
+  gap: 28px;
+  padding: 16px 16px 18px;
+  min-height: 118px;
+}
+
+.auth-form-col {
+  overflow: auto;
+}
+
+.auth-form-wrap {
+  padding: 20px 20px 40px;
+}
+
+/* Colonne de gauche etroite (tablette) : etapes en liste, titre plus petit. */
+@media (max-width: 1099.98px) {
+  .auth-brand {
+    padding: 28px 28px;
+  }
+
+  .auth-brand__title {
+    font-size: 32px;
+  }
+
+  .auth-steps {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px !important;
+  }
+
+  .auth-step {
+    flex-direction: row !important;
+    align-items: center;
+    gap: 14px;
+    padding: 12px 14px;
+    min-height: 0;
+  }
+}
+
+/* Mobile : bandeau compact (logo, accroche) puis le formulaire en pleine largeur. */
+@media (max-width: 767.98px) {
+  .auth-layout {
+    height: auto;
+    min-height: 100vh;
+    min-height: 100dvh;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
+    gap: 8px;
+    padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  }
+
+  .auth-brand {
+    padding: 18px 20px;
+    border-radius: 18px !important;
+  }
+
+  .auth-brand__spacer,
+  .auth-brand__badge,
+  .auth-brand__subtitle,
+  .auth-steps {
+    display: none !important;
+  }
+
+  .auth-brand__body {
+    margin-top: 14px;
+  }
+
+  .auth-brand__title {
+    font-size: 20px;
+    line-height: 1.2;
+    letter-spacing: -0.01em;
+  }
+
+  .auth-form-col {
+    overflow: visible;
+  }
+
+  .auth-form-wrap {
+    align-items: flex-start !important;
+    padding: 20px 8px 32px;
+  }
+
+  /* Cibles tactiles : champs de 44 px au moins. */
+  .login-input {
+    height: 46px !important;
+  }
+}

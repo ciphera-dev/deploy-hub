@@ -26,3 +26,85 @@
 .setup-field::placeholder {
   color: var(--text-faint);
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .setup-step {
+    animation: none;
+  }
+}
+
+/* Mise en page (SetupWizard) : etapes a gauche, etape en cours a droite ; une colonne sur mobile. */
+.setup-layout {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: grid;
+  grid-template-columns: 380px minmax(0, 1fr);
+  padding: 12px;
+}
+
+.setup-aside {
+  padding: 32px 30px;
+}
+
+.setup-aside__head {
+  margin-top: 40px;
+}
+
+.setup-aside__progress {
+  display: none;
+}
+
+.setup-main {
+  padding: 40px;
+}
+
+@media (max-width: 1023.98px) {
+  .setup-layout {
+    grid-template-columns: 280px minmax(0, 1fr);
+  }
+
+  .setup-aside {
+    padding: 28px 22px;
+  }
+
+  .setup-main {
+    padding: 32px 24px;
+  }
+}
+
+@media (max-width: 767.98px) {
+  .setup-layout {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
+    gap: 8px;
+    padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  }
+
+  .setup-aside {
+    padding: 18px 20px;
+    border-radius: 18px !important;
+  }
+
+  .setup-aside__head {
+    margin-top: 16px;
+  }
+
+  .setup-aside__desc,
+  .setup-steps {
+    display: none !important;
+  }
+
+  .setup-aside__progress {
+    display: block;
+  }
+
+  .setup-main {
+    padding: 20px 8px 32px;
+  }
+
+  /* Cibles tactiles de 44 px au moins. */
+  .setup-field,
+  .setup-button {
+    height: 46px !important;
+  }
+}
