@@ -540,3 +540,7 @@ Chaque entrée indique l'agent qui l'a écrite.
 ## 2026-12-01 02:47 — Session v0.1-sdd — claude-code (orchestrateur) — Task R70 : Job install-display bloqué : spinner de l'installeur sous dash
 - fait : Cause dash (TERM hérité après fork), spinner borné, délais par cas, timeout-minutes CI
 - résultat : Revue spec ✅ qualité ✅ (1 Minor accepté) ; display.sh vert sous Podman ubuntu:24.04 et debian:12
+
+## 2026-12-01 — Session v0.1-sdd — claude-code (orchestrateur) — Task R63 : Statut réel des projets et onglets de la liste
+- fait : `last_failure` (étape de l'échec du dernier déploiement terminé) dans la liste et le détail des projets ; onglets Tous · En ligne · En cours · En erreur · Arrêtés · Jamais déployés ; liste et en-tête relus pendant un build, au lancement et à la fin d'un déploiement ; libellés d'échec par étape ; mise en page mobile
+- résultat : Revue opus spec ✅ qualité ✅ après un tour ; clippy 0, Rust store 12 / deployments 47 / project_overview 7 / projects 9, vitest 423/423, OpenAPI à jour ; e2e et suite Rust complète laissés à la CI

@@ -1,15 +1,16 @@
-# État courant — mis à jour le 2026-12-01 02:47
+# État courant — mis à jour le 2026-12-01 (R63 intégré)
 
 ## Objectif global
 Exécuter le plan v0.1 (docs/superpowers/plans/2026-11-21-ciphera-v0.1.md) par sous-agents (subagent-driven-development), commit + push par tâche
 
 ## Tâche en cours
-Task R70 : Job install-display bloqué : spinner de l'installeur sous dash — statut : TERMINÉ (Revue spec ✅ qualité ✅ (1 Minor accepté) ; display.sh vert sous Podman ubuntu:24.04 et debian:12)
+Task R63 : Statut réel des projets et onglets de la liste — statut : TERMINÉ (Revue spec ✅ qualité ✅ après un tour ; vitest 423/423, tests Rust concernés verts ; CI à confirmer)
 
 ## Tâche précédente
 Task 35b : Domaine get.ciphera.ch, clé de production, tri CodeQL, SECURITY.md et CONTRIBUTING.md — statut : TERMINÉ (relectures propres ; CI à confirmer sur le dernier commit)
 
 ## Fait récemment
+- Task R63 : Statut réel des projets et onglets de la liste
 - Task R70 : Job install-display bloqué : spinner de l'installeur sous dash
 - Task R65 : Page Monitoring fonctionnelle, métriques en direct
 - Task R69 : CI de main remise au vert
@@ -20,7 +21,7 @@ Task 35b : Domaine get.ciphera.ch, clé de production, tri CodeQL, SECURITY.md e
 - Task bump011 : Version 0.1.1
 
 ## Prochaine étape exacte
-R63 (statut des projets), puis R64, R67, R68
+R64 (connecteur GitHub : état réel de l'installation, en cours sur audit/R64), puis R67, R68
 
 ## Action en cours au moment de l'arrêt (si applicable)
 - Commande / modification : aucune
@@ -32,9 +33,11 @@ R63 (statut des projets), puis R64, R67, R68
 - cargo test --workspace (PowerShell) ; npm --prefix web test
 
 ## Fichiers clés touchés dans cette tâche
-- `install/install.sh`
-- `install/tests/display.sh`
-- `.github/workflows/ci.yml`
+- `crates/api-types/src/projects.rs`
+- `crates/control-plane/src/domain/projects/store.rs`
+- `web/src/features/projects/ProjectsList.tsx`
+- `web/src/features/projects/format.ts`
+- `web/src/features/deployments/useDeploymentActions.ts`
 
 ## Questions ouvertes pour l'utilisateur
 - Qui se connecte (admin seul, admin + utilisateurs) ? MFA obligatoire ?
