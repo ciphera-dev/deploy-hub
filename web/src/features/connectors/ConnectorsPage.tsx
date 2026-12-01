@@ -202,7 +202,7 @@ function ConfigDrawer({ status, onClose, onDisconnect }: { status: GithubStatus;
   const C = rgb(github.col);
   const app = status.app;
   const summary = summarize(status);
-  const { dot } = rowStatus(summary);
+  const { dot, label } = rowStatus(summary);
   return (
     <div style={{ position: "fixed", inset: 0, zIndex: 70, display: "flex", justifyContent: "flex-end", background: "rgba(0,0,0,.5)", backdropFilter: "blur(2px)" }} onClick={onClose}>
       <div role="dialog" aria-label="Configuration de GitHub" onClick={(e) => e.stopPropagation()} style={{ width: "min(440px, 100vw)", height: "100%", display: "flex", flexDirection: "column", background: "#0c0c0f", borderLeft: "1px solid rgba(255,255,255,.08)", boxShadow: "-24px 0 60px rgba(0,0,0,.5)", animation: "drawerIn .3s cubic-bezier(.2,.8,.2,1)" }}>
@@ -211,7 +211,7 @@ function ConfigDrawer({ status, onClose, onDisconnect }: { status: GithubStatus;
             <Mark c={github} size={48} />
             <span style={{ display: "flex", flexDirection: "column", gap: 7, flex: 1 }}>
               <span style={{ font: "600 17px/1 var(--font-sans)", color: "var(--text-strong)" }}>{github.n}</span>
-              <StatusDot status={dot} label={"Connecté · " + (app?.owner ?? "")} />
+              <StatusDot status={dot} label={label + " · " + (app?.owner ?? "")} />
             </span>
             <IconButton size={30} variant="ghost" icon="X" label="Fermer" onClick={onClose} />
           </div>
@@ -250,6 +250,21 @@ function ConfigDrawer({ status, onClose, onDisconnect }: { status: GithubStatus;
   );
 }
 
+/** Compte de la ligne : celui de l'installation montree ; sans installation, le proprietaire de l'App ; plusieurs comptes : aucun (badge). */
+function rowAccount(status: GithubStatus, summary: InstallSummary): string | undefined {
+  switch (summary.kind) {
+    case "all":
+    case "selected":
+      return summary.installation.account;
+    case "suspended":
+      return summary.count === 1 ? summary.installation.account : undefined;
+    case "several":
+      return undefined;
+    default:
+      return status.app?.owner;
+  }
+}
+
 /** Badge de la ligne : etendue de l'installation. */
 function scopeBadge(summary: InstallSummary): ReactNode {
   switch (summary.kind) {
@@ -259,6 +274,8 @@ function scopeBadge(summary: InstallSummary): ReactNode {
       return <Badge>{repositoriesLabel(summary.installation)}</Badge>;
     case "several":
       return <Badge>{summary.count} comptes</Badge>;
+    case "suspended":
+      return summary.count > 1 ? <Badge>{summary.count} comptes</Badge> : null;
     default:
       return null;
   }
@@ -305,7 +322,7 @@ function ConnRow({ status, onConfig, onDisconnect }: { status: GithubStatus; onC
         </span>
       </div>
       <span style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, font: "400 12px/1 var(--font-mono)", color: "var(--text-muted)" }}>
-        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{status.app?.owner}</span>
+        {rowAccount(status, summary) && <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{rowAccount(status, summary)}</span>}
         {scopeBadge(summary)}
       </span>
       <StatusDot status={dot} label={label} />
@@ -326,7 +343,7 @@ const headerButton: CSSProperties = { display: "flex", alignItems: "center", gap
  * Action de l'en-tete : « Ajouter un connecteur » tant qu'un connecteur disponible n'est pas
  * connecte ; « Installer GitHub » si l'App n'est installee nulle part ; sinon un etat (non cliquable).
  */
-function HeaderAction({ allConnected, installUrl, onAdd }: { allConnected: boolean; installUrl?: string; onAdd: () => void }) {
+function HeaderAction({ allConnected, installUrl, manageUrl, onAdd }: { allConnected: boolean; installUrl?: string; manageUrl?: string; onAdd: () => void }) {
   if (!allConnected) {
     return (
       <button type="button" className="conn-swap" onClick={onAdd} style={{ ...headerButton, cursor: "pointer" }}>
@@ -344,10 +361,19 @@ function HeaderAction({ allConnected, installUrl, onAdd }: { allConnected: boole
       </a>
     );
   }
+  const manage = githubHref(manageUrl);
+  if (manage) {
+    return (
+      <a href={manage} target="_blank" rel="noopener noreferrer" className="conn-swap" style={headerButton}>
+        <Icon name="CirclePause" size={14} />
+        Réactiver GitHub
+      </a>
+    );
+  }
   return (
-    <span role="status" aria-label="Tous les connecteurs sont connectés" className="conn-swap" style={{ display: "flex", alignItems: "center", gap: 8, height: 38, padding: "0 14px", borderRadius: 11, background: "var(--green-900)", border: "1px solid rgba(34,192,138,.28)", color: "var(--text-positive)", font: "500 13px/1 var(--font-sans)" }}>
+    <span role="status" aria-label="Tous les connecteurs disponibles sont connectés" className="conn-swap" style={{ display: "flex", alignItems: "center", gap: 8, minHeight: 38, padding: "8px 14px", boxSizing: "border-box", borderRadius: 11, background: "var(--green-900)", border: "1px solid rgba(34,192,138,.28)", color: "var(--text-positive)", font: "500 13px/1.35 var(--font-sans)" }}>
       <Icon name="Check" size={14} />
-      Tous les connecteurs sont connectés
+      Tous les connecteurs disponibles sont connectés
     </span>
   );
 }
@@ -362,14 +388,22 @@ export interface ConnectorsPageProps {
 export function ConnectorsPage({ search, clearSearch }: ConnectorsPageProps) {
   const queryClient = useQueryClient();
   const { flash } = useToast();
-  // Retour depuis GitHub (onglet rouvert, fenetre de nouveau active) : statut relu.
-  const statusQuery = useQuery({ queryKey: GITHUB_STATUS_QUERY_KEY, queryFn: fetchGithubStatus, refetchOnWindowFocus: true, meta: KEEP_PAGE_ON_REFETCH_ERROR });
+  const statusQuery = useQuery({ queryKey: GITHUB_STATUS_QUERY_KEY, queryFn: fetchGithubStatus, meta: KEEP_PAGE_ON_REFETCH_ERROR });
   const status = statusQuery.data;
   const { refetch } = statusQuery;
+  // Retour depuis GitHub (onglet rouvert, fenetre de nouveau active) : statut relu, une seule
+  // requete meme si `visibilitychange` et `focus` arrivent ensemble (pas d'annulation d'une
+  // lecture en cours, qui en relancerait une seconde).
   useEffect(() => {
-    const onFocus = () => void refetch();
-    window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
+    const relire = () => {
+      if (document.visibilityState !== "hidden") void refetch({ cancelRefetch: false });
+    };
+    window.addEventListener("focus", relire);
+    document.addEventListener("visibilitychange", relire);
+    return () => {
+      window.removeEventListener("focus", relire);
+      document.removeEventListener("visibilitychange", relire);
+    };
   }, [refetch]);
   const isOn = (c: Connector) => c.id === "github" && !!status?.connected;
   const [cat, setCat] = useState("Tous");
@@ -408,7 +442,9 @@ export function ConnectorsPage({ search, clearSearch }: ConnectorsPageProps) {
   // Connecteurs disponibles (hors versions a venir) : tous connectes, le bouton laisse place a un etat.
   const ready = LIB.filter((c) => !c.soon);
   const allConnected = ready.length > 0 && ready.every(isOn);
-  const needsInstall = !!status?.connected && summarize(status).kind === "none";
+  const summary = status?.connected ? summarize(status) : null;
+  const needsInstall = summary?.kind === "none";
+  const suspended = summary?.kind === "suspended" ? summary.installation : undefined;
 
   const disconnect = async () => {
     const app = status?.app;
@@ -429,12 +465,12 @@ export function ConnectorsPage({ search, clearSearch }: ConnectorsPageProps) {
         <div style={{ display: "flex", flexDirection: "column", gap: 16, alignItems: "flex-start" }}>
           <span style={{ display: "flex", alignItems: "center", gap: 6, height: 24, padding: "0 10px", borderRadius: 99, background: "rgba(167,139,250,.10)", border: "1px solid rgba(167,139,250,.22)", font: "500 11px/1 var(--font-sans)", color: "#c4b5fd" }}>
             <Icon name="PlugZap" size={12} />
-            {nOn} connectés sur {LIB.length}
+            {nOn} {nOn > 1 ? "connectés" : "connecté"} sur {LIB.length}
           </span>
           <span style={{ font: "600 30px/1.15 var(--font-sans)", color: "var(--text-strong)", letterSpacing: "-0.02em", textWrap: "balance" }}>Connectez vos outils à votre infrastructure</span>
           <span style={{ font: "400 14px/1.6 var(--font-sans)", color: "var(--text-muted)", maxWidth: 480, textWrap: "pretty" }}>Reliez vos dépôts, votre DNS, votre sécurité et vos modèles d'IA. Ciphera synchronise tout en arrière-plan, sans configuration manuelle.</span>
           <div style={{ display: "flex", gap: 8, marginTop: 4, minHeight: 38 }}>
-            {!statusQuery.isPending && <HeaderAction key={!allConnected ? "add" : needsInstall ? "install" : "done"} allConnected={allConnected} installUrl={needsInstall ? status?.app?.install_url : undefined} onAdd={() => setConnecting(true)} />}
+            {!statusQuery.isPending && <HeaderAction key={!allConnected ? "add" : needsInstall ? "install" : suspended ? "suspended" : "done"} allConnected={allConnected} installUrl={needsInstall ? status?.app?.install_url : undefined} manageUrl={suspended?.manage_url} onAdd={() => setConnecting(true)} />}
           </div>
         </div>
         <div style={{ position: "relative", padding: "28px 28px 44px", borderRadius: 16, background: "rgba(255,255,255,.025)", border: "1px solid rgba(255,255,255,.05)" }}>

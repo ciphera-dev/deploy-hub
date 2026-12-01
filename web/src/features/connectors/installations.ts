@@ -15,18 +15,19 @@ export type GithubInstallation = components["schemas"]["GithubInstallation"];
 export type InstallSummary =
   | { kind: "unknown" }
   | { kind: "none" }
-  | { kind: "suspended" }
+  | { kind: "suspended"; installation: GithubInstallation; count: number }
   | { kind: "all"; installation: GithubInstallation }
   | { kind: "selected"; installation: GithubInstallation }
   | { kind: "several"; count: number };
 
 export function summarize(status: GithubStatus): InstallSummary {
   const list = status.installations ?? [];
-  if (list.length === 0) return status.installations_state === "unknown" ? { kind: "unknown" } : { kind: "none" };
+  const [first] = list;
+  if (!first) return status.installations_state === "unknown" ? { kind: "unknown" } : { kind: "none" };
+  // Toutes suspendues (une ou plusieurs) : aucun depot n'est accessible.
+  if (list.every((i) => i.suspended)) return { kind: "suspended", installation: first, count: list.length };
   if (list.length > 1) return { kind: "several", count: list.length };
-  const [one] = list;
-  if (one.suspended) return { kind: "suspended" };
-  return one.repository_selection === "all" ? { kind: "all", installation: one } : { kind: "selected", installation: one };
+  return first.repository_selection === "all" ? { kind: "all", installation: first } : { kind: "selected", installation: first };
 }
 
 /** « 1 dépôt », « 12 dépôts », ou « Dépôts choisis » si le nombre est inconnu. */

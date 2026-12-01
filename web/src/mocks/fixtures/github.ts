@@ -62,12 +62,19 @@ export const GITHUB_INSTALLED_SEVERAL: GithubStatus = { ...GITHUB_CONNECTED, ins
 /** GitHub injoignable : rien n'est affirme sur les installations. */
 export const GITHUB_INSTALLATIONS_UNKNOWN: GithubStatus = { ...GITHUB_CONNECTED, installations_state: "unknown" };
 
+/** Seule installation, suspendue sur GitHub. */
+export const GITHUB_INSTALLED_SUSPENDED: GithubStatus = { ...GITHUB_CONNECTED, installations: [{ ...INSTALLATION_SELECTED, suspended: true }] };
+
+/** Dernier etat connu (GitHub n'a pas repondu au rafraichissement). */
+export const GITHUB_INSTALLED_STALE: GithubStatus = { ...GITHUB_INSTALLED_ALL, installations_state: "stale" };
+
 /**
  * Scenario MSW du developpement (`VITE_MSW=1`) : `localStorage["ciphera.msw.github"]`
- * vaut `none`, `all`, `selected`, `several` ou `unknown` (App connectee) ; absent, App non connectee.
+ * vaut `none`, `all`, `selected`, `several`, `suspended`, `stale` ou `unknown` (App connectee) ;
+ * absent, App non connectee.
  */
 export function githubScenario(name: string | null): GithubStatus {
-  const scenarios: Record<string, GithubStatus> = { none: GITHUB_CONNECTED, all: GITHUB_INSTALLED_ALL, selected: GITHUB_INSTALLED_SELECTED, several: GITHUB_INSTALLED_SEVERAL, unknown: GITHUB_INSTALLATIONS_UNKNOWN };
+  const scenarios: Record<string, GithubStatus> = { none: GITHUB_CONNECTED, all: GITHUB_INSTALLED_ALL, selected: GITHUB_INSTALLED_SELECTED, several: GITHUB_INSTALLED_SEVERAL, suspended: GITHUB_INSTALLED_SUSPENDED, stale: GITHUB_INSTALLED_STALE, unknown: GITHUB_INSTALLATIONS_UNKNOWN };
   return (name && scenarios[name]) || GITHUB_DISCONNECTED;
 }
 

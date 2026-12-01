@@ -15,9 +15,12 @@ function messageOf(error: unknown): string | undefined {
   return typeof message === "string" ? message : undefined;
 }
 
-/** GET /api/connectors/github (owner et admin) : aucun secret n'est renvoye. */
-export async function fetchGithubStatus(): Promise<GithubStatus> {
-  return unwrap(await api.GET("/api/connectors/github"));
+/**
+ * GET /api/connectors/github (owner et admin) : aucun secret n'est renvoye.
+ * Utilisable tel quel comme `queryFn` : la requete suit le `signal` de la requete.
+ */
+export async function fetchGithubStatus({ signal }: { signal?: AbortSignal } = {}): Promise<GithubStatus> {
+  return unwrap(await api.GET("/api/connectors/github", { signal }));
 }
 
 /**
