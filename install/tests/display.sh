@@ -19,7 +19,8 @@
 #   - install.sh lui-meme hors terminal : aucune sequence d'echappement ;
 #   - pseudo-terminal (`script`, si present) : mode riche detecte.
 #
-#   bash install/tests/display.sh      (exige sh, awk, stat ; `script` facultatif)
+#   bash install/tests/display.sh      (exige sh, awk, stat, timeout ; `script` facultatif)
+# Chaque cas a un delai (case_timeout) : un blocage echoue vite, avec la sortie.
 # Le code entre apostrophes est evalue par sh (section chargee).
 # shellcheck disable=SC2016
 set -euo pipefail
@@ -67,8 +68,18 @@ sed -n "/^# --- affichage/,/^# --- fin de l'affichage/p" "$installer" >"$work/ui
 check "section d'affichage presente" grep -q '^ui_step_begin()' "$work/ui.sh"
 
 # Code POSIX lance par sh avec la section chargee ; environnement neutre.
+# Delai par cas : un blocage (spinner jamais arrete, wait sans fin) echoue en
+# 30 s avec un message au lieu de pendre jusqu'a la limite de la CI ; tout
+# le groupe de processus du cas est tue (KILL 5 s apres TERM).
+case_timeout=30
 ui_sh() { # <code> : variables W (dossier de travail) et UI (section) fournies
-	env -i PATH="$PATH" HOME="$work" W="$work" UI="$work/ui.sh" "${extra_env[@]}" sh -c ". \"\$UI\"; $1"
+	local rc=0
+	timeout -k 5 "$case_timeout" env -i PATH="$PATH" HOME="$work" W="$work" UI="$work/ui.sh" "${extra_env[@]}" \
+		sh -c ". \"\$UI\"; $1" || rc=$?
+	if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+		printf 'FAIL delai de %s s depasse (sh bloque), cas : %s\n' "$case_timeout" "$(printf '%s' "$1" | head -n 3 | tr '\n' ' ')" >&2
+	fi
+	return "$rc"
 }
 
 # --- choix du mode ------------------------------------------------------------
@@ -142,6 +153,11 @@ ui_choose_mode yes yes
 $code" >"$work/$name.out" 2>&1
 	rc=$?
 	set -e
+	if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+		printf 'FAIL %s : delai depasse, sortie :\n' "$name"
+		sed 's/^/  | /' "$work/$name.out"
+		fails=$((fails + 1))
+	fi
 }
 
 rich_run ok 'ui_start v9.9.9
@@ -347,14 +363,53 @@ ui_step_end' "${utf[@]}"
 check "question : aucun spinner pendant la question" test "$(cat "$work/pause/spin.pid")" = aucun
 check "question : etape terminee ensuite" has "$work/pause.out" '[3/5] Configuration du système'
 
+# Spinner arrete juste apres son lancement (etape tres courte, question
+# posee aussitot), en boucle : sous dash, un TERM recu par le sous-shell
+# juste apres le fork le faisait boucler sans fin et ui_spin_stop attendait
+# pour toujours. Doit finir, sans aucun spinner restant.
+rich_run rapid 'ui_start v9.9.9
+i=0
+while [ "$i" -lt 100 ]; do
+	ui_step_begin 1 "É" "E"
+	printf "%s\n" "$ui_spin_pid" >>"$W/rapid/spin.pids"
+	ui_pause
+	ui_resume
+	printf "%s\n" "$ui_spin_pid" >>"$W/rapid/spin.pids"
+	ui_step_end
+	i=$((i + 1))
+done
+echo FINI-RAPIDE >&3' "${utf[@]}"
+all_dead() { # <fichier de pids>
+	local pid
+	while read -r pid; do
+		if kill -0 "$pid" 2>/dev/null; then return 1; fi
+	done <"$1"
+}
+check "spinner arrete aussitot lance (x200) : jamais bloque" has "$work/rapid.out" FINI-RAPIDE
+check "spinner arrete aussitot lance : 200 spinners lances" test "$(wc -l <"$work/rapid/spin.pids")" -eq 200
+check "spinner arrete aussitot lance : aucun restant" all_dead "$work/rapid/spin.pids"
+
+# Arret borne : un spinner qui ne repond plus a TERM (boucle sans appel
+# systeme, comme sous dash) est tue par KILL ; ui_spin_stop rend la main.
+rich_run sourd 'ui_start v9.9.9
+( trap "" TERM; : >"$W/sourd/pret"; while :; do :; done ) &
+ui_spin_pid=$!
+while [ ! -e "$W/sourd/pret" ]; do sleep 0.01; done
+printf "%s\n" "$ui_spin_pid" >"$W/sourd/spin.pid"
+debut=$(date +%s)
+ui_spin_stop
+echo "DUREE=$(( $(date +%s) - debut ))" >&3' "${utf[@]}"
+check "spinner sourd a TERM : ui_spin_stop rend la main" grep -q '^DUREE=[0-9]$' "$work/sourd.out"
+check "spinner sourd a TERM : tue" dead "$work/sourd/spin.pid"
+
 # --- install.sh hors terminal ---------------------------------------------------
-env TERM=xterm-256color LANG=C.UTF-8 COLORTERM=truecolor sh "$installer" --help >"$work/help.out" 2>&1
+timeout -k 5 60 env TERM=xterm-256color LANG=C.UTF-8 COLORTERM=truecolor sh "$installer" --help >"$work/help.out" 2>&1
 check "install.sh --help : aucune sequence d'echappement" no_esc "$work/help.out"
-env TERM=xterm-256color LANG=C.UTF-8 sh "$installer" --tools-manifest x86_64-unknown-linux-musl >"$work/manifest.out" 2>&1
+timeout -k 5 60 env TERM=xterm-256color LANG=C.UTF-8 sh "$installer" --tools-manifest x86_64-unknown-linux-musl >"$work/manifest.out" 2>&1
 check "install.sh --tools-manifest : trois lignes, sans echappement" \
 	sh -c "test \$(wc -l <'$work/manifest.out') -eq 3 && ! grep -q '$esc' '$work/manifest.out'"
 set +e
-env TERM=xterm-256color LANG=C.UTF-8 sh "$installer" --non-interactive >"$work/nokey.out" 2>&1
+timeout -k 5 60 env TERM=xterm-256color LANG=C.UTF-8 sh "$installer" --non-interactive >"$work/nokey.out" 2>&1
 rc=$?
 set -e
 check "install.sh du depot : refuse" test "$rc" -ne 0
@@ -370,7 +425,7 @@ if command -v script >/dev/null 2>&1 && script -qec true /dev/null >/dev/null 2>
 	pty() { # <attendu> <VAR=valeur...> : mode detecte sur un pseudo-terminal
 		local want=$1 out=$work/pty.out
 		shift
-		env -i PATH="$PATH" UI="$work/ui.sh" "$@" \
+		timeout -k 5 "$case_timeout" env -i PATH="$PATH" UI="$work/ui.sh" "$@" \
 			script -qec 'sh -c ". \"\$UI\"; ui_detect; printf \"MODE=%s\\n\" \"\$ui_want\""' /dev/null \
 			< <(exec 2>/dev/null; sleep 5) >"$out" 2>&1 || true
 		grep -q "MODE=$want" "$out" || {

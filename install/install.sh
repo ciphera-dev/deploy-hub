@@ -303,16 +303,32 @@ ui_step_end() {
 # l'etape et s'arrete seul si l'installeur disparait (aucun orphelin, meme
 # apres un SIGKILL) ; arrete par ui_spin_stop (fin d'etape, question, echec,
 # trap EXIT). Il ne garde pas le verrou de l'updater (descripteur 9).
+# dash (0.5.12, sh de Debian et Ubuntu) : un TERM recu par le sous-shell
+# juste apres le fork, quand l'installeur a un trap TERM, est pris par le
+# gestionnaire herite du parent ; le sous-shell peut alors boucler sans fin
+# (CPU a 100 %, plus aucun appel systeme) et `wait` ne rendait jamais la
+# main (etape tres courte, question posee aussitot). D'ou : HUP, INT et TERM
+# remis par defaut le temps du fork (un TERM precoce tue le sous-shell
+# net), sortie de boucle si l'installeur a disparu, et arret borne
+# (ui_spin_stop).
 ui_spin_start() {
 	ui_parent=$$
+	trap - HUP INT TERM
 	(
 		trap - EXIT HUP INT
 		# Arret : le sleep en cours est tue aussi (aucun processus restant).
 		ui_sl=
 		trap 'if [ -n "$ui_sl" ]; then kill "$ui_sl" 2>/dev/null; fi; exit 0' TERM
+		# sleep fractionnaire ? Essai en arriere-plan : un arret pendant
+		# l'essai est immediat (trap pendant wait), pas apres 0,1 s.
 		ui_d=0.1
-		sleep "$ui_d" 2>/dev/null || ui_d=1
-		while :; do
+		sleep "$ui_d" 2>/dev/null &
+		ui_sl=$!
+		wait "$ui_sl" || ui_d=1
+		ui_sl=
+		# ui_frames vide (etat vu sous dash) : sortie plutot qu'une boucle a
+		# vide a 100 % du CPU.
+		while kill -0 "$ui_parent" 2>/dev/null && [ -n "$ui_frames" ]; do
 			for ui_f in $ui_frames; do
 				kill -0 "$ui_parent" 2>/dev/null || exit 0
 				printf '\r  %s%s%s %s%s' "$c_blue" "$ui_f" "$c_reset" "$ui_label" "$c_eol" >&3
@@ -324,11 +340,36 @@ ui_spin_start() {
 		done
 	) 4>&- 5<&- 9>&- </dev/null &
 	ui_spin_pid=$!
+	trap 'exit 1' HUP INT TERM
 }
 
+# Spinner encore en vie (ni fini ni zombie) ; lu dans /proc, deja exige par
+# ui_log_open en mode riche. dash peut deja l'avoir recolte (il attend tout
+# enfant fini pendant une commande au premier plan, ici sed ou sleep) :
+# /proc/<pid> absent vaut alors arret. Un KILL mal dirige demanderait un
+# tour complet des PID en 2 s.
+ui_spin_alive() { # <pid>
+	ui_st=$(sed -n 's/^State:[[:space:]]*\([A-Z]\).*/\1/p' "/proc/$1/status" 2>/dev/null) || return 1
+	[ -n "$ui_st" ] && [ "$ui_st" != Z ]
+}
+
+# Arret borne : TERM (le spinner tue son sleep et sort), puis KILL s'il vit
+# encore apres 2 s environ ; `wait` ne peut plus bloquer.
 ui_spin_stop() {
 	[ -n "$ui_spin_pid" ] || return 0
 	kill "$ui_spin_pid" 2>/dev/null || true
+	ui_n=0
+	while [ "$ui_n" -lt 100 ] && ui_spin_alive "$ui_spin_pid"; do
+		if sleep 0.02 2>/dev/null; then
+			ui_n=$((ui_n + 1))
+		else
+			sleep 1
+			ui_n=$((ui_n + 50))
+		fi
+	done
+	if ui_spin_alive "$ui_spin_pid"; then
+		kill -KILL "$ui_spin_pid" 2>/dev/null || true
+	fi
 	wait "$ui_spin_pid" 2>/dev/null || true
 	ui_spin_pid=
 }
