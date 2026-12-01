@@ -767,9 +767,12 @@ pub struct ComponentMetrics {
     /// Nom du service dans le fichier Compose (etiquette
     /// `com.docker.compose.service`).
     pub name: String,
-    /// CPU en pourcentage d'un coeur (100 = un coeur plein).
-    pub cpu_percent: f32,
-    pub mem_used_bytes: u64,
+    /// CPU en pourcentage d'un coeur (100 = un coeur plein). Absent :
+    /// consommation non lue a temps (mesure indisponible, jamais un faux 0) ;
+    /// conteneur arrete : 0.
+    pub cpu_percent: Option<f32>,
+    /// Memoire utilisee (absente comme `cpu_percent`).
+    pub mem_used_bytes: Option<u64>,
     /// En marche pour Docker (faux : arrete ou en echec).
     pub running: bool,
 }

@@ -223,16 +223,16 @@ async fn metrics_include_the_other_compose_services_of_a_served_project() {
                 deployment_id: d.deployment_id,
                 service_id: d.service_id,
                 name: "postgres".into(),
-                cpu_percent: 55.5,
-                mem_used_bytes: 512 << 20,
+                cpu_percent: Some(55.5),
+                mem_used_bytes: Some(512 << 20),
                 running: true,
             },
             ComponentMetrics {
                 deployment_id: d.deployment_id,
                 service_id: d.service_id,
                 name: "redis".into(),
-                cpu_percent: 0.0,
-                mem_used_bytes: 0,
+                cpu_percent: Some(0.0),
+                mem_used_bytes: Some(0),
                 running: false,
             },
         ]
@@ -383,13 +383,33 @@ async fn slow_container_reads_run_in_parallel() {
     assert!(sample.containers.iter().all(|c| c.cpu_percent == 5.0));
 }
 
-/// Lectures trop lentes : la mesure part a `SAMPLE_BUDGET`, consommation a
-/// zero pour les lectures non abouties, conteneurs servis gardes.
+/// Lectures trop lentes : la mesure part a `SAMPLE_BUDGET`, sans faux 0 :
+/// conteneur servi omis (aucune conclusion), service Compose en marche sans
+/// consommation (`None`), service arrete a 0.
 #[tokio::test(start_paused = true)]
-async fn a_sample_never_exceeds_its_budget() {
+async fn a_sample_never_exceeds_its_budget_nor_reports_a_false_zero() {
     let (_path, db) = db();
     let docker = FakeDocker::default();
-    for n in 0..3 {
+    let d = serve(&db, &docker, 0);
+    let dep = d.deployment_id.to_string();
+    let stack = |svc: &'static str, deployment: &str| -> Vec<(&'static str, String)> {
+        vec![
+            (COMPOSE_LABEL, "ciphera-e-stack".into()),
+            (PROJECT_LABEL, "p1".into()),
+            (COMPOSE_SERVICE_LABEL, svc.into()),
+            (DEPLOYMENT_LABEL, deployment.to_string()),
+        ]
+    };
+    for (id, labels) in [
+        ("c0", stack("web", &dep)),
+        ("db-id", stack("postgres", "")),
+        ("cache-id", stack("redis", "")),
+    ] {
+        let l: Vec<(&str, &str)> = labels.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        docker.add_container(id, id, &l, None);
+    }
+    docker.set_running("cache-id", false);
+    for n in 1..3 {
         serve(&db, &docker, n);
     }
     *docker.usage_delay.lock().unwrap() = Duration::from_secs(60);
@@ -398,11 +418,60 @@ async fn a_sample_never_exceeds_its_budget() {
     metrics::sample_once(&docker, &db, &tx).await;
     assert!(start.elapsed() <= metrics::SAMPLE_BUDGET + Duration::from_millis(10));
     let sample = rx.borrow().clone().expect("mesure envoyee quand meme");
-    assert_eq!(sample.containers.len(), 3);
-    assert!(
-        sample
+    assert!(sample.containers.is_empty(), "{:?}", sample.containers);
+    let got: Vec<_> = sample
+        .components
+        .iter()
+        .map(|c| (c.name.as_str(), c.running, c.cpu_percent, c.mem_used_bytes))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("postgres", true, None, None),
+            ("redis", false, Some(0.0), Some(0))
+        ]
+    );
+}
+
+/// Plus de conteneurs que le budget ne permet d'en lire : la file commence a
+/// un rang different a chaque mesure, ce ne sont pas toujours les memes qui
+/// manquent ; les resultats restent dans l'ordre des deploiements.
+#[tokio::test(start_paused = true)]
+async fn reads_start_at_a_rotating_rank() {
+    let (_path, db) = db();
+    let docker = FakeDocker::default();
+    let mut services = Vec::new();
+    for n in 0..20 {
+        services.push(serve(&db, &docker, n).service_id);
+    }
+    // 8 lectures a la fois, 5 s chacune : 8 lues par mesure, les autres
+    // hors budget.
+    *docker.usage_delay.lock().unwrap() = Duration::from_secs(5);
+    let (tx, rx) = metrics::slot();
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..3 {
+        metrics::sample_once(&docker, &db, &tx).await;
+        let sample = rx.borrow().clone().expect("mesure");
+        assert_eq!(sample.containers.len(), metrics::PARALLEL);
+        let rank: Vec<usize> = sample
             .containers
             .iter()
-            .all(|c| c.running && c.cpu_percent == 0.0 && c.mem_used_bytes == 0)
-    );
+            .map(|c| services.iter().position(|s| *s == c.service_id).unwrap())
+            .collect();
+        let mut sorted = rank.clone();
+        sorted.sort_unstable();
+        let serving = db.serving().unwrap();
+        let order: Vec<usize> = serving
+            .iter()
+            .filter_map(|r| {
+                rank.iter()
+                    .position(|&i| services[i] == r.deployment.service_id)
+            })
+            .collect();
+        let mut expected = order.clone();
+        expected.sort_unstable();
+        assert_eq!(order, expected, "ordre des deploiements garde");
+        seen.extend(rank);
+    }
+    assert!(seen.len() > metrics::PARALLEL, "{seen:?}");
 }

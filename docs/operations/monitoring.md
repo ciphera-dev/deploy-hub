@@ -14,7 +14,8 @@ Un agent plus ancien n'envoie pas les services Compose : seuls ses conteneurs se
 ## Cadence et coût
 
 - L'agent mesure toutes les 10 s, ce qui alimente le direct. À chaque mesure, il lit `/proc` pour le nœud, liste les conteneurs gérés, puis lit chaque conteneur mesuré (un `inspect` et un `stats` Docker, plus un appel de santé pour un conteneur servi). Pour `stats`, Docker attend un second échantillon afin de calculer le CPU (environ 1 à 2 s) : l'agent fait donc 8 lectures à la fois.
-- Une mesure dure au plus 8 s. Avec une dizaine de conteneurs, elle prend environ 2 à 4 s. Une lecture qui n'a pas abouti à temps donne une consommation à 0 pour ce conteneur ; la mesure part quand même.
+- Une mesure dure au plus 8 s. Avec une dizaine de conteneurs, elle prend environ 2 à 4 s. Une lecture qui n'a pas abouti à temps ne donne jamais un faux 0 : un conteneur servi est omis de cette mesure (aucune conclusion), un service Compose apparaît sans consommation (« — », « Mesure indisponible », classé en dernier). La mesure part quand même.
+- Les lectures commencent à un rang différent à chaque mesure : sur un serveur très chargé en conteneurs, ce ne sont pas toujours les mêmes qui manquent.
 - Le plan de contrôle **n'enregistre qu'une mesure sur trois** (une toutes les 30 s environ, jamais deux à moins de 25 s d'écart). Le volume en base est le même qu'avant le direct.
 - Le direct envoie au plus une mesure toutes les 5 s par serveur, et seulement quand une page est ouverte : sans lecteur, aucun nom de projet n'est lu en base.
 - Une mesure est dite **périmée** après 120 s sans nouvelle mesure : la page affiche « Plus de mesure depuis … ».

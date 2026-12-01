@@ -32,11 +32,17 @@
 //! de calculer le CPU : les lectures se font donc `PARALLEL` a la fois
 //! (conteneurs servis et autres services ensemble) et toute la mesure tient
 //! dans `SAMPLE_BUDGET` (8 s). Une lecture qui n'a pas abouti dans ce
-//! budget donne des zeros pour la consommation (sante illisible : conteneur
-//! servi omis) ; la mesure part quand meme, la suivante 10 s plus tard.
-//! Avec une dizaine de conteneurs, une mesure prend environ 2 a 4 s.
+//! budget ne donne jamais un faux 0 : conteneur servi omis (aucune
+//! conclusion, comme une sante illisible), service Compose sans
+//! consommation (`None`, « mesure indisponible »). La mesure part quand
+//! meme, la suivante 10 s plus tard ; la file des lectures commence a un
+//! rang different a chaque mesure (`ROTATION`) : au-dela de ce que le
+//! budget permet de lire, ce ne sont pas toujours les memes conteneurs qui
+//! manquent. Avec une dizaine de conteneurs, une mesure prend environ 2 a
+//! 4 s.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -63,6 +69,8 @@ pub const PARALLEL: usize = 8;
 /// `INTERVAL` reste tenue meme avec beaucoup de conteneurs ou un Docker
 /// lent.
 pub const SAMPLE_BUDGET: Duration = Duration::from_secs(8);
+/// Rang de depart de la file des lectures, avance a chaque mesure.
+static ROTATION: AtomicUsize = AtomicUsize::new(0);
 
 /// Emplacement de la derniere mesure (`None` avant la premiere).
 pub type Slot = watch::Sender<Option<NodeMetrics>>;
@@ -108,18 +116,26 @@ pub async fn sample_once<D: DockerOps>(docker: &D, db: &StateDb, slot: &Slot) {
                     .into_iter()
                     .map(Read::Component),
             );
+            // Depart tournant (voir l'en-tete), resultats remis dans l'ordre.
+            let mut order: Vec<usize> = (0..reads.len()).collect();
+            if !order.is_empty() {
+                let start = ROTATION.fetch_add(1, Ordering::Relaxed) % order.len();
+                order.rotate_left(start);
+            }
+            let mut slots: Vec<Option<Read>> = reads.into_iter().map(Some).collect();
             // Futurs construits avant le flux (aucune fermeture dans son
             // type) : le futur de la boucle de mesure reste `Send` pour
             // `tokio::spawn`.
-            let futures: Vec<_> = reads
-                .into_iter()
-                .map(|r| read(docker, r, deadline))
+            let futures: Vec<_> = order
+                .iter()
+                .filter_map(|&i| slots[i].take().map(|r| read(docker, i, r, deadline)))
                 .collect();
-            let done: Vec<Measured> = futures_util::stream::iter(futures)
+            let mut done: Vec<(usize, Measured)> = futures_util::stream::iter(futures)
                 .buffered(PARALLEL)
                 .collect()
                 .await;
-            for measured in done {
+            done.sort_by_key(|(i, _)| *i);
+            for (_, measured) in done {
                 match measured {
                     Measured::Served(Some(c)) => m.containers.push(c),
                     Measured::Served(None) => {}
@@ -139,33 +155,45 @@ enum Read<'a> {
     Component(Component),
 }
 
-/// Resultat d'une lecture (conteneur servi omis : sante illisible).
+/// Resultat d'une lecture (conteneur servi omis : sante ou consommation
+/// illisible).
 enum Measured {
     Served(Option<ContainerMetrics>),
     Component(ComponentMetrics),
 }
 
 /// Consommation d'un conteneur en marche, avant `deadline` (illisible ou
-/// hors delai : zeros).
-async fn usage_of<D: DockerOps>(docker: &D, id: &ContainerId, deadline: Instant) -> (f32, u64) {
+/// hors delai : absente).
+async fn usage_of<D: DockerOps>(
+    docker: &D,
+    id: &ContainerId,
+    deadline: Instant,
+) -> Option<(f32, u64)> {
     tokio::time::timeout_at(deadline, docker.container_usage(id))
         .await
         .ok()
         .and_then(Result::ok)
         .flatten()
-        .unwrap_or((0.0, 0))
 }
 
 /// Une lecture. Fonction nommee (et non bloc async dans une fermeture) : le
 /// futur reste `Send` pour `tokio::spawn`.
-async fn read<D: DockerOps>(docker: &D, r: Read<'_>, deadline: Instant) -> Measured {
-    match r {
+async fn read<D: DockerOps>(
+    docker: &D,
+    rank: usize,
+    r: Read<'_>,
+    deadline: Instant,
+) -> (usize, Measured) {
+    let measured = match r {
         Read::Served(record) => Measured::Served(served(docker, record, deadline).await),
         Read::Component(c) => {
             let (cpu_percent, mem_used_bytes) = if c.running {
-                usage_of(docker, &c.container, deadline).await
+                match usage_of(docker, &c.container, deadline).await {
+                    Some((cpu, mem)) => (Some(cpu), Some(mem)),
+                    None => (None, None),
+                }
             } else {
-                (0.0, 0)
+                (Some(0.0), Some(0))
             };
             Measured::Component(ComponentMetrics {
                 deployment_id: c.deployment_id,
@@ -176,11 +204,13 @@ async fn read<D: DockerOps>(docker: &D, r: Read<'_>, deadline: Instant) -> Measu
                 running: c.running,
             })
         }
-    }
+    };
+    (rank, measured)
 }
 
-/// Conteneur servi d'un service. Sante illisible ou hors delai : conteneur
-/// omis (aucune conclusion) ; consommation illisible : zeros.
+/// Conteneur servi d'un service. Sante ou consommation (en marche)
+/// illisible ou hors delai : conteneur omis (aucune conclusion, jamais un
+/// faux 0).
 async fn served<D: DockerOps>(
     docker: &D,
     record: &DeploymentRecord,
@@ -199,7 +229,11 @@ async fn served<D: DockerOps>(
         }
     };
     let (cpu_percent, mem_used_bytes) = if running {
-        usage_of(docker, &record.container, deadline).await
+        let Some(usage) = usage_of(docker, &record.container, deadline).await else {
+            tracing::debug!("deploiement {id} : consommation non lue a temps");
+            return None;
+        };
+        usage
     } else {
         (0.0, 0)
     };
