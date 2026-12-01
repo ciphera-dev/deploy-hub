@@ -262,3 +262,8 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - Un conteneur servi non lu dans le budget disparaît du tableau au lieu d'afficher « Mesure indisponible » (protocole sans valeur absente pour ce cas).
 - Ordre de mise à jour : le décodeur refuse les octets en trop, donc un agent v0.1.2 face à un plan de contrôle plus ancien voit ses mesures refusées. Mettre à jour le plan de contrôle avant les agents (à dire dans les notes de version).
 - Test Docker réel des services Compose (`deploy_it.rs`, Unix) jamais lancé en local : à confirmer par le job CI `agent-docker`.
+
+## 2026-12-01 — Avatar : image très allongée = centaines de Mo en mémoire (profil compris) — Résolu (R67)
+- Constat (revue de R67) : `resize_to_fill` agrandissait d'abord l'image pour couvrir 256 × 256 en gardant les proportions, puis recadrait. Un PNG de 4096 × 1 pixel (quelques centaines d'octets) envoyé comme avatar de profil créait une image intermédiaire de 1 048 576 × 256 (environ 800 Mo), deux décodages pouvant tourner en même temps. Défaut présent dans la v0.1.1 et ouvert à tout membre connecté ; le plafond de dimensions à l'en-tête ne protégeait pas cette étape.
+- Correction : carré central recadré d'abord (`crop_imm`), puis `resize_exact(256, 256)` ; image refusée dès l'en-tête si un côté fait moins de 16 px ou si le rapport dépasse 4:1 (422). Tests : 1024 × 1, 1 × 1024, 4096 × 1, 1 × 4096, 15 × 15 refusés sur les deux routes.
+- À dire dans les notes de la v0.1.2 : correctif de sécurité (déni de service par un membre authentifié).

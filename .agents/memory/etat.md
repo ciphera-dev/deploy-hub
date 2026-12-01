@@ -1,10 +1,10 @@
-# État courant — mis à jour le 2026-12-01 (R64 intégré)
+# État courant — mis à jour le 2026-12-01 (R67 intégré)
 
 ## Objectif global
 Exécuter le plan v0.1 (docs/superpowers/plans/2026-11-21-ciphera-v0.1.md) par sous-agents (subagent-driven-development), commit + push par tâche
 
 ## Tâche en cours
-Task R64 : Connecteur GitHub, état réel de l'installation — statut : TERMINÉ (Revue sécurité spec ✅ qualité ✅ après un tour ; tests/github 43, vitest 437/437 ; CI à confirmer)
+Task R67 : Fenêtre « Modifier l'espace » et menu « Espaces » — statut : TERMINÉ (Revue sécurité spec ✅ qualité ✅ après un tour ; vitest 459/459 ; CI à confirmer)
 
 ## Tâche précédente
 Task 35b : Domaine get.ciphera.ch, clé de production, tri CodeQL, SECURITY.md et CONTRIBUTING.md — statut : TERMINÉ (relectures propres ; CI à confirmer sur le dernier commit)
@@ -21,7 +21,7 @@ Task 35b : Domaine get.ciphera.ch, clé de production, tri CodeQL, SECURITY.md e
 - Task bump011 : Version 0.1.1
 
 ## Prochaine étape exacte
-R67 (fenêtre « Modifier l'espace », en correction après revue sur audit/R67 : redimensionnement d'avatar à corriger pour l'espace ET le profil), puis R68
+R68 (responsivité mobile et tablette, en cours sur audit/R68 ; à rebaser sur main après R67), puis, avec l'accord de l'utilisateur du 2026-12-01 : version 0.1.2, tag v0.1.2 et release (CI de main verte exigée ; approbation de l'environnement release par l'utilisateur)
 
 ## Action en cours au moment de l'arrêt (si applicable)
 - Commande / modification : aucune
@@ -33,11 +33,11 @@ R67 (fenêtre « Modifier l'espace », en correction après revue sur audit/R67 
 - cargo test --workspace (PowerShell) ; npm --prefix web test
 
 ## Fichiers clés touchés dans cette tâche
-- `crates/control-plane/src/connectors/github/installations.rs`
-- `crates/control-plane/src/connectors/github/app.rs`
-- `crates/control-plane/tests/github.rs`
-- `web/src/features/connectors/ConnectorsPage.tsx`
-- `web/src/features/connectors/installations.ts`
+- `crates/control-plane/src/http/workspace.rs`
+- `crates/control-plane/src/avatar.rs`
+- `crates/control-plane/migrations/0045_workspace_appearance.sql`
+- `web/src/features/workspace/WorkspaceModal.tsx`
+- `web/src/app/layout/AppShell.tsx`
 
 ## Questions ouvertes pour l'utilisateur
 - Qui se connecte (admin seul, admin + utilisateurs) ? MFA obligatoire ?
