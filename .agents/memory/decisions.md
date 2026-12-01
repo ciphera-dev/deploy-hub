@@ -1403,3 +1403,10 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 - Couleurs appliquées dans le panneau uniquement par `style.setProperty` après revalidation ; la CSP `style-src 'self'` n'est pas élargie. L'aperçu ne persiste rien avant « Enregistrer » ; la fermeture est bloquée pendant l'enregistrement.
 - Nom de l'organisation (Paramètres, espace, assistant d'installation) : 1 à 100 caractères, sans caractère de contrôle, invisible ni de direction (U+200B–200D, U+2028–2029, U+202A–202E, U+2066–2069, U+FEFF).
 - Écart assumé avec la maquette : intitulé du bandeau sur une pastille sombre pour tenir un contraste d'au moins 4,5:1 sur tous les thèmes.
+
+## 2026-12-01 — Task R68 : responsivité mobile et tablette du panneau
+- Les corrections passent par des utilitaires partagés (`responsive.css` : `.r-grid`, `.r-table`, `.r-cells`, `.r-lh`, `.r-toast` ; `lib/responsive.ts` : `gridCols`, `tableMin`), pas par des valeurs propres à une page. Les variables CSS sont posées par l'API de style du navigateur : la CSP n'est pas touchée.
+- Le rendu bureau (≥ 1280 px) reste celui d'avant, à une exception voulue : la chronologie de projet › déploiements passe en 3 × 2 quand son conteneur est étroit (mesuré : l'ancienne grille à 6 colonnes rognait « Démarrage » et « Healthcheck » à 1280 px).
+- Les tableaux restent des tableaux qui défilent dans leur carte sur mobile (pas de transformation en cartes) ; le tableau DNS d'un domaine défile à toute largeur (`.r-table--always`).
+- Le contrôle responsive tourne dans le job e2e existant à 390 et 820 px, contre le serveur de développement avec l'API simulée (second serveur, jamais réutilisé en CI) ; la matrice complète (9 largeurs, environ 10 min) reste à la demande.
+- `viewport-fit=cover` n'est pas activé dans `index.html` : les `env(safe-area-inset-*)` ajoutés valent donc 0 sur iOS pour l'instant, sans effet négatif (Safari garde le contenu dans la zone sûre). L'activer demande de revoir l'en-tête de R66 : tâche à part.

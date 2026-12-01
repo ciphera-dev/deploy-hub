@@ -267,3 +267,9 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - Constat (revue de R67) : `resize_to_fill` agrandissait d'abord l'image pour couvrir 256 × 256 en gardant les proportions, puis recadrait. Un PNG de 4096 × 1 pixel (quelques centaines d'octets) envoyé comme avatar de profil créait une image intermédiaire de 1 048 576 × 256 (environ 800 Mo), deux décodages pouvant tourner en même temps. Défaut présent dans la v0.1.1 et ouvert à tout membre connecté ; le plafond de dimensions à l'en-tête ne protégeait pas cette étape.
 - Correction : carré central recadré d'abord (`crop_imm`), puis `resize_exact(256, 256)` ; image refusée dès l'en-tête si un côté fait moins de 16 px ou si le rapport dépasse 4:1 (422). Tests : 1024 × 1, 1 × 1024, 4096 × 1, 1 × 4096, 15 × 15 refusés sur les deux routes.
 - À dire dans les notes de la v0.1.2 : correctif de sécurité (déni de service par un membre authentifié).
+
+## 2026-12-01 — Suivis de R68 (responsive), non bloquants
+- `viewport-fit=cover` absent de `web/index.html` : zones sûres iOS sans effet (voir decisions.md, R68).
+- Cibles tactiles de 44 px non mesurées bouton par bouton (M9 de la revue) ; WebKit réel et zoom 200 % non testés.
+- Un écran du test responsive journalise « <div> cannot be a descendant of <p> » (source non trouvée, sans lien avec le responsive).
+- Projet › aperçu à 820 px : cartes de services empilées, peu denses (choix de design à revoir).
