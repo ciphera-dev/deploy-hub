@@ -69,7 +69,12 @@ export function layoutIssues(isMobile: boolean): string[] {
 
   // 2. Textes : rognes, hors ecran, mots coupes, chevauchements.
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-  const boxes: { rect: DOMRect; el: Element }[] = [];
+  const boxes: { rect: DOMRect; el: Element; layer: Element | null }[] = [];
+  // Calque d'un texte : son ancetre fixe (fenetre, tiroir, menu, barre d'onglets) ; un calque recouvre la page par conception.
+  const layerOf = (el: Element) => {
+    for (let p: Element | null = el; p; p = p.parentElement) if (css(p).position === "fixed") return p;
+    return null;
+  };
   const range = document.createRange();
   for (let n = walker.nextNode(); n; n = walker.nextNode()) {
     const value = n.textContent ?? "";
@@ -93,7 +98,7 @@ export function layoutIssues(isMobile: boolean): string[] {
       if (cutBy) add("rogné :", `texte « ${value.trim().slice(0, 40)} » coupé par ${describe(cutBy)}`);
       if (!scrolled && !ellipsis && (r.right > vw + 1 || r.left < -1)) add("hors écran :", `texte « ${value.trim().slice(0, 40)} » (${Math.round(r.left)}→${Math.round(r.right)} px)`);
       [l, t, rt, b] = [Math.max(l, 0), Math.max(t, 0), Math.min(rt, vw), Math.min(b, vh)];
-      if (rt - l > 1 && b - t > 1) boxes.push({ rect: new DOMRect(l, t, rt - l, b - t), el });
+      if (rt - l > 1 && b - t > 1) boxes.push({ rect: new DOMRect(l, t, rt - l, b - t), el, layer: layerOf(el) });
     }
     // Mot coupe d'une ligne a l'autre (hors code, ou la coupure des longs jetons est voulue).
     if (rects.length > 1 && !/mono/i.test(style.fontFamily)) {
@@ -109,7 +114,7 @@ export function layoutIssues(isMobile: boolean): string[] {
     for (let j = i + 1; j < boxes.length; j++) {
       const a = boxes[i]!;
       const b = boxes[j]!;
-      if (a.el === b.el || a.el.contains(b.el) || b.el.contains(a.el)) continue;
+      if (a.el === b.el || a.el.contains(b.el) || b.el.contains(a.el) || a.layer !== b.layer) continue;
       const w = Math.min(a.rect.right, b.rect.right) - Math.max(a.rect.left, b.rect.left);
       const h = Math.min(a.rect.bottom, b.rect.bottom) - Math.max(a.rect.top, b.rect.top);
       if (w > 3 && h > 3) add("superposés :", `${describe(a.el)} / ${describe(b.el)}`);
