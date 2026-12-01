@@ -24,7 +24,8 @@ export function layoutIssues(isMobile: boolean): string[] {
     }
     return false;
   };
-  const hiddenForAll = (el: Element) => Boolean(el.closest("[aria-hidden='true'], [inert], .sr-only")) || srOnly(el);
+  // Contenu d'un <details> ferme (hors <summary>) : non affiche, meme si son style calcule le laisse croire.
+  const hiddenForAll = (el: Element) => Boolean(el.closest("[aria-hidden='true'], [inert], .sr-only, details:not([open]) > :not(summary)")) || srOnly(el);
   // Rendu visible (le texte peut deborder d'une boite de largeur nulle : il se voit quand meme).
   const painted = (el: Element) => {
     for (let p: Element | null = el; p; p = p.parentElement) {
