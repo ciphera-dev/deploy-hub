@@ -7,13 +7,14 @@ La page **Monitoring** (`/monitoring`) affiche la charge de chaque serveur : CPU
 L'agent de chaque nœud envoie une mesure **toutes les 10 secondes** :
 - la charge du nœud : CPU, mémoire, disque, compteurs réseau cumulés ;
 - le conteneur servi de chaque déploiement en ligne (CPU, mémoire) ;
-- pour un projet Compose, **tous les autres services** du projet (base de données, cache, worker…), avec leur état (arrêté : 0). Au plus 64 par mesure.
+- pour un projet Compose, **tous les autres services** du projet (base de données, cache, worker…), avec leur état (arrêté : 0). Au plus 64 par mesure. Les anciennes versions du service exposé, gardées pour le retour arrière, n'y figurent pas.
 
 Un agent plus ancien n'envoie pas les services Compose : seuls ses conteneurs servis apparaissent, rien ne casse (champ de protocole ajouté en fin, lu avec une valeur par défaut).
 
 ## Cadence et coût
 
-- L'agent mesure toutes les 10 s, ce qui alimente le direct.
+- L'agent mesure toutes les 10 s, ce qui alimente le direct. À chaque mesure, il lit `/proc` pour le nœud, liste les conteneurs gérés, puis lit chaque conteneur mesuré (un `inspect` et un `stats` Docker, plus un appel de santé pour un conteneur servi). Pour `stats`, Docker attend un second échantillon afin de calculer le CPU (environ 1 à 2 s) : l'agent fait donc 8 lectures à la fois.
+- Une mesure dure au plus 8 s. Avec une dizaine de conteneurs, elle prend environ 2 à 4 s. Une lecture qui n'a pas abouti à temps donne une consommation à 0 pour ce conteneur ; la mesure part quand même.
 - Le plan de contrôle **n'enregistre qu'une mesure sur trois** (une toutes les 30 s environ, jamais deux à moins de 25 s d'écart). Le volume en base est le même qu'avant le direct.
 - Le direct envoie au plus une mesure toutes les 5 s par serveur, et seulement quand une page est ouverte : sans lecteur, aucun nom de projet n'est lu en base.
 - Une mesure est dite **périmée** après 120 s sans nouvelle mesure : la page affiche « Plus de mesure depuis … ».

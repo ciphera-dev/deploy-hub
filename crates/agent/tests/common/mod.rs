@@ -55,6 +55,9 @@ pub struct FakeDocker {
     pub log_feeds: Mutex<HashMap<String, mpsc::UnboundedReceiver<ContainerLog>>>,
     /// CPU (%) et memoire (octets) par conteneur (`container_usage`).
     pub usage: Mutex<HashMap<String, (f32, u64)>>,
+    /// Duree de chaque lecture de consommation (Docker attend un second
+    /// echantillon pour le CPU).
+    pub usage_delay: Mutex<std::time::Duration>,
     /// Reseaux existants (crees par `ensure_network` ou `add_network`).
     pub networks: Mutex<HashSet<String>>,
     /// Rattachements explicites (conteneur, reseau) en plus de celui d'un
@@ -320,6 +323,10 @@ impl DockerOps for FakeDocker {
 
     async fn container_usage(&self, id: &ContainerId) -> Result<Option<(f32, u64)>, DockerError> {
         self.maybe_hang().await;
+        let delay = *self.usage_delay.lock().unwrap();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         Ok(self.usage.lock().unwrap().get(&id.0).copied())
     }
 

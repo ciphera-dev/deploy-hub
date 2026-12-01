@@ -287,7 +287,7 @@ async fn metrics_stop_when_nobody_reads_them() {
 }
 
 /// Docker qui ne repond plus : la mesure abandonne apres
-/// `metrics::DOCKER_TIMEOUT` (aucune valeur) au lieu d'attendre sans fin,
+/// `metrics::SAMPLE_BUDGET` (aucune valeur) au lieu d'attendre sans fin,
 /// et la boucle de mesure continue.
 #[tokio::test(start_paused = true)]
 async fn hung_docker_does_not_block_sampling() {
@@ -296,10 +296,113 @@ async fn hung_docker_does_not_block_sampling() {
     let docker = FakeDocker::default();
     docker.hang.store(true, std::sync::atomic::Ordering::SeqCst);
     let sampled = tokio::time::timeout(
-        metrics::DOCKER_TIMEOUT * 4,
+        metrics::SAMPLE_BUDGET + Duration::from_secs(1),
         metrics::sample_once(&docker, &db, &tx),
     )
     .await;
     assert!(sampled.is_ok(), "mesure abandonnee apres le delai");
     assert_eq!(*rx.borrow(), None, "aucune valeur inventee");
+}
+
+/// Deploiement servi `n` (service a lui), conteneur `c{n}` en bonne sante.
+fn serve(db: &StateDb, docker: &FakeDocker, n: usize) -> RunningDeployment {
+    let d = RunningDeployment {
+        deployment_id: DeploymentId::new(),
+        service_id: ServiceId::new(),
+        image: ImageRef("ghcr.io/acme/app:1".into()),
+        healthy: true,
+        serving: false,
+        runs_as_root: false,
+    };
+    let id = format!("c{n}");
+    db.put_deployment(&d, &ContainerId(id.clone())).unwrap();
+    db.set_serving(d.deployment_id).unwrap();
+    docker.set_health(&id, Health::Healthy);
+    docker.set_usage(&id, 5.0, 64 << 20);
+    d
+}
+
+/// Projet Compose redeploye : l'ancien conteneur expose (garde pour le
+/// retour arriere, arrete) et le nouveau en cours de deploiement portent
+/// `DEPLOYMENT_LABEL` ; ce ne sont pas des services du projet.
+#[tokio::test(start_paused = true)]
+async fn exposed_containers_of_other_deployments_are_not_components() {
+    let (_path, db) = db();
+    let docker = FakeDocker::default();
+    let d = serve(&db, &docker, 0);
+    let labels = |svc: &'static str, deployment: &str| -> Vec<(&'static str, String)> {
+        vec![
+            (COMPOSE_LABEL, "ciphera-e-stack".into()),
+            (PROJECT_LABEL, "p1".into()),
+            (COMPOSE_SERVICE_LABEL, svc.into()),
+            (ROLE_LABEL, String::new()),
+            (DEPLOYMENT_LABEL, deployment.to_string()),
+        ]
+    };
+    let add = |id: &str, l: Vec<(&'static str, String)>| {
+        let l: Vec<(&str, &str)> = l.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        docker.add_container(id, id, &l, None);
+    };
+    add("c0", labels("web", &d.deployment_id.to_string()));
+    add("db-id", labels("postgres", ""));
+    // Ancien `web` arrete, et nouveau `web` d'un deploiement en cours.
+    add("old-web", labels("web", &DeploymentId::new().to_string()));
+    docker.set_running("old-web", false);
+    add("next-web", labels("web", &DeploymentId::new().to_string()));
+
+    let (tx, rx) = metrics::slot();
+    metrics::sample_once(&docker, &db, &tx).await;
+    let sample = rx.borrow().clone().expect("mesure");
+    let names: Vec<&str> = sample.components.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["postgres"]);
+    assert_eq!(sample.containers.len(), 1);
+}
+
+/// Dix conteneurs servis dont la lecture prend 2 s chacune (Docker attend
+/// un second echantillon) : lus `PARALLEL` a la fois, la mesure prend 4 s,
+/// pas 20, et la cadence de 10 s est tenue.
+#[tokio::test(start_paused = true)]
+async fn slow_container_reads_run_in_parallel() {
+    const { assert!(metrics::PARALLEL >= 5) };
+    let (_path, db) = db();
+    let docker = FakeDocker::default();
+    for n in 0..10 {
+        serve(&db, &docker, n);
+    }
+    *docker.usage_delay.lock().unwrap() = Duration::from_secs(2);
+    let (tx, rx) = metrics::slot();
+    let start = tokio::time::Instant::now();
+    metrics::sample_once(&docker, &db, &tx).await;
+    assert!(
+        start.elapsed() <= Duration::from_secs(4),
+        "{:?}",
+        start.elapsed()
+    );
+    let sample = rx.borrow().clone().expect("mesure");
+    assert_eq!(sample.containers.len(), 10);
+    assert!(sample.containers.iter().all(|c| c.cpu_percent == 5.0));
+}
+
+/// Lectures trop lentes : la mesure part a `SAMPLE_BUDGET`, consommation a
+/// zero pour les lectures non abouties, conteneurs servis gardes.
+#[tokio::test(start_paused = true)]
+async fn a_sample_never_exceeds_its_budget() {
+    let (_path, db) = db();
+    let docker = FakeDocker::default();
+    for n in 0..3 {
+        serve(&db, &docker, n);
+    }
+    *docker.usage_delay.lock().unwrap() = Duration::from_secs(60);
+    let (tx, rx) = metrics::slot();
+    let start = tokio::time::Instant::now();
+    metrics::sample_once(&docker, &db, &tx).await;
+    assert!(start.elapsed() <= metrics::SAMPLE_BUDGET + Duration::from_millis(10));
+    let sample = rx.borrow().clone().expect("mesure envoyee quand meme");
+    assert_eq!(sample.containers.len(), 3);
+    assert!(
+        sample
+            .containers
+            .iter()
+            .all(|c| c.running && c.cpu_percent == 0.0 && c.mem_used_bytes == 0)
+    );
 }

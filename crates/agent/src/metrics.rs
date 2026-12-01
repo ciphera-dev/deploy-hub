@@ -12,16 +12,29 @@
 //! Chaque mesure porte aussi le conteneur servi de chaque service (etat
 //! local) : CPU et memoire s'il tourne, `running: false` s'il est arrete,
 //! en echec ou disparu (y compris hors du panneau). Pour un projet Compose,
-//! elle porte aussi ses autres conteneurs (`components` : base de donnees,
-//! cache...), lus en une seule liste Docker et mesures `PARALLEL` a la fois,
-//! `MAX_COMPONENTS` au plus : la consommation reelle d'un projet apres une
-//! charge se voit service par service.
+//! elle porte aussi ses autres services (`components` : base de donnees,
+//! cache...), lus en une seule liste Docker, `MAX_COMPONENTS` au plus : la
+//! consommation reelle d'un projet apres une charge se voit service par
+//! service. Les anciens conteneurs exposes gardes pour le retour arriere
+//! (et le nouveau, pendant un deploiement) portent `DEPLOYMENT_LABEL` : ils
+//! ne sont pas des services du projet et restent hors de la liste (meme
+//! regle que `Deployer::compose_siblings`).
 //!
 //! Periode de 10 s (30 s avant la v0.1.2) : le panneau affiche ces mesures
 //! en direct. Le plan de controle n'en enregistre qu'une par
-//! `metrics::STORE_EVERY` (30 s) en base ; les autres ne servent qu'au
-//! direct. Cout pour l'agent : une lecture `/proc` et un appel
-//! `/containers/{id}/stats` par conteneur mesure toutes les 10 s.
+//! `MIN_INTERVAL` (25 s, soit une sur trois) en base ; les autres ne servent
+//! qu'au direct.
+//!
+//! Cout pour l'agent, toutes les 10 s : une lecture `/proc` du noeud, une
+//! liste des conteneurs geres, puis par conteneur mesure un `inspect` (et
+//! un appel de sante pour un conteneur servi) et un `stats` sans flux. Pour
+//! ce dernier, Docker attend un second echantillon (environ 1 a 2 s) afin
+//! de calculer le CPU : les lectures se font donc `PARALLEL` a la fois
+//! (conteneurs servis et autres services ensemble) et toute la mesure tient
+//! dans `SAMPLE_BUDGET` (8 s). Une lecture qui n'a pas abouti dans ce
+//! budget donne des zeros pour la consommation (sante illisible : conteneur
+//! servi omis) ; la mesure part quand meme, la suivante 10 s plus tard.
+//! Avec une dizaine de conteneurs, une mesure prend environ 2 a 4 s.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,18 +46,23 @@ use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::deploy::compose::COMPOSE_SERVICE_LABEL;
-use crate::docker::{COMPOSE_LABEL, ContainerId, DockerOps, PROJECT_LABEL, ROLE_LABEL};
+use crate::docker::{
+    COMPOSE_LABEL, ContainerId, DEPLOYMENT_LABEL, DockerOps, ManagedContainer, PROJECT_LABEL,
+    ROLE_LABEL,
+};
 use crate::state::{DeploymentRecord, StateDb};
 
 /// Periode de collecte (mesures affichees en direct par le panneau).
 pub const INTERVAL: Duration = Duration::from_secs(10);
 /// Autres conteneurs Compose mesures au plus par mesure.
 pub const MAX_COMPONENTS: usize = 64;
-/// Lectures de consommation simultanees des autres conteneurs Compose.
-const PARALLEL: usize = 4;
-/// Delai maximal de chaque appel a Docker pendant une mesure : un Docker qui
-/// ne repond plus ne bloque pas la boucle de mesure.
-pub const DOCKER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Lectures Docker simultanees pendant une mesure (conteneurs servis et
+/// autres services Compose ensemble).
+pub const PARALLEL: usize = 8;
+/// Duree maximale d'une mesure (lecture du noeud comprise) : la cadence de
+/// `INTERVAL` reste tenue meme avec beaucoup de conteneurs ou un Docker
+/// lent.
+pub const SAMPLE_BUDGET: Duration = Duration::from_secs(8);
 
 /// Emplacement de la derniere mesure (`None` avant la premiere).
 pub type Slot = watch::Sender<Option<NodeMetrics>>;
@@ -57,9 +75,10 @@ pub fn slot() -> (Slot, Latest) {
 }
 
 /// Mesure une fois et remplace la valeur precedente (meme identique : le
-/// lien l'envoie).
+/// lien l'envoie). Tient dans `SAMPLE_BUDGET`.
 pub async fn sample_once<D: DockerOps>(docker: &D, db: &StateDb, slot: &Slot) {
-    match tokio::time::timeout(DOCKER_TIMEOUT, docker.stats()).await {
+    let deadline = Instant::now() + SAMPLE_BUDGET;
+    match tokio::time::timeout_at(deadline, docker.stats()).await {
         Ok(Ok(mut m)) => {
             let serving = match db.serving() {
                 Ok(s) => s,
@@ -68,8 +87,45 @@ pub async fn sample_once<D: DockerOps>(docker: &D, db: &StateDb, slot: &Slot) {
                     Vec::new()
                 }
             };
-            m.containers = containers(docker, &serving).await;
-            m.components = components(docker, &serving).await;
+            let listed = if serving.is_empty() {
+                Vec::new()
+            } else {
+                match tokio::time::timeout_at(deadline, docker.list_managed(&[])).await {
+                    Ok(Ok(all)) => all,
+                    Ok(Err(e)) => {
+                        tracing::warn!("conteneurs Compose illisibles ({e})");
+                        Vec::new()
+                    }
+                    Err(_) => {
+                        tracing::warn!("conteneurs Compose illisibles (Docker ne repond pas)");
+                        Vec::new()
+                    }
+                }
+            };
+            let mut reads: Vec<Read> = serving.iter().map(Read::Served).collect();
+            reads.extend(
+                components(&serving, &listed)
+                    .into_iter()
+                    .map(Read::Component),
+            );
+            // Futurs construits avant le flux (aucune fermeture dans son
+            // type) : le futur de la boucle de mesure reste `Send` pour
+            // `tokio::spawn`.
+            let futures: Vec<_> = reads
+                .into_iter()
+                .map(|r| read(docker, r, deadline))
+                .collect();
+            let done: Vec<Measured> = futures_util::stream::iter(futures)
+                .buffered(PARALLEL)
+                .collect()
+                .await;
+            for measured in done {
+                match measured {
+                    Measured::Served(Some(c)) => m.containers.push(c),
+                    Measured::Served(None) => {}
+                    Measured::Component(c) => m.components.push(c),
+                }
+            }
             slot.send_replace(Some(m));
         }
         Ok(Err(e)) => tracing::warn!("metriques indisponibles : {e}"),
@@ -77,77 +133,93 @@ pub async fn sample_once<D: DockerOps>(docker: &D, db: &StateDb, slot: &Slot) {
     }
 }
 
-/// Conteneur servi de chaque service. Sante illisible : conteneur omis
-/// (aucune conclusion) ; consommation illisible : zeros.
-async fn containers<D: DockerOps>(
-    docker: &D,
-    serving: &[DeploymentRecord],
-) -> Vec<ContainerMetrics> {
-    let mut out = Vec::with_capacity(serving.len());
-    for record in serving {
-        let running =
-            match tokio::time::timeout(DOCKER_TIMEOUT, docker.health(&record.container)).await {
-                Ok(Ok(h)) => h.is_healthy(),
-                Ok(Err(e)) => {
-                    tracing::warn!(
-                        "deploiement {} : sante illisible ({e})",
-                        record.deployment.deployment_id
-                    );
-                    continue;
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        "deploiement {} : sante illisible (Docker ne repond pas)",
-                        record.deployment.deployment_id
-                    );
-                    continue;
-                }
-            };
-        let (cpu_percent, mem_used_bytes) = if running {
-            tokio::time::timeout(DOCKER_TIMEOUT, docker.container_usage(&record.container))
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .flatten()
-                .unwrap_or((0.0, 0))
-        } else {
-            (0.0, 0)
-        };
-        out.push(ContainerMetrics {
-            deployment_id: record.deployment.deployment_id,
-            service_id: record.deployment.service_id,
-            cpu_percent,
-            mem_used_bytes,
-            running,
-        });
-    }
-    out
+/// Lecture a faire pendant une mesure.
+enum Read<'a> {
+    Served(&'a DeploymentRecord),
+    Component(Component),
 }
 
-/// Autres conteneurs du projet Compose de chaque deploiement servi : meme
-/// projet Compose (`COMPOSE_LABEL`) et meme projet Ciphera que le conteneur
-/// servi, service Compose nomme, hors conteneurs techniques (`ROLE_LABEL`).
-/// Liste illisible : aucun (aucune conclusion) ; consommation illisible ou
-/// conteneur arrete : zeros.
-async fn components<D: DockerOps>(
-    docker: &D,
-    serving: &[DeploymentRecord],
-) -> Vec<ComponentMetrics> {
-    if serving.is_empty() {
-        return Vec::new();
+/// Resultat d'une lecture (conteneur servi omis : sante illisible).
+enum Measured {
+    Served(Option<ContainerMetrics>),
+    Component(ComponentMetrics),
+}
+
+/// Consommation d'un conteneur en marche, avant `deadline` (illisible ou
+/// hors delai : zeros).
+async fn usage_of<D: DockerOps>(docker: &D, id: &ContainerId, deadline: Instant) -> (f32, u64) {
+    tokio::time::timeout_at(deadline, docker.container_usage(id))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+        .unwrap_or((0.0, 0))
+}
+
+/// Une lecture. Fonction nommee (et non bloc async dans une fermeture) : le
+/// futur reste `Send` pour `tokio::spawn`.
+async fn read<D: DockerOps>(docker: &D, r: Read<'_>, deadline: Instant) -> Measured {
+    match r {
+        Read::Served(record) => Measured::Served(served(docker, record, deadline).await),
+        Read::Component(c) => {
+            let (cpu_percent, mem_used_bytes) = if c.running {
+                usage_of(docker, &c.container, deadline).await
+            } else {
+                (0.0, 0)
+            };
+            Measured::Component(ComponentMetrics {
+                deployment_id: c.deployment_id,
+                service_id: c.service_id,
+                name: c.name,
+                cpu_percent,
+                mem_used_bytes,
+                running: c.running,
+            })
+        }
     }
-    let all = match tokio::time::timeout(DOCKER_TIMEOUT, docker.list_managed(&[])).await {
-        Ok(Ok(all)) => all,
+}
+
+/// Conteneur servi d'un service. Sante illisible ou hors delai : conteneur
+/// omis (aucune conclusion) ; consommation illisible : zeros.
+async fn served<D: DockerOps>(
+    docker: &D,
+    record: &DeploymentRecord,
+    deadline: Instant,
+) -> Option<ContainerMetrics> {
+    let id = record.deployment.deployment_id;
+    let running = match tokio::time::timeout_at(deadline, docker.health(&record.container)).await {
+        Ok(Ok(h)) => h.is_healthy(),
         Ok(Err(e)) => {
-            tracing::warn!("conteneurs Compose illisibles ({e})");
-            return Vec::new();
+            tracing::warn!("deploiement {id} : sante illisible ({e})");
+            return None;
         }
         Err(_) => {
-            tracing::warn!("conteneurs Compose illisibles (Docker ne repond pas)");
-            return Vec::new();
+            tracing::warn!("deploiement {id} : sante illisible (Docker ne repond pas)");
+            return None;
         }
     };
-    let label = |c: &crate::docker::ManagedContainer, key: &str| {
+    let (cpu_percent, mem_used_bytes) = if running {
+        usage_of(docker, &record.container, deadline).await
+    } else {
+        (0.0, 0)
+    };
+    Some(ContainerMetrics {
+        deployment_id: id,
+        service_id: record.deployment.service_id,
+        cpu_percent,
+        mem_used_bytes,
+        running,
+    })
+}
+
+/// Autres services du projet Compose de chaque deploiement servi, parmi
+/// `all` : meme projet Compose (`COMPOSE_LABEL`) et meme projet Ciphera que
+/// le conteneur servi, service Compose nomme, hors conteneurs techniques
+/// (`ROLE_LABEL`) et hors conteneurs exposes d'un deploiement
+/// (`DEPLOYMENT_LABEL` : anciens gardes pour le retour arriere, nouveau en
+/// cours de deploiement). `MAX_COMPONENTS` au plus.
+fn components(serving: &[DeploymentRecord], all: &[ManagedContainer]) -> Vec<Component> {
+    let label = |c: &ManagedContainer, key: &str| {
         c.labels
             .get(key)
             .map(String::as_str)
@@ -168,13 +240,14 @@ async fn components<D: DockerOps>(
         if compose.is_empty() {
             continue;
         }
-        for c in &all {
+        for c in all {
             let name = label(c, COMPOSE_SERVICE_LABEL);
             if c.id == served.id
                 || name.is_empty()
                 || label(c, COMPOSE_LABEL) != compose
                 || label(c, PROJECT_LABEL) != project
                 || !label(c, ROLE_LABEL).is_empty()
+                || !label(c, DEPLOYMENT_LABEL).is_empty()
             {
                 continue;
             }
@@ -191,13 +264,7 @@ async fn components<D: DockerOps>(
         (a.deployment_id.to_string(), &a.name).cmp(&(b.deployment_id.to_string(), &b.name))
     });
     found.truncate(MAX_COMPONENTS);
-    // Futurs construits avant le flux (aucune fermeture dans son type) : le
-    // futur de la boucle de mesure reste `Send` pour `tokio::spawn`.
-    let reads: Vec<_> = found.into_iter().map(|c| usage(docker, c)).collect();
-    futures_util::stream::iter(reads)
-        .buffered(PARALLEL)
-        .collect()
-        .await
+    found
 }
 
 /// Service Compose retenu, avant lecture de sa consommation.
@@ -207,30 +274,6 @@ struct Component {
     container: ContainerId,
     name: String,
     running: bool,
-}
-
-/// Consommation d'un service Compose (arrete ou illisible : zeros). Fonction
-/// nommee (et non bloc async dans une fermeture) : le futur reste `Send`
-/// pour `tokio::spawn`.
-async fn usage<D: DockerOps>(docker: &D, c: Component) -> ComponentMetrics {
-    let (cpu_percent, mem_used_bytes) = if c.running {
-        tokio::time::timeout(DOCKER_TIMEOUT, docker.container_usage(&c.container))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .flatten()
-            .unwrap_or((0.0, 0))
-    } else {
-        (0.0, 0)
-    };
-    ComponentMetrics {
-        deployment_id: c.deployment_id,
-        service_id: c.service_id,
-        name: c.name,
-        cpu_percent,
-        mem_used_bytes,
-        running: c.running,
-    }
 }
 
 /// Mesure toutes les `INTERVAL` (premiere mesure apres une periode) tant que
