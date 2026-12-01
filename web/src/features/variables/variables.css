@@ -1,0 +1,4 @@
+/* Variables heritees (ProjectVariables) sur mobile : cellules empilees, sans retrait. */
+@media (max-width: 767.98px) {
+  .var-inherit { gap: 6px !important; padding: 10px 16px !important; }
+}

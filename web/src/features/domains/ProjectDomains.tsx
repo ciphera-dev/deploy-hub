@@ -5,8 +5,10 @@ import cloudflareMark from "@/assets/images/cloudflare/cloudflare-mark.png";
 import { Badge, Button, CopyButton, Icon, IconButton, Menu, Modal, Select, StatusDot, Switch, useToast, type IconName, type MenuItem } from "@/design-system";
 import { fetchMe, ME_QUERY_KEY, MFA_PENDING } from "@/features/auth/api";
 import type { Project } from "@/features/projects/api";
+import { gridCols, tableMin } from "@/lib/responsive";
 
 import { createDomain, daysLeft, deleteDomain, dnsRecords, domainsQueryKey, fetchDomains, formatDay, isApex, makePrimary, renewDomain, setGeneratedDomain, setRedirect, updateDomain, verifyDomain, type Domain, type ProjectDomains as Domains } from "./api";
+import "./domains.css";
 import { HttpOnlyBadge } from "./HttpOnlyBadge";
 
 // Port de prototypes/dashboard/ProjectDomains.jsx (structure, libellés, tokens).
@@ -26,8 +28,9 @@ import { HttpOnlyBadge } from "./HttpOnlyBadge";
 
 const hair = "1px solid var(--border-subtle)";
 const lbl: CSSProperties = { font: "400 12px/1 var(--font-sans)", color: "var(--text-subtle)" };
-const COLS = "minmax(0,1.6fr) minmax(0,1fr) minmax(0,1.1fr) 150px 96px";
-const DNS_COLS = "80px 140px minmax(0,1fr) 110px";
+// Mobile : domaine et actions, puis HTTPS, puis certificat et renouvellement (domains.css).
+const COLS = gridCols("minmax(0,1.6fr) minmax(0,1fr) minmax(0,1.1fr) 150px 96px", { sm: "minmax(0,1fr) auto" });
+const DNS_COLS: CSSProperties = { display: "grid", gridTemplateColumns: "80px 140px minmax(0,1fr) 110px" };
 const CF = "#f38020";
 const WRITERS = ["developer", "ops", "admin", "owner"];
 
@@ -49,8 +52,8 @@ function DnsTable({ host, nodeIp, nodeIp6, dns }: { host: string; nodeIp: string
   const records = dnsRecords(host, nodeIp, nodeIp6);
   const dot = dnsDot(dns);
   return (
-    <div style={{ border: "1px solid var(--border-default)", borderRadius: "var(--radius-lg)", overflow: "hidden" }}>
-      <div style={{ display: "grid", gridTemplateColumns: DNS_COLS, gap: 12, padding: "10px 14px", borderBottom: hair, ...lbl }}>
+    <div className="r-table" style={{ ...tableMin(520), border: "1px solid var(--border-default)", borderRadius: "var(--radius-lg)", overflow: "hidden" }}>
+      <div style={{ ...DNS_COLS, gap: 12, padding: "10px 14px", borderBottom: hair, ...lbl }}>
         <span>Type</span>
         <span>Nom</span>
         <span>Valeur</span>
@@ -60,7 +63,7 @@ function DnsTable({ host, nodeIp, nodeIp6, dns }: { host: string; nodeIp: string
         <div style={{ padding: "10px 14px", font: "400 12px/1.5 var(--font-sans)", color: "var(--text-muted)" }}>IP publique du nœud inconnue : définissez CIPHERA_PUBLIC_IP sur le serveur.</div>
       ) : (
         records.map((r, i) => (
-          <div key={i} style={{ display: "grid", gridTemplateColumns: DNS_COLS, gap: 12, alignItems: "center", padding: "8px 14px", borderTop: i ? hair : "none" }}>
+          <div key={i} style={{ ...DNS_COLS, gap: 12, alignItems: "center", padding: "8px 14px", borderTop: i ? hair : "none" }}>
             {mono(r.type, "var(--text-strong)")}
             <span style={{ display: "flex", alignItems: "center", gap: 4 }}>
               {mono(r.host)}
@@ -127,14 +130,14 @@ function DomainRow({ d, nodeIp, nodeIp6, open, onToggle, act, busy, canWrite }: 
   }
   return (
     <div data-testid={`domain-${d.host}`} style={{ borderBottom: hair, background: open || h ? "var(--surface-raised)" : "transparent", transition: "background var(--dur-fast)" }} onMouseEnter={() => setH(true)} onMouseLeave={() => setH(false)}>
-      <div onClick={onToggle} style={{ display: "grid", gridTemplateColumns: COLS, gap: 16, alignItems: "center", padding: "16px 12px", cursor: "pointer" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
+      <div onClick={onToggle} className="r-grid dom-row" style={{ ...COLS, gap: 16, alignItems: "center", padding: "16px 12px", cursor: "pointer" }}>
+        <div className="dom-c-main" style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
           <span style={{ width: 30, height: 30, borderRadius: 8, flex: "none", display: "flex", alignItems: "center", justifyContent: "center", background: "var(--surface-selected)", color: "var(--text-body)" }}>
             <Icon name={icon} size={14} />
           </span>
           <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-              <span style={{ font: "500 14px/1.1 var(--font-sans)", color: "var(--text-strong)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, minWidth: 0 }}>
+              <span style={{ minWidth: 0, font: "500 14px/1.1 var(--font-sans)", color: "var(--text-strong)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
                 {d.host}
                 {d.path_prefix !== "/" && <span style={{ color: "var(--text-muted)" }}>{d.path_prefix}</span>}
               </span>
@@ -155,10 +158,10 @@ function DomainRow({ d, nodeIp, nodeIp6, open, onToggle, act, busy, canWrite }: 
             </span>
           </div>
         </div>
-        <div>
+        <div className="dom-c-tls">
           <StatusDot status={tls.status} label={tls.label} />
         </div>
-        <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+        <div className="dom-c-cert" style={{ display: "flex", flexDirection: "column", gap: 7 }}>
           <span style={{ font: "400 12px/1 var(--font-sans)", color: d.cert_expires_at ? "var(--text-body)" : "var(--text-faint)" }}>{d.cert_expires_at ? "Expire le " + formatDay(d.cert_expires_at) : "—"}</span>
           {d.cert_expires_at && (
             <span style={{ height: 3, width: "80%", borderRadius: 99, background: "var(--viz-4)", overflow: "hidden" }}>
@@ -166,16 +169,16 @@ function DomainRow({ d, nodeIp, nodeIp6, open, onToggle, act, busy, canWrite }: 
             </span>
           )}
         </div>
-        <span style={{ ...lbl, fontSize: 11 }}>{d.cert_expires_at && days != null ? "Renouv. auto · " + days + " j" : d.cert_status === "issuing" ? "ACME HTTP-01…" : d.generated ? "Nouvelle tentative chaque jour" : "Vérification DNS"}</span>
-        <div style={{ display: "flex", gap: 2, justifyContent: "flex-end" }} onClick={(e) => e.stopPropagation()}>
+        <span className="dom-c-renew" style={{ ...lbl, fontSize: 11, lineHeight: 1.3 }}>{d.cert_expires_at && days != null ? "Renouv. auto · " + days + " j" : d.cert_status === "issuing" ? "ACME HTTP-01…" : d.generated ? "Nouvelle tentative chaque jour" : "Vérification DNS"}</span>
+        <div className="dom-c-actions" style={{ display: "flex", gap: 2, justifyContent: "flex-end" }} onClick={(e) => e.stopPropagation()}>
           {canWrite && !d.generated && <IconButton size={28} variant="ghost" icon={busy ? "Loader" : "RefreshCw"} label="Vérifier" disabled={busy} onClick={() => act("verify", d)} style={busy ? { animation: "spin 1s linear infinite" } : undefined} />}
           <Menu items={items} label={`Actions pour ${d.host}`} width={230} />
         </div>
       </div>
       {open && (
-        <div style={{ padding: "0 12px 20px 54px", display: "grid", gridTemplateColumns: "minmax(0,1.5fr) minmax(0,1fr)", gap: 28 }}>
-          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+        <div className="r-grid dom-open" style={{ padding: "0 12px 20px 54px", ...gridCols("minmax(0,1.5fr) minmax(0,1fr)", { md: "minmax(0,1fr)" }), gap: 28 }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 12, minWidth: 0 }}>
+            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <span style={{ font: "500 13px/1 var(--font-sans)", color: "var(--text-strong)" }}>Configuration DNS</span>
               {d.dns_status !== "ok" && <span style={lbl}>Ajoutez ces enregistrements chez votre registrar</span>}
             </div>
@@ -191,7 +194,7 @@ function DomainRow({ d, nodeIp, nodeIp6, open, onToggle, act, busy, canWrite }: 
                 ["Protocoles", httpOnly ? "HTTP/1.1" : "TLS 1.2 · TLS 1.3"],
                 ["HSTS", "Désactivé"],
               ].map(([k, v]) => (
-                <div key={k} style={{ display: "flex", justifyContent: "space-between", font: "400 12px/1 var(--font-sans)" }}>
+                <div key={k} style={{ display: "flex", justifyContent: "space-between", gap: 12, font: "400 12px/1.3 var(--font-sans)" }}>
                   <span style={{ color: "var(--text-muted)" }}>{k}</span>
                   <span style={{ color: "var(--text-strong)" }}>{v}</span>
                 </div>
@@ -264,7 +267,7 @@ function RouteForm({ fixedName, form, set, services, primary }: { fixedName?: bo
             Redirection
           </button>
         </div>
-        <div style={{ display: "grid", gridTemplateColumns: "minmax(0,1fr) 28px minmax(0,1fr)", alignItems: "center", gap: 8, padding: 14, borderRadius: "var(--radius-lg)", border: "1px solid var(--border-default)", background: "var(--gray-0)" }}>
+        <div className="r-grid" style={{ ...gridCols("minmax(0,1fr) 28px minmax(0,1fr)", { sm: "minmax(0,1fr)" }), alignItems: "center", gap: 8, padding: 14, borderRadius: "var(--radius-lg)", border: "1px solid var(--border-default)", background: "var(--gray-0)" }}>
           <div style={{ display: "flex", flexDirection: "column", gap: 8, minWidth: 0 }}>
             <span style={{ ...lbl, fontSize: 11 }}>Requête entrante</span>
             <div style={{ ...box, height: 36, background: "transparent", boxShadow: "none", padding: "0 12px" }}>
@@ -275,7 +278,7 @@ function RouteForm({ fixedName, form, set, services, primary }: { fixedName?: bo
               </span>
             </div>
           </div>
-          <span style={{ display: "flex", justifyContent: "center", paddingTop: 19 }}>
+          <span className="dom-arrow" style={{ display: "flex", justifyContent: "center", paddingTop: 19 }}>
             <Icon name="ArrowRight" size={14} color="var(--text-muted)" />
           </span>
           {form.mode === "service" ? (
@@ -518,8 +521,8 @@ export function ProjectDomains({ project }: { project: Project }) {
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
       <CloudflareSoon />
-      <div style={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between", gap: 16, paddingLeft: 12 }}>
-        <div style={{ display: "flex", gap: 28 }}>
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "flex-end", justifyContent: "space-between", gap: 16, paddingLeft: 12 }}>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: "16px 28px" }}>
           {[
             ["Domaines", list.length],
             ["HTTPS actif", ok + " / " + list.length],
@@ -532,7 +535,7 @@ export function ProjectDomains({ project }: { project: Project }) {
           ))}
         </div>
         {canWrite && (
-          <div style={{ display: "flex", gap: 8 }}>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
             {!data.generated_domain && data.node_ip && (
               <Button variant="ghost" icon="Sparkles" onClick={async () => done(await setGeneratedDomain(project.id, true), "Domaine généré activé")}>
                 Activer le domaine généré
@@ -545,7 +548,7 @@ export function ProjectDomains({ project }: { project: Project }) {
         )}
       </div>
       <div style={{ borderTop: hair }}>
-        <div style={{ display: "grid", gridTemplateColumns: COLS, gap: 16, padding: "12px 12px", borderBottom: hair, ...lbl }}>
+        <div className="r-grid r-hide-sm" style={{ ...COLS, gap: 16, padding: "12px 12px", borderBottom: hair, ...lbl }}>
           <span>Domaine / chemin</span>
           <span>HTTPS</span>
           <span>Certificat</span>

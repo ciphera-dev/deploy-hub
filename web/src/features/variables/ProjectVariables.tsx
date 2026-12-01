@@ -8,9 +8,11 @@ import type { Project } from "@/features/projects/api";
 import { timeAgo } from "@/features/projects/format";
 import { ApiError } from "@/lib/api/errors";
 import { copyText } from "@/lib/clipboard";
+import { gridCols, tableMin } from "@/lib/responsive";
 
 import { bulkProjectVariables, deleteProjectVariable, download, envLabel, fetchGlobalVariables, fetchProjectVariables, fetchVariablesStatus, GLOBAL_VARIABLES_QUERY_KEY, projectVariablesQueryKey, putProjectVariable, shortSecretKeys, shortSecretNotice, updateGlobalVariable, variablesStatusQueryKey, type GlobalVariable, type ProjectVariable } from "./api";
 import { dotenvLine } from "./dotenv";
+import "./variables.css";
 
 // Port de prototypes/dashboard/ProjectVariables.jsx (structure, libellés, tokens).
 // Écarts imposés par le backend v0.1 :
@@ -34,6 +36,7 @@ const lbl: CSSProperties = { font: "400 12px/1 var(--font-sans)", color: "var(--
 const field: CSSProperties = { height: 32, padding: "0 10px", borderRadius: "var(--radius-md)", border: "1px solid var(--border-strong)", background: "var(--gray-0)", color: "var(--text-strong)", font: "400 12px/1 var(--font-mono)", outline: "none", minWidth: 0 };
 const cell: CSSProperties = { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" };
 const COLS = "minmax(0,1.2fr) minmax(0,1.6fr) minmax(0,1.1fr) 120px 92px";
+const INHERIT_COLS = gridCols("minmax(0,1.2fr) minmax(0,1.6fr) minmax(0,1fr)", { sm: "minmax(0,1fr)" });
 
 type Draft = { k: string; v: string; secret: boolean; envs: string[] };
 
@@ -264,7 +267,7 @@ export function ProjectVariables({ project }: { project: Project }) {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 10, paddingLeft: 12 }}>
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10, paddingLeft: 12 }}>
         <Tabs
           label="Environnement des variables"
           tabs={envs.map((e) => ({ value: e, label: envLabel(e), count: e === env ? own.length : undefined }))}
@@ -276,7 +279,7 @@ export function ProjectVariables({ project }: { project: Project }) {
           }}
         />
         <span style={{ flex: 1 }}></span>
-        <div style={{ display: "flex", alignItems: "center", gap: 8, height: 32, padding: "0 10px", width: 220, borderRadius: "var(--radius-md)", border: "1px solid var(--border-strong)", background: "var(--surface-control)" }}>
+        <div className="r-full-sm" style={{ display: "flex", alignItems: "center", gap: 8, height: 32, padding: "0 10px", width: 220, borderRadius: "var(--radius-md)", border: "1px solid var(--border-strong)", background: "var(--surface-control)" }}>
           <Icon name="Search" size={14} color="var(--text-subtle)" />
           <input aria-label="Rechercher une clé" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Rechercher une clé" style={{ flex: 1, minWidth: 0, background: "transparent", border: 0, outline: "none", color: "var(--text-strong)", font: "400 12px/1 var(--font-mono)" }} />
         </div>
@@ -346,7 +349,7 @@ export function ProjectVariables({ project }: { project: Project }) {
           </div>
         </div>
       ) : (
-        <div style={{ borderTop: hair }}>
+        <div className="r-table" style={{ ...tableMin(720), borderTop: hair }}>
           <div style={{ display: "grid", gridTemplateColumns: COLS, gap: 12, padding: "12px 12px", borderBottom: hair, ...lbl }}>
             <span style={{ paddingLeft: 20 }}>Clé</span>
             <span>Valeur</span>
@@ -366,7 +369,7 @@ export function ProjectVariables({ project }: { project: Project }) {
         </div>
       )}
       <div style={{ marginTop: 12, borderRadius: "var(--radius-lg)", border: "1px solid var(--border-default)", overflow: "hidden" }}>
-        <button type="button" aria-expanded={openG} onClick={() => setOpenG((o) => !o)} style={{ display: "flex", alignItems: "center", gap: 10, width: "100%", padding: "14px 16px", background: "transparent", border: 0, cursor: "pointer", textAlign: "left" }}>
+        <button type="button" aria-expanded={openG} onClick={() => setOpenG((o) => !o)} style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10, width: "100%", padding: "14px 16px", background: "transparent", border: 0, cursor: "pointer", textAlign: "left" }}>
           <Icon name={openG ? "ChevronDown" : "ChevronRight"} size={14} color="var(--text-muted)" />
           <Icon name="Braces" size={14} color="var(--text-muted)" />
           <span style={{ font: "500 13px/1 var(--font-sans)", color: "var(--text-strong)" }}>Héritées des variables globales</span>
@@ -377,7 +380,7 @@ export function ProjectVariables({ project }: { project: Project }) {
         {openG && (
           <div style={{ borderTop: hair }}>
             {globals.map((g, i) => (
-              <div key={g.key} data-testid={`global-${g.key}`} style={{ display: "grid", gridTemplateColumns: "minmax(0,1.2fr) minmax(0,1.6fr) minmax(0,1fr)", gap: 12, alignItems: "center", minHeight: 44, padding: "0 16px 0 40px", borderTop: i ? hair : "none" }}>
+              <div key={g.key} data-testid={`global-${g.key}`} className="r-grid var-inherit" style={{ ...INHERIT_COLS, gap: 12, alignItems: "center", minHeight: 44, padding: "0 16px 0 40px", borderTop: i ? hair : "none" }}>
                 <span style={{ ...cell, display: "flex", alignItems: "center", gap: 8, font: "500 12px/1 var(--font-mono)", color: "var(--text-body)" }}>
                   {g.secret && <Icon name="Lock" size={11} color="var(--text-subtle)" />}
                   {g.key}
@@ -390,7 +393,7 @@ export function ProjectVariables({ project }: { project: Project }) {
             ))}
             {!globals.length && <div style={{ padding: "16px 40px", ...lbl }}>Aucune variable globale pour {E}.</div>}
             {notApplied.map((g) => (
-              <div key={g.id} data-testid={`apply-${g.key}`} style={{ display: "grid", gridTemplateColumns: "minmax(0,1.2fr) minmax(0,1.6fr) minmax(0,1fr)", gap: 12, alignItems: "center", minHeight: 44, padding: "0 16px 0 40px", borderTop: hair }}>
+              <div key={g.id} data-testid={`apply-${g.key}`} className="r-grid var-inherit" style={{ ...INHERIT_COLS, gap: 12, alignItems: "center", minHeight: 44, padding: "0 16px 0 40px", borderTop: hair }}>
                 <span style={{ ...cell, display: "flex", alignItems: "center", gap: 8, font: "500 12px/1 var(--font-mono)", color: "var(--text-body)" }}>
                   <Icon name="Lock" size={11} color="var(--text-subtle)" />
                   {g.key}

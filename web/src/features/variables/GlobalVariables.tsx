@@ -6,6 +6,7 @@ import { fetchMe, ME_QUERY_KEY, MFA_PENDING } from "@/features/auth/api";
 import { fetchProjects, PROJECTS_QUERY_KEY, type ProjectSummary } from "@/features/projects/api";
 import { timeAgo } from "@/features/projects/format";
 import { copyText } from "@/lib/clipboard";
+import { gridCols, pagePad, tableMin } from "@/lib/responsive";
 
 import { createGlobalVariable, deleteGlobalVariable, download, ENVIRONMENTS, envLabel, exportGlobalVariables, fetchGlobalVariables, GLOBAL_VARIABLES_QUERY_KEY, parseDotenv, shortSecretKeys, shortSecretNotice, updateGlobalVariable, type GlobalVariable } from "./api";
 
@@ -77,9 +78,9 @@ function VarModal({ initial, projects, onClose, onSave }: { initial?: GlobalVari
       }
     >
       <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
-        <div style={{ display: "flex", gap: 12 }}>
-          <TextField label="Clé" mono placeholder="API_URL" value={k} onChange={setK} style={{ flex: 1 }} />
-          <TextField label="Valeur" mono type={secret ? "password" : "text"} autoComplete="off" placeholder={initial?.secret ? "Laisser vide pour conserver" : "valeur"} value={v} onChange={setV} style={{ flex: 1.4 }} />
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 12 }}>
+          <TextField label="Clé" mono placeholder="API_URL" value={k} onChange={setK} style={{ flex: "1 1 180px" }} />
+          <TextField label="Valeur" mono type={secret ? "password" : "text"} autoComplete="off" placeholder={initial?.secret ? "Laisser vide pour conserver" : "valeur"} value={v} onChange={setV} style={{ flex: "1.4 1 200px" }} />
         </div>
         <Switch
           checked={secret}
@@ -92,7 +93,7 @@ function VarModal({ initial, projects, onClose, onSave }: { initial?: GlobalVari
         />
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <span style={lbl}>Environnements</span>
-          <div style={{ display: "flex", gap: 6 }}>{ENVS.map((e) => chip(envs.includes(e), envLabel(e), () => tog(envs, setEnvs, e)))}</div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>{ENVS.map((e) => chip(envs.includes(e), envLabel(e), () => tog(envs, setEnvs, e)))}</div>
         </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <span style={lbl}>Projets</span>
@@ -189,7 +190,7 @@ type ModalState = { type: "edit"; row?: GlobalVariable } | { type: "import" } | 
 
 export function GlobalVariablesPage() {
   const isAdmin = useIsAdmin();
-  if (!isAdmin) return <div style={{ padding: "20px 32px 40px 34px", font: "400 13px/1.5 var(--font-sans)", color: "var(--text-muted)" }}>Réservé aux administrateurs.</div>;
+  if (!isAdmin) return <div className="r-page" style={{ ...pagePad("20px 32px 40px 34px"), font: "400 13px/1.5 var(--font-sans)", color: "var(--text-muted)" }}>Réservé aux administrateurs.</div>;
   return <GlobalVariables />;
 }
 
@@ -283,26 +284,26 @@ function GlobalVariables() {
   ];
 
   return (
-    <div style={{ padding: "20px 32px 40px 34px", display: "flex", flexDirection: "column", gap: 16 }}>
+    <div className="r-page" style={{ ...pagePad("20px 32px 40px 34px"), display: "flex", flexDirection: "column", gap: 16 }}>
       <div style={{ borderRadius: 20, overflow: "hidden", border: "1px solid var(--border-default)", background: "var(--surface-app)" }}>
-        <div style={{ position: "relative", display: "flex", alignItems: "center", gap: 18, padding: "20px 24px", background: "transparent", overflow: "hidden" }}>
+        <div style={{ position: "relative", display: "flex", flexWrap: "wrap", alignItems: "center", gap: 18, padding: "20px 24px", background: "transparent", overflow: "hidden" }}>
           <span style={{ position: "relative", width: 50, height: 50, borderRadius: 14, flex: "none", display: "flex", alignItems: "center", justifyContent: "center", background: "linear-gradient(145deg,#4a4a52,#26262c)", boxShadow: "inset 0 1px 0 rgba(255,255,255,.18)" }}>
             <Icon name="Braces" size={22} color="#f2f2f2" />
           </span>
-          <span style={{ position: "relative", display: "flex", flexDirection: "column", gap: 8, flex: 1, minWidth: 0 }}>
+          <span style={{ position: "relative", display: "flex", flexDirection: "column", gap: 8, flex: "1 1 220px", minWidth: 0 }}>
             <span style={{ font: "700 18px/1.1 var(--font-sans)", color: "var(--text-strong)" }}>Variables globales</span>
             <span style={{ font: "400 13px/1.4 var(--font-sans)", color: "var(--text-muted)" }}>Partagées par tous vos projets · chiffrées au repos · injectées au prochain déploiement</span>
           </span>
-          <span style={{ position: "relative", display: "flex", gap: 8 }}>
+          <span style={{ position: "relative", display: "flex", flexWrap: "wrap", gap: 8 }}>
             <WideButton icon="Upload" label="Importer .env" onClick={() => setModal({ type: "import" })} />
             <WideButton icon="Download" label="Exporter" onClick={() => void exportEnv()} />
             <WideButton icon="Plus" label="Nouvelle variable" onClick={() => setModal({ type: "edit" })} solid />
           </span>
         </div>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(4,minmax(0,1fr))" }}>
-          {stats.map(([k, v, ic], i) => (
-            <div key={k} style={{ display: "flex", flexDirection: "column", gap: 9, padding: "16px 20px", borderLeft: i ? line : "none" }}>
-              <span style={{ display: "flex", alignItems: "center", gap: 6, ...lbl, whiteSpace: "nowrap" }}>
+        <div className="r-grid r-cells" style={gridCols("repeat(4,minmax(0,1fr))", { sm: "repeat(2,minmax(0,1fr))" })}>
+          {stats.map(([k, v, ic]) => (
+            <div key={k} className="r-cell" style={{ display: "flex", flexDirection: "column", gap: 9, padding: "16px 20px", minWidth: 0 }}>
+              <span style={{ display: "flex", alignItems: "center", gap: 6, ...lbl, lineHeight: 1.25 }}>
                 <Icon name={ic} size={12} />
                 {k}
               </span>
@@ -311,7 +312,7 @@ function GlobalVariables() {
           ))}
         </div>
       </div>
-      <div style={{ display: "flex", alignItems: "center", gap: 12, padding: "12px 16px", borderRadius: 12, background: "var(--surface-raised)" }}>
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px 12px", padding: "12px 16px", borderRadius: 12, background: "var(--surface-raised)" }}>
         <Icon name="GitMerge" size={15} color="var(--text-muted)" />
         <span style={{ font: "400 12px/1.5 var(--font-sans)", color: "var(--text-muted)" }}>Priorité au déploiement :</span>
         {["Variable du projet", "Globale de l'environnement", "Globale tous environnements"].map((t, i) => (
@@ -323,7 +324,7 @@ function GlobalVariables() {
           </Fragment>
         ))}
       </div>
-      <div style={{ display: "flex", alignItems: "center", gap: 22, borderBottom: "1px solid rgba(255,255,255,.08)" }}>
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", columnGap: 22, borderBottom: "1px solid rgba(255,255,255,.08)" }}>
         {["Tous", ...ENVS].map((e) => {
           const on = env === e;
           const n = e === "Tous" ? rows.length : rows.filter((r) => r.environments.includes(e)).length;
@@ -335,12 +336,12 @@ function GlobalVariables() {
           );
         })}
         <span style={{ flex: 1 }}></span>
-        <div style={{ display: "flex", alignItems: "center", gap: 8, height: 34, width: 260, padding: "0 12px", marginBottom: 4, borderRadius: 10, border: "1px solid rgba(255,255,255,.1)" }}>
+        <div className="r-full-sm" style={{ display: "flex", alignItems: "center", gap: 8, height: 34, width: 260, padding: "0 12px", marginBottom: 4, borderRadius: 10, border: "1px solid rgba(255,255,255,.1)" }}>
           <Icon name="Search" size={14} color="var(--text-subtle)" />
           <input aria-label="Rechercher une clé" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Rechercher une clé…" style={{ flex: 1, minWidth: 0, background: "transparent", border: 0, outline: "none", color: "var(--text-strong)", font: "400 13px/1 var(--font-mono)" }} />
         </div>
       </div>
-      <div style={{ ...box, overflow: "hidden" }}>
+      <div className="r-table" style={{ ...box, ...tableMin(820), overflow: "hidden" }}>
         <div style={{ display: "grid", gridTemplateColumns: COLS, gap: 16, padding: "12px 18px", borderBottom: line, font: "500 12px/1 var(--font-sans)", color: "var(--text-strong)" }}>
           <span>Clé</span>
           <span>Valeur</span>
