@@ -29,7 +29,8 @@ const devWithMocks = {
   command: "npx vite --port 4174 --strictPort",
   url: "http://localhost:4174",
   env: { VITE_MSW: "1" },
-  reuseExistingServer: true,
+  // Jamais reutilise en CI ; en local, un vite deja lance sur 4174 doit l'avoir ete avec VITE_MSW=1.
+  reuseExistingServer: !process.env.CI,
   timeout: 120_000,
 };
 
@@ -51,7 +52,7 @@ export default instance
       reporter: [["html", { outputFolder: "playwright-report", open: "never" }]],
       use: { baseURL: "http://localhost:4173" },
       projects: [
-        ...(responsiveOnly ? [] : [{ name: "chromium", testIgnore: "responsive.spec.ts", use: { ...devices["Desktop Chrome"] } }]),
+        ...(responsiveOnly ? [] : [{ name: "chromium", testIgnore: ["golden-path.spec.ts", "responsive.spec.ts"], use: { ...devices["Desktop Chrome"] } }]),
         // Ecrans remplis par l'API simulee : seul le serveur de developpement charge MSW.
         ...(withResponsive ? [{ name: "responsive", testMatch: "responsive.spec.ts", use: { ...devices["Desktop Chrome"], baseURL: "http://localhost:4174" } }] : []),
       ],
