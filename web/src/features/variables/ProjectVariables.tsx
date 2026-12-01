@@ -315,9 +315,9 @@ export function ProjectVariables({ project }: { project: Project }) {
         </Button>
       </div>
       {unapplied && dismissedAt !== bannerState && (
-        <div role="status" style={{ display: "flex", alignItems: "center", gap: 12, padding: "10px 12px 10px 14px", borderRadius: "var(--radius-lg)", border: "1px solid rgba(229,180,84,.25)", background: "rgba(229,180,84,.06)" }}>
+        <div role="status" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 12, padding: "10px 12px 10px 14px", borderRadius: "var(--radius-lg)", border: "1px solid rgba(229,180,84,.25)", background: "rgba(229,180,84,.06)" }}>
           <Icon name="TriangleExclamationPoint" size={15} color="#e5b454" />
-          <span style={{ flex: 1, font: "400 12px/1.4 var(--font-sans)", color: "var(--text-body)" }}>
+          <span style={{ flex: "1 1 200px", minWidth: 0, font: "400 12px/1.4 var(--font-sans)", color: "var(--text-body)" }}>
             <span style={{ color: "var(--text-strong)", fontWeight: 500 }}>
               {pending > 0 ? `${pending} modification${pending > 1 ? "s" : ""} non appliquée${pending > 1 ? "s" : ""}.` : "Suppressions non appliquées."}
             </span>{" "}

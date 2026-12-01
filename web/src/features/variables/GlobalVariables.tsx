@@ -159,7 +159,7 @@ function GRow({ r, i, rev, toggle, edit, copy, del, used }: { r: GlobalVariable;
           </button>
         </span>
       )}
-      <span style={{ display: "inline-flex", width: "fit-content", padding: 2, gap: 2, borderRadius: 8, background: "var(--surface-raised)", border: "1px solid var(--border-subtle)" }}>
+      <span style={{ display: "inline-flex", flexWrap: "wrap", width: "fit-content", maxWidth: "100%", padding: 2, gap: 2, borderRadius: 8, background: "var(--surface-raised)", border: "1px solid var(--border-subtle)" }}>
         {ENVS.map((e) => {
           const on = r.environments.includes(e);
           return (
