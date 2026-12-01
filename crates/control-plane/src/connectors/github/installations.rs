@@ -9,7 +9,10 @@
 //!   [`REFRESH_INTERVAL`], tous comptes confondus, une seule a la fois ; un
 //!   echec n'est pas retente avant la fin de l'intervalle. Un webhook
 //!   `installation` ou `installation_repositories` (signature deja verifiee)
-//!   oublie l'etat garde.
+//!   oublie l'etat garde, mais deux lectures restent espacees d'au moins
+//!   [`MIN_INTERVAL`] (une livraison rejouee ne permet pas de rafale).
+//! - Un appel arrive pendant une lecture en cours attend son resultat (borne)
+//!   au lieu de rendre l'etat precedent.
 //! - Jamais bloquant : la lecture est bornee ([`FETCH_TIMEOUT`]) ; GitHub lent
 //!   ou injoignable donne le dernier etat connu (`stale`) ou rien (`unknown`).
 //! - Les donnees de GitHub sont validees (login, type de compte, selection,
@@ -26,6 +29,7 @@ use api_types::github::{
     GithubAccountType, GithubInstallation, GithubInstallationsState, GithubRepositorySelection,
 };
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::Value;
 
 use super::StoredApp;
@@ -33,12 +37,17 @@ use super::app::{GithubError, app_jwt};
 use crate::secrets::labels;
 use crate::state::AppState;
 
-/// Intervalle minimal entre deux lectures aupres de GitHub (instance).
+/// Intervalle entre deux lectures aupres de GitHub (instance).
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(20);
+/// Ecart minimal entre deux lectures, meme apres un oubli (webhook).
+pub const MIN_INTERVAL: Duration = Duration::from_secs(2);
 /// Duree maximale d'une lecture complete (liste et comptages).
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(6);
 /// Duree maximale de la liste des installations.
 const LIST_TIMEOUT: Duration = Duration::from_secs(4);
+/// Les comptages s'arretent a cette duree depuis le debut de la lecture
+/// (marge avant [`FETCH_TIMEOUT`] : la liste n'est jamais perdue).
+const COUNT_DEADLINE: Duration = Duration::from_secs(5);
 /// Duree maximale d'un comptage de depots.
 const COUNT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Installations retenues au plus (une page de GitHub).
@@ -52,13 +61,16 @@ type Listed = (Vec<GithubInstallation>, GithubInstallationsState);
 struct Snapshot {
     /// Derniere liste lue et sa date.
     value: Option<(Instant, Vec<GithubInstallation>)>,
-    /// Derniere tentative (reussie ou non).
+    /// Derniere tentative (reussie ou non) : oubliee par `clear`.
     attempted: Option<Instant>,
+    /// Debut de la derniere lecture : jamais oublie (ecart minimal).
+    started: Option<Instant>,
 }
 
 /// Etat garde des installations, partage par toute l'instance.
 pub struct InstallationsCache {
     interval: Duration,
+    min_interval: Duration,
     timeout: Duration,
     data: Mutex<Snapshot>,
     /// Une seule lecture aupres de GitHub a la fois.
@@ -69,9 +81,10 @@ pub struct InstallationsCache {
 }
 
 impl InstallationsCache {
-    pub fn new(interval: Duration, timeout: Duration) -> Self {
+    pub fn new(interval: Duration, min_interval: Duration, timeout: Duration) -> Self {
         Self {
             interval,
+            min_interval,
             timeout,
             data: Mutex::new(Snapshot::default()),
             fetching: tokio::sync::Mutex::new(()),
@@ -84,42 +97,61 @@ impl InstallationsCache {
         self.data.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Oublie l'etat garde (installation modifiee, App deconnectee).
+    /// Oublie l'etat garde (installation modifiee, App deconnectee). L'ecart
+    /// minimal entre deux lectures est conserve.
     pub fn clear(&self) {
         let mut data = self.data();
-        *data = Snapshot::default();
+        data.value = None;
+        data.attempted = None;
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// Etat garde s'il est frais ; sinon une lecture par `fetch` si aucune
-    /// n'a eu lieu dans l'intervalle et qu'aucune n'est en cours ; sinon le
+    /// Etat garde s'il est frais ; sinon le resultat de la lecture en cours
+    /// (attendu au plus le delai d'une lecture) ; sinon une lecture par
+    /// `fetch` si aucune tentative n'a eu lieu dans l'intervalle ; sinon le
     /// dernier etat connu.
     pub async fn get<F, Fut>(&self, fetch: F) -> Listed
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Vec<GithubInstallation>, GithubError>>,
     {
-        let known = match self.cached() {
-            Ok(fresh) => return fresh,
-            Err(known) => known,
+        if let Some(fresh) = self.fresh() {
+            return fresh;
+        }
+        let _guard = match self.fetching.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                // Lecture en cours : son resultat, plutot que l'etat precedent.
+                let _ =
+                    tokio::time::timeout(self.timeout + self.min_interval, self.fetching.lock())
+                        .await;
+                return self.settled();
+            }
         };
-        let Ok(_guard) = self.fetching.try_lock() else {
-            return fallback(known);
-        };
-        let generation = {
-            // Un autre appel vient peut-etre de terminer sa lecture.
-            let known = match self.cached() {
-                Ok(fresh) => return fresh,
-                Err(known) => known,
-            };
-            let mut data = self.data();
+        // Une lecture vient peut-etre de se terminer.
+        if let Some(fresh) = self.fresh() {
+            return fresh;
+        }
+        let wait = {
+            let data = self.data();
             if data
                 .attempted
                 .is_some_and(|at| at.elapsed() < self.interval)
             {
-                return fallback(known);
+                return fallback(known(&data));
             }
-            data.attempted = Some(Instant::now());
+            data.started.map_or(Duration::ZERO, |at| {
+                self.min_interval.saturating_sub(at.elapsed())
+            })
+        };
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+        let generation = {
+            let mut data = self.data();
+            let now = Instant::now();
+            data.attempted = Some(now);
+            data.started = Some(now);
             self.generation.load(Ordering::SeqCst)
         };
         match tokio::time::timeout(self.timeout, fetch()).await {
@@ -132,39 +164,41 @@ impl InstallationsCache {
             }
             Ok(Err(e)) => {
                 tracing::warn!(error = ?e, "installations GitHub non lues");
-                fallback(known)
+                self.settled()
             }
             Err(_) => {
                 tracing::warn!("installations GitHub non lues : delai depasse");
-                fallback(known)
+                self.settled()
             }
         }
     }
 
-    /// `Ok` : etat frais, ou echec recent (pas de nouvelle tentative) ;
-    /// `Err` : lecture permise, avec le dernier etat connu.
-    fn cached(&self) -> Result<Listed, Option<Vec<GithubInstallation>>> {
+    /// Etat garde encore frais.
+    fn fresh(&self) -> Option<Listed> {
         let data = self.data();
-        if let Some((at, list)) = &data.value
-            && at.elapsed() < self.interval
-        {
-            return Ok((list.clone(), GithubInstallationsState::Fresh));
+        match &data.value {
+            Some((at, list)) if at.elapsed() < self.interval => {
+                Some((list.clone(), GithubInstallationsState::Fresh))
+            }
+            _ => None,
         }
-        let known = data.value.as_ref().map(|(_, list)| list.clone());
-        if data
-            .attempted
-            .is_some_and(|at| at.elapsed() < self.interval)
-        {
-            return Ok(fallback(known));
-        }
-        Err(known)
+    }
+
+    /// Etat garde frais, sinon le dernier etat connu.
+    fn settled(&self) -> Listed {
+        self.fresh()
+            .unwrap_or_else(|| fallback(known(&self.data())))
     }
 }
 
 impl Default for InstallationsCache {
     fn default() -> Self {
-        Self::new(REFRESH_INTERVAL, FETCH_TIMEOUT)
+        Self::new(REFRESH_INTERVAL, MIN_INTERVAL, FETCH_TIMEOUT)
     }
+}
+
+fn known(data: &Snapshot) -> Option<Vec<GithubInstallation>> {
+    data.value.as_ref().map(|(_, list)| list.clone())
 }
 
 fn fallback(known: Option<Vec<GithubInstallation>>) -> Listed {
@@ -192,6 +226,16 @@ pub(crate) fn manage_url(id: i64, login: &str, kind: GithubAccountType) -> Strin
     }
 }
 
+/// Entree de `GET /app/installations`, desserialisee directement depuis le
+/// corps (borne) : une entree illisible devient `Invalid`, sans faire
+/// echouer la liste ni construire d'arbre JSON pour le corps entier.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Entry {
+    Valid(RawInstallation),
+    Invalid(IgnoredAny),
+}
+
 #[derive(Deserialize)]
 struct RawInstallation {
     id: i64,
@@ -210,9 +254,11 @@ struct RawAccount {
     kind: String,
 }
 
-/// Entree de `GET /app/installations` validee : (identifiant, installation).
-fn parse(value: Value) -> Option<(i64, GithubInstallation)> {
-    let raw: RawInstallation = serde_json::from_value(value).ok()?;
+/// Entree validee : (identifiant, installation).
+fn parse(entry: Entry) -> Option<(i64, GithubInstallation)> {
+    let Entry::Valid(raw) = entry else {
+        return None;
+    };
     if raw.id <= 0 || !login_ok(&raw.account.login) {
         return None;
     }
@@ -252,6 +298,7 @@ pub(crate) async fn view(state: &AppState, app: &StoredApp) -> Listed {
 }
 
 async fn fetch(state: &AppState, app: &StoredApp) -> Result<Vec<GithubInstallation>, GithubError> {
+    let started = Instant::now();
     let pem = state
         .secrets
         .open_bound(labels::GITHUB_PRIVATE_KEY, &app.private_key_sealed)
@@ -259,15 +306,18 @@ async fn fetch(state: &AppState, app: &StoredApp) -> Result<Vec<GithubInstallati
     let now = state.clock.unix_secs() as i64;
     let base = &state.cfg.github_api_url;
     let jwt = app_jwt(app.app_id, &pem, now)?;
-    let raw = tokio::time::timeout(LIST_TIMEOUT, state.github.app_installations(base, &jwt))
-        .await
-        .map_err(|_| GithubError::Transport)??;
-    let deadline = Instant::now() + (FETCH_TIMEOUT - LIST_TIMEOUT);
+    let entries = tokio::time::timeout(
+        LIST_TIMEOUT,
+        state.github.app_installations::<Entry>(base, &jwt),
+    )
+    .await
+    .map_err(|_| GithubError::Transport)??;
+    let deadline = started + COUNT_DEADLINE;
     let mut list = Vec::new();
     let mut skipped = 0usize;
     let mut counted = 0usize;
-    for value in raw.into_iter().take(MAX_INSTALLATIONS) {
-        let Some((id, mut installation)) = parse(value) else {
+    for entry in entries.into_iter().take(MAX_INSTALLATIONS) {
+        let Some((id, mut installation)) = parse(entry) else {
             skipped += 1;
             continue;
         };
@@ -329,7 +379,11 @@ mod tests {
 
     #[tokio::test]
     async fn fresh_value_is_served_without_fetch() {
-        let cache = InstallationsCache::new(Duration::from_secs(60), Duration::from_secs(1));
+        let cache = InstallationsCache::new(
+            Duration::from_secs(60),
+            Duration::ZERO,
+            Duration::from_secs(1),
+        );
         let first = cache.get(|| async { Ok(one("a")) }).await;
         assert_eq!(first.1, GithubInstallationsState::Fresh);
         let second = cache
@@ -341,7 +395,7 @@ mod tests {
 
     #[tokio::test]
     async fn failure_after_expiry_serves_last_known_state() {
-        let cache = InstallationsCache::new(Duration::ZERO, Duration::from_secs(1));
+        let cache = InstallationsCache::new(Duration::ZERO, Duration::ZERO, Duration::from_secs(1));
         cache.get(|| async { Ok(one("a")) }).await;
         let stale = cache.get(|| async { Err(GithubError::Transport) }).await;
         assert_eq!(accounts(&stale), ["a"]);
@@ -353,7 +407,11 @@ mod tests {
 
     #[tokio::test]
     async fn failure_is_not_retried_within_the_interval() {
-        let cache = InstallationsCache::new(Duration::from_secs(60), Duration::from_secs(1));
+        let cache = InstallationsCache::new(
+            Duration::from_secs(60),
+            Duration::ZERO,
+            Duration::from_secs(1),
+        );
         let first = cache.get(|| async { Err(GithubError::Status(500)) }).await;
         assert_eq!(first.1, GithubInstallationsState::Unknown);
         assert!(first.0.is_empty());
@@ -367,7 +425,11 @@ mod tests {
 
     #[tokio::test]
     async fn slow_fetch_times_out() {
-        let cache = InstallationsCache::new(Duration::from_secs(60), Duration::from_millis(50));
+        let cache = InstallationsCache::new(
+            Duration::from_secs(60),
+            Duration::ZERO,
+            Duration::from_millis(50),
+        );
         let listed = cache
             .get(|| async {
                 tokio::time::sleep(Duration::from_secs(30)).await;
@@ -379,7 +441,11 @@ mod tests {
 
     #[tokio::test]
     async fn clear_during_fetch_discards_the_result() {
-        let cache = InstallationsCache::new(Duration::from_secs(60), Duration::from_secs(1));
+        let cache = InstallationsCache::new(
+            Duration::from_secs(60),
+            Duration::ZERO,
+            Duration::from_secs(1),
+        );
         let listed = cache
             .get(|| async {
                 cache.clear();
@@ -390,6 +456,71 @@ mod tests {
         assert_eq!(accounts(&listed), ["old"]);
         let next = cache.get(|| async { Ok(one("new")) }).await;
         assert_eq!(accounts(&next), ["new"]);
+    }
+
+    /// Deux appels simultanes : le second attend la lecture en cours et
+    /// rend son resultat, avec un seul appel a GitHub.
+    #[tokio::test]
+    async fn concurrent_calls_share_the_running_fetch() {
+        use std::sync::atomic::AtomicUsize;
+        let cache = InstallationsCache::new(
+            Duration::from_secs(60),
+            Duration::ZERO,
+            Duration::from_secs(2),
+        );
+        let counter = AtomicUsize::new(0);
+        let calls = &counter;
+        let fetch = move || async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            Ok(one("new"))
+        };
+        let (a, b) = tokio::join!(cache.get(fetch), cache.get(fetch));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        for listed in [&a, &b] {
+            assert_eq!(accounts(listed), ["new"]);
+            assert_eq!(listed.1, GithubInstallationsState::Fresh);
+        }
+    }
+
+    /// Apres un oubli (webhook, eventuellement rejoue), deux lectures restent
+    /// espacees de l'ecart minimal.
+    #[tokio::test]
+    async fn clear_keeps_the_minimal_interval() {
+        let gap = Duration::from_millis(300);
+        let cache = InstallationsCache::new(Duration::from_secs(60), gap, Duration::from_secs(2));
+        cache.get(|| async { Ok(one("a")) }).await;
+        cache.clear();
+        let started = Instant::now();
+        let next = cache.get(|| async { Ok(one("b")) }).await;
+        assert!(
+            started.elapsed() >= Duration::from_millis(250),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(accounts(&next), ["b"]);
+        assert_eq!(next.1, GithubInstallationsState::Fresh);
+    }
+
+    fn entry(value: Value) -> Option<(i64, GithubInstallation)> {
+        parse(serde_json::from_value::<Entry>(value).unwrap())
+    }
+
+    /// Une entree illisible n'empeche pas de lire les autres.
+    #[test]
+    fn invalid_entries_do_not_fail_the_list() {
+        let body = r#"[
+            {"id": 1, "account": {"login": "a", "type": "User"}, "repository_selection": "all"},
+            {"id": "x"}, null, 3, {"id": 2, "account": null, "repository_selection": "all"}
+        ]"#;
+        let entries: Vec<Entry> = serde_json::from_str(body).unwrap();
+        assert_eq!(entries.len(), 5);
+        let valid: Vec<i64> = entries
+            .into_iter()
+            .filter_map(parse)
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(valid, [1]);
     }
 
     #[test]
@@ -420,7 +551,7 @@ mod tests {
             "created_at": "2026-11-20T10:00:00+01:00",
             "suspended_at": "2026-11-21T00:00:00Z",
         });
-        let (id, i) = parse(ok).unwrap();
+        let (id, i) = entry(ok).unwrap();
         assert_eq!(id, 7);
         assert_eq!(i.created_at.as_deref(), Some("2026-11-20T09:00:00Z"));
         assert!(i.suspended);
@@ -432,9 +563,9 @@ mod tests {
             json!({ "id": "1", "account": { "login": "a", "type": "User" }, "repository_selection": "all" }),
             json!({ "id": 1, "repository_selection": "all" }),
         ] {
-            assert!(parse(bad.clone()).is_none(), "{bad}");
+            assert!(entry(bad.clone()).is_none(), "{bad}");
         }
-        let (_, i) = parse(json!({
+        let (_, i) = entry(json!({
             "id": 2, "account": { "login": "a", "type": "User" },
             "repository_selection": "all", "created_at": "pas une date",
         }))

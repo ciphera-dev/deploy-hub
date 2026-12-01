@@ -45,6 +45,9 @@ const API_VERSION: &str = "2022-11-28";
 const MAX_SMALL_BODY: usize = 1024 * 1024;
 /// Taille maximale d'une page de liste (installations, depots : 10 Mio).
 const MAX_LIST_BODY: usize = 10 * 1024 * 1024;
+/// Taille maximale de la liste des installations montree par le statut
+/// (une page de 100 installations tient en moins de 1 Mio).
+const MAX_INSTALLATIONS_BODY: usize = 2 * 1024 * 1024;
 /// Pages de 100 branches lues au plus.
 pub const MAX_BRANCH_PAGES: u32 = 3;
 
@@ -471,19 +474,20 @@ impl GithubClient {
     }
 
     /// Installations de l'App (`GET /app/installations`, JWT de l'App, une
-    /// page de 100, 10 Mio au plus), brutes : validees par l'appelant.
-    pub(crate) async fn app_installations(
+    /// page de 100, [`MAX_INSTALLATIONS_BODY`] au plus), desserialisees en
+    /// `T` (entrees tolerantes, validees par l'appelant).
+    pub(crate) async fn app_installations<T: for<'de> Deserialize<'de>>(
         &self,
         base: &str,
         jwt: &str,
-    ) -> Result<Vec<serde_json::Value>, GithubError> {
+    ) -> Result<Vec<T>, GithubError> {
         Self::send_bounded(
             self.request(
                 Method::GET,
                 format!("{base}/app/installations?per_page=100"),
             )
             .bearer_auth(jwt),
-            MAX_LIST_BODY,
+            MAX_INSTALLATIONS_BODY,
         )
         .await
     }
