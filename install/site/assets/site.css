@@ -831,6 +831,17 @@ button.link-mono {
   list-style: none;
 }
 
+/* Deux grilles a la suite (cartes puis lexique) : meme ecart que entre les cartes. */
+.grid + .grid,
+.grid + .sr-only + .grid {
+  margin-top: 12px;
+}
+
+/* Carte sans titre : le libelle sert de titre. */
+.card > .label + p {
+  margin-top: 10px;
+}
+
 .grid-4 {
   grid-template-columns: repeat(4, minmax(0, 1fr));
 }

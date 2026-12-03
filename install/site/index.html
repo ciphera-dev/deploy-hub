@@ -7,8 +7,8 @@
 <meta name="referrer" content="no-referrer">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#000000">
-<title>Ciphera&nbsp;: le PaaS auto-hébergé, léger et sûr</title>
-<meta name="description" content="Ciphera déploie vos applications depuis GitHub sur vos propres serveurs, avec HTTPS automatique. PaaS open source (AGPL-3.0) écrit en Rust.">
+<title>Ciphera&nbsp;: mettez vos applications en ligne sur votre propre serveur</title>
+<meta name="description" content="Ciphera met en ligne vos sites et applications, y compris ceux créés avec une IA, sur un serveur qui vous appartient. Tout se fait depuis une page web, sans connaître Linux. Gratuit et open source.">
 <link rel="icon" href="/assets/brand/favicon.svg" type="image/svg+xml">
 <link rel="preload" href="/assets/fonts/geist-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/assets/site.css">
@@ -22,11 +22,11 @@
     <a class="brand" href="/" aria-label="Ciphera, accueil"><img src="/assets/brand/logo.svg" alt="Ciphera" width="114" height="15"></a>
     <nav aria-label="Navigation principale">
       <ul class="nav">
+        <li><a href="#utilite">À quoi ça sert</a></li>
         <li><a href="#fonctionnement">Comment ça marche</a></li>
         <li><a href="#fonctionnalites">Fonctionnalités</a></li>
         <li><a href="#securite">Sécurité</a></li>
         <li><a href="#documentation">Documentation</a></li>
-        <li><a href="https://github.com/@@REPO@@/releases">Releases</a></li>
         <li><a href="https://github.com/@@REPO@@">GitHub</a></li>
       </ul>
     </nav>
@@ -34,6 +34,7 @@
       <details class="menu">
         <summary>Menu</summary>
         <ul>
+          <li><a href="#utilite">À quoi ça sert</a></li>
           <li><a href="#fonctionnement">Comment ça marche</a></li>
           <li><a href="#fonctionnalites">Fonctionnalités</a></li>
           <li><a href="#securite">Sécurité</a></li>
@@ -55,11 +56,12 @@
     <span class="plus p1"></span><span class="plus p2"></span><span class="plus p3"></span><span class="plus p4"></span><span class="plus p5"></span>
   </div>
   <div class="wrap hero-in">
-    <p class="kicker"><span class="rule" aria-hidden="true"></span><span class="pill">Open source · AGPL-3.0</span><span class="rule r" aria-hidden="true"></span></p>
-    <h1 id="titre">Le PaaS <span class="nw">auto-hébergé,</span><br>léger et sûr</h1>
-    <p class="lead">Déployez vos applications depuis GitHub sur vos propres serveurs, avec HTTPS automatique. Écrit en Rust, sans offre cloud.</p>
+    <p class="kicker"><span class="rule" aria-hidden="true"></span><span class="pill">Gratuit et open source</span><span class="rule r" aria-hidden="true"></span></p>
+    <h1 id="titre">Vos applications en ligne,<br>sur votre propre serveur</h1>
+    <p class="lead">Ciphera installe, lance et sécurise vos sites et applications sur un serveur qui vous appartient. Tout se fait depuis une page web, sans connaître Linux, même pour une application créée avec une IA.</p>
     <div class="hero-actions">
       <a class="btn btn-primary" href="#installation">Installer Ciphera</a>
+      <a class="btn" href="#utilite">À quoi ça sert&nbsp;?</a>
     </div>
 
     <div class="cmd cmd-quiet">
@@ -113,36 +115,88 @@
   <p class="marquee-ctl"><button class="link-mono" type="button" data-marquee="bandeau" aria-pressed="false" hidden>Mettre en pause le défilement</button></p>
 </section>
 
+<section class="section" id="utilite" aria-labelledby="titre-utilite">
+  <div class="wrap">
+    <div class="section-head">
+      <p class="kicker"><span class="rule" aria-hidden="true"></span><span class="pill">À quoi ça sert</span><span class="rule r" aria-hidden="true"></span></p>
+      <h2 id="titre-utilite">Vous avez une application. <br class="br-lg">Ciphera la met en ligne.</h2>
+      <p>Créer une application est devenu simple, surtout avec une IA. La rendre accessible à tout le monde sur Internet reste la partie difficile&nbsp;: c’est celle que Ciphera fait pour vous.</p>
+    </div>
+    <div class="grid grid-3">
+      <article class="card feat">
+        <div class="feat-head">
+          <span class="ico"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/></svg></span>
+          <h3>Votre application est faite avec une IA</h3>
+        </div>
+        <p>Claude, Cursor, Lovable, Bolt, v0… Si le code est sur GitHub, Ciphera le récupère, reconnaît le type d’application et la met en ligne, le plus souvent sans aucun réglage.</p>
+      </article>
+      <article class="card feat">
+        <div class="feat-head">
+          <span class="ico"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4.1 12 6"/><path d="m5.1 8-2.9-.8"/><path d="m6 12-1.9 2"/><path d="M7.2 2.2 8 5.1"/><path d="M9.037 9.69a.498.498 0 0 1 .653-.653l11 4.5a.5.5 0 0 1-.074.949l-4.349 1.041a1 1 0 0 0-.74.739l-1.04 4.35a.5.5 0 0 1-.95.074z"/></svg></span>
+          <h3>Vous ne connaissez pas Linux</h3>
+        </div>
+        <p>Une seule commande à copier-coller sur le serveur pour installer Ciphera. Ensuite, tout se fait avec des boutons, dans votre navigateur.</p>
+      </article>
+      <article class="card feat">
+        <div class="feat-head">
+          <span class="ico"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><path d="M6 6h.01"/><path d="M6 18h.01"/></svg></span>
+          <h3>Vous gardez la main sur vos données</h3>
+        </div>
+        <p>Vos applications et leurs données restent sur votre serveur. Pas d’abonnement, pas de compte à créer chez nous, aucune statistique d’usage envoyée.</p>
+      </article>
+    </div>
+    <h3 class="sr-only">Quatre mots à connaître</h3>
+    <div class="grid grid-4">
+      <article class="card">
+        <p class="label">Serveur</p>
+        <p>Un ordinateur allumé en permanence et relié à Internet. On le loue chez un hébergeur, souvent sous le nom de «&nbsp;VPS&nbsp;».</p>
+      </article>
+      <article class="card">
+        <p class="label">GitHub</p>
+        <p>Le site où l’on range le code d’une application. La plupart des outils d’IA savent y envoyer votre projet.</p>
+      </article>
+      <article class="card">
+        <p class="label">Déployer</p>
+        <p>Mettre en ligne une application, ou sa nouvelle version, pour que vos visiteurs puissent l’utiliser.</p>
+      </article>
+      <article class="card">
+        <p class="label">HTTPS</p>
+        <p>Le cadenas de la barre d’adresse. Il protège les échanges entre vos visiteurs et votre application.</p>
+      </article>
+    </div>
+  </div>
+</section>
+
 <section class="section" id="fonctionnement" aria-labelledby="titre-fonct">
   <div class="wrap">
     <div class="section-head">
       <p class="kicker"><span class="rule" aria-hidden="true"></span><span class="pill">Comment ça marche</span><span class="rule r" aria-hidden="true"></span></p>
-      <h2 id="titre-fonct">De la commande d’installation <br class="br-lg">au premier déploiement</h2>
+      <h2 id="titre-fonct">De l’installation à votre application <br class="br-lg">en ligne, en trois étapes</h2>
     </div>
     <div class="how">
       <article class="card how-main">
         <p class="label">Le panneau</p>
-        <h3>Tout se pilote depuis le navigateur</h3>
-        <p>Projets, déploiements, domaines, variables et équipe, avec les journaux de build et d’exécution en direct.</p>
+        <h3>Tout se pilote depuis votre navigateur</h3>
+        <p>Une page web privée, protégée par votre mot de passe, pour gérer vos applications&nbsp;: les mettre en ligne, voir si elles fonctionnent, changer leur adresse, inviter votre équipe.</p>
         <div class="how-shot"><img src="/assets/dashboard.webp" width="2160" height="1350" alt="" loading="lazy" decoding="async"></div>
       </article>
       <ol class="how-steps" role="list">
         <li class="card how-step">
           <p class="label">01 · Installer</p>
-          <h3>Une commande sur votre serveur</h3>
-          <p>L’installeur vérifie la signature minisign puis le SHA-256 avant d’installer quoi que ce soit, puis affiche l’adresse de l’assistant (valable 24 heures).</p>
-          <div class="mini" aria-hidden="true"><span class="mini-dot ok"></span><span class="mono">signature minisign</span><span class="mini-end mono">vérifiée</span></div>
+          <h3>Une commande à copier-coller</h3>
+          <p>Connectez-vous à votre serveur et collez la commande. Ciphera vérifie que les fichiers téléchargés sont authentiques, s’installe tout seul, puis affiche l’adresse de votre panneau (lien valable 24 heures).</p>
+          <div class="mini" aria-hidden="true"><span class="mini-dot ok"></span><span class="mono">fichiers authentiques</span><span class="mini-end mono">vérifié</span></div>
         </li>
         <li class="card how-step">
-          <p class="label">02 · Connecter GitHub</p>
-          <h3>La GitHub App, créée depuis le panneau</h3>
-          <p>Créez le premier compte dans l’assistant, puis la GitHub App depuis Connecteurs, et reliez un dépôt à un projet.</p>
-          <div class="mini" aria-hidden="true"><img src="/assets/icons/github.svg" alt="" width="16" height="16"><span>Connecteurs › GitHub</span><span class="mini-end mono">GitHub App</span></div>
+          <p class="label">02 · Relier GitHub</p>
+          <h3>Votre compte GitHub, relié en quelques clics</h3>
+          <p>Créez votre compte dans l’assistant, reliez GitHub depuis la page Connecteurs, puis choisissez le projet à mettre en ligne.</p>
+          <div class="mini" aria-hidden="true"><img src="/assets/icons/github.svg" alt="" width="16" height="16"><span>Connecteurs › GitHub</span><span class="mini-end mono">relié</span></div>
         </li>
         <li class="card how-step">
-          <p class="label">03 · Déployer</p>
-          <h3>Chaque push devient un déploiement</h3>
-          <p>Build Railpack, Dockerfile ou Compose suivi en direct&#8239;; le proxy obtient le certificat Let’s Encrypt du domaine.</p>
+          <p class="label">03 · Mettre en ligne</p>
+          <h3>Votre application est en ligne</h3>
+          <p>Ciphera prépare l’application, la lance et lui donne une adresse sécurisée en HTTPS. Ensuite, chaque modification envoyée sur GitHub est mise en ligne toute seule.</p>
           <div class="mini" aria-hidden="true"><span class="mini-dot ok"></span><span class="mono">app.example.com</span><span class="mini-end mono">HTTPS</span></div>
         </li>
       </ol>
@@ -154,65 +208,65 @@
   <div class="wrap">
     <div class="section-head">
       <p class="kicker"><span class="rule" aria-hidden="true"></span><span class="pill">Fonctionnalités</span><span class="rule r" aria-hidden="true"></span></p>
-      <h2 id="titre-fonc">Tout ce qu’il faut pour déployer, <br class="br-lg">rien de superflu</h2>
-      <p>Un seul binaire pour le plan de contrôle, qui sert aussi le panneau web. Un proxy Pingora avec certificats Let’s Encrypt. Des builds BuildKit.</p>
+      <h2 id="titre-fonc">Tout ce qu’il faut pour mettre en ligne, <br class="br-lg">rien de superflu</h2>
+      <p>Ce que Ciphera fait pour vous au quotidien. Les termes techniques sont entre parenthèses, pour ceux qui les cherchent.</p>
     </div>
     <div class="grid grid-4">
       <article class="card feat">
         <div class="feat-head">
           <span class="ico"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09"/><path d="M9 12a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.4 22.4 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 .05 5 .05"/></svg></span>
-          <h3>Déploiement</h3>
+          <h3>Mise en ligne automatique</h3>
         </div>
-        <p>Projets reliés à un dépôt GitHub, déploiement à chaque push ou manuel, deploy hooks à expiration, annulation et rollback.</p>
+        <p>Reliez un projet GitHub&nbsp;: chaque modification est mise en ligne toute seule, ou d’un clic. Une version pose problème&nbsp;? Revenez à la précédente (rollback).</p>
       </article>
       <article class="card feat">
         <div class="feat-head">
           <span class="ico"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 12-9.373 9.373a1 1 0 0 1-3.001-3L12 9"/><path d="m18 15 4-4"/><path d="m21.5 11.5-1.914-1.914A2 2 0 0 1 19 8.172v-.344a2 2 0 0 0-.586-1.414l-1.657-1.657A6 6 0 0 0 12.516 3H9l1.243 1.243A6 6 0 0 1 12 8.485V10l2 2h1.172a2 2 0 0 1 1.414.586L18.5 14.5"/></svg></span>
-          <h3>Builds</h3>
+          <h3>Reconnaît votre application</h3>
         </div>
-        <p>Railpack sans configuration, Dockerfile ou Compose. Un buildkitd isolé par projet, avec limites de taille, de mémoire et de durée.</p>
+        <p>Ciphera détecte le langage de votre application et la prépare sans configuration (Railpack). Les projets avec Dockerfile ou Docker Compose sont aussi acceptés, chacun dans un espace isolé.</p>
       </article>
       <article class="card feat">
         <div class="feat-head">
           <span class="ico"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg></span>
-          <h3>Domaines et HTTPS</h3>
+          <h3>Adresse et cadenas HTTPS</h3>
         </div>
-        <p>Domaines par projet avec vérification, certificats Let’s Encrypt émis et renouvelés par le proxy, domaine dédié au panneau avec HSTS.</p>
+        <p>Une adresse automatique, ou votre propre nom de domaine. Le certificat HTTPS (Let’s Encrypt) est obtenu et renouvelé sans intervention.</p>
       </article>
       <article class="card feat">
         <div class="feat-head">
           <span class="ico"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="16" r="1"/><rect x="3" y="10" width="18" height="12" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3"/></svg></span>
-          <h3>Variables et secrets</h3>
+          <h3>Clés et mots de passe</h3>
         </div>
-        <p>Variables par projet et par environnement, import <code>.env</code>, variables globales. Secrets chiffrés avec age, jamais renvoyés par l’API.</p>
+        <p>Les clés et mots de passe dont votre application a besoin (son fichier <code>.env</code>) sont enregistrés chiffrés et ne sont plus jamais réaffichés.</p>
       </article>
       <article class="card feat">
         <div class="feat-head">
           <span class="ico"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></svg></span>
-          <h3>Suivi</h3>
+          <h3>Suivi en direct</h3>
         </div>
-        <p>Vue d’ensemble, métriques des nœuds, historique des déploiements, journaux de build et d’exécution en direct.</p>
+        <p>Voyez si vos applications fonctionnent, la charge du serveur, l’historique des mises en ligne, et les journaux en direct pour comprendre une erreur.</p>
       </article>
       <article class="card feat">
         <div class="feat-head">
           <span class="ico"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><path d="M16 3.128a4 4 0 0 1 0 7.744"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><circle cx="9" cy="7" r="4"/></svg></span>
           <h3>Équipe et accès</h3>
         </div>
-        <p>Invitations et rôles, passkeys (WebAuthn), TOTP et codes de secours, liste d’IP autorisées, sessions révocables.</p>
+        <p>Invitez des collègues, chacun avec son rôle. Connexion protégée par clé d’accès (passkey) ou code à usage unique, sessions révocables.</p>
       </article>
       <article class="card feat">
         <div class="feat-head">
           <span class="ico"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="m22 7-8.991 5.727a2 2 0 0 1-2.009 0L2 7"/><rect x="2" y="4" width="20" height="16" rx="2"/></svg></span>
           <h3>Notifications</h3>
         </div>
-        <p>E-mails par votre serveur SMTP (connexion chiffrée obligatoire), préférences par membre, avis de sécurité aux propriétaires.</p>
+        <p>Des e-mails envoyés par votre propre service (SMTP)&nbsp;: chaque membre choisit ce qu’il reçoit, et les propriétaires sont avertis des événements de sécurité.</p>
       </article>
       <article class="card feat">
         <div class="feat-head">
           <span class="ico"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.106-3.105c.32-.322.863-.22.983.218a6 6 0 0 1-8.259 7.057l-7.91 7.91a1 1 0 0 1-2.999-3l7.91-7.91a6 6 0 0 1 7.057-8.259c.438.12.54.662.219.984z"/></svg></span>
-          <h3>Exploitation</h3>
+          <h3>Mises à jour sûres</h3>
         </div>
-        <p>Mise à jour vérifiée avec retour arrière, vérification de nouvelle version désactivée par défaut, sans télémétrie.</p>
+        <p>Chaque mise à jour de Ciphera est vérifiée avant d’être installée, avec retour arrière possible. Aucune statistique d’usage n’est envoyée.</p>
       </article>
     </div>
   </div>
@@ -222,34 +276,34 @@
   <div class="wrap">
     <div class="section-head">
       <p class="kicker"><span class="rule" aria-hidden="true"></span><span class="pill">Sécurité</span><span class="rule r" aria-hidden="true"></span></p>
-      <h2 id="titre-secu">Sûr par défaut, <br class="br-lg">vérifiable de bout en bout</h2>
-      <p>Chaque couche est décrite dans la documentation du dépôt.</p>
+      <h2 id="titre-secu">Sûr par défaut, <br class="br-lg">vérifiable par tous</h2>
+      <p>Vous n’avez rien à régler pour être protégé. Le détail de chaque protection est dans la documentation.</p>
     </div>
     <div class="split">
       <div class="card">
         <ul class="checks">
           <li>
             <span class="ico"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M14.364 13.634a2 2 0 0 0-.506.854l-.837 2.87a.5.5 0 0 0 .62.62l2.87-.837a2 2 0 0 0 .854-.506l4.013-4.009a1 1 0 0 0-3.004-3.004z"/><path d="M14.487 7.858A1 1 0 0 1 14 7V2"/><path d="M20 19.645V20a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l2.516 2.516"/><path d="M8 18h1"/></svg></span>
-            <div><strong>Releases signées</strong><span>minisign protège l’installation et les mises à jour&#8239;; cosign et l’attestation SLSA permettent l’audit de la provenance.</span></div>
+            <div><strong>Téléchargements authentiques</strong><span>L’installation et les mises à jour sont signées&nbsp;: Ciphera refuse tout fichier modifié en route (minisign, cosign, attestation SLSA).</span></div>
           </li>
           <li>
             <span class="ico"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/><path d="M12 12V8"/></svg></span>
-            <div><strong>Agent relié en mTLS</strong><span>QUIC avec mTLS obligatoire, PKI propre à l’instance, API étroite&nbsp;: jamais d’exécution arbitraire sur le nœud.</span></div>
+            <div><strong>Serveurs reliés en privé</strong><span>Le panneau et vos serveurs communiquent par une liaison chiffrée où chacun prouve son identité (QUIC, mTLS). Le panneau ne peut pas y lancer n’importe quelle commande.</span></div>
           </li>
           <li>
             <span class="ico"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5"/></svg></span>
-            <div><strong>Secrets chiffrés</strong><span>Chiffrement avec age, champs en écriture seule dans l’API, valeurs masquées dans les journaux.</span></div>
+            <div><strong>Secrets chiffrés</strong><span>Clés et mots de passe sont chiffrés (age), jamais réaffichés, et masqués dans les journaux.</span></div>
           </li>
           <li>
             <span class="ico"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg></span>
-            <div><strong>Comptes protégés</strong><span>Mots de passe Argon2, passkeys, TOTP, confirmation renforcée des actions sensibles.</span></div>
+            <div><strong>Comptes protégés</strong><span>Mots de passe stockés sous une forme illisible (Argon2), clés d’accès, codes à usage unique, confirmation demandée pour les actions sensibles.</span></div>
           </li>
         </ul>
       </div>
       <div class="card" id="verifier">
         <p class="label">Version publiée : <span class="v">@@VERSION@@</span></p>
         <h3>Vérifier avant d’installer</h3>
-        <p>Téléchargez le script et sa signature, vérifiez-la avec les clés publiques, lisez le script, puis lancez-le.</p>
+        <p>Pour les plus prudents&nbsp;: téléchargez le script et sa signature, vérifiez-la avec les clés publiques, lisez le script, puis lancez-le.</p>
         <ul class="files">
           <li><a href="/install.sh">install.sh <span>script d’installation</span></a></li>
           <li><a href="/install.sh.minisig">install.sh.minisig <span>signature minisign</span></a></li>
@@ -267,7 +321,21 @@
     <div class="section-head">
       <p class="kicker"><span class="rule" aria-hidden="true"></span><span class="pill">Installation</span><span class="rule r" aria-hidden="true"></span></p>
       <h2 id="titre-inst">Une commande, <br class="br-lg">sur votre serveur</h2>
-      <p>En root, sur un serveur Linux avec systemd. L’installeur s’arrête sans rien installer si une vérification échoue.</p>
+      <p>Voici ce qu’il vous faut, puis la commande à coller sur le serveur. Si une vérification échoue, rien n’est installé.</p>
+    </div>
+    <div class="grid grid-3">
+      <article class="card">
+        <p class="label">Un serveur</p>
+        <p>Un serveur Linux loué chez un hébergeur (un «&nbsp;VPS&nbsp;»), sous Debian, Ubuntu ou Fedora, avec un accès administrateur (root).</p>
+      </article>
+      <article class="card">
+        <p class="label">Un compte GitHub</p>
+        <p>Gratuit. C’est là que se trouve le code de votre application, et c’est de là que Ciphera le récupère.</p>
+      </article>
+      <article class="card">
+        <p class="label">Un nom de domaine, si vous voulez</p>
+        <p>Ciphera donne une adresse automatique à chaque application. Vous pouvez la remplacer par votre propre nom de domaine.</p>
+      </article>
     </div>
     <div class="cmd">
       <span class="prompt" aria-hidden="true">$</span>
@@ -292,8 +360,8 @@
 <div class="wrap">
   <section class="oss" aria-labelledby="titre-oss">
     <p class="kicker"><span class="rule" aria-hidden="true"></span><span class="pill">AGPL-3.0</span><span class="rule r" aria-hidden="true"></span></p>
-    <h2 id="titre-oss">Entièrement open source</h2>
-    <p>Il n’existe qu’une version de Ciphera&nbsp;: celle que vous installez sur vos serveurs. Le code est publié sous licence GNU AGPL v3.0&#8239;; les contributions sont bienvenues.</p>
+    <h2 id="titre-oss">Gratuit et entièrement open source</h2>
+    <p>Il n’existe qu’une version de Ciphera&nbsp;: celle que vous installez sur vos serveurs, sans offre payante. Son code est public (licence GNU AGPL v3.0)&nbsp;: chacun peut le lire, le vérifier et l’améliorer.</p>
     <div class="hero-actions">
       <a class="btn btn-primary" href="https://github.com/@@REPO@@">Voir le dépôt</a>
       <a class="btn" href="https://github.com/@@REPO@@/blob/@@VERSION@@/CONTRIBUTING.md">Contribuer</a>
@@ -349,7 +417,7 @@
     <div class="foot-in">
       <div class="foot-brand">
         <img src="/assets/brand/logo.svg" alt="Ciphera" width="114" height="15">
-        <p>Le PaaS auto-hébergé, léger et sûr, écrit en Rust. Open source sous licence AGPL-3.0.</p>
+        <p>Mettez vos applications en ligne sur vos propres serveurs. Gratuit, open source (AGPL-3.0), écrit en Rust.</p>
         <p class="label">Version publiée : <span class="v">@@VERSION@@</span></p>
       </div>
       <nav aria-labelledby="pied-projet">
