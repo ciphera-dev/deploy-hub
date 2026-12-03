@@ -1,15 +1,18 @@
-# État courant — mis à jour le 2026-12-01 (R68 intégré)
+# État courant — mis à jour le 2026-12-03 (v0.1.3 publiée, v0.2 tranche 1 en cours)
 
 ## Objectif global
-Exécuter le plan v0.1 (docs/superpowers/plans/2026-11-21-ciphera-v0.1.md) par sous-agents (subagent-driven-development), commit + push par tâche
+Exécuter la v0.2 tranche par tranche (spec : docs/superpowers/specs/2026-11-21-ciphera-v0.2-design.md) par sous-agents (subagent-driven-development) ; tranche 1 : docs/superpowers/plans/2026-12-03-ciphera-v0.2-tranche-1-serveurs.md (17 tâches)
 
 ## Tâche en cours
-Task R68 : Responsivité mobile et tablette du panneau — statut : TERMINÉ (Revue spec ✅ qualité ✅ après un tour ; vitest 460/460, matrice responsive 423/423 ; CI à confirmer)
+v0.2 tranche 1 (serveurs distants) — statut : EN COURS (tâches 1 et 4 en tour de corrections après revue, tâches 2 et 8 en développement ; rien d'intégré sur main)
 
 ## Tâche précédente
 Task 35b : Domaine get.ciphera.ch, clé de production, tri CodeQL, SECURITY.md et CONTRIBUTING.md — statut : TERMINÉ (relectures propres ; CI à confirmer sur le dernier commit)
 
 ## Fait récemment
+- Version 0.1.3 publiée (2026-12-03)
+- Landing en langage clair
+- Task R68 : Responsivité mobile et tablette du panneau
 - Task R67 : Fenêtre « Modifier l'espace » et menu « Espaces »
 - Task R64 : Connecteur GitHub, état réel de l'installation
 - Task R63 : Statut réel des projets et onglets de la liste
@@ -23,7 +26,7 @@ Task 35b : Domaine get.ciphera.ch, clé de production, tri CodeQL, SECURITY.md e
 - Task bump011 : Version 0.1.1
 
 ## Prochaine étape exacte
-Avec l'accord de l'utilisateur du 2026-12-01 : version 0.1.2, tag v0.1.2 et release selon docs/operations/release.md (CI de main verte exigée ; approbation des environnements release et github-pages par l'utilisateur ; notes : correctif de sécurité des avatars, mettre à jour le plan de contrôle avant les agents)
+Intégrer les tâches 1, 4, 2 et 8 de la tranche 1 après leur revue (branches v02/TNN, worktrees ciphera-wt/v02-TNN), puis lancer les tâches 3, 5 et 6. Registre : .superpowers/sdd/v0.2/progress.md (non versionné)
 
 ## Action en cours au moment de l'arrêt (si applicable)
 - Commande / modification : aucune

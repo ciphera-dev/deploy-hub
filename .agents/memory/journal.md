@@ -565,3 +565,7 @@ Chaque entrée indique l'agent qui l'a écrite.
 - fait : carte du code relevée (`.superpowers/sdd/v0.2/carte-tranche-1.md`, non versionnée) ; plan écrit : `docs/superpowers/plans/2026-12-03-ciphera-v0.2-tranche-1-serveurs.md` (17 tâches : protocole 7 négocié, enrôlement par jeton et CSR, mode nœud, `install.sh --join`, API et pages Serveurs, assistant root, clés SSH)
 - décisions de l’utilisateur (2026-12-03) : jeton de jonction 1 h ; création réservée au propriétaire avec confirmation renforcée ; clés SSH et actions root incluses dans la tranche 1
 - résultat : plan à relire par l’utilisateur avant exécution ; aucun code v0.2 écrit
+
+## 2026-12-03 — Session v0.2 — claude-code (orchestrateur) — Version 0.1.3 publiée
+- fait : version 0.1.3 (60e64b3), `pin-project-lite` 0.2.19 après le retrait de la 0.2.18 (f79ca66), tag `v0.1.3` sur f79ca66, release de production approuvée par l'utilisateur (environnements `release` puis `github-pages`). Contenu depuis la 0.1.1 : R61 à R68, R70, R71, landing en langage clair. Le tag `v0.1.2` (c5ad421) reste sans release : run bloqué par un verrou de facturation GitHub, puis annulé sur décision de l'utilisateur.
+- résultat : GitHub Release v0.1.3 publiée (13 fichiers) ; `get.ciphera.ch` sert `latest.json` = v0.1.3, `install.sh` avec `DEFAULT_VERSION='v0.1.3'` et la nouvelle landing (vérifié par lecture du site)
