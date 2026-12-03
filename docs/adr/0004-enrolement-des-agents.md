@@ -1,6 +1,6 @@
 # ADR 0004 — Enrôlement des agents distants
 
-- Statut : proposé (v0.2) ; seule la règle de refus hors boucle locale est en vigueur en v0.1
+- Statut : accepté (2026-12-03) ; implémentation en cours (plan v0.2, tranche 1), voir « Écarts à l'implémentation »
 - Date : 2026-11-25
 
 ## Contexte
@@ -14,6 +14,8 @@ Ouvrir le lien à une autre adresse sans mécanisme d'enrôlement obligerait à 
 ### En v0.1 : refus hors boucle locale
 
 `CIPHERA_AGENT_LINK_BIND` doit être une adresse de boucle locale (`127.0.0.0/8` ou `::1`). Toute autre valeur (`0.0.0.0`, `::`, adresse privée ou publique, IPv4 mappée en IPv6) fait échouer le chargement de la configuration, donc le démarrage, avec une erreur explicite (`ConfigError::NotLoopback`). Il n'existe aucun réglage pour contourner ce refus. La règle ne sera levée qu'avec l'implémentation décrite ci-dessous.
+
+Règle levée en v0.2 (voir « Écarts à l'implémentation ») : `ConfigError::NotLoopback` n'existe plus.
 
 ### En v0.2 : enrôlement par jeton de jonction
 
@@ -30,6 +32,15 @@ Ouvrir le lien à une autre adresse sans mécanisme d'enrôlement obligerait à 
 - Révocation (R30), déjà livrée.
 
 La règle de refus hors boucle locale n'est levée qu'une fois ces éléments livrés et testés ensemble.
+
+## Écarts à l'implémentation
+
+Relevés à l'acceptation (plan `docs/superpowers/plans/2026-12-03-ciphera-v0.2-tranche-1-serveurs.md`). L'enrôlement n'est pas encore livré : seuls les points marqués « fait » le sont.
+
+- **Durée du jeton : 1 h**, confirmée par l'utilisateur le 2026-12-03 (la spec v0.2 et la maquette disaient 15 min ; `docs/security/exigences.md` est aligné).
+- **Épinglage de la clé publique du panneau** (point 2) : l'agent épinglera le SHA-256 de la clé publique (SPKI) de `tls/panel.crt`, et non l'empreinte du certificat. La clé reste la même au renouvellement du certificat (re-signé aux deux tiers de ses 730 jours), l'empreinte du certificat non : une commande de jonction resterait sinon valable moins longtemps que l'instance.
+- **Règle de boucle locale levée avant l'enrôlement** (fait, tâche 8 du plan) : contrairement à « La règle de refus hors boucle locale n'est levée qu'une fois ces éléments livrés », elle est levée en premier. Le défaut reste `127.0.0.1` ; l'administrateur ouvre le lien avec `CIPHERA_AGENT_LINK_BIND` (adresse précise, `0.0.0.0` ou `::` ; IPv4 mappée en IPv6, diffusion et multicast refusés) et le démarrage journalise un avertissement quand il est ouvert. Ce n'est pas une ouverture sans enrôlement : le lien exige toujours un certificat client signé par la CA d'instance, qu'aucun agent distant ne peut obtenir tant que l'enrôlement n'est pas livré. En contrepartie, la création d'un jeton de jonction sera refusée tant que le lien reste en boucle locale (`Config::agent_link_is_public`), avec une explication pour l'administrateur.
+- **Nom et adresse du lien** : les SAN de `tls/link.crt` (IP donnée à `ciphera init`, et `localhost`) sont figés à l'installation et gardés au renouvellement ; ouvrir le lien ne les change pas. Derrière un NAT, `install.sh` détecte l'IP privée (source de la route par défaut) : le SAN IP ne correspond alors pas à l'IP publique que les agents viseront. Le nom `localhost`, lui, reste vérifiable par un agent distant (seule la CA d'instance est de confiance, et aucun certificat d'agent ne porte de SAN DNS ou IP) : la route d'enrôlement doit le donner comme nom de serveur, et l'adresse de connexion doit venir de `CIPHERA_PUBLIC_IP` (que l'administrateur pose derrière un NAT). Reste un cas non couvert : l'agent se connecte à une IP fixe (`CIPHERA_AGENT_CONTROL_ADDR`), donc un changement d'IP publique de l'instance coupe les agents déjà enrôlés jusqu'à une commande d'administration qui reste à écrire.
 
 ## Conséquences
 

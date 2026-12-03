@@ -1080,6 +1080,11 @@ async fn start_agent_link(
         db.clone(),
         registry.clone(),
     ));
+    if cfg.agent_link_is_public() {
+        // Choix de l'administrateur (CIPHERA_AGENT_LINK_BIND) : le rappeler a
+        // chaque demarrage, l'ecoute UDP n'est plus limitee a cet hote.
+        tracing::warn!("lien agent ouvert sur {addr} (CIPHERA_AGENT_LINK_BIND)");
+    }
     tracing::info!("lien agents (QUIC + mTLS) sur {addr}");
     Ok(Some(endpoint))
 }
