@@ -1410,3 +1410,6 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 - Les tableaux restent des tableaux qui défilent dans leur carte sur mobile (pas de transformation en cartes) ; le tableau DNS d'un domaine défile à toute largeur (`.r-table--always`).
 - Le contrôle responsive tourne dans le job e2e existant à 390 et 820 px, contre le serveur de développement avec l'API simulée (second serveur, jamais réutilisé en CI) ; la matrice complète (9 largeurs, environ 10 min) reste à la demande.
 - `viewport-fit=cover` n'est pas activé dans `index.html` : les `env(safe-area-inset-*)` ajoutés valent donc 0 sur iOS pour l'instant, sans effet négatif (Safari garde le contenu dans la zone sûre). L'activer demande de revoir l'en-tête de R66 : tâche à part.
+
+## 2026-12-03 — pin-project-lite 0.2.18 retirée (yanked) : passage en 0.2.19
+- cargo-deny (advisories) a fait échouer la CI du commit de version 0.1.3 : `pin-project-lite` 0.2.18 a été retirée de crates.io. Mise à jour en 0.2.19 dans `Cargo.lock` et `crates/proto/fuzz/Cargo.lock` (`cargo update -p pin-project-lite`), sans autre changement de dépendance. `cargo deny check` : advisories, bans, licenses et sources ok ; `cargo audit` : aucune vulnérabilité.
