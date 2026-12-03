@@ -174,6 +174,93 @@ impl AgentKey {
     pub fn public_key_der(&self) -> &[u8] {
         &self.public_key_der
     }
+
+    /// Demande de signature (CSR PKCS#10, PEM) signee par la cle de l'agent :
+    /// preuve de possession de la cle privee. Sujet vide, aucune extension
+    /// demandee : l'identite est imposee par la CA.
+    pub fn csr_pem(&self) -> Result<String> {
+        let key = KeyPair::from_pem(&self.key_pem)?;
+        let mut params = CertificateParams::default();
+        params.distinguished_name = DistinguishedName::new();
+        Ok(params.serialize_request(&key)?.pem()?)
+    }
+}
+
+/// Taille maximale d'une CSR PEM acceptee par [`csr_public_key`].
+pub const MAX_CSR_PEM_BYTES: usize = 4096;
+
+const CSR_PEM_LABEL: &str = "CERTIFICATE REQUEST";
+
+/// Verifie une CSR d'agent et rend sa cle publique (SubjectPublicKeyInfo
+/// DER), a passer a [`Ca::issue_agent_cert`].
+///
+/// Exige : au plus [`MAX_CSR_PEM_BYTES`] octets, un seul bloc PEM
+/// `CERTIFICATE REQUEST` sans texte autour (sauts de ligne finaux toleres),
+/// un DER sans octet en trop, une cle ECDSA P-256 et une signature
+/// `ecdsa-with-SHA256` valide par cette cle (preuve de possession de la cle
+/// privee). Le sujet et les extensions demandees ne sont pas lus : le
+/// certificat emis ne porte que ce que la CA impose.
+pub fn csr_public_key(csr_pem: &str) -> Result<Vec<u8>> {
+    use x509_parser::certification_request::X509CertificationRequest;
+    use x509_parser::oid_registry::{
+        OID_EC_P256, OID_KEY_TYPE_EC_PUBLIC_KEY, OID_SIG_ECDSA_WITH_SHA256,
+    };
+    use x509_parser::prelude::FromDer;
+
+    let refuse = |why: &str| Error(format!("demande de signature refusee : {why}"));
+    if csr_pem.len() > MAX_CSR_PEM_BYTES {
+        return Err(refuse("trop longue"));
+    }
+    let der = csr_der_from_pem(csr_pem).ok_or_else(|| refuse("PEM invalide"))?;
+    let (rest, csr) = X509CertificationRequest::from_der(&der).map_err(|_| refuse("illisible"))?;
+    if !rest.is_empty() {
+        return Err(refuse("octets en trop"));
+    }
+    let spki = &csr.certification_request_info.subject_pki;
+    let curve = spki
+        .algorithm
+        .parameters
+        .as_ref()
+        .and_then(|p| p.as_oid().ok());
+    if spki.algorithm.algorithm != OID_KEY_TYPE_EC_PUBLIC_KEY || curve != Some(OID_EC_P256) {
+        return Err(refuse("cle autre que ECDSA P-256"));
+    }
+    if csr.signature_algorithm.algorithm != OID_SIG_ECDSA_WITH_SHA256
+        || csr.signature_algorithm.parameters.is_some()
+    {
+        return Err(refuse(
+            "algorithme de signature autre que ecdsa-with-SHA256",
+        ));
+    }
+    csr.verify_signature()
+        .map_err(|_| refuse("signature invalide"))?;
+    Ok(spki.raw.to_vec())
+}
+
+/// DER d'un PEM strict : une ligne `-----BEGIN CERTIFICATE REQUEST-----`,
+/// des lignes base64, une ligne `-----END CERTIFICATE REQUEST-----`, puis
+/// seulement des sauts de ligne. Fins de ligne LF ou CRLF.
+fn csr_der_from_pem(pem: &str) -> Option<Vec<u8>> {
+    let begin = format!("-----BEGIN {CSR_PEM_LABEL}-----");
+    let end = format!("-----END {CSR_PEM_LABEL}-----");
+    let text = pem.trim_end_matches(['\r', '\n']);
+    let lines: Vec<&str> = text
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    let [first, body @ .., last] = lines.as_slice() else {
+        return None;
+    };
+    let base64_line = |l: &&str| {
+        !l.is_empty()
+            && l.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    };
+    if *first != begin || *last != end || body.is_empty() || !body.iter().all(base64_line) {
+        return None;
+    }
+    let (rest, block) = x509_parser::pem::parse_x509_pem(text.as_bytes()).ok()?;
+    (block.label == CSR_PEM_LABEL && rest.is_empty()).then_some(block.contents)
 }
 
 pub struct Ca {

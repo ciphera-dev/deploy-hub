@@ -419,3 +419,284 @@ fn server_identity_survives_reissue_only() {
     assert_ne!(pki::server_identity(&new_sans.cert_pem), Some(id));
     assert_eq!(pki::server_identity("pas un certificat"), None);
 }
+
+// --- Demande de signature (CSR) -------------------------------------------
+
+/// CSR RSA 2048 produite par `openssl req -new -newkey rsa:2048` (cle privee
+/// jetee aussitot) : rcgen avec ring ne sait pas generer de cle RSA.
+const RSA_CSR_PEM: &str = "-----BEGIN CERTIFICATE REQUEST-----
+MIICWDCCAUACAQAwEzERMA8GA1UEAwwIcnNhLXRlc3QwggEiMA0GCSqGSIb3DQEB
+AQUAA4IBDwAwggEKAoIBAQC37zw5pyYrzfSGM92A1/k1ajJk4XrPQ2KTjjfFB/mV
+ZFiF7CqugiyYrovck43pRG1YRc3CuGu6NUfHmX9WIRnT7GPtdMIHy8If5yzm68RT
+Jw0BduAY+hfh7teBRw9WHDPiynBlDpFpIIY2qEH3gJQAZZdza/oSIHEVF6b3sRsO
+CQ/Hc2wJE7pIQx/wz23xRgtbHP1sm7agEojqVJfUE/UJOs6dr1Vc0tHOEzf4dxdj
+AxYD39wTwkkyvYR1x1Q9CS38wuohMqbT7m8UggLT4+37773+kA38Cdfi/51iN2l3
+/+He0LlprZ6DT2DoOBwQy3BN3y78DIv+1zxL0AXXtixjAgMBAAGgADANBgkqhkiG
+9w0BAQsFAAOCAQEAlTUv9P/nJeebhYYJf3AVCRIVBraTHYLolRa1rLUVAIFyf1f9
+7210u9l0wxCbn4ubr9LmhDBis8+DPig9eXbc8l9gyYBmWKep28X1J/3AAWKKeAiu
+2t5SvkGGSPc55nCEDAXEQ2tuwgZ7i3namVUBjBj653NaaEGjXE7utMQA5wtdbLae
+sjxgGw5W1x5uax6p+Ye+nBkIAAURigB6bAINXUmVrHfJzxHfXF676iIOgHta0XuC
+XA1mWyABPrIg5OIY5DvIRfGGOcVGVjoWX8RogaVcUKGSyqFN2Jx/aTz1yJkT3s6N
+qfLK9mtt0psOzSv5+oRmZ7dxJaxOZ85/xTy19w==
+-----END CERTIFICATE REQUEST-----
+";
+
+/// Base64 standard avec remplissage (pour forger des PEM dans les tests).
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+fn to_pem(label: &str, der: &[u8]) -> String {
+    let b64 = base64(der);
+    let mut out = format!("-----BEGIN {label}-----\n");
+    for line in b64.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(line).unwrap());
+        out.push('\n');
+    }
+    out.push_str(&format!("-----END {label}-----\n"));
+    out
+}
+
+fn csr_for(key: &KeyPair, params: &rcgen::CertificateParams) -> String {
+    params.serialize_request(key).unwrap().pem().unwrap()
+}
+
+#[test]
+fn base64_helper_matches_rcgen_pem() {
+    let key = pki::AgentKey::generate().unwrap();
+    let pem = key.csr_pem().unwrap();
+    let der = parse_pem(&pem);
+    assert_eq!(
+        to_pem("CERTIFICATE REQUEST", &der),
+        pem.replace("\r\n", "\n")
+    );
+}
+
+#[test]
+fn csr_roundtrip_gives_the_agent_public_key() {
+    let key = pki::AgentKey::generate().unwrap();
+    let pem = key.csr_pem().unwrap();
+    assert!(pem.len() <= pki::MAX_CSR_PEM_BYTES);
+    assert_eq!(pki::csr_public_key(&pem).unwrap(), key.public_key_der());
+
+    // Sujet vide, aucune extension demandee.
+    let der = parse_pem(&pem);
+    let (rest, csr) =
+        x509_parser::certification_request::X509CertificationRequest::from_der(&der).unwrap();
+    assert!(rest.is_empty());
+    assert_eq!(csr.certification_request_info.subject.iter().count(), 0);
+    assert!(
+        csr.requested_extensions()
+            .is_none_or(|mut e| e.next().is_none())
+    );
+
+    // Une seconde CSR de la meme cle donne la meme cle publique.
+    let again = key.csr_pem().unwrap();
+    assert_eq!(pki::csr_public_key(&again).unwrap(), key.public_key_der());
+}
+
+#[test]
+fn csr_with_bad_signature_is_refused() {
+    let key = pki::AgentKey::generate().unwrap();
+    let mut der = parse_pem(&key.csr_pem().unwrap());
+    // Le dernier octet appartient a la signature (BIT STRING finale).
+    let last = der.len() - 1;
+    der[last] ^= 0x01;
+    assert!(pki::csr_public_key(&to_pem("CERTIFICATE REQUEST", &der)).is_err());
+}
+
+#[test]
+fn csr_with_rsa_key_is_refused() {
+    // La CSR RSA est bien formee et correctement signee : seule la cle est en cause.
+    assert!(pki::csr_public_key(RSA_CSR_PEM).is_err());
+}
+
+#[test]
+fn csr_with_other_curve_or_ed25519_is_refused() {
+    let params = rcgen::CertificateParams::default();
+    for alg in [&rcgen::PKCS_ECDSA_P384_SHA384, &rcgen::PKCS_ED25519] {
+        let key = KeyPair::generate_for(alg).unwrap();
+        let pem = csr_for(&key, &params);
+        assert!(
+            pki::csr_public_key(&pem).is_err(),
+            "{alg:?} doit etre refusee"
+        );
+    }
+}
+
+#[test]
+fn oversized_csr_is_refused() {
+    // CSR valide, mais grossie par une longue liste de SAN demandes.
+    let key = KeyPair::generate().unwrap();
+    let sans: Vec<String> = (0..200).map(|i| format!("nom-{i}.example.test")).collect();
+    let params = rcgen::CertificateParams::new(sans).unwrap();
+    let pem = csr_for(&key, &params);
+    assert!(pem.len() > pki::MAX_CSR_PEM_BYTES);
+    assert!(pki::csr_public_key(&pem).is_err());
+
+    // Une CSR valide noyee dans des blancs au-dela de la limite aussi.
+    let agent = pki::AgentKey::generate().unwrap();
+    let padded = format!(
+        "{}{}",
+        agent.csr_pem().unwrap(),
+        "\n".repeat(pki::MAX_CSR_PEM_BYTES)
+    );
+    assert!(pki::csr_public_key(&padded).is_err());
+}
+
+#[test]
+fn csr_with_several_blocks_or_extra_bytes_is_refused() {
+    let key = pki::AgentKey::generate().unwrap();
+    let pem = key.csr_pem().unwrap();
+    let der = parse_pem(&pem);
+    let other = pki::AgentKey::generate().unwrap().csr_pem().unwrap();
+
+    let mut der_with_tail = der.clone();
+    der_with_tail.push(0);
+    let cases = [
+        ("deux blocs", format!("{pem}{other}")),
+        ("texte avant", format!("bonjour\n{pem}")),
+        ("texte apres", format!("{pem}fin\n")),
+        (
+            "octets DER en trop",
+            to_pem("CERTIFICATE REQUEST", &der_with_tail),
+        ),
+        ("mauvaise etiquette", to_pem("CERTIFICATE", &der)),
+        (
+            "fin d'une autre etiquette",
+            pem.replace(
+                "-----END CERTIFICATE REQUEST-----",
+                "-----END CERTIFICATE-----",
+            ),
+        ),
+        (
+            "ancienne etiquette",
+            to_pem("NEW CERTIFICATE REQUEST", &der),
+        ),
+    ];
+    for (name, input) in cases {
+        assert!(
+            pki::csr_public_key(&input).is_err(),
+            "{name} doit etre refuse"
+        );
+    }
+    // Fins de ligne LF ou CRLF, avec ou sans saut de ligne final : acceptees.
+    let lf = pem.replace("\r\n", "\n");
+    let crlf = lf.replace('\n', "\r\n");
+    assert_eq!(pki::csr_public_key(&lf).unwrap(), key.public_key_der());
+    assert_eq!(pki::csr_public_key(&crlf).unwrap(), key.public_key_der());
+    assert_eq!(
+        pki::csr_public_key(pem.trim_end()).unwrap(),
+        key.public_key_der()
+    );
+}
+
+#[test]
+fn hostile_csr_inputs_are_refused_without_panic() {
+    let key = pki::AgentKey::generate().unwrap();
+    let pem = key.csr_pem().unwrap();
+    let der = parse_pem(&pem);
+    let ca = Ca::generate("CA").unwrap();
+
+    let fixed = [
+        String::new(),
+        "\n".into(),
+        "pas une CSR".into(),
+        "-----BEGIN CERTIFICATE REQUEST-----\n".into(),
+        "-----BEGIN CERTIFICATE REQUEST-----\n-----END CERTIFICATE REQUEST-----\n".into(),
+        "-----BEGIN CERTIFICATE REQUEST-----\n@@@@\n-----END CERTIFICATE REQUEST-----\n".into(),
+        "-----BEGIN CERTIFICATE REQUEST-----\nMIIB\n-----END CERTIFICATE REQUEST-----\n".into(),
+        "-----BEGIN -----\n-----END -----\n".into(),
+        "-----BEGIN CERTIFICATE REQUEST".into(),
+        "----------\n".into(),
+        "\u{0}\u{1}\u{ff}é€".into(),
+        to_pem("CERTIFICATE REQUEST", &[]),
+        to_pem("CERTIFICATE REQUEST", &[0x30]),
+        to_pem("CERTIFICATE REQUEST", &[0x30, 0x84, 0xff, 0xff, 0xff, 0xff]),
+        to_pem("CERTIFICATE REQUEST", &[0x30; 64]),
+        to_pem("CERTIFICATE REQUEST", &parse_pem(ca.cert_pem())),
+        ca.cert_pem().to_string(),
+    ];
+    for input in &fixed {
+        assert!(
+            pki::csr_public_key(input).is_err(),
+            "{input:?} doit etre refuse"
+        );
+    }
+
+    // Chaque troncature du DER est refusee.
+    for len in 0..der.len() {
+        let input = to_pem("CERTIFICATE REQUEST", &der[..len]);
+        assert!(pki::csr_public_key(&input).is_err(), "troncature a {len}");
+    }
+    // Chaque octet altere : refus, ou (si l'alteration ne touche pas le
+    // contenu signe ni la cle) la meme cle publique, jamais une autre.
+    for i in 0..der.len() {
+        for flip in [0x01u8, 0x80, 0xff] {
+            let mut mutated = der.clone();
+            mutated[i] ^= flip;
+            if let Ok(spki) = pki::csr_public_key(&to_pem("CERTIFICATE REQUEST", &mutated)) {
+                assert_eq!(spki, key.public_key_der(), "octet {i} ^ {flip:#x}");
+            }
+        }
+    }
+    // Chaque troncature du texte PEM est refusee sans panique.
+    for (i, _) in pem.char_indices() {
+        let _ = pki::csr_public_key(&pem[..i]);
+    }
+}
+
+#[test]
+fn issued_cert_ignores_the_csr_subject_and_san() {
+    let key = KeyPair::generate().unwrap();
+    let other = ServerId::new();
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, other.to_string());
+    params.subject_alt_names = vec![rcgen::SanType::URI(
+        format!("{}{other}", pki::AGENT_SAN_PREFIX)
+            .try_into()
+            .unwrap(),
+    )];
+    let pem = csr_for(&key, &params);
+
+    let spki = pki::csr_public_key(&pem).unwrap();
+    assert_eq!(spki, key.subject_public_key_info());
+
+    let ca = Ca::generate("CA").unwrap();
+    let id = ServerId::new();
+    let bundle = ca.issue_agent_cert(id, &spki).unwrap();
+    let der = parse_pem(&bundle.cert_pem);
+    assert_eq!(pki::agent_id_from_cert(&der), Some(id));
+    let (_, cert) = X509Certificate::from_der(&der).unwrap();
+    let cn = cert
+        .subject()
+        .iter_common_name()
+        .next()
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert_eq!(cn, id.to_string());
+    // L'autre identifiant n'apparait nulle part dans le certificat emis.
+    let other = other.to_string();
+    assert!(!der.windows(other.len()).any(|w| w == other.as_bytes()));
+}
