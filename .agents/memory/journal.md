@@ -573,3 +573,7 @@ Chaque entrée indique l'agent qui l'a écrite.
 ## 2026-12-03 — Session v0.2 — claude-code (orchestrateur) — v0.2 T01 : protocole 7 et négociation de version
 - fait : `PROTO_VERSION = 7`, `MIN_PROTO_VERSION = 6`, `negotiate` ; le plan de contrôle parle la plus basse des deux versions et la mémorise par agent (`AgentRegistry::version`) ; `SendError::Unsupported` pour une variante que l'agent ne sait pas lire ; nouvelles variantes en fin d'enum (`ServerOp`, `NodeInfo`, `ServerOpResult`) avec limites vérifiées à la réception ; l'agent refuse explicitement toute action serveur (exécution : tâche 12) et expose la version négociée
 - résultat : Revue opus spec ✅ qualité ✅ après un tour (1 Important : lockfile de fuzz) ; proto 44/44, agent lib 101/101, agent_link 24/24, clippy 0 ; fuzz non lancé
+
+## 2026-12-03 — Session v0.2 — claude-code (orchestrateur) — v0.2 T04 : demande de signature (CSR) dans `pki`
+- fait : `AgentKey::csr_pem()` (sujet vide, aucune extension) ; `pki::csr_public_key` vérifie la preuve de possession et rend la clé publique en forme canonique P-256 (SPKI DER de 91 octets) ; refus : plus de 4096 octets, PEM non strict, octets en trop, clé autre que P-256 non compressée, signature autre que `ecdsa-with-SHA256` sans paramètres, signature invalide
+- résultat : Revue opus spec ✅ qualité ✅ après un tour (2 Mineurs corrigés) ; `cargo test -p pki` 32/32, clippy 0 ; vraie signature P-256/SHA-384 non testée

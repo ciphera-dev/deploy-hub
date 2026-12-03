@@ -1419,3 +1419,7 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 - Tout ordre passe par `AgentRegistry::send`, qui refuse `Unsupported` si `min_version(msg)` dépasse la version de l'agent ; `min_version` fait un match exhaustif sur `ServerOp` pour forcer sa révision à chaque ajout.
 - `ServerOpOutcome::RootPassword` porte un `Zeroizing<String>` et son `Debug` est masqué ; `SetSshKeys.keys` est borné à 64 éléments dès le décodage.
 - Dépendance : `uuid` (déjà dans le workspace, 1.29.3) ajoutée à `crates/proto` pour l'identifiant d'action ; lockfile de fuzz mis à jour ; aucune nouvelle crate.
+
+## 2026-12-03 — v0.2 T04 : vérification d'une CSR d'agent
+- `csr_public_key` s'appuie sur x509-parser (`X509CertificationRequest::verify_signature`), pas sur `rcgen::CertificateSigningRequestParams` (qui lit sujet et SAN et accepte un PEM non strict). Le sujet et les extensions de la CSR ne sont jamais lus : l'identité vient de la CA.
+- La clé rendue est toujours la forme canonique (91 octets, préfixe fixe) : une clé n'a qu'une empreinte. Les tâches 5 et 7 comparent et enregistrent l'empreinte de cette clé, jamais les octets de la CSR (ECDSA est malléable).
