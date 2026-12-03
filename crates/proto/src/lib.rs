@@ -32,6 +32,13 @@ pub use messages::*;
 /// d'abord, et ne lui envoie jamais une variante plus recente que la version
 /// negociee (`min_version`). L'encodage postcard d'une `Route` est fige par
 /// les tests du codec (`route_wire_encoding_is_pinned`).
+///
+/// Ordre de mise a jour : **plan de controle d'abord, agents ensuite**. Un
+/// plan de controle v7 accepte les agents v6 et v7. L'inverse ne marche pas :
+/// un plan de controle v6 (anterieur a la negociation) exige l'egalite et
+/// ferme le lien d'un agent v7 avec `VERSION_MISMATCH`, erreur fatale pour
+/// l'agent, qui s'arrete (relance par systemd, refusee de nouveau tant que
+/// le plan de controle n'est pas mis a jour).
 pub const PROTO_VERSION: u16 = 7;
 
 /// Plus ancienne version du protocole encore parlee.

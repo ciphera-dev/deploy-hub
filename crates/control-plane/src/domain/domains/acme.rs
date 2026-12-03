@@ -505,8 +505,16 @@ async fn exchange(
         .send(ServerId(server), ControlToAgent::ApplyRoutes(routes))
         .and_then(|()| state.agents.send(ServerId(server), order));
     match sent {
-        // `Unsupported` n'arrive pas (ordres de la v6, toujours parlee).
-        Err(SendError::NotConnected | SendError::Unsupported) => Ok(None),
+        Err(SendError::NotConnected) => Ok(None),
+        // N'arrive pas aujourd'hui (ordres de la v6, toujours parlee) ; meme
+        // suite que l'agent absent, mais cause distincte au journal.
+        Err(SendError::Unsupported) => {
+            tracing::error!(
+                %server,
+                "certificat {host} : agent a mettre a jour (version du protocole trop ancienne)"
+            );
+            Ok(None)
+        }
         Err(SendError::Busy) => Err(Busy),
         Ok(()) => {
             let wanted = host.to_string();

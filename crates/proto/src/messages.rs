@@ -1014,22 +1014,94 @@ pub enum ServerOp {
         version: String,
     },
     /// Cles publiques SSH de l'administrateur (au plus `MAX_SSH_KEYS`, de
-    /// `MAX_SSH_KEY_LEN` octets chacune).
+    /// `MAX_SSH_KEY_LEN` octets chacune). Le nombre est borne des le
+    /// decodage : une liste plus longue n'est jamais allouee.
     SetSshKeys {
+        #[serde(deserialize_with = "bounded_keys")]
         keys: Vec<String>,
     },
     ResetRootPassword,
+}
+// Nouvelle sous-variante de `ServerOp` : decider de sa version dans
+// `min_version` (match sans `_`) et l'ajouter a `every_server_op` des tests
+// du codec. Un agent v7 ne sait pas lire une sous-variante plus recente.
+
+impl ServerOp {
+    /// Limites des champs (le decodage borne deja le nombre de cles).
+    pub fn validate(&self) -> Result<(), Invalid> {
+        match self {
+            Self::AgentUpdate { version } => {
+                bounded(version, MAX_NODE_INFO_FIELD, "version demandee trop longue")
+            }
+            Self::SetSshKeys { keys } => {
+                if keys.len() > MAX_SSH_KEYS {
+                    return Err(Invalid("trop de cles SSH"));
+                }
+                keys.iter()
+                    .try_for_each(|k| bounded(k, MAX_SSH_KEY_LEN, "cle SSH trop longue"))
+            }
+            Self::Reboot | Self::SystemUpdate | Self::ResetRootPassword => Ok(()),
+        }
+    }
+}
+
+/// Liste de cles lue sans jamais depasser `MAX_SSH_KEYS` elements : la
+/// longueur annoncee (postcard la donne avant les elements) est refusee
+/// avant toute allocation, et le compte est verifie element par element.
+fn bounded_keys<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    use serde::de::{Error, SeqAccess, Visitor};
+
+    struct Keys;
+    impl<'de> Visitor<'de> for Keys {
+        type Value = Vec<String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            write!(f, "au plus {MAX_SSH_KEYS} cles SSH")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<String>, A::Error> {
+            let hint = seq.size_hint().unwrap_or(0);
+            if hint > MAX_SSH_KEYS {
+                return Err(A::Error::invalid_length(hint, &self));
+            }
+            let mut keys = Vec::with_capacity(hint);
+            while let Some(key) = seq.next_element::<String>()? {
+                if keys.len() == MAX_SSH_KEYS {
+                    return Err(A::Error::invalid_length(keys.len() + 1, &self));
+                }
+                keys.push(key);
+            }
+            Ok(keys)
+        }
+    }
+
+    deserializer.deserialize_seq(Keys)
 }
 
 /// Issue d'une action serveur (textes bornes a `MAX_OUTCOME_TEXT` octets).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServerOpOutcome {
     Done,
-    /// Nouveau mot de passe root, a afficher une seule fois : masque dans
-    /// `Debug`.
-    RootPassword(String),
+    /// Nouveau mot de passe root, a afficher une seule fois : efface de la
+    /// memoire a sa liberation, masque dans `Debug`.
+    RootPassword(#[serde(with = "zeroizing_string")] Zeroizing<String>),
     Refused(String),
     Failed(String),
+}
+
+/// Serialisation d'un `Zeroizing<String>` comme une chaine (sans la
+/// fonction `serde` de `zeroize`), comme `GitToken` et `EnvValue`.
+mod zeroizing_string {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use zeroize::Zeroizing;
+
+    pub fn serialize<S: Serializer>(value: &Zeroizing<String>, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(value)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Zeroizing<String>, D::Error> {
+        String::deserialize(d).map(Zeroizing::new)
+    }
 }
 
 impl fmt::Debug for ServerOpOutcome {
@@ -1065,9 +1137,19 @@ fn bounded(text: &str, max: usize, what: &'static str) -> Result<(), Invalid> {
 
 /// Plus petite version du protocole qui connait `msg` : un ordre n'est
 /// jamais envoye a un agent dont la version negociee est plus basse.
+///
+/// Matchs exhaustifs, sans `_`, y compris sur la sous-variante de
+/// `ServerOp` : une variante ou une sous-variante ajoutee (v8…) ne compile
+/// pas tant que sa version n'est pas decidee ici.
 pub fn min_version(msg: &ControlToAgent) -> u16 {
     match msg {
-        ControlToAgent::ServerOp { .. } => 7,
+        ControlToAgent::ServerOp { op, .. } => match op {
+            ServerOp::Reboot
+            | ServerOp::SystemUpdate
+            | ServerOp::AgentUpdate { .. }
+            | ServerOp::SetSshKeys { .. }
+            | ServerOp::ResetRootPassword => 7,
+        },
         ControlToAgent::Hello { .. }
         | ControlToAgent::Deploy(_)
         | ControlToAgent::Stop { .. }
@@ -1095,19 +1177,7 @@ impl ControlToAgent {
     /// seul ne borne une chaine que par la taille de la trame).
     pub fn validate(&self) -> Result<(), Invalid> {
         match self {
-            Self::ServerOp { op, .. } => match op {
-                ServerOp::AgentUpdate { version } => {
-                    bounded(version, MAX_NODE_INFO_FIELD, "version demandee trop longue")
-                }
-                ServerOp::SetSshKeys { keys } => {
-                    if keys.len() > MAX_SSH_KEYS {
-                        return Err(Invalid("trop de cles SSH"));
-                    }
-                    keys.iter()
-                        .try_for_each(|k| bounded(k, MAX_SSH_KEY_LEN, "cle SSH trop longue"))
-                }
-                ServerOp::Reboot | ServerOp::SystemUpdate | ServerOp::ResetRootPassword => Ok(()),
-            },
+            Self::ServerOp { op, .. } => op.validate(),
             _ => Ok(()),
         }
     }
@@ -1130,9 +1200,10 @@ impl AgentToControl {
             }),
             Self::ServerOpResult { outcome, .. } => match outcome {
                 ServerOpOutcome::Done => Ok(()),
-                ServerOpOutcome::RootPassword(t)
-                | ServerOpOutcome::Refused(t)
-                | ServerOpOutcome::Failed(t) => {
+                ServerOpOutcome::RootPassword(t) => {
+                    bounded(t, MAX_OUTCOME_TEXT, "issue d'action trop longue")
+                }
+                ServerOpOutcome::Refused(t) | ServerOpOutcome::Failed(t) => {
                     bounded(t, MAX_OUTCOME_TEXT, "issue d'action trop longue")
                 }
             },

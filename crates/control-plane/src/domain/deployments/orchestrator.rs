@@ -1258,11 +1258,16 @@ async fn send_build(state: &AppState, info: Info) -> Result<(), HandlerError> {
         .send(ServerId(server), ControlToAgent::Build(spec))
     {
         Ok(()) => {}
-        // `Unsupported` n'arrive pas (ordre de la v6, toujours parlee).
-        Err(SendError::NotConnected | SendError::Unsupported) => {
+        Err(SendError::NotConnected) => {
             // Renvoye a la reconnexion de l'agent (reconcile), ou echec
             // apres 10 minutes sans nouvelles.
             tracing::warn!(deployment = %id, %server, "agent absent : build en attente");
+            return Ok(());
+        }
+        // N'arrive pas aujourd'hui (ordre de la v6, toujours parlee) ; meme
+        // suite que l'agent absent, mais cause distincte au journal.
+        Err(SendError::Unsupported) => {
+            tracing::error!(deployment = %id, %server, "agent a mettre a jour (version du protocole trop ancienne) : build en attente");
             return Ok(());
         }
         Err(SendError::Busy) => return Err(HandlerError::retry("file d'envoi de l'agent pleine")),
@@ -1522,9 +1527,14 @@ async fn send_deploy(
     });
     match sent {
         Ok(()) => {}
-        // `Unsupported` n'arrive pas (ordres de la v6, toujours parlee).
-        Err(SendError::NotConnected | SendError::Unsupported) => {
+        Err(SendError::NotConnected) => {
             tracing::warn!(deployment = %info.id, %server, "agent absent : deploiement en attente");
+            return Ok(DeploySent::Waiting);
+        }
+        // N'arrive pas aujourd'hui (ordres de la v6, toujours parlee) ; meme
+        // suite que l'agent absent, mais cause distincte au journal.
+        Err(SendError::Unsupported) => {
+            tracing::error!(deployment = %info.id, %server, "agent a mettre a jour (version du protocole trop ancienne) : deploiement en attente");
             return Ok(DeploySent::Waiting);
         }
         Err(SendError::Busy) => {

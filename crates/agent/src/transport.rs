@@ -18,6 +18,7 @@ use std::fmt;
 use std::future::Future;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -178,9 +179,22 @@ pub struct Agent {
     metrics: Option<Latest>,
     /// Premier delai de reconnexion.
     pub retry: Duration,
+    /// Version du protocole negociee a la derniere connexion (0 : jamais
+    /// connecte).
+    version: AtomicU16,
 }
 
 impl Agent {
+    /// Version du protocole negociee a la derniere connexion etablie, ou
+    /// `None` avant la premiere : un message de la v7 (`NodeInfo`) ne part
+    /// que si elle vaut au moins 7.
+    pub fn negotiated_version(&self) -> Option<u16> {
+        match self.version.load(Ordering::Relaxed) {
+            0 => None,
+            v => Some(v),
+        }
+    }
+
     pub fn new(cfg: &AgentConfig, identity: &Identity, state: StateFn) -> Result<Self, LinkError> {
         Ok(Self {
             endpoint: client_endpoint(cfg.control_addr).map_err(LinkError::Io)?,
@@ -193,6 +207,7 @@ impl Agent {
             state,
             metrics: None,
             retry: DEFAULT_RETRY,
+            version: AtomicU16::new(0),
         })
     }
 
@@ -268,7 +283,9 @@ impl Agent {
         )
         .await;
         match reply {
-            Ok(Ok(Some(ControlToAgent::Hello { version }))) if hello_accepted(version) => {}
+            Ok(Ok(Some(ControlToAgent::Hello { version }))) if hello_accepted(version) => {
+                self.version.store(version, Ordering::Relaxed);
+            }
             Ok(Ok(Some(ControlToAgent::Hello { version }))) => {
                 let _ = codec::write_frame(
                     &mut send,
@@ -335,10 +352,14 @@ impl Agent {
                         let _ = renewed_tx.try_send(IdentityUpdate::Cas(ca_pem));
                     }
                     Ok(Some(msg)) => {
-                        // Hors limites (v7) : ignore, jamais execute.
+                        // Hors limites (v7) : jamais execute. Une action
+                        // serveur passe quand meme, pour recevoir son refus
+                        // (`server_op::reply`) ; tout autre ordre est ignore.
                         if let Err(e) = msg.validate() {
-                            tracing::warn!("ordre hors limites ignore : {e}");
-                            continue;
+                            tracing::warn!("ordre hors limites : {e}");
+                            if !matches!(msg, ControlToAgent::ServerOp { .. }) {
+                                continue;
+                            }
                         }
                         if forward.send(msg).await.is_err() {
                             return true; // arret demande

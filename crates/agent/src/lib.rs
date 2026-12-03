@@ -16,5 +16,6 @@ pub mod ops;
 pub mod proxy_client;
 pub mod reconcile;
 pub mod routes;
+pub mod server_op;
 pub mod state;
 pub mod transport;

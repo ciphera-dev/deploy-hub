@@ -20,7 +20,7 @@ use pki::Ca;
 use proto::{
     ALPN, AgentState, AgentToControl, ControlToAgent, DeploymentOutcome, ImageRef,
     MIN_PROTO_VERSION, NodeInfo, NodeMetrics, NodeRole, PROTO_VERSION, RunningDeployment, ServerOp,
-    Stage, StageStatus, codec, error_code,
+    ServerOpOutcome, Stage, StageStatus, codec, error_code,
 };
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ConnectionError, Endpoint};
@@ -604,6 +604,34 @@ async fn oversized_node_info_closes_the_link() {
 }
 
 #[tokio::test]
+async fn oversized_server_op_result_closes_the_link() {
+    let (db, _guard) = common::database().await;
+    let ca = Ca::generate("instance").unwrap();
+    let link = start(&db, &ca);
+    let id = ServerId::new();
+    let (identity, cert_pem) = identity(&ca, &ca, id);
+    servers::register_local(&db, &cert_pem).await.unwrap();
+
+    let (conn, mut send, _recv, _) = connect_as(&link, &identity, id, 7).await;
+    wait_until("connexion", || link.registry.is_connected(id)).await;
+    let mut events = link.registry.subscribe();
+    let result = AgentToControl::ServerOpResult {
+        op_id: uuid::Uuid::new_v4(),
+        outcome: ServerOpOutcome::Failed("e".repeat(proto::MAX_OUTCOME_TEXT + 1)),
+    };
+    codec::write_frame(&mut send, &result).await.unwrap();
+    match tokio::time::timeout(WAIT, conn.closed()).await.unwrap() {
+        ConnectionError::ApplicationClosed(close) => assert_eq!(
+            close.error_code,
+            quinn::VarInt::from_u32(error_code::PROTOCOL)
+        ),
+        other => panic!("fermeture inattendue : {other:?}"),
+    }
+    // Rien n'a ete diffuse aux abonnes.
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn attached_channel_speaks_the_current_version() {
     let registry = AgentRegistry::new();
     let id = ServerId::new();
@@ -629,13 +657,19 @@ async fn reconnect_after_drop_resends_state() {
     )
     .unwrap();
     agent.retry = Duration::from_millis(50);
+    // Aucune version negociee avant la premiere connexion.
+    assert_eq!(agent.negotiated_version(), None);
+    let agent = Arc::new(agent);
+    let runner = agent.clone();
     let mut events = link.registry.subscribe();
     let (inbox_tx, mut inbox) = mpsc::channel(8);
     let (_outbox_tx, outbox) = mpsc::channel(8);
-    let running_agent = tokio::spawn(async move { agent.run(inbox_tx, outbox).await });
+    let running_agent = tokio::spawn(async move { runner.run(inbox_tx, outbox).await });
 
     assert_eq!(next_state(&mut events, id).await, state);
     assert!(link.registry.is_connected(id));
+    // Version negociee gardee par l'agent (envoi de `NodeInfo`, tache 3).
+    assert_eq!(agent.negotiated_version(), Some(PROTO_VERSION));
 
     // Ordre du plan de controle recu par l'agent.
     link.registry

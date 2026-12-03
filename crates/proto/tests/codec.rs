@@ -8,6 +8,7 @@ use proto::codec::{self, MAX_FRAME_LEN};
 use proto::*;
 use shared::ids::{DeploymentId, EnvironmentId, ProjectId, ServerId, ServiceId};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 fn image() -> ImageRef {
     ImageRef("ghcr.io/acme/web@sha256:0123".into())
@@ -257,7 +258,7 @@ fn agent_messages() -> Vec<AgentToControl> {
     ];
     for outcome in [
         ServerOpOutcome::Done,
-        ServerOpOutcome::RootPassword("mot-de-passe-genere".into()),
+        ServerOpOutcome::RootPassword(Zeroizing::new("mot-de-passe-genere".into())),
         ServerOpOutcome::Refused("action non prise en charge".into()),
         ServerOpOutcome::Failed("apt : code 100".into()),
     ] {
@@ -910,7 +911,7 @@ fn server_op_outcome_texts_are_bounded() {
     let edge = "a".repeat(MAX_OUTCOME_TEXT);
     let long = "a".repeat(MAX_OUTCOME_TEXT + 1);
     for make in [
-        ServerOpOutcome::RootPassword as fn(String) -> ServerOpOutcome,
+        (|t| ServerOpOutcome::RootPassword(Zeroizing::new(t))) as fn(String) -> ServerOpOutcome,
         ServerOpOutcome::Refused,
         ServerOpOutcome::Failed,
     ] {
@@ -923,9 +924,107 @@ fn server_op_outcome_texts_are_bounded() {
 fn root_password_is_masked_in_debug() {
     let msg = AgentToControl::ServerOpResult {
         op_id: Uuid::new_v4(),
-        outcome: ServerOpOutcome::RootPassword("s3cret-root".into()),
+        outcome: ServerOpOutcome::RootPassword(Zeroizing::new("s3cret-root".into())),
     };
     assert!(!format!("{msg:?}").contains("s3cret-root"));
+    // Le mot de passe passe bien sur le fil (aller-retour) malgre le masque.
+    let frame = codec::encode(&msg).unwrap();
+    assert_eq!(codec::decode::<AgentToControl>(&frame).unwrap(), msg);
+}
+
+/// Charge postcard d'un `ServerOp::SetSshKeys` annoncant `count` cles
+/// vides (1 octet chacune), dans une trame complete.
+fn set_ssh_keys_frame(count: u32) -> Vec<u8> {
+    let empty = codec::encode(&ControlToAgent::ServerOp {
+        op_id: Uuid::nil(),
+        op: ServerOp::SetSshKeys { keys: Vec::new() },
+    })
+    .unwrap();
+    // Derniere octet de la charge : longueur 0 de `keys` (varint).
+    let mut payload = empty[4..empty.len() - 1].to_vec();
+    let mut n = count;
+    loop {
+        let byte = (n & 0x7f) as u8;
+        n >>= 7;
+        if n == 0 {
+            payload.push(byte);
+            break;
+        }
+        payload.push(byte | 0x80);
+    }
+    payload.resize(payload.len() + count as usize, 0);
+    let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
+    frame.extend_from_slice(&payload);
+    frame
+}
+
+#[test]
+fn ssh_keys_count_is_bounded_at_decoding() {
+    // A la limite : lu.
+    let frame = set_ssh_keys_frame(MAX_SSH_KEYS as u32);
+    let Ok(ControlToAgent::ServerOp {
+        op: ServerOp::SetSshKeys { keys },
+        ..
+    }) = codec::decode::<ControlToAgent>(&frame)
+    else {
+        panic!("liste de {MAX_SSH_KEYS} cles refusee");
+    };
+    assert_eq!(keys.len(), MAX_SSH_KEYS);
+    // Au-dela : refuse au decodage, avant toute allocation de la liste
+    // (un million de chaines vides tient dans une trame de 4 Mio).
+    for count in [MAX_SSH_KEYS as u32 + 1, 1_000_000] {
+        assert!(matches!(
+            codec::decode::<ControlToAgent>(&set_ssh_keys_frame(count)),
+            Err(codec::Error::Malformed)
+        ));
+    }
+    // Une liste trop longue construite en memoire ne se relit pas non plus.
+    let frame = codec::encode(&ControlToAgent::ServerOp {
+        op_id: Uuid::new_v4(),
+        op: ServerOp::SetSshKeys {
+            keys: vec!["k".into(); MAX_SSH_KEYS + 1],
+        },
+    })
+    .unwrap();
+    assert!(codec::decode::<ControlToAgent>(&frame).is_err());
+}
+
+/// Toutes les sous-variantes de `ServerOp`. Le `match` sans `_` ne compile
+/// plus quand une sous-variante est ajoutee : l'ajouter ici, et decider de
+/// sa version dans `proto::min_version`.
+fn every_server_op() -> Vec<ServerOp> {
+    let ops = vec![
+        ServerOp::Reboot,
+        ServerOp::SystemUpdate,
+        ServerOp::AgentUpdate {
+            version: "0.2.0".into(),
+        },
+        ServerOp::SetSshKeys { keys: Vec::new() },
+        ServerOp::ResetRootPassword,
+    ];
+    for op in &ops {
+        match op {
+            ServerOp::Reboot
+            | ServerOp::SystemUpdate
+            | ServerOp::AgentUpdate { .. }
+            | ServerOp::SetSshKeys { .. }
+            | ServerOp::ResetRootPassword => {}
+        }
+    }
+    ops
+}
+
+#[test]
+fn every_server_op_needs_version_7() {
+    let ops = every_server_op();
+    assert_eq!(ops.len(), 5);
+    for op in ops {
+        let msg = ControlToAgent::ServerOp {
+            op_id: Uuid::new_v4(),
+            op,
+        };
+        assert_eq!(min_version(&msg), 7, "{msg:?}");
+    }
 }
 
 #[test]

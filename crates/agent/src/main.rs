@@ -357,16 +357,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     });
                 }
                 // Actions serveur : pas encore executees par cet agent ;
-                // refus explicite pour que le plan de controle ne les
-                // attende pas. Le contenu (cles SSH) n'est pas journalise.
-                ControlToAgent::ServerOp { op_id, .. } => {
-                    tracing::info!("action serveur {op_id} refusee : non prise en charge");
-                    let _ = outbox_tx.try_send(AgentToControl::ServerOpResult {
-                        op_id,
-                        outcome: proto::ServerOpOutcome::Refused(
-                            "action non prise en charge".into(),
-                        ),
-                    });
+                // refus explicite (`server_op::reply`) pour que le plan de
+                // controle ne les attende pas. Le contenu (cles SSH) n'est
+                // pas journalise.
+                msg @ ControlToAgent::ServerOp { .. } => {
+                    if let Some(answer) = ciphera_agent::server_op::reply(&msg) {
+                        if let AgentToControl::ServerOpResult { op_id, .. } = &answer {
+                            tracing::info!("action serveur {op_id} refusee");
+                        }
+                        let _ = outbox_tx.try_send(answer);
+                    }
                 }
                 other => {
                     tracing::info!("ordre recu : {} (pas encore pris en charge)", kind(&other))
