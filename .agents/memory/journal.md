@@ -560,3 +560,8 @@ Chaque entrée indique l'agent qui l'a écrite.
 ## 2026-12-03 — Session v0.1-sdd — claude-code (orchestrateur) — Landing : textes en langage clair (demande de l’utilisateur)
 - fait : `install/site/index.html` réécrit pour un public non technique (titre « Vos applications en ligne, sur votre propre serveur », section « À quoi ça sert » avec le cas d’une application faite avec une IA, lexique de quatre mots, « ce qu’il vous faut » avant la commande, fonctionnalités et sécurité en mots simples avec le terme technique entre parenthèses) ; deux règles d’espacement dans `site.css` ; structure, CSP et liens inchangés
 - résultat : rendu vérifié sur captures à 320, 390, 820, 1100 et 1440 px, sans débordement ; `release-scripts.sh` laissé à la CI ; mise en ligne seulement avec la prochaine release (le tag v0.1.2 pointe sur c5ad421, sans ce changement)
+
+## 2026-12-03 — Session v0.2 — claude-code (orchestrateur) — Démarrage de la v0.2 : plan de la tranche 1 (serveurs distants)
+- fait : carte du code relevée (`.superpowers/sdd/v0.2/carte-tranche-1.md`, non versionnée) ; plan écrit : `docs/superpowers/plans/2026-12-03-ciphera-v0.2-tranche-1-serveurs.md` (17 tâches : protocole 7 négocié, enrôlement par jeton et CSR, mode nœud, `install.sh --join`, API et pages Serveurs, assistant root, clés SSH)
+- décisions de l’utilisateur (2026-12-03) : jeton de jonction 1 h ; création réservée au propriétaire avec confirmation renforcée ; clés SSH et actions root incluses dans la tranche 1
+- résultat : plan à relire par l’utilisateur avant exécution ; aucun code v0.2 écrit
