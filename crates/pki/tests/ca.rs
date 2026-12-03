@@ -700,3 +700,121 @@ fn issued_cert_ignores_the_csr_subject_and_san() {
     let other = other.to_string();
     assert!(!der.windows(other.len()).any(|w| w == other.as_bytes()));
 }
+
+// --- CSR forgees octet par octet (revue T04, tour 1) ------------------------
+
+/// AlgorithmIdentifier `ecdsa-with-SHA256`, sans parametres (RFC 5758).
+const ALG_ECDSA_SHA256: &[u8] = &[
+    0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02,
+];
+/// `ecdsa-with-SHA384`, sans parametres.
+const ALG_ECDSA_SHA384: &[u8] = &[
+    0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03,
+];
+/// `ecdsa-with-SHA256` suivi de parametres `NULL` (interdits par RFC 5758).
+const ALG_ECDSA_SHA256_NULL: &[u8] = &[
+    0x30, 0x0c, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x05, 0x00,
+];
+
+fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let n = content.len();
+    let mut out = vec![tag];
+    match n {
+        0..=0x7f => out.push(n as u8),
+        0x80..=0xff => out.extend([0x81, n as u8]),
+        _ => out.extend([0x82, (n >> 8) as u8, n as u8]),
+    }
+    out.extend_from_slice(content);
+    out
+}
+
+/// CSR PEM forgee : version 0, sujet vide, cle `spki` telle quelle, aucun
+/// attribut ; `certificationRequestInfo` signe par `signer`, algorithme
+/// annonce `alg`.
+fn forged_csr(spki: &[u8], signer: &KeyPair, alg: &[u8]) -> String {
+    use rcgen::SigningKey;
+    let mut info = vec![0x02, 0x01, 0x00, 0x30, 0x00];
+    info.extend_from_slice(spki);
+    info.extend([0xa0, 0x00]);
+    let info = tlv(0x30, &info);
+    let mut sig = vec![0x00];
+    sig.extend(signer.sign(&info).unwrap());
+    let mut body = info;
+    body.extend_from_slice(alg);
+    body.extend(tlv(0x03, &sig));
+    to_pem("CERTIFICATE REQUEST", &tlv(0x30, &body))
+}
+
+fn refusal(pem: &str) -> String {
+    pki::csr_public_key(pem).unwrap_err().to_string()
+}
+
+#[test]
+fn forged_csr_helper_builds_an_accepted_csr() {
+    let key = KeyPair::generate().unwrap();
+    let spki = key.subject_public_key_info();
+    let pem = forged_csr(&spki, &key, ALG_ECDSA_SHA256);
+    assert_eq!(pki::csr_public_key(&pem).unwrap(), spki);
+}
+
+#[test]
+fn csr_key_is_returned_in_canonical_form() {
+    let agent = pki::AgentKey::generate().unwrap();
+    let spki = pki::csr_public_key(&agent.csr_pem().unwrap()).unwrap();
+    assert_eq!(spki.len(), 91);
+    assert_eq!(spki, agent.public_key_der());
+
+    let ca = Ca::generate("CA").unwrap();
+    let bundle = ca.issue_agent_cert(ServerId::new(), &spki).unwrap();
+    let cert_spki = pki::public_key_der(&parse_pem(&bundle.cert_pem)).unwrap();
+    assert_eq!(cert_spki, spki);
+    assert_eq!(pki::sha256(&cert_spki), pki::sha256(agent.public_key_der()));
+}
+
+#[test]
+fn csr_key_with_extra_bytes_in_its_sequence_is_refused() {
+    let key = KeyPair::generate().unwrap();
+    let spki = key.subject_public_key_info();
+    // SEQUENCE { alg, BIT STRING, 00 00 } : longueur 0x59 + 2.
+    let mut inner = spki[2..].to_vec();
+    inner.extend([0x00, 0x00]);
+    let forged = tlv(0x30, &inner);
+    assert!(pki::csr_public_key(&forged_csr(&forged, &key, ALG_ECDSA_SHA256)).is_err());
+}
+
+#[test]
+fn csr_key_with_nonzero_unused_bits_is_refused() {
+    // Le dernier octet du point doit etre pair pour qu'un bit inutilise
+    // reste un DER admis par le parseur.
+    let (key, mut spki) = loop {
+        let key = KeyPair::generate().unwrap();
+        let spki = key.subject_public_key_info();
+        if spki[90] & 1 == 0 {
+            break (key, spki);
+        }
+    };
+    assert_eq!(&spki[23..27], &[0x03, 0x42, 0x00, 0x04]);
+    spki[25] = 0x01;
+    assert!(pki::csr_public_key(&forged_csr(&spki, &key, ALG_ECDSA_SHA256)).is_err());
+}
+
+#[test]
+fn csr_key_of_a_signed_by_b_is_refused() {
+    let a = KeyPair::generate().unwrap();
+    let b = KeyPair::generate().unwrap();
+    let pem = forged_csr(&a.subject_public_key_info(), &b, ALG_ECDSA_SHA256);
+    assert!(refusal(&pem).contains("signature invalide"));
+}
+
+#[test]
+fn csr_p256_with_other_signature_algorithm_is_refused() {
+    let key = KeyPair::generate().unwrap();
+    let spki = key.subject_public_key_info();
+    for alg in [ALG_ECDSA_SHA384, ALG_ECDSA_SHA256_NULL] {
+        let pem = forged_csr(&spki, &key, alg);
+        assert!(
+            refusal(&pem).contains("algorithme de signature"),
+            "{alg:02x?}"
+        );
+    }
+}

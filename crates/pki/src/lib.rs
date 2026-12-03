@@ -191,6 +191,16 @@ pub const MAX_CSR_PEM_BYTES: usize = 4096;
 
 const CSR_PEM_LABEL: &str = "CERTIFICATE REQUEST";
 
+/// Debut fixe de la SubjectPublicKeyInfo DER d'une cle ECDSA P-256 non
+/// compressee : SEQUENCE (89 octets) { SEQUENCE { id-ecPublicKey,
+/// prime256v1 }, BIT STRING (66 octets, 0 bit inutilise) }, puis `0x04`
+/// suivi des 64 octets du point.
+const P256_SPKI_PREFIX: [u8; 27] = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+    0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
+];
+const P256_SPKI_LEN: usize = 91;
+
 /// Verifie une CSR d'agent et rend sa cle publique (SubjectPublicKeyInfo
 /// DER), a passer a [`Ca::issue_agent_cert`].
 ///
@@ -200,11 +210,15 @@ const CSR_PEM_LABEL: &str = "CERTIFICATE REQUEST";
 /// `ecdsa-with-SHA256` valide par cette cle (preuve de possession de la cle
 /// privee). Le sujet et les extensions demandees ne sont pas lus : le
 /// certificat emis ne porte que ce que la CA impose.
+///
+/// La cle rendue est toujours la forme canonique d'une cle P-256 non
+/// compressee (SPKI DER de 91 octets) : une meme cle n'a qu'une empreinte.
+/// Les appelants comparent et enregistrent l'empreinte de cette cle, jamais
+/// les octets de la CSR : ECDSA est malleable, deux CSR differentes peuvent
+/// prouver la meme cle.
 pub fn csr_public_key(csr_pem: &str) -> Result<Vec<u8>> {
     use x509_parser::certification_request::X509CertificationRequest;
-    use x509_parser::oid_registry::{
-        OID_EC_P256, OID_KEY_TYPE_EC_PUBLIC_KEY, OID_SIG_ECDSA_WITH_SHA256,
-    };
+    use x509_parser::oid_registry::OID_SIG_ECDSA_WITH_SHA256;
     use x509_parser::prelude::FromDer;
 
     let refuse = |why: &str| Error(format!("demande de signature refusee : {why}"));
@@ -216,14 +230,12 @@ pub fn csr_public_key(csr_pem: &str) -> Result<Vec<u8>> {
     if !rest.is_empty() {
         return Err(refuse("octets en trop"));
     }
+    // Forme canonique exigee : le parseur DER tolere des octets en trop dans
+    // la SEQUENCE de la cle (`raw` s'arrete alors avant) et des bits
+    // inutilises non nuls, qui donneraient deux empreintes a une meme cle.
     let spki = &csr.certification_request_info.subject_pki;
-    let curve = spki
-        .algorithm
-        .parameters
-        .as_ref()
-        .and_then(|p| p.as_oid().ok());
-    if spki.algorithm.algorithm != OID_KEY_TYPE_EC_PUBLIC_KEY || curve != Some(OID_EC_P256) {
-        return Err(refuse("cle autre que ECDSA P-256"));
+    if spki.raw.len() != P256_SPKI_LEN || !spki.raw.starts_with(&P256_SPKI_PREFIX) {
+        return Err(refuse("cle autre que ECDSA P-256 non compressee"));
     }
     if csr.signature_algorithm.algorithm != OID_SIG_ECDSA_WITH_SHA256
         || csr.signature_algorithm.parameters.is_some()
