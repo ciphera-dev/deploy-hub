@@ -1423,3 +1423,8 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 ## 2026-12-03 — v0.2 T04 : vérification d'une CSR d'agent
 - `csr_public_key` s'appuie sur x509-parser (`X509CertificationRequest::verify_signature`), pas sur `rcgen::CertificateSigningRequestParams` (qui lit sujet et SAN et accepte un PEM non strict). Le sujet et les extensions de la CSR ne sont jamais lus : l'identité vient de la CA.
 - La clé rendue est toujours la forme canonique (91 octets, préfixe fixe) : une clé n'a qu'une empreinte. Les tâches 5 et 7 comparent et enregistrent l'empreinte de cette clé, jamais les octets de la CSR (ECDSA est malléable).
+
+## 2026-12-03 — v0.2 T02 : migration 0046, serveurs distants
+- `join_tokens.server_id` est tiré à la création du jeton, sans clé étrangère : la ligne `servers` n'existe qu'après la signature du certificat.
+- L'unicité du nom ne porte que sur les serveurs distants actifs (`servers_active_remote_name`, sur `lower(name)`) : le serveur local en est exclu, sinon un distant nommé `local` ferait échouer sans bruit `register_local` (`ON CONFLICT DO NOTHING`). Le nom `local` est à réserver côté application (tâche 6).
+- `server_ops_one_in_progress` garantit en base une seule action en cours par serveur ; `server_ops.detail` est borné à 4096 octets (à tronquer côté application, tâche 13) ; la purge des jetons expirés est applicative.

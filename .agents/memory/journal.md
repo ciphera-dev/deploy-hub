@@ -577,3 +577,7 @@ Chaque entrée indique l'agent qui l'a écrite.
 ## 2026-12-03 — Session v0.2 — claude-code (orchestrateur) — v0.2 T04 : demande de signature (CSR) dans `pki`
 - fait : `AgentKey::csr_pem()` (sujet vide, aucune extension) ; `pki::csr_public_key` vérifie la preuve de possession et rend la clé publique en forme canonique P-256 (SPKI DER de 91 octets) ; refus : plus de 4096 octets, PEM non strict, octets en trop, clé autre que P-256 non compressée, signature autre que `ecdsa-with-SHA256` sans paramètres, signature invalide
 - résultat : Revue opus spec ✅ qualité ✅ après un tour (2 Mineurs corrigés) ; `cargo test -p pki` 32/32, clippy 0 ; vraie signature P-256/SHA-384 non testée
+
+## 2026-12-03 — Session v0.2 — claude-code (orchestrateur) — v0.2 T02 : schéma des serveurs distants (migration 0046)
+- fait : colonnes de `servers` (adresse, nom d'hôte, système, noyau, architecture, version de l'agent et du protocole, rôle, dernière connexion, drainage) ; tables `join_tokens`, `server_ops`, `ssh_keys`, `server_ssh_keys` ; une seule action `sent` par serveur (index partiel) ; nom unique parmi les serveurs distants actifs ; contraintes de cohérence des jetons
+- résultat : Revue opus spec ✅ qualité ✅ après un tour (6 Mineurs) ; migration_0046 8/8, agent_link 24/24, metrics 4/4, monitoring 10/10, clippy 0 ; suite complète du plan de contrôle non relancée
