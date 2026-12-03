@@ -6,7 +6,7 @@
 //! | `CIPHERA_HTTP_PORT`          | facultatif : port HTTP qui redirige vers HTTPS (aucun par defaut : le port 80 appartient a `ciphera-proxy`, qui redirige deja) |
 //! | `CIPHERA_PANEL_LOCAL_PORT`   | `8444` (HTTP sur la boucle locale : le proxy y sert le domaine du panneau) |
 //! | `CIPHERA_AGENT_LINK_PORT`    | `7443` (UDP, lien QUIC + mTLS avec les agents) |
-//! | `CIPHERA_AGENT_LINK_BIND`    | `127.0.0.1` (adresse IP d'ecoute du lien QUIC ; adresse precise, `0.0.0.0` ou `::` pour les agents distants ; IPv4 mappee en IPv6, diffusion et multicast refuses) |
+//! | `CIPHERA_AGENT_LINK_BIND`    | `127.0.0.1` (adresse IP d'ecoute du lien QUIC ; adresse precise, `0.0.0.0` ou `::` pour les agents distants, `127.0.0.1` restant toujours ecoute pour l'agent local ; IPv4 mappee ou compatible, lien-local IPv6, diffusion et multicast refuses) |
 //! | `CIPHERA_CONFIG_DIR`         | `/etc/ciphera`   |
 //! | `CIPHERA_DATA_DIR`           | `/var/lib/ciphera` |
 //! | `CIPHERA_DATABASE_URL`       | facultatif : URL complete, prioritaire |
@@ -31,7 +31,7 @@
 //! (base64, avec `+`, `/`, `=`) n'est jamais place dans une URL ni journalise.
 
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
 /// URL de connexion a la base. Son `Debug` masque le mot de passe.
@@ -151,6 +151,12 @@ pub enum ConfigError {
     Invalid(&'static str),
     /// Fichier illisible pour la variable nommee.
     UnreadableFile(&'static str),
+    /// Valeur refusee pour la variable nommee, avec la raison (la valeur
+    /// n'est pas reprise).
+    Rejected {
+        name: &'static str,
+        reason: &'static str,
+    },
 }
 
 impl fmt::Display for ConfigError {
@@ -164,6 +170,7 @@ impl fmt::Display for ConfigError {
             }
             Self::Invalid(name) => write!(f, "valeur invalide pour {name}"),
             Self::UnreadableFile(name) => write!(f, "fichier illisible pour {name}"),
+            Self::Rejected { name, reason } => write!(f, "valeur refusee pour {name} : {reason}"),
         }
     }
 }
@@ -311,11 +318,10 @@ impl Config {
             agent_link_port: port("CIPHERA_AGENT_LINK_PORT", Self::DEFAULT_AGENT_LINK_PORT)?,
             agent_link_bind: match optional("CIPHERA_AGENT_LINK_BIND") {
                 None => Self::DEFAULT_AGENT_LINK_BIND,
-                Some(v) => v
-                    .parse::<IpAddr>()
-                    .ok()
-                    .filter(agent_link_bind_allowed)
-                    .ok_or(ConfigError::Invalid("CIPHERA_AGENT_LINK_BIND"))?,
+                Some(v) => parse_agent_link_bind(&v).map_err(|reason| ConfigError::Rejected {
+                    name: "CIPHERA_AGENT_LINK_BIND",
+                    reason,
+                })?,
             },
             config_dir,
             data_dir: PathBuf::from(text("CIPHERA_DATA_DIR", Self::DEFAULT_DATA_DIR)),
@@ -404,10 +410,18 @@ impl Config {
         self
     }
 
-    /// Vrai si le lien agent ecoute hors de la boucle locale (adresse precise,
-    /// `0.0.0.0` ou `::`) : des agents distants peuvent le joindre.
+    /// Vrai si `CIPHERA_AGENT_LINK_BIND` n'est pas une adresse de boucle
+    /// locale (`127.0.0.0/8`, `::1`) : adresse precise, `0.0.0.0` ou `::`.
+    /// Le lien peut alors etre joint depuis une autre machine (sous reserve
+    /// du pare-feu) ; faux, seul cet hote le joint. Ne dit rien de la
+    /// famille d'adresse couverte (`0.0.0.0` : IPv4 seulement).
     pub fn agent_link_is_public(&self) -> bool {
         !self.agent_link_bind.is_loopback()
+    }
+
+    /// Adresses d'ecoute du lien agent (voir [`agent_link_listeners`]).
+    pub fn agent_link_listeners(&self) -> Vec<AgentLinkListen> {
+        agent_link_listeners(self.agent_link_bind, self.agent_link_port)
     }
 
     /// IP du noeud par famille : (IPv4, IPv6). `CIPHERA_PUBLIC_IP` donne sa
@@ -456,13 +470,73 @@ impl Config {
     }
 }
 
-/// Adresse d'ecoute acceptee pour le lien agent : ni IPv4 mappee en IPv6
-/// (`::ffff:a.b.c.d`, dont la famille reelle tromperait `is_loopback`), ni
-/// diffusion, ni multicast.
-fn agent_link_bind_allowed(ip: &IpAddr) -> bool {
+/// Une adresse d'ecoute du lien agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AgentLinkListen {
+    pub addr: SocketAddr,
+    /// Faux : l'echec de cette ecoute n'empeche pas le demarrage (boucle
+    /// locale IPv4 tentee a cote de `::`, deja couverte en double pile).
+    pub required: bool,
+}
+
+/// Ecoutes du lien agent pour `bind` : l'agent local vise toujours
+/// `127.0.0.1:<port>`, qui est donc toujours ecoute.
+/// - `127.0.0.1` : cette adresse seule ;
+/// - `0.0.0.0` : seule (couvre la boucle locale ; un second bind echouerait) ;
+/// - `::` : elle, puis `127.0.0.1` sans obligation (couverte seulement en
+///   double pile, `net.ipv6.bindv6only = 0`) ;
+/// - toute autre adresse : `127.0.0.1`, puis elle.
+pub fn agent_link_listeners(bind: IpAddr, port: u16) -> Vec<AgentLinkListen> {
+    let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let listen = |ip, required| AgentLinkListen {
+        addr: SocketAddr::new(ip, port),
+        required,
+    };
+    match bind {
+        IpAddr::V4(v4) if v4 == Ipv4Addr::LOCALHOST => vec![listen(bind, true)],
+        IpAddr::V4(v4) if v4.is_unspecified() => vec![listen(bind, true)],
+        IpAddr::V6(v6) if v6.is_unspecified() => vec![
+            listen(bind, true),
+            AgentLinkListen {
+                addr: local,
+                required: false,
+            },
+        ],
+        _ => vec![
+            AgentLinkListen {
+                addr: local,
+                required: true,
+            },
+            listen(bind, true),
+        ],
+    }
+}
+
+/// `CIPHERA_AGENT_LINK_BIND` : adresse IP seule (ni nom, ni port, ni zone),
+/// ni IPv4 mappee en IPv6 (`::ffff:a.b.c.d`, dont la famille reelle
+/// tromperait `is_loopback`), ni IPv4 compatible (`::a.b.c.d`, obsolete),
+/// ni lien-local IPv6 (`fe80::/10`, inutilisable sans zone), ni diffusion,
+/// ni multicast. L'erreur est la raison du refus.
+fn parse_agent_link_bind(value: &str) -> Result<IpAddr, &'static str> {
+    let ip: IpAddr = value.parse().map_err(
+        |_| "adresse IP attendue, sans nom, port ni zone (ex. 127.0.0.1, 0.0.0.0, ::, 203.0.113.7)",
+    )?;
     match ip {
-        IpAddr::V4(v4) => !v4.is_broadcast() && !v4.is_multicast(),
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().is_none() && !v6.is_multicast(),
+        IpAddr::V4(v4) if v4.is_broadcast() => Err("adresse de diffusion (255.255.255.255)"),
+        IpAddr::V4(v4) if v4.is_multicast() => Err("adresse multicast"),
+        IpAddr::V6(v6) if v6.is_multicast() => Err("adresse multicast"),
+        IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some() => {
+            Err("IPv4 mappee en IPv6 (::ffff:a.b.c.d) : ecrire l'IPv4 seule")
+        }
+        IpAddr::V6(v6)
+            if v6.segments()[..6] == [0; 6] && !v6.is_unspecified() && !v6.is_loopback() =>
+        {
+            Err("IPv4 compatible IPv6 (::a.b.c.d, obsolete) : ecrire l'IPv4 seule")
+        }
+        IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfe80 => {
+            Err("adresse IPv6 lien-local (fe80::/10), inutilisable sans zone")
+        }
+        _ => Ok(ip),
     }
 }
 
@@ -735,34 +809,84 @@ mod tests {
         }
     }
 
+    /// Refus de `value` : variante, nom de la variable et raison affichee
+    /// (jamais la valeur elle-meme). Renvoie le message.
+    fn agent_link_bind_refused(value: &str, reason_part: &str) -> String {
+        let err = agent_link_bind(value).unwrap_err();
+        let ConfigError::Rejected { name, reason } = &err else {
+            panic!("{value:?} : refus avec raison attendu, obtenu {err:?}");
+        };
+        assert_eq!(*name, "CIPHERA_AGENT_LINK_BIND", "{value:?}");
+        assert!(reason.contains(reason_part), "{value:?} : {reason}");
+        let shown = err.to_string();
+        assert!(shown.contains("CIPHERA_AGENT_LINK_BIND"), "{shown}");
+        assert!(shown.contains(reason), "{shown}");
+        shown
+    }
+
     #[test]
     fn mapped_ipv4_agent_link_bind_is_refused() {
         for bad in ["::ffff:127.0.0.1", "::ffff:203.0.113.7", "::ffff:0.0.0.0"] {
-            assert_eq!(
-                agent_link_bind(bad).unwrap_err(),
-                ConfigError::Invalid("CIPHERA_AGENT_LINK_BIND"),
-                "{bad}"
-            );
+            agent_link_bind_refused(bad, "IPv4 mappee");
         }
     }
 
     #[test]
+    fn compatible_ipv4_agent_link_bind_is_refused() {
+        for bad in ["::1.2.3.4", "::127.0.0.1", "::203.0.113.7"] {
+            agent_link_bind_refused(bad, "IPv4 compatible");
+        }
+    }
+
+    #[test]
+    fn link_local_ipv6_agent_link_bind_is_refused() {
+        for bad in ["fe80::1", "febf::1"] {
+            agent_link_bind_refused(bad, "lien-local");
+        }
+        // Avec zone : pas une adresse IP pour `IpAddr`.
+        agent_link_bind_refused("fe80::1%eth0", "adresse IP attendue");
+    }
+
+    #[test]
     fn broadcast_agent_link_bind_is_refused() {
-        assert_eq!(
-            agent_link_bind("255.255.255.255").unwrap_err(),
-            ConfigError::Invalid("CIPHERA_AGENT_LINK_BIND")
-        );
+        agent_link_bind_refused("255.255.255.255", "diffusion");
     }
 
     #[test]
     fn multicast_agent_link_bind_is_refused() {
         for bad in ["224.0.0.1", "239.255.255.250", "ff02::1", "ff05::2"] {
-            assert_eq!(
-                agent_link_bind(bad).unwrap_err(),
-                ConfigError::Invalid("CIPHERA_AGENT_LINK_BIND"),
-                "{bad}"
-            );
+            agent_link_bind_refused(bad, "multicast");
         }
+    }
+
+    #[test]
+    fn host_name_or_port_in_agent_link_bind_is_refused() {
+        for bad in [
+            "localhost",
+            "panel.example.com",
+            "1.2.3.4:7443",
+            "[::1]",
+            "[::1]:7443",
+        ] {
+            let shown = agent_link_bind_refused(bad, "adresse IP attendue");
+            assert!(!shown.contains(bad), "valeur reprise : {shown}");
+        }
+    }
+
+    #[test]
+    fn empty_or_blank_agent_link_bind_means_the_default() {
+        for unset in ["", "   "] {
+            let c = agent_link_bind(unset).unwrap();
+            assert_eq!(
+                c.agent_link_bind,
+                Config::DEFAULT_AGENT_LINK_BIND,
+                "{unset:?}"
+            );
+            assert!(!c.agent_link_is_public());
+        }
+        // Espaces autour d'une adresse : retires.
+        let c = agent_link_bind(" 203.0.113.7 ").unwrap();
+        assert_eq!(c.agent_link_bind, "203.0.113.7".parse::<IpAddr>().unwrap());
     }
 
     #[test]
@@ -771,6 +895,48 @@ mod tests {
             let c = agent_link_bind(ok).unwrap();
             assert_eq!(c.agent_link_bind, ok.parse::<IpAddr>().unwrap());
             assert!(!c.agent_link_is_public(), "{ok}");
+        }
+    }
+
+    fn listen(value: &str, port: &str) -> Vec<(String, bool)> {
+        Config::from_lookup(lookup(&[
+            ("CIPHERA_DATABASE_URL", "postgres://u:p@db/c"),
+            ("CIPHERA_AGENT_LINK_BIND", value),
+            ("CIPHERA_AGENT_LINK_PORT", port),
+        ]))
+        .unwrap()
+        .agent_link_listeners()
+        .into_iter()
+        .map(|l| (l.addr.to_string(), l.required))
+        .collect()
+    }
+
+    #[test]
+    fn agent_link_always_listens_on_loopback_for_the_local_agent() {
+        let s = |v: &str, r| (v.to_string(), r);
+        // Defaut : boucle locale seule.
+        assert_eq!(listen("127.0.0.1", "7443"), vec![s("127.0.0.1:7443", true)]);
+        // 0.0.0.0 couvre deja la boucle locale (un second bind echouerait).
+        assert_eq!(listen("0.0.0.0", "7443"), vec![s("0.0.0.0:7443", true)]);
+        // `::` : la boucle locale IPv4 n'est couverte qu'en double pile
+        // (`bindv6only = 0`) ; tentee en plus, sans obligation.
+        assert_eq!(
+            listen("::", "7443"),
+            vec![s("[::]:7443", true), s("127.0.0.1:7443", false)]
+        );
+        // Adresse precise (ou autre boucle locale) : la boucle locale en plus,
+        // l'agent local vise 127.0.0.1.
+        for (bind, shown) in [
+            ("203.0.113.7", "203.0.113.7:9000"),
+            ("2001:db8::1", "[2001:db8::1]:9000"),
+            ("127.0.0.2", "127.0.0.2:9000"),
+            ("::1", "[::1]:9000"),
+        ] {
+            assert_eq!(
+                listen(bind, "9000"),
+                vec![s("127.0.0.1:9000", true), s(shown, true)],
+                "{bind}"
+            );
         }
     }
 
@@ -789,10 +955,8 @@ mod tests {
         .unwrap();
         assert_eq!(c.agent_link_port, 9000);
         assert_eq!(c.agent_link_bind, "::1".parse::<IpAddr>().unwrap());
-        for (key, bad) in [
-            ("CIPHERA_AGENT_LINK_BIND", "localhost"),
-            ("CIPHERA_AGENT_LINK_PORT", "70000"),
-        ] {
+        // `localhost` : voir `host_name_or_port_in_agent_link_bind_is_refused`.
+        for (key, bad) in [("CIPHERA_AGENT_LINK_PORT", "70000")] {
             let err = Config::from_lookup(lookup(&[
                 ("CIPHERA_DATABASE_URL", "postgres://u:p@db/c"),
                 (key, bad),
