@@ -505,7 +505,8 @@ async fn exchange(
         .send(ServerId(server), ControlToAgent::ApplyRoutes(routes))
         .and_then(|()| state.agents.send(ServerId(server), order));
     match sent {
-        Err(SendError::NotConnected) => Ok(None),
+        // `Unsupported` n'arrive pas (ordres de la v6, toujours parlee).
+        Err(SendError::NotConnected | SendError::Unsupported) => Ok(None),
         Err(SendError::Busy) => Err(Busy),
         Ok(()) => {
             let wanted = host.to_string();

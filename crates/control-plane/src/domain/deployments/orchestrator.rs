@@ -1258,7 +1258,8 @@ async fn send_build(state: &AppState, info: Info) -> Result<(), HandlerError> {
         .send(ServerId(server), ControlToAgent::Build(spec))
     {
         Ok(()) => {}
-        Err(SendError::NotConnected) => {
+        // `Unsupported` n'arrive pas (ordre de la v6, toujours parlee).
+        Err(SendError::NotConnected | SendError::Unsupported) => {
             // Renvoye a la reconnexion de l'agent (reconcile), ou echec
             // apres 10 minutes sans nouvelles.
             tracing::warn!(deployment = %id, %server, "agent absent : build en attente");
@@ -1521,7 +1522,8 @@ async fn send_deploy(
     });
     match sent {
         Ok(()) => {}
-        Err(SendError::NotConnected) => {
+        // `Unsupported` n'arrive pas (ordres de la v6, toujours parlee).
+        Err(SendError::NotConnected | SendError::Unsupported) => {
             tracing::warn!(deployment = %info.id, %server, "agent absent : deploiement en attente");
             return Ok(DeploySent::Waiting);
         }

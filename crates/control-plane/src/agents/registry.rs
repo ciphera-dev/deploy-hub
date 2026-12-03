@@ -28,6 +28,9 @@ pub enum SendError {
     NotConnected,
     /// File d'envoi de l'agent pleine.
     Busy,
+    /// Variante inconnue de la version du protocole negociee avec l'agent
+    /// (`proto::min_version`) : agent a mettre a jour.
+    Unsupported,
 }
 
 impl fmt::Display for SendError {
@@ -35,6 +38,9 @@ impl fmt::Display for SendError {
         match self {
             Self::NotConnected => f.write_str("agent non connecte"),
             Self::Busy => f.write_str("file d'envoi de l'agent pleine"),
+            Self::Unsupported => {
+                f.write_str("ordre inconnu de la version du protocole de l'agent (a mettre a jour)")
+            }
         }
     }
 }
@@ -43,6 +49,8 @@ impl std::error::Error for SendError {}
 
 struct Slot {
     generation: u64,
+    /// Version du protocole negociee avec l'agent.
+    version: u16,
     outbox: mpsc::Sender<ControlToAgent>,
     /// `None` : agent dans le meme processus (`attach_channel`).
     conn: Option<Connection>,
@@ -109,10 +117,15 @@ impl AgentRegistry {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Met `msg` dans la file d'envoi de l'agent `server`.
+    /// Met `msg` dans la file d'envoi de l'agent `server`. Un ordre plus
+    /// recent que la version negociee avec l'agent est refuse
+    /// (`Unsupported`) : l'agent ne saurait pas le lire.
     pub fn send(&self, server: ServerId, msg: ControlToAgent) -> Result<(), SendError> {
         let agents = self.agents();
         let slot = agents.get(&server).ok_or(SendError::NotConnected)?;
+        if proto::min_version(&msg) > slot.version {
+            return Err(SendError::Unsupported);
+        }
         slot.outbox.try_send(msg).map_err(|e| match e {
             mpsc::error::TrySendError::Full(_) => SendError::Busy,
             mpsc::error::TrySendError::Closed(_) => SendError::NotConnected,
@@ -138,6 +151,11 @@ impl AgentRegistry {
 
     pub fn is_connected(&self, server: ServerId) -> bool {
         self.agents().contains_key(&server)
+    }
+
+    /// Version du protocole negociee avec l'agent connecte de `server`.
+    pub fn version(&self, server: ServerId) -> Option<u16> {
+        self.agents().get(&server).map(|slot| slot.version)
     }
 
     fn link_errors(&self) -> MutexGuard<'_, HashMap<ServerId, String>> {
@@ -171,28 +189,31 @@ impl AgentRegistry {
         }
     }
 
-    /// Inscrit la connexion authentifiee de `server` ; une connexion
-    /// precedente du meme serveur est fermee. Renvoie la generation (pour
-    /// `detach`) et la file des ordres a ecrire.
+    /// Inscrit la connexion authentifiee de `server`, en version negociee
+    /// `version` ; une connexion precedente du meme serveur est fermee.
+    /// Renvoie la generation (pour `detach`) et la file des ordres a ecrire.
     pub(crate) fn attach(
         &self,
         server: ServerId,
         conn: Connection,
+        version: u16,
     ) -> (u64, mpsc::Receiver<ControlToAgent>) {
-        self.attach_slot(server, Some(conn))
+        self.attach_slot(server, Some(conn), version)
     }
 
     /// Inscrit un agent sans connexion QUIC (agent dans le meme processus,
-    /// tests) : les ordres pour `server` arrivent sur la file renvoyee. Une
-    /// connexion precedente du meme serveur est fermee.
+    /// tests), en version `PROTO_VERSION` : les ordres pour `server`
+    /// arrivent sur la file renvoyee. Une connexion precedente du meme
+    /// serveur est fermee.
     pub fn attach_channel(&self, server: ServerId) -> mpsc::Receiver<ControlToAgent> {
-        self.attach_slot(server, None).1
+        self.attach_slot(server, None, proto::PROTO_VERSION).1
     }
 
     fn attach_slot(
         &self,
         server: ServerId,
         conn: Option<Connection>,
+        version: u16,
     ) -> (u64, mpsc::Receiver<ControlToAgent>) {
         let generation = self.inner.next_generation.fetch_add(1, Ordering::Relaxed);
         self.link_errors().remove(&server);
@@ -201,6 +222,7 @@ impl AgentRegistry {
             server,
             Slot {
                 generation,
+                version,
                 outbox,
                 conn,
             },

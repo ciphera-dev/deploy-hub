@@ -4,7 +4,9 @@
 //!    certificat client obligatoire, verifie par rustls) ;
 //! 2. ce certificat porte un SAN `urn:ciphera:agent:<id>` ;
 //! 3. son empreinte correspond a une ligne `servers` non revoquee de cet id ;
-//! 4. son `Hello` annonce la meme version du protocole et le meme id ;
+//! 4. son `Hello` annonce une version du protocole au moins egale a
+//!    `MIN_PROTO_VERSION` (version negociee : la plus basse des deux,
+//!    gardee par le registre) et le meme id ;
 //! 5. l'autorisation (3) est relue juste apres l'inscription dans le
 //!    registre : une revocation qui tombe entre le premier controle et
 //!    l'inscription est vue ici (voir `AgentRegistry::disconnect`).
@@ -34,7 +36,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use proto::{ALPN, AgentToControl, ControlToAgent, PROTO_VERSION, codec, error_code};
+use proto::{
+    ALPN, AgentToControl, ControlToAgent, MIN_PROTO_VERSION, PROTO_VERSION, codec, error_code,
+};
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{Connection, Endpoint, Incoming, VarInt};
 use rustls::RootCertStore;
@@ -498,44 +502,44 @@ async fn handle(
         codec::read_frame::<_, AgentToControl>(&mut recv),
     )
     .await;
-    match hello {
-        Ok(Ok(Some(AgentToControl::Hello { version, .. }))) if version != PROTO_VERSION => {
-            // Plan de controle et agent sont livres ensemble : une autre
-            // version signale une mise a jour incomplete.
-            tracing::error!(
-                "lien agents : agent {id} en version {version} du protocole (plan de controle : {PROTO_VERSION}), refuse : mettre a jour Ciphera (binaires livres ensemble)"
-            );
-            registry.set_link_error(
-                id,
-                format!(
-                    "Version du protocole incompatible : agent en version {version}, plan de contrôle en version {PROTO_VERSION}. Mettez à jour Ciphera sur ce serveur."
-                ),
-            );
-            let reason = format!(
-                "version {version} du protocole non prise en charge (attendue {PROTO_VERSION})"
-            );
-            close(&conn, error_code::VERSION_MISMATCH, &reason);
-            return;
-        }
-        Ok(Ok(Some(AgentToControl::Hello { agent_id, .. }))) if agent_id != id => {
-            tracing::warn!("lien agents : Hello de {agent_id} avec le certificat de {id}, refuse");
-            close(
-                &conn,
-                error_code::UNAUTHORIZED,
-                "identifiant different du certificat",
-            );
-            return;
-        }
-        Ok(Ok(Some(AgentToControl::Hello { .. }))) => {}
+    let (version, agent_id) = match hello {
+        Ok(Ok(Some(AgentToControl::Hello { version, agent_id }))) => (version, agent_id),
         _ => {
             close(&conn, error_code::PROTOCOL, "Hello attendu");
             return;
         }
+    };
+    // Version negociee : la plus basse des deux, si l'agent n'est pas plus
+    // ancien que `MIN_PROTO_VERSION`.
+    let Some(negotiated) = proto::negotiate(version) else {
+        tracing::error!(
+            "lien agents : agent {id} en version {version} du protocole (plan de controle : {MIN_PROTO_VERSION} a {PROTO_VERSION}), refuse : mettre a jour l'agent"
+        );
+        registry.set_link_error(
+            id,
+            format!(
+                "Version du protocole incompatible : agent en version {version}, plan de contrôle en version {PROTO_VERSION} (accepte {MIN_PROTO_VERSION} à {PROTO_VERSION}). Mettez à jour Ciphera sur ce serveur."
+            ),
+        );
+        let reason = format!(
+            "version {version} du protocole non prise en charge (acceptees {MIN_PROTO_VERSION} a {PROTO_VERSION})"
+        );
+        close(&conn, error_code::VERSION_MISMATCH, &reason);
+        return;
+    };
+    if agent_id != id {
+        tracing::warn!("lien agents : Hello de {agent_id} avec le certificat de {id}, refuse");
+        close(
+            &conn,
+            error_code::UNAUTHORIZED,
+            "identifiant different du certificat",
+        );
+        return;
     }
     if codec::write_frame(
         &mut send,
         &ControlToAgent::Hello {
-            version: PROTO_VERSION,
+            version: negotiated,
         },
     )
     .await
@@ -544,7 +548,7 @@ async fn handle(
         return;
     }
 
-    let (generation, mut outbox) = registry.attach(id, conn.clone());
+    let (generation, mut outbox) = registry.attach(id, conn.clone(), negotiated);
     // Relecture apres l'inscription : ferme la course controle -> inscription
     // avec une revocation (UPDATE puis `disconnect`) arrivee entre les deux.
     match servers::is_authorized(db, id, &fingerprint).await {
@@ -562,7 +566,7 @@ async fn handle(
             return;
         }
     }
-    tracing::info!("lien agents : agent {id} connecte ({remote})");
+    tracing::info!("lien agents : agent {id} connecte ({remote}, protocole v{negotiated})");
     // CA de confiance envoyees avant tout certificat renouvele (emis, pendant
     // une rotation, par la CA suivante).
     let trusted = renewals.map(certs::Renewals::trusted_cas);
@@ -621,6 +625,13 @@ async fn handle(
                 break;
             }
             Ok(Some(msg)) => {
+                // Limites des champs (le decodage ne borne une chaine que
+                // par la taille de la trame) : rien n'est diffuse.
+                if let Err(e) = msg.validate() {
+                    tracing::warn!("lien agents : message hors limites de {id} : {e}");
+                    close(&conn, error_code::PROTOCOL, "message hors limites");
+                    break;
+                }
                 // Accuses de suppression, journalises ici ; `DeploymentRemoved`
                 // (pose `cleaned_at`, `retention::removed`) et `ProjectRemoved`
                 // sont traites par le suivi des deploiements.

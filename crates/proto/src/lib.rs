@@ -17,19 +17,32 @@ pub use messages::*;
 /// projet et d'environnement dans `BuildSpec` et `DeploySpec`, `run_as` et
 /// `read_only_rootfs` dans `DeploySpec`, `runs_as_root` dans
 /// `RunningDeployment`, `panel_confirmed` dans `Route`, `TrustedCas`
-/// (rotation de la CA de l'instance).
+/// (rotation de la CA de l'instance). 7 : version negociee (`negotiate`),
+/// `AgentToControl::NodeInfo` (informations du noeud),
+/// `ControlToAgent::ServerOp` et `AgentToControl::ServerOpResult` (actions
+/// serveur typees).
 ///
 /// Regle : la version change avec chaque version publiee de Ciphera dont les
-/// messages different. Avant v0.1.0, la v6 est la version de travail : elle
-/// a ete posee une seule fois (correctifs de l'audit, R1) et les ajouts
-/// suivants (`panel_confirmed`) y entrent sans la changer. Ce qui est
-/// garanti : plan de controle, agent et proxy sont toujours livres et mis a
-/// jour ensemble (`ciphera-cli updater`), et un `Hello` d'une autre version
-/// est refuse avec `error_code::VERSION_MISMATCH`. Deux binaires de la meme
-/// version de travail mais de constructions differentes ne sont pas pris en
-/// charge ; l'encodage postcard d'une `Route` est fige par les tests du codec
-/// (`route_wire_encoding_is_pinned`).
-pub const PROTO_VERSION: u16 = 6;
+/// messages different ; les nouveautes sont ajoutees en fin d'enum. Depuis
+/// la v7, la version est negociee : l'agent annonce la sienne dans son
+/// `Hello`, le plan de controle repond avec la plus basse des deux si elle
+/// est dans `[MIN_PROTO_VERSION, PROTO_VERSION]`, et refuse sinon avec
+/// `error_code::VERSION_MISMATCH`. Un agent de serveur distant peut donc
+/// rester une version en retard : le plan de controle est mis a jour
+/// d'abord, et ne lui envoie jamais une variante plus recente que la version
+/// negociee (`min_version`). L'encodage postcard d'une `Route` est fige par
+/// les tests du codec (`route_wire_encoding_is_pinned`).
+pub const PROTO_VERSION: u16 = 7;
+
+/// Plus ancienne version du protocole encore parlee.
+pub const MIN_PROTO_VERSION: u16 = 6;
+
+/// Version parlee avec un pair qui annonce `peer`, ou `None` s'il est trop
+/// ancien (sous `MIN_PROTO_VERSION`). Un pair plus recent parle
+/// `PROTO_VERSION` : c'est a lui d'accepter (ou non) la version plus basse.
+pub fn negotiate(peer: u16) -> Option<u16> {
+    (peer >= MIN_PROTO_VERSION).then(|| peer.min(PROTO_VERSION))
+}
 
 /// Identifiant ALPN du lien plan de controle <-> agent.
 pub const ALPN: &[u8] = b"ciphera/1";

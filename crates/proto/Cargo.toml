@@ -15,6 +15,8 @@ postcard = { version = "1.2.0", default-features = false, features = ["use-std"]
 serde = { workspace = true }
 shared = { path = "../shared" }
 tokio = { workspace = true, features = ["io-util"] }
+# Identifiant des actions serveur (`ServerOp`) ; deja dans le workspace.
+uuid = { workspace = true }
 # Jeton Git des ordres de build, efface de la memoire a sa liberation.
 zeroize = "1.9.2"
 

@@ -356,6 +356,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             .await;
                     });
                 }
+                // Actions serveur : pas encore executees par cet agent ;
+                // refus explicite pour que le plan de controle ne les
+                // attende pas. Le contenu (cles SSH) n'est pas journalise.
+                ControlToAgent::ServerOp { op_id, .. } => {
+                    tracing::info!("action serveur {op_id} refusee : non prise en charge");
+                    let _ = outbox_tx.try_send(AgentToControl::ServerOpResult {
+                        op_id,
+                        outcome: proto::ServerOpOutcome::Refused(
+                            "action non prise en charge".into(),
+                        ),
+                    });
+                }
                 other => {
                     tracing::info!("ordre recu : {} (pas encore pris en charge)", kind(&other))
                 }
@@ -392,5 +404,6 @@ fn kind(msg: &ControlToAgent) -> &'static str {
         ControlToAgent::RenewedCertificate { .. } => "renewed-certificate",
         ControlToAgent::RemoveProject { .. } => "remove-project",
         ControlToAgent::TrustedCas { .. } => "trusted-cas",
+        ControlToAgent::ServerOp { .. } => "server-op",
     }
 }

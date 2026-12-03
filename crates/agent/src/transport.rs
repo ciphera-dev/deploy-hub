@@ -22,7 +22,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use proto::error_code;
-use proto::{ALPN, AgentState, AgentToControl, ControlToAgent, NodeMetrics, PROTO_VERSION, codec};
+use proto::{
+    ALPN, AgentState, AgentToControl, ControlToAgent, MIN_PROTO_VERSION, NodeMetrics,
+    PROTO_VERSION, codec,
+};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{Connection, ConnectionError, Endpoint, VarInt};
 use rustls::RootCertStore;
@@ -104,7 +107,7 @@ impl fmt::Display for LinkError {
             Self::Lost(m) => write!(f, "connexion perdue : {m}"),
             Self::VersionMismatch(v) => write!(
                 f,
-                "le plan de controle parle la version {v} du protocole (agent : {PROTO_VERSION})"
+                "le plan de controle parle la version {v} du protocole (agent : {MIN_PROTO_VERSION} a {PROTO_VERSION})"
             ),
             Self::Protocol(m) => write!(f, "protocole : {m}"),
             Self::Renewal(m) => write!(f, "certificat de l'agent : {m}"),
@@ -265,7 +268,7 @@ impl Agent {
         )
         .await;
         match reply {
-            Ok(Ok(Some(ControlToAgent::Hello { version }))) if version == PROTO_VERSION => {}
+            Ok(Ok(Some(ControlToAgent::Hello { version }))) if hello_accepted(version) => {}
             Ok(Ok(Some(ControlToAgent::Hello { version }))) => {
                 let _ = codec::write_frame(
                     &mut send,
@@ -332,6 +335,11 @@ impl Agent {
                         let _ = renewed_tx.try_send(IdentityUpdate::Cas(ca_pem));
                     }
                     Ok(Some(msg)) => {
+                        // Hors limites (v7) : ignore, jamais execute.
+                        if let Err(e) = msg.validate() {
+                            tracing::warn!("ordre hors limites ignore : {e}");
+                            continue;
+                        }
                         if forward.send(msg).await.is_err() {
                             return true; // arret demande
                         }
@@ -498,6 +506,13 @@ async fn next_metrics(rx: &mut Option<watch::Receiver<Option<NodeMetrics>>>) -> 
     }
 }
 
+/// Version de la reponse `Hello` du plan de controle que l'agent sait
+/// parler : `[MIN_PROTO_VERSION, PROTO_VERSION]` (le plan de controle
+/// repond avec la plus basse des deux versions).
+fn hello_accepted(version: u16) -> bool {
+    (MIN_PROTO_VERSION..=PROTO_VERSION).contains(&version)
+}
+
 fn close(conn: &Connection, code: u32, reason: &str) {
     conn.close(VarInt::from_u32(code), reason.as_bytes());
 }
@@ -516,5 +531,25 @@ fn connection_error(e: &ConnectionError) -> LinkError {
             LinkError::Closed(code, String::from_utf8_lossy(&close.reason).into_owned())
         }
         other => LinkError::Lost(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hello_reply_accepted_within_supported_versions() {
+        assert!(!hello_accepted(proto::MIN_PROTO_VERSION - 1));
+        assert!(hello_accepted(proto::MIN_PROTO_VERSION));
+        assert!(hello_accepted(6));
+        assert!(hello_accepted(PROTO_VERSION));
+        assert!(!hello_accepted(PROTO_VERSION + 1));
+    }
+
+    #[test]
+    fn version_mismatch_stays_fatal() {
+        assert!(LinkError::VersionMismatch(5).is_fatal());
+        assert!(LinkError::Closed(error_code::VERSION_MISMATCH, String::new()).is_fatal());
     }
 }

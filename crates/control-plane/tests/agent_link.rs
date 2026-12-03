@@ -1,6 +1,7 @@
 //! Lien QUIC + mTLS plan de controle <-> agent : certificat client
 //! obligatoire et emis par la CA de l'instance, agent enregistre et non
-//! revoque, `Hello` de meme version, `State` renvoye a chaque reconnexion.
+//! revoque, version du `Hello` negociee, `State` renvoye a chaque
+//! reconnexion.
 //! PostgreSQL requis (voir `common::database`) ; QUIC en UDP local.
 
 mod common;
@@ -17,8 +18,9 @@ use control_plane::agents::{servers, signer, transport};
 use control_plane::cli::admin;
 use pki::Ca;
 use proto::{
-    ALPN, AgentState, AgentToControl, ControlToAgent, DeploymentOutcome, ImageRef, NodeMetrics,
-    PROTO_VERSION, RunningDeployment, Stage, StageStatus, codec, error_code,
+    ALPN, AgentState, AgentToControl, ControlToAgent, DeploymentOutcome, ImageRef,
+    MIN_PROTO_VERSION, NodeInfo, NodeMetrics, NodeRole, PROTO_VERSION, RunningDeployment, ServerOp,
+    Stage, StageStatus, codec, error_code,
 };
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ConnectionError, Endpoint};
@@ -362,13 +364,16 @@ async fn extra_streams_get_no_credit() {
 }
 
 #[tokio::test]
-async fn version_mismatch_closes_with_error() {
+async fn agent_v5_is_refused_with_version_mismatch() {
     let (db, _guard) = common::database().await;
     let ca = Ca::generate("instance").unwrap();
     let link = start(&db, &ca);
     let id = ServerId::new();
     let (identity, cert_pem) = identity(&ca, &ca, id);
     servers::register_local(&db, &cert_pem).await.unwrap();
+    // Sous la version minimale acceptee (6).
+    let old = MIN_PROTO_VERSION - 1;
+    assert_eq!(old, 5);
 
     let endpoint = ciphera_agent::transport::client_endpoint(link.addr).unwrap();
     let conn = endpoint
@@ -380,7 +385,7 @@ async fn version_mismatch_closes_with_error() {
     codec::write_frame(
         &mut send,
         &AgentToControl::Hello {
-            version: PROTO_VERSION + 1,
+            version: old,
             agent_id: id,
         },
     )
@@ -405,11 +410,12 @@ async fn version_mismatch_closes_with_error() {
     // connexion reussie.
     let status = link.registry.link_error(id).expect("etat du serveur");
     assert!(
-        status.contains(&format!("agent en version {}", PROTO_VERSION + 1))
+        status.contains(&format!("agent en version {old}"))
             && status.contains(&format!("plan de contrôle en version {PROTO_VERSION}")),
         "{status}"
     );
     assert!(!link.registry.is_connected(id));
+    assert_eq!(link.registry.version(id), None);
 
     let (_conn, reply) = hello(
         client_config(&identity).unwrap(),
@@ -424,6 +430,186 @@ async fn version_mismatch_closes_with_error() {
     assert!(matches!(reply, Some(ControlToAgent::Hello { .. })));
     wait_until("connexion", || link.registry.is_connected(id)).await;
     assert_eq!(link.registry.link_error(id), None);
+    assert_eq!(link.registry.version(id), Some(PROTO_VERSION));
+}
+
+/// Agent connecte en version `version` (connexion gardee ouverte par le
+/// flux renvoye) ; renvoie aussi le `Hello` du plan de controle.
+async fn connect_as(
+    link: &Link,
+    identity: &Identity,
+    id: ServerId,
+    version: u16,
+) -> (
+    quinn::Connection,
+    quinn::SendStream,
+    quinn::RecvStream,
+    Option<ControlToAgent>,
+) {
+    let endpoint = ciphera_agent::transport::client_endpoint(link.addr).unwrap();
+    let conn = endpoint
+        .connect_with(client_config(identity).unwrap(), link.addr, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    codec::write_frame(
+        &mut send,
+        &AgentToControl::Hello {
+            version,
+            agent_id: id,
+        },
+    )
+    .await
+    .unwrap();
+    let reply = tokio::time::timeout(WAIT, codec::read_frame::<_, ControlToAgent>(&mut recv))
+        .await
+        .unwrap()
+        .unwrap();
+    (conn, send, recv, reply)
+}
+
+#[tokio::test]
+async fn agent_v6_is_accepted_and_negotiates_6() {
+    let (db, _guard) = common::database().await;
+    let ca = Ca::generate("instance").unwrap();
+    let link = start(&db, &ca);
+    let id = ServerId::new();
+    let (identity, cert_pem) = identity(&ca, &ca, id);
+    servers::register_local(&db, &cert_pem).await.unwrap();
+
+    let (conn, _send, _recv, reply) = connect_as(&link, &identity, id, 6).await;
+    assert_eq!(reply, Some(ControlToAgent::Hello { version: 6 }));
+    wait_until("connexion", || link.registry.is_connected(id)).await;
+    assert_eq!(link.registry.version(id), Some(6));
+    assert_eq!(link.registry.link_error(id), None);
+    assert!(conn.close_reason().is_none());
+}
+
+#[tokio::test]
+async fn agent_newer_than_the_control_plane_speaks_its_version() {
+    let (db, _guard) = common::database().await;
+    let ca = Ca::generate("instance").unwrap();
+    let link = start(&db, &ca);
+    let id = ServerId::new();
+    let (identity, cert_pem) = identity(&ca, &ca, id);
+    servers::register_local(&db, &cert_pem).await.unwrap();
+
+    let (_conn, _send, _recv, reply) = connect_as(&link, &identity, id, PROTO_VERSION + 1).await;
+    assert_eq!(
+        reply,
+        Some(ControlToAgent::Hello {
+            version: PROTO_VERSION
+        })
+    );
+    wait_until("connexion", || link.registry.is_connected(id)).await;
+    assert_eq!(link.registry.version(id), Some(PROTO_VERSION));
+}
+
+#[tokio::test]
+async fn server_op_is_not_sent_to_a_v6_agent() {
+    let (db, _guard) = common::database().await;
+    let ca = Ca::generate("instance").unwrap();
+    let link = start(&db, &ca);
+    let id = ServerId::new();
+    let (identity, cert_pem) = identity(&ca, &ca, id);
+    servers::register_local(&db, &cert_pem).await.unwrap();
+
+    let (_conn, _send, mut recv, _) = connect_as(&link, &identity, id, 6).await;
+    wait_until("connexion", || link.registry.is_connected(id)).await;
+    let op = ControlToAgent::ServerOp {
+        op_id: uuid::Uuid::new_v4(),
+        op: ServerOp::Reboot,
+    };
+    assert_eq!(link.registry.send(id, op), Err(SendError::Unsupported));
+    // Un ordre de la v6 passe toujours, et c'est lui qui arrive : rien de
+    // la v7 n'a ete ecrit sur le lien.
+    assert_eq!(
+        link.registry.send(id, ControlToAgent::RequestMetrics),
+        Ok(())
+    );
+    assert_eq!(
+        next_order(&mut recv).await,
+        Some(ControlToAgent::RequestMetrics)
+    );
+}
+
+/// Ordre suivant recu par l'agent, hors CA de confiance (envoyees a la
+/// connexion quand un signataire est configure).
+async fn next_order(recv: &mut quinn::RecvStream) -> Option<ControlToAgent> {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            match codec::read_frame::<_, ControlToAgent>(recv).await {
+                Ok(Some(ControlToAgent::TrustedCas { .. })) => continue,
+                other => return other,
+            }
+        }
+    })
+    .await
+    .unwrap()
+    .unwrap()
+}
+
+#[tokio::test]
+async fn server_op_is_sent_to_a_v7_agent() {
+    let (db, _guard) = common::database().await;
+    let ca = Ca::generate("instance").unwrap();
+    let link = start(&db, &ca);
+    let id = ServerId::new();
+    let (identity, cert_pem) = identity(&ca, &ca, id);
+    servers::register_local(&db, &cert_pem).await.unwrap();
+
+    let (_conn, _send, mut recv, _) = connect_as(&link, &identity, id, 7).await;
+    wait_until("connexion", || link.registry.is_connected(id)).await;
+    let op = ControlToAgent::ServerOp {
+        op_id: uuid::Uuid::new_v4(),
+        op: ServerOp::Reboot,
+    };
+    assert_eq!(link.registry.send(id, op.clone()), Ok(()));
+    assert_eq!(next_order(&mut recv).await, Some(op));
+}
+
+#[tokio::test]
+async fn oversized_node_info_closes_the_link() {
+    let (db, _guard) = common::database().await;
+    let ca = Ca::generate("instance").unwrap();
+    let link = start(&db, &ca);
+    let id = ServerId::new();
+    let (identity, cert_pem) = identity(&ca, &ca, id);
+    servers::register_local(&db, &cert_pem).await.unwrap();
+
+    let (conn, mut send, _recv, _) = connect_as(&link, &identity, id, 7).await;
+    wait_until("connexion", || link.registry.is_connected(id)).await;
+    let mut events = link.registry.subscribe();
+    let info = NodeInfo {
+        agent_version: "0.2.0".into(),
+        role: NodeRole::Node,
+        hostname: "h".repeat(proto::MAX_NODE_INFO_FIELD + 1),
+        os: "Debian".into(),
+        kernel: "6.12".into(),
+        arch: "x86_64".into(),
+    };
+    codec::write_frame(&mut send, &AgentToControl::NodeInfo(info))
+        .await
+        .unwrap();
+    match tokio::time::timeout(WAIT, conn.closed()).await.unwrap() {
+        ConnectionError::ApplicationClosed(close) => assert_eq!(
+            close.error_code,
+            quinn::VarInt::from_u32(error_code::PROTOCOL)
+        ),
+        other => panic!("fermeture inattendue : {other:?}"),
+    }
+    // Rien n'a ete diffuse aux abonnes.
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn attached_channel_speaks_the_current_version() {
+    let registry = AgentRegistry::new();
+    let id = ServerId::new();
+    assert_eq!(registry.version(id), None);
+    let _rx = registry.attach_channel(id);
+    assert_eq!(registry.version(id), Some(PROTO_VERSION));
 }
 
 #[tokio::test]

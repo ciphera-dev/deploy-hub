@@ -7,6 +7,7 @@ use proptest::prelude::*;
 use proto::codec::{self, MAX_FRAME_LEN};
 use proto::*;
 use shared::ids::{DeploymentId, EnvironmentId, ProjectId, ServerId, ServiceId};
+use uuid::Uuid;
 
 fn image() -> ImageRef {
     ImageRef("ghcr.io/acme/web@sha256:0123".into())
@@ -105,7 +106,42 @@ fn control_messages() -> Vec<ControlToAgent> {
         ControlToAgent::Restart { deployment_id },
         ControlToAgent::StopContainers { deployment_id },
         ControlToAgent::RequestState,
+        ControlToAgent::ServerOp {
+            op_id: Uuid::new_v4(),
+            op: ServerOp::Reboot,
+        },
+        ControlToAgent::ServerOp {
+            op_id: Uuid::new_v4(),
+            op: ServerOp::SystemUpdate,
+        },
+        ControlToAgent::ServerOp {
+            op_id: Uuid::new_v4(),
+            op: ServerOp::AgentUpdate {
+                version: "0.2.0".into(),
+            },
+        },
+        ControlToAgent::ServerOp {
+            op_id: Uuid::new_v4(),
+            op: ServerOp::SetSshKeys {
+                keys: vec!["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA admin@poste".into()],
+            },
+        },
+        ControlToAgent::ServerOp {
+            op_id: Uuid::new_v4(),
+            op: ServerOp::ResetRootPassword,
+        },
     ]
+}
+
+fn node_info() -> NodeInfo {
+    NodeInfo {
+        agent_version: "0.2.0".into(),
+        role: NodeRole::Node,
+        hostname: "noeud-2".into(),
+        os: "Debian GNU/Linux 13".into(),
+        kernel: "6.12.0".into(),
+        arch: "x86_64".into(),
+    }
 }
 
 fn build_spec(deployment_id: DeploymentId) -> BuildSpec {
@@ -213,7 +249,23 @@ fn agent_messages() -> Vec<AgentToControl> {
             code: error_code::VERSION_MISMATCH,
             message: "version 2 non prise en charge".into(),
         },
+        AgentToControl::NodeInfo(node_info()),
+        AgentToControl::NodeInfo(NodeInfo {
+            role: NodeRole::Control,
+            ..node_info()
+        }),
     ];
+    for outcome in [
+        ServerOpOutcome::Done,
+        ServerOpOutcome::RootPassword("mot-de-passe-genere".into()),
+        ServerOpOutcome::Refused("action non prise en charge".into()),
+        ServerOpOutcome::Failed("apt : code 100".into()),
+    ] {
+        messages.push(AgentToControl::ServerOpResult {
+            op_id: Uuid::new_v4(),
+            outcome,
+        });
+    }
     for stage in [
         Stage::Clone,
         Stage::Build,
@@ -339,7 +391,8 @@ fn renewed_certificate_is_appended_after_request_state() {
     let frame = codec::encode(&msg).unwrap();
     assert_eq!(frame[4], 16);
     assert_eq!(codec::decode::<ControlToAgent>(&frame).unwrap(), msg);
-    assert_eq!(proto::PROTO_VERSION, 6);
+    // Variante de la v6, toujours parlee (version minimale acceptee).
+    assert_eq!(proto::MIN_PROTO_VERSION, 6);
 }
 
 #[test]
@@ -351,7 +404,8 @@ fn trusted_cas_is_appended_after_remove_project() {
     let frame = codec::encode(&msg).unwrap();
     assert_eq!(frame[4], 18);
     assert_eq!(codec::decode::<ControlToAgent>(&frame).unwrap(), msg);
-    assert_eq!(proto::PROTO_VERSION, 6);
+    // Variante de la v6, toujours parlee (version minimale acceptee).
+    assert_eq!(proto::MIN_PROTO_VERSION, 6);
 }
 
 #[test]
@@ -718,6 +772,160 @@ fn v6_variants_are_appended_in_order() {
     })
     .unwrap();
     assert_eq!(frame[4], 8);
+}
+
+#[test]
+fn v7_variants_are_appended_in_order() {
+    let frame = codec::encode(&ControlToAgent::ServerOp {
+        op_id: Uuid::new_v4(),
+        op: ServerOp::Reboot,
+    })
+    .unwrap();
+    // Apres `TrustedCas` (18).
+    assert_eq!(frame[4], 19);
+    let frame = codec::encode(&AgentToControl::NodeInfo(node_info())).unwrap();
+    // Apres `ProjectRemoved` (8).
+    assert_eq!(frame[4], 9);
+    let frame = codec::encode(&AgentToControl::ServerOpResult {
+        op_id: Uuid::new_v4(),
+        outcome: ServerOpOutcome::Done,
+    })
+    .unwrap();
+    assert_eq!(frame[4], 10);
+}
+
+#[test]
+fn negotiate_accepts_6_and_7_only() {
+    assert_eq!(PROTO_VERSION, 7);
+    assert_eq!(MIN_PROTO_VERSION, 6);
+    assert_eq!(negotiate(0), None);
+    assert_eq!(negotiate(5), None);
+    assert_eq!(negotiate(6), Some(6));
+    assert_eq!(negotiate(7), Some(7));
+    assert_eq!(negotiate(8), Some(7));
+    assert_eq!(negotiate(u16::MAX), Some(7));
+}
+
+#[test]
+fn min_version_gates_server_op() {
+    let op = ControlToAgent::ServerOp {
+        op_id: Uuid::new_v4(),
+        op: ServerOp::Reboot,
+    };
+    assert_eq!(min_version(&op), 7);
+    for msg in control_messages() {
+        if !matches!(msg, ControlToAgent::ServerOp { .. }) {
+            assert_eq!(min_version(&msg), 6, "{msg:?}");
+        }
+    }
+    assert_eq!(
+        min_version(&ControlToAgent::TrustedCas {
+            ca_pem: String::new()
+        }),
+        6
+    );
+}
+
+#[test]
+fn received_messages_within_limits_are_valid() {
+    for msg in control_messages() {
+        assert_eq!(msg.validate(), Ok(()), "{msg:?}");
+    }
+    for msg in agent_messages() {
+        assert_eq!(msg.validate(), Ok(()), "{msg:?}");
+    }
+}
+
+#[test]
+fn node_info_fields_are_bounded() {
+    let long = "a".repeat(MAX_NODE_INFO_FIELD + 1);
+    let edge = "a".repeat(MAX_NODE_INFO_FIELD);
+    let msg = |info| AgentToControl::NodeInfo(info);
+    assert!(
+        msg(NodeInfo {
+            hostname: edge.clone(),
+            agent_version: edge.clone(),
+            os: edge.clone(),
+            kernel: edge.clone(),
+            arch: edge,
+            ..node_info()
+        })
+        .validate()
+        .is_ok()
+    );
+    for info in [
+        NodeInfo {
+            agent_version: long.clone(),
+            ..node_info()
+        },
+        NodeInfo {
+            hostname: long.clone(),
+            ..node_info()
+        },
+        NodeInfo {
+            os: long.clone(),
+            ..node_info()
+        },
+        NodeInfo {
+            kernel: long.clone(),
+            ..node_info()
+        },
+        NodeInfo {
+            arch: long.clone(),
+            ..node_info()
+        },
+    ] {
+        assert!(msg(info).validate().is_err());
+    }
+}
+
+#[test]
+fn server_op_keys_are_bounded() {
+    let op = |keys: Vec<String>| ControlToAgent::ServerOp {
+        op_id: Uuid::new_v4(),
+        op: ServerOp::SetSshKeys { keys },
+    };
+    let key = "k".repeat(MAX_SSH_KEY_LEN);
+    assert!(op(vec![key.clone(); MAX_SSH_KEYS]).validate().is_ok());
+    assert!(op(vec![key.clone(); MAX_SSH_KEYS + 1]).validate().is_err());
+    assert!(op(vec![format!("{key}k")]).validate().is_err());
+    let update = |version: String| ControlToAgent::ServerOp {
+        op_id: Uuid::new_v4(),
+        op: ServerOp::AgentUpdate { version },
+    };
+    assert!(update("a".repeat(MAX_NODE_INFO_FIELD)).validate().is_ok());
+    assert!(
+        update("a".repeat(MAX_NODE_INFO_FIELD + 1))
+            .validate()
+            .is_err()
+    );
+}
+
+#[test]
+fn server_op_outcome_texts_are_bounded() {
+    let result = |outcome| AgentToControl::ServerOpResult {
+        op_id: Uuid::new_v4(),
+        outcome,
+    };
+    let edge = "a".repeat(MAX_OUTCOME_TEXT);
+    let long = "a".repeat(MAX_OUTCOME_TEXT + 1);
+    for make in [
+        ServerOpOutcome::RootPassword as fn(String) -> ServerOpOutcome,
+        ServerOpOutcome::Refused,
+        ServerOpOutcome::Failed,
+    ] {
+        assert!(result(make(edge.clone())).validate().is_ok());
+        assert!(result(make(long.clone())).validate().is_err());
+    }
+}
+
+#[test]
+fn root_password_is_masked_in_debug() {
+    let msg = AgentToControl::ServerOpResult {
+        op_id: Uuid::new_v4(),
+        outcome: ServerOpOutcome::RootPassword("s3cret-root".into()),
+    };
+    assert!(!format!("{msg:?}").contains("s3cret-root"));
 }
 
 #[test]

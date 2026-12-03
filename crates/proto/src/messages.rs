@@ -10,6 +10,7 @@ use std::net::SocketAddr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use shared::ids::{DeploymentId, EnvironmentId, ProjectId, ServerId, ServiceId};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 /// Codes d'erreur des messages `Error`, repris comme codes de fermeture de
@@ -972,6 +973,174 @@ impl StageStatus {
     }
 }
 
+/// Longueur maximale (octets) de chaque champ texte de `NodeInfo`, et de la
+/// version demandee par `ServerOp::AgentUpdate`.
+pub const MAX_NODE_INFO_FIELD: usize = 255;
+/// Nombre maximal de cles de `ServerOp::SetSshKeys`.
+pub const MAX_SSH_KEYS: usize = 64;
+/// Longueur maximale (octets) d'une cle de `ServerOp::SetSshKeys`.
+pub const MAX_SSH_KEY_LEN: usize = 1024;
+/// Longueur maximale (octets) du texte d'un `ServerOpOutcome`.
+pub const MAX_OUTCOME_TEXT: usize = 4096;
+
+/// Role du noeud dans l'instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NodeRole {
+    /// Serveur du plan de controle (agent local).
+    Control,
+    /// Serveur distant, agent seul.
+    Node,
+}
+
+/// Informations du noeud, envoyees par l'agent (v7). Champs texte bornes a
+/// `MAX_NODE_INFO_FIELD` octets (`AgentToControl::validate`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeInfo {
+    pub agent_version: String,
+    pub role: NodeRole,
+    pub hostname: String,
+    pub os: String,
+    pub kernel: String,
+    pub arch: String,
+}
+
+/// Action serveur demandee a l'agent (v7) : variante typee, executee avec
+/// des arguments fixes, jamais une commande arbitraire.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServerOp {
+    Reboot,
+    SystemUpdate,
+    AgentUpdate {
+        version: String,
+    },
+    /// Cles publiques SSH de l'administrateur (au plus `MAX_SSH_KEYS`, de
+    /// `MAX_SSH_KEY_LEN` octets chacune).
+    SetSshKeys {
+        keys: Vec<String>,
+    },
+    ResetRootPassword,
+}
+
+/// Issue d'une action serveur (textes bornes a `MAX_OUTCOME_TEXT` octets).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServerOpOutcome {
+    Done,
+    /// Nouveau mot de passe root, a afficher une seule fois : masque dans
+    /// `Debug`.
+    RootPassword(String),
+    Refused(String),
+    Failed(String),
+}
+
+impl fmt::Debug for ServerOpOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Done => f.write_str("Done"),
+            Self::RootPassword(_) => f.write_str("RootPassword(***)"),
+            Self::Refused(m) => f.debug_tuple("Refused").field(m).finish(),
+            Self::Failed(m) => f.debug_tuple("Failed").field(m).finish(),
+        }
+    }
+}
+
+/// Message recu hors des limites du protocole (`validate`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Invalid(pub &'static str);
+
+impl fmt::Display for Invalid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Invalid {}
+
+fn bounded(text: &str, max: usize, what: &'static str) -> Result<(), Invalid> {
+    if text.len() > max {
+        Err(Invalid(what))
+    } else {
+        Ok(())
+    }
+}
+
+/// Plus petite version du protocole qui connait `msg` : un ordre n'est
+/// jamais envoye a un agent dont la version negociee est plus basse.
+pub fn min_version(msg: &ControlToAgent) -> u16 {
+    match msg {
+        ControlToAgent::ServerOp { .. } => 7,
+        ControlToAgent::Hello { .. }
+        | ControlToAgent::Deploy(_)
+        | ControlToAgent::Stop { .. }
+        | ControlToAgent::Logs { .. }
+        | ControlToAgent::Pull { .. }
+        | ControlToAgent::ApplyRoutes(_)
+        | ControlToAgent::RequestMetrics
+        | ControlToAgent::RemoveDeployment { .. }
+        | ControlToAgent::Build(_)
+        | ControlToAgent::StopLogs { .. }
+        | ControlToAgent::Restart { .. }
+        | ControlToAgent::StopContainers { .. }
+        | ControlToAgent::IssueCertificate { .. }
+        | ControlToAgent::CheckCertificate { .. }
+        | ControlToAgent::RemoveCertificate { .. }
+        | ControlToAgent::RequestState
+        | ControlToAgent::RenewedCertificate { .. }
+        | ControlToAgent::RemoveProject { .. }
+        | ControlToAgent::TrustedCas { .. } => 6,
+    }
+}
+
+impl ControlToAgent {
+    /// Limites des messages de la v7, verifiees a la reception (le decodage
+    /// seul ne borne une chaine que par la taille de la trame).
+    pub fn validate(&self) -> Result<(), Invalid> {
+        match self {
+            Self::ServerOp { op, .. } => match op {
+                ServerOp::AgentUpdate { version } => {
+                    bounded(version, MAX_NODE_INFO_FIELD, "version demandee trop longue")
+                }
+                ServerOp::SetSshKeys { keys } => {
+                    if keys.len() > MAX_SSH_KEYS {
+                        return Err(Invalid("trop de cles SSH"));
+                    }
+                    keys.iter()
+                        .try_for_each(|k| bounded(k, MAX_SSH_KEY_LEN, "cle SSH trop longue"))
+                }
+                ServerOp::Reboot | ServerOp::SystemUpdate | ServerOp::ResetRootPassword => Ok(()),
+            },
+            _ => Ok(()),
+        }
+    }
+}
+
+impl AgentToControl {
+    /// Limites des messages de la v7, verifiees a la reception.
+    pub fn validate(&self) -> Result<(), Invalid> {
+        match self {
+            Self::NodeInfo(info) => [
+                &info.agent_version,
+                &info.hostname,
+                &info.os,
+                &info.kernel,
+                &info.arch,
+            ]
+            .into_iter()
+            .try_for_each(|t| {
+                bounded(t, MAX_NODE_INFO_FIELD, "informations du noeud trop longues")
+            }),
+            Self::ServerOpResult { outcome, .. } => match outcome {
+                ServerOpOutcome::Done => Ok(()),
+                ServerOpOutcome::RootPassword(t)
+                | ServerOpOutcome::Refused(t)
+                | ServerOpOutcome::Failed(t) => {
+                    bounded(t, MAX_OUTCOME_TEXT, "issue d'action trop longue")
+                }
+            },
+            _ => Ok(()),
+        }
+    }
+}
+
 /// Plan de controle -> agent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControlToAgent {
@@ -1069,6 +1238,14 @@ pub enum ControlToAgent {
     TrustedCas {
         ca_pem: String,
     },
+    /// Action serveur `op` (redemarrage, mises a jour, cles SSH, mot de
+    /// passe root) ; reponse `AgentToControl::ServerOpResult` du meme
+    /// `op_id`. Jamais envoyee a un agent en v6 (`min_version`). Ajoute apres
+    /// `TrustedCas`, en dernier (v7).
+    ServerOp {
+        op_id: Uuid,
+        op: ServerOp,
+    },
 }
 
 /// Agent -> plan de controle.
@@ -1106,5 +1283,13 @@ pub enum AgentToControl {
     /// `DeploymentRemoved`, en dernier (v6).
     ProjectRemoved {
         project_id: ProjectId,
+    },
+    /// Informations du noeud. Ajoute apres `ProjectRemoved` (v7).
+    NodeInfo(NodeInfo),
+    /// Issue de `ControlToAgent::ServerOp` du meme `op_id`. Ajoute apres
+    /// `NodeInfo`, en dernier (v7).
+    ServerOpResult {
+        op_id: Uuid,
+        outcome: ServerOpOutcome,
     },
 }
