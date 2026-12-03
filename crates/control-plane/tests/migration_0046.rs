@@ -50,6 +50,19 @@ async fn add_remote(db: &PgPool, fingerprint: &str) -> Uuid {
     id
 }
 
+async fn try_remote(db: &PgPool, name: &str) -> Result<Uuid, sqlx::Error> {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO servers (id, name, kind, role, cert_fingerprint) \
+         VALUES ($1, $2, 'remote', 'node', $1::text)",
+    )
+    .bind(id)
+    .bind(name)
+    .execute(db)
+    .await
+    .map(|_| id)
+}
+
 async fn add_user(db: &PgPool) -> Uuid {
     let id = Uuid::new_v4();
     sqlx::query("INSERT INTO users (id, email, password_hash, role) VALUES ($1, $2, 'x', 'owner')")
@@ -231,12 +244,12 @@ async fn server_ops_are_checked_and_follow_their_server() {
         "reset_root_password",
         "renew_cert",
     ] {
-        insert(kind, "sent").await.unwrap();
+        insert(kind, "done").await.unwrap();
     }
-    for status in ["done", "refused", "failed", "no_reply"] {
+    for status in ["sent", "refused", "failed", "no_reply"] {
         insert("reboot", status).await.unwrap();
     }
-    assert!(insert("shell", "sent").await.is_err(), "kind inconnu");
+    assert!(insert("shell", "done").await.is_err(), "kind inconnu");
     assert!(insert("reboot", "running").await.is_err(), "status inconnu");
     let long = "x".repeat(4097);
     assert!(
@@ -374,5 +387,203 @@ async fn ssh_keys_are_unique_bounded_and_cascade() {
         )
         .await,
         0
+    );
+}
+
+#[tokio::test]
+async fn one_op_in_progress_per_server() {
+    let (db, _pg, local) = migrated_with_local_server().await;
+    let remote = add_remote(&db, "CC:DD").await;
+    let insert = |server: Uuid| {
+        let db = db.clone();
+        async move {
+            let id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO server_ops (id, server_id, kind, status) \
+                 VALUES ($1, $2, 'reboot', 'sent')",
+            )
+            .bind(id)
+            .bind(server)
+            .execute(&db)
+            .await
+            .map(|_| id)
+        }
+    };
+    let first = insert(remote).await.unwrap();
+    assert!(insert(remote).await.is_err(), "seconde action en cours");
+    // Un autre serveur n'est pas concerne.
+    insert(local).await.unwrap();
+    sqlx::query("UPDATE server_ops SET status = 'done', finished_at = now() WHERE id = $1")
+        .bind(first)
+        .execute(&db)
+        .await
+        .unwrap();
+    insert(remote).await.unwrap();
+}
+
+#[tokio::test]
+async fn server_names_are_unique_among_active_remote_servers() {
+    let (db, _pg, _local) = migrated_with_local_server().await;
+    let first = try_remote(&db, "web-1").await.unwrap();
+    assert!(try_remote(&db, "web-1").await.is_err(), "meme nom");
+    assert!(try_remote(&db, "Web-1").await.is_err(), "casse ignoree");
+    sqlx::query("UPDATE servers SET revoked_at = now() WHERE id = $1")
+        .bind(first)
+        .execute(&db)
+        .await
+        .unwrap();
+    try_remote(&db, "web-1").await.unwrap();
+    // Le serveur local est hors de l'index : `register_local` (ON CONFLICT
+    // DO NOTHING) ne peut pas etre bloque par un nom de serveur distant.
+    try_remote(&db, "local").await.unwrap();
+}
+
+/// Insere un jeton avec des colonnes supplementaires (`cols` et `vals`
+/// sont des litteraux des tests).
+async fn token_with(db: &PgPool, cols: &str, vals: &str) -> Result<(), sqlx::Error> {
+    let id = Uuid::new_v4();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO join_tokens (id, token_hash, server_name, server_id{cols}) \
+         VALUES ($1, $2, 'node', $1{vals})"
+    )))
+    .bind(id)
+    // 32 octets distincts par jeton (hachage simule).
+    .bind(id.as_bytes().repeat(2))
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+const SPKI: &str = "AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:\
+                    AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89";
+
+#[tokio::test]
+async fn join_tokens_are_internally_consistent() {
+    let (db, _pg, _local) = migrated_with_local_server().await;
+    assert_eq!(SPKI.len(), 95);
+    let used = ", expires_at, used_at, spki_sha256";
+    let used_vals = format!(", now() + interval '1 hour', now(), '{SPKI}'");
+
+    // Etats valides : en attente, utilise, emis.
+    token_with(&db, ", expires_at", ", now() + interval '1 hour'")
+        .await
+        .unwrap();
+    token_with(&db, used, &used_vals).await.unwrap();
+    token_with(
+        &db,
+        &format!("{used}, issued_at, cert_pem"),
+        &format!("{used_vals}, now(), 'PEM'"),
+    )
+    .await
+    .unwrap();
+
+    // expires_at > created_at.
+    assert!(
+        token_with(&db, ", expires_at", ", now()").await.is_err(),
+        "expiration au plus tard a la creation"
+    );
+    // issued_at exige used_at.
+    assert!(
+        token_with(
+            &db,
+            ", expires_at, issued_at",
+            ", now() + interval '1 hour', now()"
+        )
+        .await
+        .is_err(),
+        "emis sans etre utilise"
+    );
+    // cert_pem exige issued_at.
+    assert!(
+        token_with(
+            &db,
+            &format!("{used}, cert_pem"),
+            &format!("{used_vals}, 'PEM'")
+        )
+        .await
+        .is_err(),
+        "certificat sans emission"
+    );
+    // spki_sha256 exige used_at.
+    assert!(
+        token_with(
+            &db,
+            ", expires_at, spki_sha256",
+            &format!(", now() + interval '1 hour', '{SPKI}'")
+        )
+        .await
+        .is_err(),
+        "cle liee sans utilisation"
+    );
+    // Format de pki::fingerprint_sha256 seulement.
+    for bad in [
+        SPKI.to_lowercase(),
+        SPKI.replace(':', ""),
+        SPKI[..92].to_string(),
+        format!("{SPKI}:AB"),
+        SPKI.replacen("AB", "GG", 1),
+    ] {
+        assert!(
+            token_with(
+                &db,
+                used,
+                &format!(", now() + interval '1 hour', now(), '{bad}'")
+            )
+            .await
+            .is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn deleting_a_user_keeps_its_ops_and_keys() {
+    let (db, _pg, _local) = migrated_with_local_server().await;
+    let remote = add_remote(&db, "CC:DD").await;
+    let user = add_user(&db).await;
+    let op = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO server_ops (id, server_id, kind, actor_id, status) \
+         VALUES ($1, $2, 'reboot', $3, 'done')",
+    )
+    .bind(op)
+    .bind(remote)
+    .bind(user)
+    .execute(&db)
+    .await
+    .unwrap();
+    let key = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO ssh_keys (id, name, public_key, fingerprint, created_by) \
+         VALUES ($1, 'laptop', 'ssh-ed25519 AAAA', 'SHA256:a', $2)",
+    )
+    .bind(key)
+    .bind(user)
+    .execute(&db)
+    .await
+    .unwrap();
+
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(user)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM server_ops WHERE id = $1 AND actor_id IS NULL",
+            op
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM ssh_keys WHERE id = $1 AND created_by IS NULL",
+            key
+        )
+        .await,
+        1
     );
 }
