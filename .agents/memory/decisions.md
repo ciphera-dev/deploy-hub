@@ -1413,3 +1413,9 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 
 ## 2026-12-03 — pin-project-lite 0.2.18 retirée (yanked) : passage en 0.2.19
 - cargo-deny (advisories) a fait échouer la CI du commit de version 0.1.3 : `pin-project-lite` 0.2.18 a été retirée de crates.io. Mise à jour en 0.2.19 dans `Cargo.lock` et `crates/proto/fuzz/Cargo.lock` (`cargo update -p pin-project-lite`), sans autre changement de dépendance. `cargo deny check` : advisories, bans, licenses et sources ok ; `cargo audit` : aucune vulnérabilité.
+
+## 2026-12-03 — v0.2 T01 : version du protocole négociée (6 et 7)
+- Le « v2 compatible v1 » de la spec v0.2 se lit : `PROTO_VERSION` 7, versions 6 et 7 acceptées, la plus basse parlée. Ordre de mise à jour : plan de contrôle d'abord (un agent 7 face à un plan de contrôle 6 s'arrête sur `VERSION_MISMATCH`).
+- Tout ordre passe par `AgentRegistry::send`, qui refuse `Unsupported` si `min_version(msg)` dépasse la version de l'agent ; `min_version` fait un match exhaustif sur `ServerOp` pour forcer sa révision à chaque ajout.
+- `ServerOpOutcome::RootPassword` porte un `Zeroizing<String>` et son `Debug` est masqué ; `SetSshKeys.keys` est borné à 64 éléments dès le décodage.
+- Dépendance : `uuid` (déjà dans le workspace, 1.29.3) ajoutée à `crates/proto` pour l'identifiant d'action ; lockfile de fuzz mis à jour ; aucune nouvelle crate.

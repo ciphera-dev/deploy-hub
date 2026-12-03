@@ -569,3 +569,7 @@ Chaque entrée indique l'agent qui l'a écrite.
 ## 2026-12-03 — Session v0.2 — claude-code (orchestrateur) — Version 0.1.3 publiée
 - fait : version 0.1.3 (60e64b3), `pin-project-lite` 0.2.19 après le retrait de la 0.2.18 (f79ca66), tag `v0.1.3` sur f79ca66, release de production approuvée par l'utilisateur (environnements `release` puis `github-pages`). Contenu depuis la 0.1.1 : R61 à R68, R70, R71, landing en langage clair. Le tag `v0.1.2` (c5ad421) reste sans release : run bloqué par un verrou de facturation GitHub, puis annulé sur décision de l'utilisateur.
 - résultat : GitHub Release v0.1.3 publiée (13 fichiers) ; `get.ciphera.ch` sert `latest.json` = v0.1.3, `install.sh` avec `DEFAULT_VERSION='v0.1.3'` et la nouvelle landing (vérifié par lecture du site)
+
+## 2026-12-03 — Session v0.2 — claude-code (orchestrateur) — v0.2 T01 : protocole 7 et négociation de version
+- fait : `PROTO_VERSION = 7`, `MIN_PROTO_VERSION = 6`, `negotiate` ; le plan de contrôle parle la plus basse des deux versions et la mémorise par agent (`AgentRegistry::version`) ; `SendError::Unsupported` pour une variante que l'agent ne sait pas lire ; nouvelles variantes en fin d'enum (`ServerOp`, `NodeInfo`, `ServerOpResult`) avec limites vérifiées à la réception ; l'agent refuse explicitement toute action serveur (exécution : tâche 12) et expose la version négociée
+- résultat : Revue opus spec ✅ qualité ✅ après un tour (1 Important : lockfile de fuzz) ; proto 44/44, agent lib 101/101, agent_link 24/24, clippy 0 ; fuzz non lancé
