@@ -22,10 +22,38 @@
 //!    symbolique n'est jamais suivi (`O_NOFOLLOW` sur des descripteurs de
 //!    dossier ouverts sans suivre de lien).
 //!
+//!    - pour l'enrolement d'un agent distant (usage `enroll`, premier
+//!      certificat, [`CertRequest::enroll`]) : voir plus bas.
+//!
 //!    Face a un service compromis, la barriere est « meme cle publique,
 //!    certificat emis par la CA, meme identifiant » : les controles en base
 //!    (serveur enregistre, non revoque) ne sont qu'une coherence, la base
 //!    appartenant au service.
+//!
+//!    Enrolement (`enroll`) : il n'existe pas encore de certificat, la
+//!    barriere est le jeton de jonction en base. Dans l'ordre, chaque refus
+//!    avec sa raison : `server_id`, `join_token_id` et `csr_pem` presents,
+//!    `cert_pem` absent ; nom de fichier = `server_id` ; CSR valide
+//!    ([`pki::csr_public_key`] : preuve de possession, ECDSA P-256) ;
+//!    `public_key_sha256` = empreinte de la cle canonique de la CSR ; puis,
+//!    dans une transaction, ligne `join_tokens` verrouillee de cet
+//!    identifiant, du meme serveur, utilisee, liee a cette empreinte, sans
+//!    certificat emis, echue depuis moins de 10 minutes ; aucune ligne
+//!    `servers` de cet identifiant ; cle jamais certifiee par un autre jeton.
+//!    Le certificat est toujours celui de [`pki::Ca::issue_agent_cert`]
+//!    (SAN `urn:ciphera:agent:<id>`, usage client) : jamais de certificat
+//!    serveur, rien n'est repris de la CSR hors de la cle. Rejeu : le
+//!    signataire pose lui-meme `issued_at` et `cert_pem` dans le jeton
+//!    (`UPDATE ... WHERE issued_at IS NULL`, une ligne exactement) dans la
+//!    meme transaction ; une seconde demande pour ce jeton est refusee, la
+//!    reponse deja ecrite reste la seule. La ligne `servers` est creee par
+//!    le service a la releve de la reponse. Chaque certificat d'enrolement
+//!    ajoute une ligne a `<data_dir>/cert-issued.log` ([`ISSUED_LOG`]) avant
+//!    la validation de la transaction : aucun certificat sans trace. Un
+//!    service compromis, qui possede la base, peut fabriquer un jeton et
+//!    obtenir un certificat d'**agent** pour une cle a lui (limite ecrite
+//!    dans `docs/security/threat-model.md`), jamais un certificat serveur
+//!    ni la cle de la CA.
 //! 4. La reponse `<data_dir>/cert-responses/<nom>.crt` (dossier root, groupe
 //!    du service, 0750 ; fichier 0640) porte l'identifiant de la demande en
 //!    premiere ligne, puis le certificat PEM ([`read_response`]) ; la demande
@@ -69,7 +97,13 @@ pub const RESPONSES_DIR: &str = "cert-responses";
 /// Entrees des demandes impossibles a supprimer, mises de cote (root 0700),
 /// dans le dossier de donnees du service.
 pub const REJECTED_DIR: &str = "cert-rejected";
-/// Taille maximale d'une demande ou d'une reponse.
+/// Journal d'emission des certificats d'enrolement, dans le dossier de
+/// donnees (root 0600, ajout seulement) : une ligne
+/// `<date RFC 3339> enroll server=<id> cert=<empreinte> key=<empreinte>`.
+pub const ISSUED_LOG: &str = "cert-issued.log";
+/// Taille maximale d'une demande ou d'une reponse. Une demande
+/// d'enrolement porte une CSR d'au plus [`pki::MAX_CSR_PEM_BYTES`] (4 Kio) :
+/// meme echappee en JSON (fins de ligne), elle reste sous 8 Kio.
 pub const MAX_FILE_BYTES: u64 = 16 * 1024;
 /// Demandes traitees au plus par passage (le `.path` relance s'il en reste).
 pub const MAX_REQUESTS_PER_RUN: usize = 64;
@@ -88,13 +122,16 @@ pub enum Usage {
     Link,
     /// Certificat de l'acces direct du panneau (`tls/panel.crt`).
     Panel,
+    /// Premier certificat d'un agent distant : CSR liee a un jeton de
+    /// jonction consomme.
+    Enroll,
 }
 
 impl Usage {
     /// Certificat du plan de controle (relatif au dossier de configuration).
     pub fn own_cert(self) -> Option<&'static str> {
         match self {
-            Self::Agent => None,
+            Self::Agent | Self::Enroll => None,
             Self::Link => Some(LINK_CRT),
             Self::Panel => Some(super::certs::PANEL_CRT),
         }
@@ -115,6 +152,14 @@ pub struct CertRequest {
     /// Certificat actuel de l'agent (usage `agent` seulement) : public, son
     /// empreinte doit etre celle enregistree en base.
     pub cert_pem: Option<String>,
+    /// CSR de l'agent (usage `enroll` seulement). Absent des demandes de
+    /// renouvellement, qui s'ecrivent et se lisent comme avant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csr_pem: Option<String>,
+    /// Jeton de jonction consomme (identifiant de la ligne `join_tokens`,
+    /// jamais le jeton) (usage `enroll` seulement).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_token_id: Option<Uuid>,
 }
 
 impl CertRequest {
@@ -126,6 +171,24 @@ impl CertRequest {
             server_id: Some(id),
             public_key_sha256: public_key_sha256(der)?,
             cert_pem: Some(pem_of(der)),
+            csr_pem: None,
+            join_token_id: None,
+        })
+    }
+
+    /// Demande d'enrolement du serveur `server_id` : CSR de l'agent, liee au
+    /// jeton de jonction `join_token_id` qu'il a consomme. `None` si la CSR
+    /// est refusee par [`pki::csr_public_key`].
+    pub fn enroll(server_id: ServerId, join_token_id: Uuid, csr_pem: &str) -> Option<Self> {
+        let spki = pki::csr_public_key(csr_pem).ok()?;
+        Some(Self {
+            request_id: Uuid::new_v4(),
+            usage: Usage::Enroll,
+            server_id: Some(server_id),
+            public_key_sha256: pki::fingerprint_sha256(&spki),
+            cert_pem: None,
+            csr_pem: Some(csr_pem.to_string()),
+            join_token_id: Some(join_token_id),
         })
     }
 
@@ -140,14 +203,17 @@ impl CertRequest {
             server_id: None,
             public_key_sha256: public_key_sha256(&der)?,
             cert_pem: None,
+            csr_pem: None,
+            join_token_id: None,
         })
     }
 
     /// Nom du fichier de la demande et de la reponse (sans extension).
     pub fn name(&self) -> String {
         match (self.usage, self.server_id) {
-            (Usage::Agent, Some(id)) => id.to_string(),
+            (Usage::Agent | Usage::Enroll, Some(id)) => id.to_string(),
             (Usage::Agent, None) => "agent".into(),
+            (Usage::Enroll, None) => "enroll".into(),
             (Usage::Link, _) => "link".into(),
             (Usage::Panel, _) => "panel".into(),
         }
@@ -363,6 +429,16 @@ impl Cas {
     pub fn sign_agent(&self, der: &[u8], id: ServerId) -> Result<pki::CertBundle, String> {
         let ca = self.next.as_ref().unwrap_or(&self.current);
         sign_agent_with(ca, &self.trusted(), der, id)
+    }
+
+    /// Premier certificat d'agent (enrolement) pour la cle publique `spki`
+    /// (SPKI DER canonique de [`pki::csr_public_key`]) : meme CA que
+    /// [`Cas::sign_agent`] (la suivante pendant une rotation), toujours un
+    /// certificat d'agent de `pki` (SAN `urn:ciphera:agent:<id>`, usage
+    /// client).
+    pub fn issue_agent(&self, id: ServerId, spki: &[u8]) -> Result<pki::CertBundle, String> {
+        let ca = self.next.as_ref().unwrap_or(&self.current);
+        ca.issue_agent_cert(id, spki).map_err(|e| e.to_string())
     }
 
     /// Certificat du lien ou du panneau : toujours signe par la courante
@@ -807,7 +883,12 @@ pub async fn sign_requests(
     };
     for name in names {
         let file = format!("{name}.json");
-        let outcome = sign_one(db, &cas, config_dir, &requests, &responses, &name, &file).await;
+        let dirs = Dirs {
+            data: &data,
+            requests: &requests,
+            responses: &responses,
+        };
+        let outcome = sign_one(db, &cas, config_dir, &dirs, &name, &file).await;
         clear(&data, &requests, OsStr::new(&file), &mut report);
         match outcome {
             Ok(()) => report.signed.push(name),
@@ -831,23 +912,55 @@ fn fatal_after(report: &SignReport, what: &str, e: impl fmt::Display) -> SignErr
     SignError(message)
 }
 
+/// Dossiers d'un passage du signataire.
+struct Dirs<'a> {
+    data: &'a fsio::Dir,
+    requests: &'a fsio::Dir,
+    responses: &'a fsio::Dir,
+}
+
+/// Champs d'une demande d'enrolement : serveur, jeton consomme, CSR ;
+/// jamais de certificat joint.
+fn enroll_fields(request: &CertRequest) -> Result<(ServerId, Uuid, &str), String> {
+    if request.cert_pem.is_some() {
+        return Err("demande d'enrolement avec un certificat joint".into());
+    }
+    match (
+        request.server_id,
+        request.join_token_id,
+        request.csr_pem.as_deref(),
+    ) {
+        (Some(id), Some(token), Some(csr)) => Ok((id, token, csr)),
+        _ => Err("demande d'enrolement incomplete : serveur, jeton et CSR requis".into()),
+    }
+}
+
 async fn sign_one(
     db: &PgPool,
     cas: &Cas,
     config_dir: &Path,
-    requests: &fsio::Dir,
-    responses: &fsio::Dir,
+    dirs: &Dirs<'_>,
     name: &str,
     file: &str,
 ) -> Result<(), String> {
     if !valid_name(name) {
         return Err("nom de demande invalide".into());
     }
-    let bytes = requests
+    let bytes = dirs
+        .requests
         .read_file(file, MAX_FILE_BYTES)
         .map_err(|e| format!("demande illisible : {e}"))?;
     let request: CertRequest =
         serde_json::from_slice(&bytes).map_err(|e| format!("demande mal formee : {e}"))?;
+    // Enrolement : forme verifiee avant le nom (ordre des refus). Ailleurs,
+    // les champs d'enrolement sont refuses (renouvellements inchanges).
+    let enroll = if request.usage == Usage::Enroll {
+        Some(enroll_fields(&request)?)
+    } else if request.csr_pem.is_some() || request.join_token_id.is_some() {
+        return Err("champs d'enrolement dans une demande de renouvellement".into());
+    } else {
+        None
+    };
     if request.name() != name {
         return Err("nom de fichier different du contenu de la demande".into());
     }
@@ -859,9 +972,15 @@ async fn sign_one(
             let rel = request.usage.own_cert().unwrap_or(LINK_CRT);
             sign_own_request(cas, config_dir, rel, &request)?
         }
+        (Usage::Enroll, _, _) => match enroll {
+            Some((id, token, csr)) => {
+                sign_enroll_request(db, cas, dirs.data, id, token, csr, &request).await?
+            }
+            None => return Err("champs incoherents avec l'usage".into()),
+        },
         _ => return Err("champs incoherents avec l'usage".into()),
     };
-    responses
+    dirs.responses
         .write_atomic(
             &format!("{name}.crt"),
             response_text(request.request_id, &cert_pem).as_bytes(),
@@ -909,6 +1028,121 @@ async fn sign_agent_request(
         Some(true) => format!("serveur {id} revoque"),
         Some(false) => format!("certificat {current} non enregistre pour le serveur {id}"),
     })
+}
+
+/// Etat d'un jeton de jonction lu par le signataire.
+#[derive(sqlx::FromRow)]
+struct TokenState {
+    server_id: ServerId,
+    used: bool,
+    spki_sha256: Option<String>,
+    issued: bool,
+    fresh: bool,
+}
+
+/// Premier certificat d'un agent distant (voir le module) : CSR, jeton
+/// consomme par la meme cle, serveur pas encore enregistre ; certificat
+/// note dans le jeton et au journal d'emission dans la transaction qui a
+/// verifie le jeton. Les raisons de refus ne citent ni la CSR ni le jeton.
+async fn sign_enroll_request(
+    db: &PgPool,
+    cas: &Cas,
+    data: &fsio::Dir,
+    id: ServerId,
+    token: Uuid,
+    csr_pem: &str,
+    request: &CertRequest,
+) -> Result<String, String> {
+    let spki = pki::csr_public_key(csr_pem).map_err(|e| format!("CSR invalide : {e}"))?;
+    let key = pki::fingerprint_sha256(&spki);
+    if key != request.public_key_sha256 {
+        return Err("cle publique annoncee differente de celle de la CSR".into());
+    }
+    let db_err = |e: sqlx::Error| format!("base de donnees : {e}");
+    let mut tx = db.begin().await.map_err(db_err)?;
+    let state: Option<TokenState> = sqlx::query_as(
+        "SELECT server_id, used_at IS NOT NULL AS used, spki_sha256, \
+                issued_at IS NOT NULL AS issued, \
+                expires_at > now() - interval '10 minutes' AS fresh \
+         FROM join_tokens WHERE id = $1 FOR UPDATE",
+    )
+    .bind(token)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    let Some(state) = state else {
+        return Err("jeton de jonction inconnu".into());
+    };
+    if state.server_id != id {
+        return Err("jeton de jonction d'un autre serveur".into());
+    }
+    if !state.used {
+        return Err("jeton de jonction non utilise".into());
+    }
+    if state.spki_sha256.as_deref() != Some(key.as_str()) {
+        return Err("jeton de jonction lie a une autre cle".into());
+    }
+    if state.issued {
+        return Err("certificat deja emis pour ce jeton".into());
+    }
+    if !state.fresh {
+        return Err("jeton de jonction expire".into());
+    }
+    let registered: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM servers WHERE id = $1)")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+    if registered {
+        return Err(format!("serveur {id} deja enregistre"));
+    }
+    // `servers` ne garde que l'empreinte du certificat, pas celle de la cle :
+    // la reutilisation d'une cle se verifie sur les jetons deja signes.
+    let reused: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM join_tokens \
+                        WHERE spki_sha256 = $1 AND id <> $2 AND issued_at IS NOT NULL)",
+    )
+    .bind(&key)
+    .bind(token)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    if reused {
+        return Err("cle publique deja certifiee pour un autre jeton".into());
+    }
+    let bundle = cas.issue_agent(id, &spki)?;
+    let der = pki::der_from_pem(&bundle.cert_pem).ok_or("certificat emis illisible")?;
+    if pki::agent_id_from_cert(&der) != Some(id) || pki::public_key_der(&der) != Some(spki) {
+        return Err("certificat emis incoherent".into());
+    }
+    let noted = sqlx::query(
+        "UPDATE join_tokens SET issued_at = now(), cert_pem = $2 \
+         WHERE id = $1 AND server_id = $3 AND spki_sha256 = $4 \
+           AND used_at IS NOT NULL AND issued_at IS NULL",
+    )
+    .bind(token)
+    .bind(&bundle.cert_pem)
+    .bind(id)
+    .bind(&key)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?
+    .rows_affected();
+    if noted != 1 {
+        return Err("certificat deja emis pour ce jeton".into());
+    }
+    // Trace avant la validation : un certificat delivre a toujours sa ligne
+    // (une ligne peut rester pour un certificat jamais valide en base).
+    let line = format!(
+        "{} enroll server={id} cert={} key={key}\n",
+        jiff::Timestamp::now(),
+        bundle.fingerprint_sha256
+    );
+    data.append_line(ISSUED_LOG, line.as_bytes())
+        .map_err(|e| format!("journal d'emission {ISSUED_LOG} : {e}"))?;
+    tx.commit().await.map_err(db_err)?;
+    Ok(bundle.cert_pem)
 }
 
 fn sign_own_request(
@@ -1118,6 +1352,40 @@ mod fsio {
             Ok(changed)
         }
 
+        /// Ajoute `line` a `name`, cree au besoin en 0600 : jamais a travers
+        /// un lien, fichier ordinaire a un seul lien, du proprietaire du
+        /// processus, sans droit pour le groupe ni les autres ; une seule
+        /// ecriture en mode ajout, puis donnees sur disque.
+        pub fn append_line(&self, name: &str, line: &[u8]) -> io::Result<()> {
+            let flags = OFlags::WRONLY
+                | OFlags::APPEND
+                | OFlags::CREATE
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK
+                | OFlags::CLOEXEC;
+            let fd = rustix::fs::openat(&self.fd, name, flags, Mode::from_raw_mode(0o600))
+                .map_err(|e| {
+                    if e == rustix::io::Errno::LOOP {
+                        io::Error::other("lien symbolique refuse")
+                    } else {
+                        e.into()
+                    }
+                })?;
+            let st = rustix::fs::fstat(&fd)?;
+            if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+                return Err(io::Error::other("fichier ordinaire attendu"));
+            }
+            if st.st_uid != euid() || st.st_mode & 0o077 != 0 || st.st_nlink != 1 {
+                return Err(io::Error::other(
+                    "proprietaire du signataire, droits 0600 et un seul lien attendus",
+                ));
+            }
+            let mut file = File::from(fd);
+            file.write_all(line)?;
+            file.sync_all()?;
+            self.sync()
+        }
+
         pub fn remove<N: AsRef<OsStr> + ?Sized>(&self, name: &N) -> io::Result<()> {
             let name = name.as_ref();
             match rustix::fs::unlinkat(&self.fd, name, AtFlags::empty()) {
@@ -1303,6 +1571,25 @@ mod fsio {
             self.write_atomic(name, bytes)
         }
 
+        pub fn append_line(&self, name: &str, line: &[u8]) -> io::Result<()> {
+            use std::io::Write;
+            let path = self.path.join(name);
+            match refuse_link(&path) {
+                Ok(meta) if !meta.is_file() => {
+                    return Err(io::Error::other("fichier ordinaire attendu"));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(&path)?;
+            file.write_all(line)?;
+            file.sync_all()
+        }
+
         pub fn write_atomic(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
             let tmp = self.path.join(format!(".{name}.tmp"));
             let _ = std::fs::remove_file(&tmp);
@@ -1336,6 +1623,30 @@ mod tests {
         assert_eq!(parse_response(&text), Some((id, cert.cert_pem.clone())));
         assert_eq!(parse_response(&cert.cert_pem), None);
         assert_eq!(parse_response("Ciphera-Request-Id: x\n"), None);
+    }
+
+    /// Demande d'enrolement de taille maximale : CSR de
+    /// `pki::MAX_CSR_PEM_BYTES` octets, dans la forme la plus couteuse a
+    /// echapper en JSON qu'accepte `pki::csr_public_key` (lignes base64 d'un
+    /// caractere, fins de ligne CRLF) : sous `MAX_FILE_BYTES`.
+    #[test]
+    fn largest_enroll_request_fits_in_a_request_file() {
+        let csr: String = "A\r\n".repeat(pki::MAX_CSR_PEM_BYTES / 3 + 1);
+        let csr = &csr[..pki::MAX_CSR_PEM_BYTES];
+        let request = CertRequest {
+            request_id: Uuid::new_v4(),
+            usage: Usage::Enroll,
+            server_id: Some(ServerId::new()),
+            public_key_sha256: pki::fingerprint_sha256(b"x"),
+            cert_pem: None,
+            csr_pem: Some(csr.to_string()),
+            join_token_id: Some(Uuid::new_v4()),
+        };
+        let bytes = serde_json::to_vec(&request).unwrap();
+        assert!(bytes.len() as u64 <= MAX_FILE_BYTES, "{}", bytes.len());
+        assert!(bytes.len() < 8 * 1024, "{}", bytes.len());
+        let back: CertRequest = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(back, request);
     }
 
     #[test]
