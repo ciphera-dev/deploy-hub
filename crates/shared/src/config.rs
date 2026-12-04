@@ -956,14 +956,12 @@ mod tests {
         assert_eq!(c.agent_link_port, 9000);
         assert_eq!(c.agent_link_bind, "::1".parse::<IpAddr>().unwrap());
         // `localhost` : voir `host_name_or_port_in_agent_link_bind_is_refused`.
-        for (key, bad) in [("CIPHERA_AGENT_LINK_PORT", "70000")] {
-            let err = Config::from_lookup(lookup(&[
-                ("CIPHERA_DATABASE_URL", "postgres://u:p@db/c"),
-                (key, bad),
-            ]))
-            .unwrap_err();
-            assert_eq!(err, ConfigError::Invalid(key));
-        }
+        let err = Config::from_lookup(lookup(&[
+            ("CIPHERA_DATABASE_URL", "postgres://u:p@db/c"),
+            ("CIPHERA_AGENT_LINK_PORT", "70000"),
+        ]))
+        .unwrap_err();
+        assert_eq!(err, ConfigError::Invalid("CIPHERA_AGENT_LINK_PORT"));
     }
 
     #[test]
