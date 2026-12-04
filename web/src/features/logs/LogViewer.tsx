@@ -381,11 +381,15 @@ function DeploymentLogViewer({ deployment, layout, maxHeight = 340 }: { deployme
     if (el.tagName === "PRE") stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
   };
   const rows: CodeBlockLine[] = lines.length ? lines.map((l) => ({ time: l.ts.slice(0, 8), text: l.msg, tone: TONE[l.lv] })) : [{ text: "Aucun log", tone: "muted" }];
-  // Flux refusé (1008 : droit de lecture des logs absent ou retiré) ou jamais ouvert (refus à
-  // l'ouverture, réseau) : un message à la place d'un cadre vide.
+  // Flux refusé (1008 : session expirée, second facteur en attente, adresse refusée ou droit de
+  // lecture des logs absent) ou jamais ouvert (refus à l'ouverture, réseau) : un message à la
+  // place d'un cadre vide.
   const body = closed ? (
     <div role="status" style={notice}>
-      Accès au journal refusé : votre compte n'a pas le droit de lire les logs de ce projet. Demandez ce droit à un administrateur.
+      <span>Le journal n'est pas accessible : reconnectez-vous ou vérifiez vos droits.</span>{" "}
+      <a href={location.href} style={{ color: "var(--text-strong)" }}>
+        Recharger la page
+      </a>
     </div>
   ) : reconnecting && !lines.length ? (
     <div role="status" style={notice}>

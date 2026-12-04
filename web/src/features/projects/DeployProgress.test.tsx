@@ -109,12 +109,46 @@ it("lien vers le déploiement complet (navigation de l'application si elle est f
   expect(onOpen).toHaveBeenCalledWith(failed.id);
 });
 
-it("flux refusé par le serveur (1008) : message clair au lieu d'un cadre vide", () => {
+it("flux refusé par le serveur (1008) : message neutre (session, second facteur, adresse ou droit) et lien pour recharger", () => {
   render(<DeployProgress deployment={running} />);
   live()[0]!.drop(CLOSE_POLICY);
-  expect(within(logSection()).getByText(/Accès au journal refusé/)).toBeInTheDocument();
-  expect(within(logSection()).queryByText("Aucun log")).not.toBeInTheDocument();
-  expect(logSection().querySelector("pre")).toBeNull();
+  const section = logSection();
+  expect(within(section).getByText("Le journal n'est pas accessible : reconnectez-vous ou vérifiez vos droits.")).toBeInTheDocument();
+  expect(within(section).queryByText(/demandez ce droit/)).not.toBeInTheDocument();
+  expect(within(section).getByRole("link", { name: "Recharger la page" })).toHaveAttribute("href", location.href);
+  expect(within(section).queryByText("Aucun log")).not.toBeInTheDocument();
+  expect(section.querySelector("pre")).toBeNull();
+});
+
+it("l'utilisateur remonte dans le journal : le défilement automatique s'arrête, puis reprend en bas", () => {
+  render(<DeployProgress deployment={running} />);
+  const pre = logSection().querySelector("pre")!;
+  const scrolled = vi.fn();
+  let top = 0;
+  Object.defineProperty(pre, "scrollHeight", { configurable: true, get: () => 900 });
+  Object.defineProperty(pre, "clientHeight", { configurable: true, get: () => 200 });
+  Object.defineProperty(pre, "scrollTop", { configurable: true, get: () => top, set: scrolled });
+  // Remonté : loin du bas (900 - 100 - 200 = 600 px).
+  top = 100;
+  fireEvent.scroll(pre);
+  live()[0]!.push([wire(0, "ligne 1")]);
+  expect(scrolled).not.toHaveBeenCalled();
+  // Revenu en bas : le défilement automatique reprend.
+  top = 700;
+  fireEvent.scroll(pre);
+  live()[0]!.push([wire(1, "ligne 2")]);
+  expect(scrolled).toHaveBeenLastCalledWith(900);
+});
+
+it("fermeture de la fenêtre ou changement de déploiement : le flux est fermé", () => {
+  const { rerender, unmount } = render(<DeployProgress deployment={running} />);
+  const first = FakeSocket.all[0]!;
+  const other = queuedDeployment(running.project_id);
+  rerender(<DeployProgress deployment={other} />);
+  expect(first.closed).toBe(true);
+  expect(live().map((s) => new URL(s.url).searchParams.get("deployment"))).toEqual([other.id]);
+  unmount();
+  expect(FakeSocket.all.every((s) => s.closed)).toBe(true);
 });
 
 it("flux jamais ouvert (refus à l'ouverture ou réseau) : message clair, pas de cadre vide", () => {
