@@ -462,6 +462,13 @@ async fn run_sign_requests() -> i32 {
             return 1;
         }
     }
+    // Agent local inscrit au registre root des enrolements des le premier
+    // passage (demarrage de la machine compris) : ensuite, un service
+    // compromis ne peut plus faire enroler son identifiant.
+    match signer::seed_enrolled(&cfg.config_dir) {
+        Ok(_) => {}
+        Err(e) => eprintln!("attention : agent local non inscrit au registre : {e}"),
+    }
     match signer::has_requests(&cfg.data_dir) {
         Ok(true) => {}
         Ok(false) => {
@@ -506,6 +513,9 @@ async fn run_sign_requests() -> i32 {
             print_set_aside(&report);
             for name in &report.signed {
                 eprintln!("certificat {name} signe");
+            }
+            for (name, why) in &report.issued_unwritten {
+                eprintln!("certificat {name} signe (enrolement), reponse non ecrite : {why}");
             }
             for (name, why) in &report.refused {
                 eprintln!("demande {name} refusee : {why}");
