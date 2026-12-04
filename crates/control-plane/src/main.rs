@@ -912,7 +912,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .await
     };
     let served = tokio::try_join!(https, local, http);
-    if let Some(endpoint) = &agent_link {
+    for endpoint in &agent_link {
         endpoint.close(0u32.into(), b"arret du plan de controle");
     }
     // Le serveur est arrete (signal ou erreur) : arret du travailleur aussi.
@@ -996,7 +996,7 @@ async fn serve_direct(
 async fn renew_certs_periodically(
     cfg: Arc<Config>,
     renewals: Arc<agents::certs::Renewals>,
-    link: Option<quinn::Endpoint>,
+    link: Vec<quinn::Endpoint>,
     registry: AgentRegistry,
     panel: axum_server::tls_rustls::RustlsConfig,
 ) {
@@ -1012,8 +1012,8 @@ async fn renew_certs_periodically(
         let mut renewed = renewals.install_own_responses(agents::certs::now_unix());
         if trust_changed {
             tracing::warn!("CA de l'instance changees (rotation) : lien et panneau recharges");
-            if let Some(endpoint) = &link {
-                match agents::transport::apply_trust_change(endpoint, &cfg.config_dir, &registry) {
+            if !link.is_empty() {
+                match agents::transport::apply_trust_change_all(&link, &cfg.config_dir, &registry) {
                     Ok(ids) => tracing::info!(
                         "lien agents : {} agent(s) reconnecte(s) pour les nouvelles CA",
                         ids.len()
@@ -1024,11 +1024,12 @@ async fn renew_certs_periodically(
             renewed.retain(|crt| *crt != agents::transport::LINK_CRT);
             renewed.push(agents::certs::PANEL_CRT);
         }
-        if renewed.contains(&agents::transport::LINK_CRT)
-            && let Some(endpoint) = &link
-            && let Err(e) = agents::transport::reload_link(endpoint, &cfg.config_dir)
-        {
-            tracing::error!("lien agents : nouveau certificat non charge : {e}");
+        if renewed.contains(&agents::transport::LINK_CRT) {
+            for endpoint in &link {
+                if let Err(e) = agents::transport::reload_link(endpoint, &cfg.config_dir) {
+                    tracing::error!("lien agents : nouveau certificat non charge : {e}");
+                }
+            }
         }
         if renewed.contains(&agents::certs::PANEL_CRT) {
             let (crt, key) = tls::panel_paths(&cfg);
@@ -1048,7 +1049,7 @@ async fn start_agent_link(
     db: &sqlx::PgPool,
     registry: &AgentRegistry,
     renewals: Arc<agents::certs::Renewals>,
-) -> Result<Option<quinn::Endpoint>, Box<dyn std::error::Error>> {
+) -> Result<Vec<quinn::Endpoint>, Box<dyn std::error::Error>> {
     match agents::servers::register_local_from_dir(db, &cfg.config_dir).await? {
         Some(id) => tracing::info!("serveur local {id} enregistre"),
         None => tracing::warn!(
@@ -1062,31 +1063,40 @@ async fn start_agent_link(
         Ok(tls) => tls,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             tracing::warn!("certificat du lien agents absent : lien QUIC non demarre");
-            return Ok(None);
+            return Ok(Vec::new());
         }
         Err(e) => return Err(format!("certificat du lien agents illisible : {e}").into()),
     };
-    let addr = SocketAddr::new(cfg.agent_link_bind, cfg.agent_link_port);
-    let endpoint = agents::transport::bind(addr, agents::transport::server_config(&tls)?)
-        .map_err(|e| format!("ecoute UDP {addr} du lien agents impossible : {e}"))?;
-    tokio::spawn(agents::transport::serve_with_renewal(
-        endpoint.clone(),
+    // 127.0.0.1 toujours ecoutee (l'agent local la vise), plus l'adresse
+    // choisie par l'administrateur.
+    let endpoints = agents::transport::bind_listeners(
+        &cfg.agent_link_listeners(),
+        &agents::transport::server_config(&tls)?,
+    )?;
+    tokio::spawn(agents::transport::serve_endpoints(
+        endpoints.clone(),
         registry.clone(),
         db.clone(),
         Some(renewals),
+        agents::transport::LinkLimits::default(),
     ));
     // Revocations posees hors du service (`ciphera admin revoke-agent`).
     tokio::spawn(agents::transport::watch_revocations(
         db.clone(),
         registry.clone(),
     ));
+    let public = SocketAddr::new(cfg.agent_link_bind, cfg.agent_link_port);
     if cfg.agent_link_is_public() {
         // Choix de l'administrateur (CIPHERA_AGENT_LINK_BIND) : le rappeler a
         // chaque demarrage, l'ecoute UDP n'est plus limitee a cet hote.
-        tracing::warn!("lien agent ouvert sur {addr} (CIPHERA_AGENT_LINK_BIND)");
+        tracing::warn!("lien agent ouvert sur {public} (CIPHERA_AGENT_LINK_BIND)");
     }
-    tracing::info!("lien agents (QUIC + mTLS) sur {addr}");
-    Ok(Some(endpoint))
+    for endpoint in &endpoints {
+        if let Ok(addr) = endpoint.local_addr() {
+            tracing::info!("lien agents (QUIC + mTLS) sur {addr}");
+        }
+    }
+    Ok(endpoints)
 }
 
 /// Ctrl+C, et SIGTERM sous Unix (arret par systemd).

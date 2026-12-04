@@ -1356,3 +1356,309 @@ async fn rotation_keeps_agent_connected() {
     let result = hello(client_config(&stale).unwrap(), link.addr, hello_of(id)).await;
     assert_tls_rejected(result);
 }
+
+// --- Ouverture du lien (tache 8) : ecoute en boucle locale permanente et
+// budgets des poignees de main.
+
+/// Serveur de lien avec `limits` sur les adresses donnees ; port commun
+/// choisi par le noyau.
+fn start_on(
+    db: &PgPool,
+    ca: &Ca,
+    listeners: &[shared::config::AgentLinkListen],
+    limits: transport::LinkLimits,
+) -> (Vec<Endpoint>, AgentRegistry) {
+    let mut server = ca.issue_server_cert(&["localhost".into()]).unwrap();
+    let tls = transport::LinkTls {
+        ca_cert_pem: ca.cert_pem().to_string(),
+        cert_pem: server.cert_pem.clone(),
+        key_pem: server.key_pem.take().unwrap(),
+    };
+    let endpoints =
+        transport::bind_listeners(listeners, &transport::server_config(&tls).unwrap()).unwrap();
+    let registry = AgentRegistry::new();
+    tokio::spawn(transport::serve_endpoints(
+        endpoints.clone(),
+        registry.clone(),
+        db.clone(),
+        None,
+        limits,
+    ));
+    (endpoints, registry)
+}
+
+/// Verificateur client qui bloque son fil `delay` (poignee de main laissee
+/// en plan) apres l'avoir signale sur `entered`.
+#[derive(Debug)]
+struct StallingVerifier {
+    entered: std::sync::mpsc::Sender<()>,
+    delay: Duration,
+}
+
+impl rustls::client::danger::ServerCertVerifier for StallingVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let _ = self.entered.send(());
+        std::thread::sleep(self.delay);
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Issue d'une poignee de main laissee en plan.
+#[derive(Debug, PartialEq)]
+enum Stalled {
+    /// Le serveur a repondu (sa place est prise), puis le client a bloque.
+    Started,
+    /// Echec avant le blocage du client (refus attendu : `CONNECTION_REFUSED`).
+    Refused(String),
+}
+
+/// Client sans certificat, parti de `from`, qui bloque `delay` a la
+/// verification du serveur. Tourne sur son propre fil (le blocage ne gele
+/// pas le test). Renvoie l'issue observee et le resultat final.
+async fn stalled_handshake(
+    from: SocketAddr,
+    to: SocketAddr,
+    delay: Duration,
+) -> (
+    Stalled,
+    std::thread::JoinHandle<Result<(), ConnectionError>>,
+) {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (refused_tx, refused_rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(StallingVerifier {
+                entered: entered_tx,
+                delay,
+            }))
+            .with_no_client_auth();
+            tls.alpn_protocols = vec![ALPN.to_vec()];
+            let client =
+                quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+            let endpoint = Endpoint::client(from).unwrap();
+            let result = match endpoint
+                .connect_with(client, to, "localhost")
+                .unwrap()
+                .await
+            {
+                Ok(conn) => Err(conn.closed().await),
+                Err(e) => {
+                    let _ = refused_tx.send(format!("{e:?}"));
+                    Err(e)
+                }
+            };
+            endpoint.close(0u32.into(), b"");
+            result
+        })
+    });
+    let outcome = loop {
+        if entered_rx.try_recv().is_ok() {
+            break Stalled::Started;
+        }
+        if let Ok(e) = refused_rx.try_recv() {
+            break Stalled::Refused(e);
+        }
+        assert!(!handle.is_finished(), "client termine sans issue");
+        // Le serveur tourne sur le meme fil que le test : ceder la main.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    (outcome, handle)
+}
+
+fn is_refused(e: &ConnectionError) -> bool {
+    matches!(e, ConnectionError::ConnectionClosed(close)
+        if close.error_code == quinn::TransportErrorCode::CONNECTION_REFUSED)
+}
+
+/// Agent enregistre (serveur local de la base de test).
+async fn registered_agent(db: &PgPool, ca: &Ca) -> (ServerId, Identity) {
+    let id = ServerId::new();
+    let (identity, cert_pem) = identity(ca, ca, id);
+    servers::register_local(db, &cert_pem).await.unwrap();
+    (id, identity)
+}
+
+/// `Hello` accepte par le plan de controle ; la connexion est rendue (la
+/// garder ouverte garde l'agent connecte).
+async fn hello_accepted(identity: &Identity, id: ServerId, addr: SocketAddr) -> quinn::Connection {
+    let (conn, reply) = hello(client_config(identity).unwrap(), addr, hello_of(id))
+        .await
+        .unwrap_or_else(|e| panic!("connexion a {addr} refusee : {e:?}"));
+    assert_eq!(
+        reply,
+        Some(ControlToAgent::Hello {
+            version: PROTO_VERSION
+        })
+    );
+    conn
+}
+
+async fn agent_hello_ok(db: &PgPool, ca: &Ca, addr: SocketAddr) -> (ServerId, quinn::Connection) {
+    let (id, identity) = registered_agent(db, ca).await;
+    let conn = hello_accepted(&identity, id, addr).await;
+    (id, conn)
+}
+
+/// I1 : le lien ouvert sur une autre adresse ecoute toujours sur
+/// 127.0.0.1, ou l'agent local se connecte (meme port, meme registre).
+#[tokio::test]
+async fn local_agent_still_connects_over_loopback_when_the_link_is_bound_elsewhere() {
+    let (db, _guard) = common::database().await;
+    let ca = Ca::generate("instance").unwrap();
+    // Adresse autre que 127.0.0.1 (127.0.0.2 : joignable sur toute machine
+    // de test ; meme chemin qu'une adresse publique precise).
+    let listeners = shared::config::agent_link_listeners("127.0.0.2".parse().unwrap(), 0);
+    let (endpoints, registry) = start_on(&db, &ca, &listeners, transport::LinkLimits::default());
+    assert_eq!(endpoints.len(), 2);
+    let port = endpoints[0].local_addr().unwrap().port();
+    assert_ne!(port, 0);
+    let addrs: Vec<SocketAddr> = endpoints.iter().map(|e| e.local_addr().unwrap()).collect();
+    assert_eq!(
+        addrs,
+        vec![
+            SocketAddr::from(([127, 0, 0, 1], port)),
+            SocketAddr::from(([127, 0, 0, 2], port))
+        ]
+    );
+    // L'agent local, sur 127.0.0.1 ; puis le meme agent par l'autre adresse
+    // (meme registre).
+    let (id, identity) = registered_agent(&db, &ca).await;
+    let conn = hello_accepted(&identity, id, SocketAddr::from(([127, 0, 0, 1], port))).await;
+    assert!(registry.is_connected(id));
+    conn.close(0u32.into(), b"");
+    wait_until("agent deconnecte", || !registry.is_connected(id)).await;
+    let conn = hello_accepted(&identity, id, SocketAddr::from(([127, 0, 0, 2], port))).await;
+    assert!(registry.is_connected(id));
+    drop(conn);
+    for e in endpoints {
+        e.close(0u32.into(), b"fin du test");
+    }
+}
+
+/// I2 (a) : une poignee de main qui traine est fermee apres le delai, et
+/// sa place rendue (une seule place ici).
+#[tokio::test]
+async fn stalled_handshake_is_closed_after_the_timeout() {
+    let (db, _guard) = common::database().await;
+    let ca = Ca::generate("instance").unwrap();
+    let limits = transport::LinkLimits {
+        handshake_timeout: Duration::from_millis(800),
+        max_pending_loopback: 1,
+        ..transport::LinkLimits::default()
+    };
+    let listeners = shared::config::agent_link_listeners("127.0.0.1".parse().unwrap(), 0);
+    let (endpoints, _registry) = start_on(&db, &ca, &listeners, limits);
+    let addr = endpoints[0].local_addr().unwrap();
+
+    let started = std::time::Instant::now();
+    let (outcome, stalled) =
+        stalled_handshake("127.0.0.1:0".parse().unwrap(), addr, Duration::from_secs(4)).await;
+    assert_eq!(outcome, Stalled::Started, "client bloque attendu");
+    // Place unique prise : un second client est refuse.
+    let (second, second_done) =
+        stalled_handshake("127.0.0.1:0".parse().unwrap(), addr, Duration::from_secs(4)).await;
+    assert!(matches!(second, Stalled::Refused(_)), "{second:?}");
+    assert!(is_refused(&second_done.join().unwrap().unwrap_err()));
+    // Apres le delai (et avant la fin du blocage du client), la place est
+    // rendue : un agent legitime passe.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    agent_hello_ok(&db, &ca, addr).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    // Le client bloque trouve ensuite sa connexion fermee.
+    let result = tokio::task::spawn_blocking(move || stalled.join().unwrap())
+        .await
+        .unwrap();
+    assert!(result.is_err());
+    for e in endpoints {
+        e.close(0u32.into(), b"fin du test");
+    }
+}
+
+/// I2 (b) : plafond par adresse source ; les poignees inachevees d'une
+/// adresse n'empechent pas un agent venu d'une autre de se connecter.
+/// Budget de la boucle locale desactive pour exercer le chemin public avec
+/// des adresses 127.0.0.x.
+#[tokio::test]
+async fn pending_handshakes_from_one_address_do_not_block_an_agent() {
+    let (db, _guard) = common::database().await;
+    let ca = Ca::generate("instance").unwrap();
+    let limits = transport::LinkLimits {
+        max_pending_per_source: 2,
+        max_pending: 8,
+        loopback_has_own_budget: false,
+        ..transport::LinkLimits::default()
+    };
+    let listeners = shared::config::agent_link_listeners("127.0.0.1".parse().unwrap(), 0);
+    let (endpoints, registry) = start_on(&db, &ca, &listeners, limits);
+    let addr = endpoints[0].local_addr().unwrap();
+    let attacker: SocketAddr = "127.0.0.2:0".parse().unwrap();
+
+    let mut stalled = Vec::new();
+    for _ in 0..2 {
+        let (outcome, h) = stalled_handshake(attacker, addr, Duration::from_secs(3)).await;
+        assert_eq!(outcome, Stalled::Started, "client bloque attendu");
+        stalled.push(h);
+    }
+    // Troisieme depuis la meme adresse : refusee (plafond par adresse).
+    let (third, third_done) = stalled_handshake(attacker, addr, Duration::from_secs(3)).await;
+    assert!(matches!(third, Stalled::Refused(_)), "{third:?}");
+    assert!(is_refused(&third_done.join().unwrap().unwrap_err()));
+    // Un agent venu d'une autre adresse passe pendant ce temps.
+    let (id, _conn) = agent_hello_ok(&db, &ca, addr).await;
+    assert!(registry.is_connected(id));
+    for e in endpoints {
+        e.close(0u32.into(), b"fin du test");
+    }
+    tokio::task::spawn_blocking(move || {
+        for h in stalled {
+            let _ = h.join();
+        }
+    })
+    .await
+    .unwrap();
+}

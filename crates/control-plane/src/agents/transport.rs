@@ -47,7 +47,6 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
 use shared::ids::ServerId;
 use sqlx::PgPool;
-use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
 
 use super::certs;
@@ -63,8 +62,8 @@ pub const CA_NEXT_CRT: &str = "ca/ca-next.crt";
 pub const LINK_CRT: &str = "tls/link.crt";
 pub const LINK_KEY: &str = "tls/link.key";
 
-/// Delai pour ouvrir le flux et recevoir le `Hello` de l'agent.
-pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+use super::admission::{Admission, ConnectionPermit, HandshakePermit};
+pub use super::admission::{HANDSHAKE_TIMEOUT, LinkLimits, MAX_CONNECTIONS};
 
 /// Materiel TLS du lien (PEM).
 pub struct LinkTls {
@@ -245,9 +244,6 @@ const STREAM_RECEIVE_WINDOW: u32 = (codec::MAX_FRAME_LEN + 64 * 1024) as u32;
 const RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
 const IDLE_TIMEOUT_MS: u32 = 30_000;
 
-/// Connexions simultanees (poignees de main comprises) ; au-dela, refus.
-pub const MAX_CONNECTIONS: usize = 64;
-
 /// Intervalle de verification des agents connectes revoques (voir
 /// [`watch_revocations`]).
 pub const REVOCATION_CHECK_EVERY: Duration = Duration::from_secs(5);
@@ -257,12 +253,50 @@ pub fn bind(addr: SocketAddr, config: quinn::ServerConfig) -> std::io::Result<En
     Endpoint::server(config, addr)
 }
 
-/// Accepte les agents jusqu'a la fermeture de `endpoint`. Une adresse non
-/// encore validee recoit d'abord un paquet Retry (validation d'adresse
-/// QUIC, jeton derive de la cle aleatoire tiree en memoire par
-/// `quinn::ServerConfig::with_crypto` au demarrage) : aucune place n'est
-/// prise pour elle. Au-dela de `MAX_CONNECTIONS` connexions en cours, les
-/// nouvelles sont refusees avant la poignee de main.
+/// Ouvre une ecoute par adresse de `listeners` (voir
+/// `shared::config::agent_link_listeners`), toutes sur le meme port : si
+/// celui-ci vaut 0, le port choisi par le noyau pour la premiere est repris
+/// pour les suivantes. Une ecoute facultative qui echoue est sautee
+/// (`AddrInUse` attendu quand `::` couvre deja la boucle locale IPv4).
+pub fn bind_listeners(
+    listeners: &[shared::config::AgentLinkListen],
+    config: &quinn::ServerConfig,
+) -> io::Result<Vec<Endpoint>> {
+    let mut endpoints: Vec<Endpoint> = Vec::new();
+    let mut port = None;
+    for listen in listeners {
+        let mut addr = listen.addr;
+        if let Some(port) = port {
+            addr.set_port(port);
+        }
+        match bind(addr, config.clone()) {
+            Ok(endpoint) => {
+                port.get_or_insert(endpoint.local_addr()?.port());
+                endpoints.push(endpoint);
+            }
+            Err(e) if !listen.required => {
+                if e.kind() == io::ErrorKind::AddrInUse {
+                    tracing::info!("lien agents : {addr} deja couverte par une autre ecoute");
+                } else {
+                    tracing::warn!("lien agents : ecoute facultative {addr} impossible : {e}");
+                }
+            }
+            Err(e) => {
+                for endpoint in &endpoints {
+                    endpoint.close(0u32.into(), b"");
+                }
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("ecoute UDP {addr} du lien agents impossible : {e}"),
+                ));
+            }
+        }
+    }
+    Ok(endpoints)
+}
+
+/// Accepte les agents jusqu'a la fermeture de `endpoint`, avec les limites
+/// par defaut (voir [`serve_endpoints`]).
 pub async fn serve(endpoint: Endpoint, registry: AgentRegistry, db: PgPool) {
     serve_with_renewal(endpoint, registry, db, None).await;
 }
@@ -277,10 +311,57 @@ pub async fn serve_with_renewal(
     db: PgPool,
     renewals: Option<Arc<certs::Renewals>>,
 ) {
+    serve_endpoints(
+        vec![endpoint],
+        registry,
+        db,
+        renewals,
+        LinkLimits::default(),
+    )
+    .await;
+}
+
+/// Accepte les agents sur toutes les ecoutes jusqu'a leur fermeture, avec
+/// un seul registre et un seul budget (`admission`). Une adresse non encore
+/// validee recoit d'abord un paquet Retry (validation d'adresse QUIC, jeton
+/// derive de la cle aleatoire tiree en memoire par
+/// `quinn::ServerConfig::with_crypto` au demarrage) : aucune place n'est
+/// prise pour elle. Ensuite une place de poignee de main est exigee
+/// (budget total, par source, ou de la boucle locale), gardee au plus
+/// `limits.handshake_timeout` jusqu'a l'authentification mTLS ; refus
+/// sinon, avant la poignee de main. Les refus avant authentification ne
+/// sont journalises qu'en `debug` (n'importe qui peut les provoquer).
+pub async fn serve_endpoints(
+    endpoints: Vec<Endpoint>,
+    registry: AgentRegistry,
+    db: PgPool,
+    renewals: Option<Arc<certs::Renewals>>,
+    limits: LinkLimits,
+) {
     if let Some(renewals) = &renewals {
         tokio::spawn(deliver_renewals(renewals.clone(), registry.clone()));
     }
-    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let admission = Admission::new(limits);
+    let mut accepts = tokio::task::JoinSet::new();
+    for endpoint in endpoints {
+        accepts.spawn(accept_loop(
+            endpoint,
+            admission.clone(),
+            registry.clone(),
+            db.clone(),
+            renewals.clone(),
+        ));
+    }
+    while accepts.join_next().await.is_some() {}
+}
+
+async fn accept_loop(
+    endpoint: Endpoint,
+    admission: Arc<Admission>,
+    registry: AgentRegistry,
+    db: PgPool,
+    renewals: Option<Arc<certs::Renewals>>,
+) {
     while let Some(incoming) = endpoint.accept().await {
         if !incoming.remote_address_validated() {
             // Le client repond avec le jeton recu ; une adresse usurpee ne
@@ -290,20 +371,26 @@ pub async fn serve_with_renewal(
             }
             continue;
         }
-        let Ok(permit) = slots.clone().try_acquire_owned() else {
-            tracing::warn!(
-                "lien agents : {} refuse, {MAX_CONNECTIONS} connexions en cours",
-                incoming.remote_address()
-            );
+        let remote = incoming.remote_address();
+        let Some(permit) = admission.try_handshake(remote.ip()) else {
+            tracing::debug!("lien agents : {remote} refuse, trop de poignees de main en cours");
             incoming.refuse();
             continue;
         };
+        let admission = admission.clone();
         let registry = registry.clone();
         let db = db.clone();
         let renewals = renewals.clone();
         tokio::spawn(async move {
-            handle(incoming, &registry, &db, renewals.as_deref()).await;
-            drop(permit);
+            handle(
+                incoming,
+                permit,
+                &admission,
+                &registry,
+                &db,
+                renewals.as_deref(),
+            )
+            .await;
         });
     }
 }
@@ -418,7 +505,19 @@ pub fn apply_trust_change(
     config_dir: &Path,
     registry: &AgentRegistry,
 ) -> Result<Vec<ServerId>, String> {
-    reload_link(endpoint, config_dir)?;
+    apply_trust_change_all(std::slice::from_ref(endpoint), config_dir, registry)
+}
+
+/// [`apply_trust_change`] pour toutes les ecoutes du lien : chacune est
+/// rechargee, puis les agents connectes sont deconnectes une seule fois.
+pub fn apply_trust_change_all(
+    endpoints: &[Endpoint],
+    config_dir: &Path,
+    registry: &AgentRegistry,
+) -> Result<Vec<ServerId>, String> {
+    for endpoint in endpoints {
+        reload_link(endpoint, config_dir)?;
+    }
     let connected = registry.connected();
     for id in &connected {
         registry.disconnect(*id);
@@ -473,35 +572,67 @@ async fn authenticate(
     }
 }
 
+/// Poignee de main QUIC + TLS puis authentification, en au plus
+/// `timeout`. Au-dela, la connexion en cours est abandonnee : quinn la
+/// ferme quand sa derniere poignee (`Connecting`) est detruite.
+async fn handshake(
+    incoming: Incoming,
+    db: &PgPool,
+    timeout: Duration,
+) -> Option<(Connection, (ServerId, String, CertificateDer<'static>))> {
+    let remote = incoming.remote_address();
+    let attempt = async {
+        let conn = match incoming.await {
+            Ok(conn) => conn,
+            Err(e) => {
+                // Provoquable par n'importe qui : pas plus haut que debug.
+                tracing::debug!("lien agents : poignee de main refusee ({remote}) : {e}");
+                return None;
+            }
+        };
+        let authenticated = authenticate(&conn, db).await?;
+        Some((conn, authenticated))
+    };
+    match tokio::time::timeout(timeout, attempt).await {
+        Ok(done) => done,
+        Err(_) => {
+            tracing::debug!("lien agents : poignee de main de {remote} trop longue, abandonnee");
+            None
+        }
+    }
+}
+
 async fn handle(
     incoming: Incoming,
+    handshake_permit: HandshakePermit,
+    admission: &Arc<Admission>,
     registry: &AgentRegistry,
     db: &PgPool,
     renewals: Option<&certs::Renewals>,
 ) {
     let remote = incoming.remote_address();
-    let conn = match incoming.await {
-        Ok(conn) => conn,
-        Err(e) => {
-            tracing::warn!("lien agents : poignee de main refusee ({remote}) : {e}");
-            return;
-        }
+    let timeout = admission.limits().handshake_timeout;
+    let Some((conn, (id, fingerprint, leaf))) = handshake(incoming, db, timeout).await else {
+        return;
     };
-    let Some((id, fingerprint, leaf)) = authenticate(&conn, db).await else {
+    let Some(_connection_permit): Option<ConnectionPermit> = admission.try_establish(remote.ip())
+    else {
+        tracing::warn!(
+            "lien agents : agent {id} refuse ({remote}), {} agents connectes",
+            admission.limits().max_connections
+        );
+        close(&conn, error_code::INTERNAL, "trop d'agents connectes");
         return;
     };
 
-    let Ok(Ok((mut send, mut recv))) =
-        tokio::time::timeout(HANDSHAKE_TIMEOUT, conn.accept_bi()).await
-    else {
+    let Ok(Ok((mut send, mut recv))) = tokio::time::timeout(timeout, conn.accept_bi()).await else {
         close(&conn, error_code::PROTOCOL, "Hello attendu");
         return;
     };
-    let hello = tokio::time::timeout(
-        HANDSHAKE_TIMEOUT,
-        codec::read_frame::<_, AgentToControl>(&mut recv),
-    )
-    .await;
+    let hello =
+        tokio::time::timeout(timeout, codec::read_frame::<_, AgentToControl>(&mut recv)).await;
+    // Hello recu (ou non) : la place de poignee de main est rendue.
+    drop(handshake_permit);
     let (version, agent_id) = match hello {
         Ok(Ok(Some(AgentToControl::Hello { version, agent_id }))) => (version, agent_id),
         _ => {

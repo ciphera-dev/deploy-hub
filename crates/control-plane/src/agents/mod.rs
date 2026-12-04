@@ -1,6 +1,7 @@
 //! Agents : lien QUIC + mTLS (protocole `proto`), registre des agents
 //! connectes et serveurs enregistres en base.
 
+pub mod admission;
 pub mod certs;
 pub mod registry;
 pub mod rotation;
