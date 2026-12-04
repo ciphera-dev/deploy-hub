@@ -1428,3 +1428,9 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 - `join_tokens.server_id` est tiré à la création du jeton, sans clé étrangère : la ligne `servers` n'existe qu'après la signature du certificat.
 - L'unicité du nom ne porte que sur les serveurs distants actifs (`servers_active_remote_name`, sur `lower(name)`) : le serveur local en est exclu, sinon un distant nommé `local` ferait échouer sans bruit `register_local` (`ON CONFLICT DO NOTHING`). Le nom `local` est à réserver côté application (tâche 6).
 - `server_ops_one_in_progress` garantit en base une seule action en cours par serveur ; `server_ops.detail` est borné à 4096 octets (à tronquer côté application, tâche 13) ; la purge des jetons expirés est applicative.
+
+## 2026-12-04 — v0.2 T08 : la règle « lien agent en boucle locale seulement » (R47) est levée
+- Remplace la décision R47 (2026-11-25, « refus hors boucle locale ») : l'administrateur peut ouvrir le lien avec `CIPHERA_AGENT_LINK_BIND` ; le défaut reste la boucle locale. Refusées : IPv4 mappée ou compatible, lien-local IPv6, diffusion, multicast.
+- Le lien écoute toujours sur `127.0.0.1` en plus de l'adresse choisie : l'agent local ne dépend jamais de l'adresse publique.
+- Protection du port ouvert avant authentification : délai de poignée de main et budgets par source (`agents/admission.rs`) ; `MAX_CONNECTIONS` seul n'est pas une protection. Risque restant écrit dans le modèle de menaces : huit sources peuvent retarder les agents distants, jamais l'agent local.
+- Consigne pour la tâche 7 : `link_server_name = "localhost"` (SAN de `tls/link.crt`), `link_addr` = IP publique de la configuration + port.
