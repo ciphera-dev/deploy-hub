@@ -238,6 +238,8 @@ const MATRIX: &[(&str, &str, Guard)] = &[
     ("POST", "/api/organization/export", Owner),
     ("DELETE", "/api/organization", Owner),
     ("POST", "/api/system/update", Owner),
+    ("POST", "/api/servers/join-tokens", Owner),
+    ("GET", "/api/servers/join-tokens/{id}", Owner),
 ];
 
 /// Routes du routeur absentes de `openapi()` : aucune depuis que le flux de

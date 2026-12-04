@@ -4426,6 +4426,115 @@
         ]
       }
     },
+    "/api/servers/join-tokens": {
+      "post": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Cree un jeton de jonction a usage unique, valable 1 heure (proprietaire,\nconfirmation renforcee) ; la commande n'est renvoyee qu'ici.",
+        "operationId": "create_join_token",
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Jeton CSRF de la session (obligatoire)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewJoinToken"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Jeton cree",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatedJoinToken"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`invalid_credentials` (mot de passe incorrect), `second_factor_required` (code du second facteur absent) ou `invalid_code`"
+          },
+          "403": {
+            "description": "Pas proprietaire, ou jeton CSRF absent ou invalide"
+          },
+          "409": {
+            "description": "`link_not_reachable` (lien agent en boucle locale), `public_ip_unknown` (IP publique inconnue), `link_family_mismatch` (le lien n'ecoute pas la famille de l'IP publique), `too_many_pending` (10 jetons en attente au plus), `name_taken` (nom deja pris), `second_factor_unavailable`"
+          },
+          "422": {
+            "description": "Nom ou mot de passe invalide, ou nom reserve"
+          },
+          "429": {
+            "description": "Trop de tentatives de mot de passe"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/api/servers/join-tokens/{id}": {
+      "get": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Etat d'un jeton de jonction (proprietaire).",
+        "operationId": "get_join_token",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant du jeton",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Etat du jeton",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JoinTokenStatus"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Pas proprietaire"
+          },
+          "404": {
+            "description": "Jeton introuvable"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/api/settings/danger": {
       "get": {
         "tags": [
@@ -7048,6 +7157,34 @@
           }
         }
       },
+      "CreatedJoinToken": {
+        "type": "object",
+        "description": "Reponse de la creation : la commande et la chaine de jonction (qui\ncontiennent le jeton) ne sont montrees qu'ici, une seule fois.",
+        "required": [
+          "id",
+          "command",
+          "join",
+          "expires_at"
+        ],
+        "properties": {
+          "command": {
+            "type": "string",
+            "description": "Commande a lancer en root sur le serveur a ajouter."
+          },
+          "expires_at": {
+            "type": "string",
+            "description": "RFC 3339 ; au-dela, le jeton est refuse."
+          },
+          "id": {
+            "type": "string",
+            "description": "Identifiant du jeton (suivi de l'etat, jamais le jeton)."
+          },
+          "join": {
+            "type": "string",
+            "description": "Chaine de jonction `cj1_…` : URL directe du panneau, empreinte de sa\ncle publique et jeton a usage unique."
+          }
+        }
+      },
       "DangerZone": {
         "type": "object",
         "description": "Parametres › Zone de danger (proprietaire seulement).",
@@ -8126,6 +8263,40 @@
           "server_unreachable"
         ]
       },
+      "JoinTokenState": {
+        "type": "string",
+        "description": "Etat d'un jeton de jonction.",
+        "enum": [
+          "pending",
+          "connecting",
+          "ready",
+          "expired"
+        ]
+      },
+      "JoinTokenStatus": {
+        "type": "object",
+        "description": "Reponse de `GET /api/servers/join-tokens/{id}` (jamais le jeton).",
+        "required": [
+          "status",
+          "expires_at"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": "string",
+            "description": "RFC 3339."
+          },
+          "server_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Serveur cree, quand `status` vaut `ready`."
+          },
+          "status": {
+            "$ref": "#/components/schemas/JoinTokenState"
+          }
+        }
+      },
       "KpiSeries": {
         "type": "object",
         "description": "Indicateur du graphe. Sans source de donnees : total absent, serie vide.",
@@ -8615,6 +8786,36 @@
             ],
             "format": "password",
             "description": "32 Kio au plus ; obligatoire pour un secret."
+          }
+        },
+        "additionalProperties": false
+      },
+      "NewJoinToken": {
+        "type": "object",
+        "description": "Corps de `POST /api/servers/join-tokens`.",
+        "required": [
+          "name",
+          "password"
+        ],
+        "properties": {
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "password",
+            "description": "Code du second facteur (application d'authentification ou code de\nsecours) : exige si le compte en a un.",
+            "maxLength": 64
+          },
+          "name": {
+            "type": "string",
+            "description": "Nom du futur serveur : 1 a 64 caracteres parmi lettres ASCII,\nchiffres, `-`, `_` et `.` ; `local` est reserve ; unique (sans tenir\ncompte de la casse) parmi les serveurs distants non revoques et les\njetons en attente."
+          },
+          "password": {
+            "type": "string",
+            "format": "password",
+            "description": "Mot de passe du compte (re-authentification).",
+            "maxLength": 1024
           }
         },
         "additionalProperties": false

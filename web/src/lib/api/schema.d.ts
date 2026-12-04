@@ -1293,6 +1293,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/servers/join-tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cree un jeton de jonction a usage unique, valable 1 heure (proprietaire,
+         *     confirmation renforcee) ; la commande n'est renvoyee qu'ici.
+         */
+        post: operations["create_join_token"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/servers/join-tokens/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Etat d'un jeton de jonction (proprietaire). */
+        get: operations["get_join_token"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/settings/danger": {
         parameters: {
             query?: never;
@@ -2122,6 +2159,23 @@ export interface components {
              */
             url_path: string;
         };
+        /**
+         * @description Reponse de la creation : la commande et la chaine de jonction (qui
+         *     contiennent le jeton) ne sont montrees qu'ici, une seule fois.
+         */
+        CreatedJoinToken: {
+            /** @description Commande a lancer en root sur le serveur a ajouter. */
+            command: string;
+            /** @description RFC 3339 ; au-dela, le jeton est refuse. */
+            expires_at: string;
+            /** @description Identifiant du jeton (suivi de l'etat, jamais le jeton). */
+            id: string;
+            /**
+             * @description Chaine de jonction `cj1_…` : URL directe du panneau, empreinte de sa
+             *     cle publique et jeton a usage unique.
+             */
+            join: string;
+        };
         /** @description Parametres › Zone de danger (proprietaire seulement). */
         DangerZone: {
             /** @description Nom de la GitHub App connectee. */
@@ -2578,6 +2632,19 @@ export interface components {
          * @enum {string}
          */
         IssueKind: "project_failed" | "project_down" | "server_unreachable";
+        /**
+         * @description Etat d'un jeton de jonction.
+         * @enum {string}
+         */
+        JoinTokenState: "pending" | "connecting" | "ready" | "expired";
+        /** @description Reponse de `GET /api/servers/join-tokens/{id}` (jamais le jeton). */
+        JoinTokenStatus: {
+            /** @description RFC 3339. */
+            expires_at: string;
+            /** @description Serveur cree, quand `status` vaut `ready`. */
+            server_id?: string | null;
+            status: components["schemas"]["JoinTokenState"];
+        };
         /** @description Indicateur du graphe. Sans source de donnees : total absent, serie vide. */
         KpiSeries: {
             /**
@@ -2806,6 +2873,27 @@ export interface components {
              * @description 32 Kio au plus ; obligatoire pour un secret.
              */
             value?: string | null;
+        };
+        /** @description Corps de `POST /api/servers/join-tokens`. */
+        NewJoinToken: {
+            /**
+             * Format: password
+             * @description Code du second facteur (application d'authentification ou code de
+             *     secours) : exige si le compte en a un.
+             */
+            code?: string | null;
+            /**
+             * @description Nom du futur serveur : 1 a 64 caracteres parmi lettres ASCII,
+             *     chiffres, `-`, `_` et `.` ; `local` est reserve ; unique (sans tenir
+             *     compte de la casse) parmi les serveurs distants non revoques et les
+             *     jetons en attente.
+             */
+            name: string;
+            /**
+             * Format: password
+             * @description Mot de passe du compte (re-authentification).
+             */
+            password: string;
         };
         /** @description Corps de `POST /api/projects`. */
         NewProject: {
@@ -7754,6 +7842,105 @@ export interface operations {
                 content?: never;
             };
             /** @description Projet, environnement ou variable introuvable */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    create_join_token: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Jeton CSRF de la session (obligatoire) */
+                "X-CSRF-Token"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewJoinToken"];
+            };
+        };
+        responses: {
+            /** @description Jeton cree */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreatedJoinToken"];
+                };
+            };
+            /** @description `invalid_credentials` (mot de passe incorrect), `second_factor_required` (code du second facteur absent) ou `invalid_code` */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Pas proprietaire, ou jeton CSRF absent ou invalide */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `link_not_reachable` (lien agent en boucle locale), `public_ip_unknown` (IP publique inconnue), `link_family_mismatch` (le lien n'ecoute pas la famille de l'IP publique), `too_many_pending` (10 jetons en attente au plus), `name_taken` (nom deja pris), `second_factor_unavailable` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Nom ou mot de passe invalide, ou nom reserve */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Trop de tentatives de mot de passe */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_join_token: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant du jeton */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Etat du jeton */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JoinTokenStatus"];
+                };
+            };
+            /** @description Pas proprietaire */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Jeton introuvable */
             404: {
                 headers: {
                     [name: string]: unknown;

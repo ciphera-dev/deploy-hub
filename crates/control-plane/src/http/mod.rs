@@ -23,6 +23,7 @@ pub mod projects;
 pub mod public_limit;
 pub mod redirect;
 pub mod security_headers;
+pub mod servers;
 pub mod settings;
 pub mod setup;
 pub mod team;

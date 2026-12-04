@@ -19,6 +19,7 @@ pub mod password;
 pub mod project_git;
 pub mod project_overview;
 pub mod projects;
+pub mod servers;
 pub mod settings;
 pub mod setup;
 pub mod system;
@@ -140,6 +141,8 @@ use utoipa::OpenApi;
         overview::get_overview,
         metrics::get_metrics,
         metrics::stream_metrics,
+        servers::create_join_token,
+        servers::get_join_token,
         panel_domain::get_panel_domain,
         panel_domain::put_panel_domain,
         panel_domain::confirm_panel_domain,
@@ -303,6 +306,10 @@ use utoipa::OpenApi;
         metrics::MetricsServer,
         metrics::ServerMetrics,
         metrics::LiveMetrics,
+        servers::NewJoinToken,
+        servers::CreatedJoinToken,
+        servers::JoinTokenState,
+        servers::JoinTokenStatus,
         panel_domain::PanelDomainStatus,
         panel_domain::PanelDomain,
         panel_domain::SetPanelDomain,
