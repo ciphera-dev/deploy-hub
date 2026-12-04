@@ -353,10 +353,10 @@ pub struct NodeFiles<'a> {
 /// lus dans des fichiers, sans commande externe. Un fichier illisible (autre
 /// systeme que Linux, tests) donne un champ vide, jamais une erreur.
 pub fn node_info(role: NodeRole) -> NodeInfo {
-    let read = |path: &str| std::fs::read_to_string(path).ok();
-    let os_release = read("/etc/os-release").or_else(|| read("/usr/lib/os-release"));
-    let hostname = read("/proc/sys/kernel/hostname");
-    let kernel = read("/proc/sys/kernel/osrelease");
+    let os_release = read_bounded(Path::new("/etc/os-release"))
+        .or_else(|| read_bounded(Path::new("/usr/lib/os-release")));
+    let hostname = read_bounded(Path::new("/proc/sys/kernel/hostname"));
+    let kernel = read_bounded(Path::new("/proc/sys/kernel/osrelease"));
     node_info_from(
         role,
         &NodeFiles {
@@ -366,6 +366,24 @@ pub fn node_info(role: NodeRole) -> NodeInfo {
         },
         std::env::consts::ARCH,
     )
+}
+
+/// Taille maximale lue d'un fichier d'informations du noeud. Ces fichiers
+/// sont ecrits par root et minuscules ; la borne evite seulement de charger
+/// un fichier anormalement gros.
+pub const MAX_NODE_FILE: usize = 64 * 1024;
+
+/// Lit au plus [`MAX_NODE_FILE`] octets d'un fichier en UTF-8 (pertes
+/// remplacees). `None` si le fichier est illisible (absent, autre systeme).
+fn read_bounded(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_NODE_FILE as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// [`node_info`] a partir du contenu des fichiers : chaque champ est nettoye
@@ -383,40 +401,73 @@ pub fn node_info_from(role: NodeRole, files: &NodeFiles<'_>, arch: &str) -> Node
 }
 
 /// `PRETTY_NAME` d'un os-release (a defaut `NAME`), sans ses guillemets ni
-/// ses echappements.
+/// ses echappements. Comme un shell : la derniere occurrence d'une cle gagne,
+/// et une valeur vide est ignoree (`PRETTY_NAME=""` bascule sur `NAME`).
 fn pretty_name(os_release: &str) -> Option<String> {
     let value = |key: &str| {
-        os_release.lines().find_map(|line| {
-            let (k, v) = line.trim().split_once('=')?;
-            (k == key).then(|| unquote(v.trim()))
-        })
+        os_release
+            .lines()
+            .rev()
+            .find_map(|line| {
+                let (k, v) = line.trim().split_once('=')?;
+                (k == key).then(|| unquote(v.trim()))
+            })
+            .filter(|v| !v.is_empty())
     };
     value("PRETTY_NAME").or_else(|| value("NAME"))
 }
 
+/// Retire les guillemets d'une valeur os-release. Les echappements `\` ne
+/// sont resolus qu'entre guillemets doubles (comme le shell) ; entre
+/// guillemets simples ou sans guillemets, la valeur est litterale.
 fn unquote(v: &str) -> String {
-    let inner = ['"', '\'']
-        .into_iter()
-        .find_map(|q| v.strip_prefix(q).and_then(|s| s.strip_suffix(q)))
-        .unwrap_or(v);
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(next) = chars.next() {
-                out.push(next);
+    if let Some(inner) = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else {
+                out.push(c);
             }
-        } else {
-            out.push(c);
         }
+        out
+    } else if let Some(inner) = v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        inner.to_string()
+    } else {
+        v.to_string()
     }
-    out
 }
 
-/// Champ de `NodeInfo` : sans espaces de bord ni caractere de controle, coupe
-/// a `MAX_NODE_INFO_FIELD` octets sur une frontiere UTF-8.
+/// Caractere de format Unicode (categorie Cf) ou separateur de ligne ou de
+/// paragraphe (Zl/Zp) : invisible ou bidirectionnel, retire d'un champ de
+/// `NodeInfo` pour qu'un agent ne puisse pas falsifier l'affichage du
+/// panneau (p. ex. U+202E, qui inverse le sens de lecture).
+fn is_format_or_separator(c: char) -> bool {
+    matches!(c,
+        '\u{061C}'
+        | '\u{180E}'
+        | '\u{200B}'..='\u{200F}'
+        | '\u{2028}'
+        | '\u{2029}'
+        | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{2069}'
+        | '\u{FEFF}'
+        | '\u{E0000}'..='\u{E007F}')
+}
+
+/// Champ de `NodeInfo` : caracteres de controle (Cc), de format (Cf) et
+/// separateurs de ligne retires, puis espaces de bord coupes, puis coupe a
+/// `MAX_NODE_INFO_FIELD` octets sur une frontiere UTF-8. Les donnees
+/// viennent d'un agent (non fiables) et seront affichees.
 pub fn clean_field(text: &str) -> String {
-    let mut out: String = text.trim().chars().filter(|c| !c.is_control()).collect();
+    let filtered: String = text
+        .chars()
+        .filter(|c| !c.is_control() && !is_format_or_separator(*c))
+        .collect();
+    let mut out = filtered.trim().to_string();
     if out.len() > MAX_NODE_INFO_FIELD {
         let mut end = MAX_NODE_INFO_FIELD;
         while !out.is_char_boundary(end) {
@@ -778,6 +829,53 @@ mod tests {
         );
         assert_eq!(pretty_name("NAME=Arch\n").as_deref(), Some("Arch"));
         assert_eq!(pretty_name("ID=x\n"), None);
+    }
+
+    #[test]
+    fn os_release_follows_shell_rules() {
+        // PRETTY_NAME vide : NAME.
+        assert_eq!(
+            pretty_name("PRETTY_NAME=\"\"\nNAME=Arch\n").as_deref(),
+            Some("Arch")
+        );
+        assert_eq!(
+            pretty_name("NAME=Arch\nPRETTY_NAME=\n").as_deref(),
+            Some("Arch")
+        );
+        // Derniere occurrence d'une cle.
+        assert_eq!(
+            pretty_name("PRETTY_NAME=A\nPRETTY_NAME=\"B\"\n").as_deref(),
+            Some("B")
+        );
+        // Entre guillemets simples, la barre oblique inverse est litterale.
+        assert_eq!(pretty_name("PRETTY_NAME='a\\b'\n").as_deref(), Some("a\\b"));
+    }
+
+    #[test]
+    fn node_files_are_read_with_a_bound() {
+        // `tempfile` n'est une dependance de test que sous Unix.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let path =
+            std::env::temp_dir().join(format!("ciphera-node-file-{}-{nanos}", std::process::id()));
+        std::fs::write(&path, vec![b'a'; 100 * 1024]).unwrap();
+        let read = read_bounded(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(read.map(|s| s.len()), Some(MAX_NODE_FILE));
+        assert_eq!(read_bounded(&path), None);
+    }
+
+    #[test]
+    fn invisible_and_bidirectional_characters_are_removed() {
+        // U+202E inverserait l'affichage : « srv-dorp » se lirait « srv-prod ».
+        assert_eq!(
+            clean_field("srv-\u{202E}dorp\u{200B}\u{FEFF}\u{2066}\u{E0041}\u{061C}\u{2028}"),
+            "srv-dorp"
+        );
+        // Nettoyage avant le retrait des espaces de bord.
+        assert_eq!(clean_field("x \u{7}"), "x");
+        assert_eq!(clean_field("\u{200F} x"), "x");
     }
 
     #[test]

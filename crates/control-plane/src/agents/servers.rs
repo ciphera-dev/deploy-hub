@@ -116,7 +116,11 @@ pub async fn set_issuer(
 
 /// Connexion acceptee de `id` : adresse distante (forme canonique : une
 /// adresse IPv4 recue en `::ffff:a.b.c.d` sur un lien ecoutant sur `::` est
-/// notee `a.b.c.d`), version du protocole negociee et `last_seen_at`.
+/// notee `a.b.c.d`), version du protocole negociee et `last_seen_at`. Les
+/// colonnes de `NodeInfo` (`hostname`, `os`, `kernel`, `arch`,
+/// `agent_version`) sont remises a `NULL` : celles d'une connexion
+/// precedente ne decrivent plus l'agent, et un agent v7 les remplit aussitot
+/// par `NodeInfo` (un agent v6 ne les remplit jamais, elles restent `NULL`).
 pub async fn record_connection(
     db: &PgPool,
     id: ServerId,
@@ -124,7 +128,8 @@ pub async fn record_connection(
     proto_version: u16,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE servers SET address = $2, proto_version = $3, last_seen_at = now() \
+        "UPDATE servers SET address = $2, proto_version = $3, last_seen_at = now(), \
+         hostname = NULL, os = NULL, kernel = NULL, arch = NULL, agent_version = NULL \
          WHERE id = $1",
     )
     .bind(id)
@@ -146,8 +151,9 @@ pub async fn record_disconnection(db: &PgPool, id: ServerId) -> Result<(), sqlx:
 
 /// Informations du noeud envoyees par l'agent (`NodeInfo`, deja passe par
 /// `validate`). Donnees non fiables, affichees par le panneau : caracteres
-/// de controle retires, champ vide stocke `NULL`. Le role declare n'est pas
-/// enregistre : `servers.role` vient de l'enrolement, pas de l'agent.
+/// de controle et de format retires, champ vide stocke `NULL`. Le role
+/// declare n'est pas enregistre : `servers.role` vient de l'enrolement, pas
+/// de l'agent.
 pub async fn record_node_info(
     db: &PgPool,
     id: ServerId,
@@ -168,12 +174,34 @@ pub async fn record_node_info(
     Ok(())
 }
 
-/// Champ de `NodeInfo` sans caractere de controle ni espaces de bord ;
-/// `None` s'il ne reste rien. La longueur est deja bornee par `validate`.
+/// Champ de `NodeInfo` affichable : barriere de confiance cote plan de
+/// controle. Retire les caracteres de controle (Cc) et les caracteres de
+/// format ou separateurs invisibles ou bidirectionnels (Cf, Zl, Zp) — dont
+/// U+202E, qui inverserait le sens de lecture dans le panneau — puis coupe
+/// les espaces de bord ; `None` s'il ne reste rien. La longueur est deja
+/// bornee par `validate`.
 fn clean(text: &str) -> Option<String> {
-    let out: String = text.chars().filter(|c| !c.is_control()).collect();
+    let out: String = text
+        .chars()
+        .filter(|c| !c.is_control() && !is_format_or_separator(*c))
+        .collect();
     let out = out.trim();
     (!out.is_empty()).then(|| out.to_string())
+}
+
+/// Caractere de format Unicode (Cf) ou separateur de ligne/paragraphe
+/// (Zl/Zp) : invisible ou bidirectionnel.
+fn is_format_or_separator(c: char) -> bool {
+    matches!(c,
+        '\u{061C}'
+        | '\u{180E}'
+        | '\u{200B}'..='\u{200F}'
+        | '\u{2028}'
+        | '\u{2029}'
+        | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{2069}'
+        | '\u{FEFF}'
+        | '\u{E0000}'..='\u{E007F}')
 }
 
 /// Enregistre le serveur local d'apres le certificat PEM de son agent.

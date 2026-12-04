@@ -3,7 +3,7 @@
 //! ou deux pendant une rotation ; aucune racine du systeme, aucune option
 //! pour desactiver la verification). Apres chaque (re)connexion : `Hello`,
 //! les informations du noeud (`NodeInfo`, en v7 seulement), puis l'etat
-//! courant (`State`).Le plan de controle envoie alors ses CA
+//! courant (`State`). Le plan de controle envoie alors ses CA
 //! (`ControlToAgent::TrustedCas`), adoptees si le lien reste joignable
 //! (voir `Identity::check_trusted`).
 //!
@@ -211,7 +211,8 @@ impl Agent {
             metrics: None,
             retry: DEFAULT_RETRY,
             version: AtomicU16::new(0),
-            // Seul l'agent du plan de controle existe pour l'instant.
+            // Seul l'agent du plan de controle existe pour l'instant ; la
+            // tache 9 (`ciphera-agent join`, mode noeud) passera `Node`.
             role: NodeRole::Control,
         })
     }

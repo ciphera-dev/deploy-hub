@@ -690,7 +690,24 @@ async fn agent_sends_node_info_once_connected_in_v7() {
     assert_eq!(row.arch.as_deref(), Some(std::env::consts::ARCH));
     assert!(row.agent_version.is_some());
     assert_eq!(row.proto_version, Some(i32::from(PROTO_VERSION)));
-    // Toujours connecte : rien d'hors limites ni de doublon.
+    // Une seule connexion : un `NodeInfo` en double ou hors limites fermerait
+    // le lien en PROTOCOL, l'agent se reconnecterait (50 ms) et renverrait
+    // `State`, et `last_seen_at` avancerait.
+    let quiet = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            match events.recv().await {
+                Ok((from, AgentToControl::State(_))) if from == id => return,
+                Ok(_) => {}
+                Err(_) => std::future::pending::<()>().await,
+            }
+        }
+    })
+    .await;
+    assert!(
+        quiet.is_err(),
+        "reconnexion de l'agent : State recu deux fois"
+    );
+    assert_eq!(link_columns(&db, id).await.last_seen, row.last_seen);
     assert!(link.registry.is_connected(id));
     runner.abort();
 }
@@ -872,6 +889,124 @@ async fn node_info_is_cleaned_before_storage() {
     assert_eq!(row.hostname.as_deref(), Some("srv[2J-1"));
     assert_eq!(row.os, None);
     assert_eq!(row.kernel.as_deref(), Some("6.12.48+deb13-amd64"));
+
+    // Caracteres invisibles et bidirectionnels : U+202E ferait lire
+    // « srv-dorp » comme « srv-prod » dans le panneau.
+    let info = NodeInfo {
+        hostname: "srv-\u{202E}dorp".into(),
+        os: "\u{200B}Debian\u{FEFF}\u{2066}\u{E0041}\u{061C}\u{2029} 13 \u{200F}".into(),
+        kernel: "\u{202A}\u{2060}".into(),
+        ..sample_node_info()
+    };
+    servers::record_node_info(&db, id, &info).await.unwrap();
+    let row = link_columns(&db, id).await;
+    assert_eq!(row.hostname.as_deref(), Some("srv-dorp"));
+    assert_eq!(row.os.as_deref(), Some("Debian 13"));
+    assert_eq!(row.kernel, None);
+}
+
+/// Etat d'abord, informations du noeud ensuite : accepte et enregistre.
+#[tokio::test]
+async fn node_info_after_state_is_stored() {
+    let (db, _guard) = common::database().await;
+    let ca = Ca::generate("instance").unwrap();
+    let link = start(&db, &ca);
+    let id = ServerId::new();
+    let (identity, cert_pem) = identity(&ca, &ca, id);
+    servers::register_local(&db, &cert_pem).await.unwrap();
+
+    let (conn, mut send, _recv, _) = connect_as(&link, &identity, id, 7).await;
+    let mut events = link.registry.subscribe();
+    codec::write_frame(&mut send, &AgentToControl::State(running()))
+        .await
+        .unwrap();
+    next_state(&mut events, id).await;
+    codec::write_frame(&mut send, &AgentToControl::NodeInfo(sample_node_info()))
+        .await
+        .unwrap();
+    let dbc = db.clone();
+    wait_for_async("NodeInfo apres State", || {
+        let db = dbc.clone();
+        async move { link_columns(&db, id).await.hostname.is_some() }
+    })
+    .await;
+    assert!(conn.close_reason().is_none());
+}
+
+/// Reconnexion sans `NodeInfo` (agent revenu en v6) : les informations de
+/// la connexion precedente sont effacees, elles ne decrivent plus l'agent.
+#[tokio::test]
+async fn reconnection_without_node_info_clears_previous_values() {
+    let (db, _guard) = common::database().await;
+    let ca = Ca::generate("instance").unwrap();
+    let link = start(&db, &ca);
+    let id = ServerId::new();
+    let (identity, cert_pem) = identity(&ca, &ca, id);
+    servers::register_local(&db, &cert_pem).await.unwrap();
+
+    let (conn, mut send, _recv, _) = connect_as(&link, &identity, id, 7).await;
+    codec::write_frame(&mut send, &AgentToControl::NodeInfo(sample_node_info()))
+        .await
+        .unwrap();
+    let dbc = db.clone();
+    wait_for_async("NodeInfo enregistre", || {
+        let db = dbc.clone();
+        async move { link_columns(&db, id).await.hostname.is_some() }
+    })
+    .await;
+    conn.close(0u32.into(), b"fin");
+    wait_until("deconnexion", || !link.registry.is_connected(id)).await;
+
+    let (_conn, _send, _recv, _) = connect_as(&link, &identity, id, 6).await;
+    let dbc = db.clone();
+    wait_for_async("reconnexion en v6 notee", || {
+        let db = dbc.clone();
+        async move { link_columns(&db, id).await.proto_version == Some(6) }
+    })
+    .await;
+    let row = link_columns(&db, id).await;
+    assert_eq!(
+        (
+            row.hostname,
+            row.os,
+            row.kernel,
+            row.arch,
+            row.agent_version
+        ),
+        (None, None, None, None, None)
+    );
+}
+
+/// Une ancienne connexion qui se termine apres l'arrivee de la nouvelle
+/// n'ecrase ni l'adresse, ni la version, ni `last_seen_at` de la nouvelle.
+#[tokio::test]
+async fn replaced_connection_does_not_overwrite_the_live_one() {
+    let (db, _guard) = common::database().await;
+    let ca = Ca::generate("instance").unwrap();
+    let link = start(&db, &ca);
+    let id = ServerId::new();
+    let (identity, cert_pem) = identity(&ca, &ca, id);
+    servers::register_local(&db, &cert_pem).await.unwrap();
+
+    let (old, _old_send, _old_recv, _) = connect_as(&link, &identity, id, 7).await;
+    wait_recorded(&db, id).await;
+    // Nouvelle connexion du meme agent, en v6 : l'ancienne est fermee.
+    let (new, _send, _recv, _) = connect_as(&link, &identity, id, 6).await;
+    tokio::time::timeout(WAIT, old.closed()).await.unwrap();
+    let dbc = db.clone();
+    wait_for_async("nouvelle connexion notee", || {
+        let db = dbc.clone();
+        async move { link_columns(&db, id).await.proto_version == Some(6) }
+    })
+    .await;
+    let live = link_columns(&db, id).await;
+    // Laisse a l'ancienne connexion le temps de finir (deconnexion).
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let after = link_columns(&db, id).await;
+    assert_eq!(after.proto_version, Some(6));
+    assert_eq!(after.last_seen, live.last_seen, "{after:?}");
+    assert!(link.registry.is_connected(id));
+    assert!(new.close_reason().is_none());
 }
 
 #[tokio::test]

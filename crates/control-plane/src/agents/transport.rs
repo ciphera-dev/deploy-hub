@@ -23,10 +23,19 @@
 //! lien est recharge et les agents reconnectes ([`apply_trust_change`]).
 //!
 //! Suivi en base (`servers`) : a la connexion, adresse distante (forme
-//! canonique), version negociee et `last_seen_at` ; a la reception de
-//! `NodeInfo` (v7, une fois par connexion, sinon fermeture `PROTOCOL`), les
-//! informations du noeud, qui ne sont pas diffusees aux abonnes du
-//! registre ; a la deconnexion, `last_seen_at`.
+//! canonique), version negociee et `last_seen_at` (et remise a `NULL` des
+//! colonnes de `NodeInfo`, qu'un agent v7 remplit aussitot) ; a la reception
+//! de `NodeInfo` (v7, une fois par connexion, sinon fermeture `PROTOCOL`),
+//! les informations du noeud, qui ne sont pas diffusees aux abonnes du
+//! registre ; a la deconnexion, `last_seen_at`. Chaque ecriture est sautee
+//! si la connexion a deja ete remplacee par une plus recente du meme agent
+//! (elle ecraserait l'etat de la vivante).
+//!
+//! `last_seen_at` est « derniere connexion ou deconnexion observee », pas un
+//! battement de coeur : il n'est pas mis a jour si le service s'arrete
+//! brutalement (les taches de connexion tombent avec le runtime). Le statut
+//! en ligne se lit sur `AgentRegistry::is_connected`, jamais sur
+//! `last_seen_at`.
 //!
 //! Livraison : `State` est un instantane complet de l'agent, renvoye a
 //! chaque connexion (idempotent) ; `DeployProgress` et `LogLine` sont livres
@@ -621,7 +630,7 @@ async fn handle(
     let Some((conn, (id, fingerprint, leaf))) = handshake(incoming, db, timeout).await else {
         return;
     };
-    let Some(_connection_permit): Option<ConnectionPermit> = admission.try_establish(remote.ip())
+    let Some(connection_permit): Option<ConnectionPermit> = admission.try_establish(remote.ip())
     else {
         tracing::warn!(
             "lien agents : agent {id} refuse ({remote}), {} agents connectes",
@@ -704,9 +713,14 @@ async fn handle(
         }
     }
     tracing::info!("lien agents : agent {id} connecte ({remote}, protocole v{negotiated})");
-    // Adresse (forme canonique), version et derniere connexion ; un echec
-    // n'empeche pas la connexion.
-    if let Err(e) = servers::record_connection(db, id, conn.remote_address().ip(), negotiated).await
+    // Adresse (forme canonique), version et derniere connexion. Seulement si
+    // cette connexion est toujours la courante du registre : une connexion
+    // deja remplacee par une plus recente du meme agent (nouvelle adresse NAT
+    // apres une coupure) ne doit pas ecraser l'etat de la vivante. Un echec
+    // SQL n'empeche pas la connexion.
+    if registry.is_current(id, generation)
+        && let Err(e) =
+            servers::record_connection(db, id, conn.remote_address().ip(), negotiated).await
     {
         tracing::error!("lien agents : connexion de {id} non notee : {e}");
     }
@@ -789,7 +803,12 @@ async fn handle(
                         break;
                     }
                     node_info_seen = true;
-                    if let Err(e) = servers::record_node_info(db, id, info).await {
+                    // Seulement si cette connexion est toujours la courante
+                    // (voir `record_connection`) : une connexion remplacee ne
+                    // ressuscite pas des informations sur la vivante.
+                    if registry.is_current(id, generation)
+                        && let Err(e) = servers::record_node_info(db, id, info).await
+                    {
                         tracing::error!(
                             "lien agents : informations du noeud de {id} non enregistrees : {e}"
                         );
@@ -820,9 +839,16 @@ async fn handle(
         }
     }
     writer.abort();
+    // Cette connexion est-elle encore la courante ? (teste avant `detach`,
+    // qui retire le slot.) Une connexion deja remplacee n'ecrit pas la
+    // deconnexion : elle ecraserait `last_seen_at` de la vivante.
+    let was_current = registry.is_current(id, generation);
     registry.detach(id, generation);
     close(&conn, error_code::NONE, "fin");
-    if let Err(e) = servers::record_disconnection(db, id).await {
+    // Place de connexion rendue avant l'ecriture : une base lente ne garde
+    // pas le permis apres la fermeture reelle du lien.
+    drop(connection_permit);
+    if was_current && let Err(e) = servers::record_disconnection(db, id).await {
         tracing::error!("lien agents : deconnexion de {id} non notee : {e}");
     }
     tracing::info!("lien agents : agent {id} deconnecte");

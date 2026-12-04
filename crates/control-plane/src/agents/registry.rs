@@ -158,6 +158,16 @@ impl AgentRegistry {
         self.agents().get(&server).map(|slot| slot.version)
     }
 
+    /// Vrai si la connexion courante de `server` est bien `generation`
+    /// (celle renvoyee par `attach`) : une connexion remplacee par une plus
+    /// recente ne doit plus ecrire l'etat du serveur (adresse, version,
+    /// derniere connexion).
+    pub(crate) fn is_current(&self, server: ServerId, generation: u64) -> bool {
+        self.agents()
+            .get(&server)
+            .is_some_and(|slot| slot.generation == generation)
+    }
+
     fn link_errors(&self) -> MutexGuard<'_, HashMap<ServerId, String>> {
         self.inner
             .link_errors
