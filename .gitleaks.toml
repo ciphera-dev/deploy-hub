@@ -1,0 +1,63 @@
+# Configuration de gitleaks (.github/workflows/secrets.yml) : regles par
+# defaut de gitleaks, plus des exceptions pour les faux positifs connus du
+# depot. Chaque exception dit pourquoi la valeur n'est pas un secret ; elle
+# vise une valeur precise ou un fichier precis, jamais un dossier entier de
+# code. Toute modification de ce fichier se relit comme du code de securite.
+
+title = "Ciphera"
+
+[extend]
+useDefault = true
+
+# Valeurs factices des tests, choisies pour etre reconnaissables : suites
+# alphabetiques, mots TEST/NEVER/Fixture, vecteurs de test publics des RFC.
+[[allowlists]]
+description = "Valeurs factices des tests et vecteurs de test publics"
+regexes = [
+  # Faux secret des tests de masquage des journaux (agent, plan de controle).
+  '''AbCdEfGhIjKlMnOpQrStUvWxYz0123456789''',
+  # Faux jetons de lien (invitation, reinitialisation, verification) des
+  # tests du panneau.
+  '''testEfGhIjKlMnOpQrStUvWxYz0123456789''',
+  # Faux jeton de deploy hook des maquettes MSW du panneau.
+  '''dh_testFixtureNotASecret''',
+  # Graine TOTP du vecteur de test de la RFC 6238 ("12345678901234567890" en base32).
+  '''^GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ$''',
+  # Nonce d'exemple de la RFC 6455 (Sec-WebSocket-Key des tests du proxy).
+  '''^dGhlIHNhbXBsZSBub25jZQ==$''',
+  # Jetons et mots de passe factices des tests (install/tests/display.sh,
+  # tests ws_logs et notifications, parcours golden-path du panneau).
+  '''^SECRETjeton_123-abc$''',
+  '''^hunter2-long-secret$''',
+  '''^sk-live-NEVER-MAILED$''',
+  '''^golden-path-2026-test-secret$''',
+  # Noms de conteneurs Compose des tests de l'agent.
+  '''^(?:cid-)?shop-production-[a-z]+-[0-9]+$''',
+  # Cle PUBLIQUE minisign (RW + 54 caracteres base64, 56 au total) : cle de
+  # test install/tests/ciphera-test.pub et cle de production publiee. Une cle
+  # secrete minisign est bien plus longue et reste detectee.
+  '''^RW[A-Za-z0-9+/]{54}$''',
+]
+
+# Empreintes SHA-256 (64 caracteres hexadecimaux) du verrou du kit de
+# securite : valeurs publiques, verifiees par `design-to-dev security-kit
+# verify`. Exception limitee a ce fichier.
+[[allowlists]]
+description = "Empreintes SHA-256 du verrou du kit de securite"
+condition = "AND"
+paths = ['''(?:^|/)\.claude/security-kit\.lock\.json$''']
+regexes = ['''^[0-9a-f]{64}$''']
+
+# Skills du kit de securite : documentation tierce epinglee par empreinte
+# (security-kit.lock.json), qui decrit des formats de secrets avec des
+# exemples factices. Ne se modifie pas a la main.
+[[allowlists]]
+description = "Documentation tierce des skills du kit de securite"
+paths = ['''(?:^|/)\.claude/skills/''']
+
+# Maquettes de l'export design : la « cle privee » affichee est une chaine
+# assemblee au hasard dans le navigateur ('...' + body + '...'), pas une cle.
+[[allowlists]]
+description = "Cle SSH factice generee par les maquettes"
+targetRules = ["private-key"]
+paths = ['''(?:^|/)prototypes/(?:dashboard/ServersPage\.jsx|vendor/ds-bundle\.js)$''']

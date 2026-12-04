@@ -24,6 +24,9 @@ export default defineConfig({
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
   build: {
     outDir: "dist",
+    // Aucune carte de sources : dist est embarque tel quel dans le binaire et
+    // servi sous /assets/ (D2, revue vue de l'attaquant ; verifie en CI).
+    sourcemap: false,
     // La CSP (font-src retombe sur default-src 'self') refuse les polices en data: :
     // elles restent des fichiers sous /assets/, jamais inlinees.
     assetsInlineLimit: (filePath) => (/\.(woff2?|ttf|otf|eot)$/i.test(filePath) ? false : undefined),
