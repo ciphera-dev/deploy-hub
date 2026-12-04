@@ -426,6 +426,19 @@ fn issued_log(data: &Path) -> String {
     std::fs::read_to_string(data.join(signer::ISSUED_LOG)).unwrap_or_default()
 }
 
+/// Registre root des enrolements (`ca/enrolled`).
+fn registry(config: &Path) -> String {
+    std::fs::read_to_string(config.join(signer::ENROLLED_REGISTRY)).unwrap_or_default()
+}
+
+/// Lignes `enroll` du registre pour `id`.
+fn enrolled_lines(config: &Path, id: ServerId) -> usize {
+    registry(config)
+        .lines()
+        .filter(|l| l.contains(" enroll ") && l.contains(&format!("server={id} ")))
+        .count()
+}
+
 /// Instance prete a signer, agent distant qui a genere sa cle et sa CSR,
 /// jeton consomme par cette cle (etat laisse par la route d'enrolement).
 struct Enroll {
@@ -500,6 +513,7 @@ impl Enroll {
         assert_eq!(token_issue(&self.db, self.token).await, (false, None));
         assert!(issued_log(&self.data.0).is_empty());
         assert!(!server_exists(&self.db, self.id).await);
+        assert_eq!(enrolled_lines(&self.dir.0, self.id), 0, "rien d'inscrit");
     }
 }
 
@@ -566,6 +580,21 @@ async fn enroll_request_is_signed_for_a_consumed_token() {
     );
     assert!(!log.contains(&e.token.to_string()), "jamais le jeton");
     assert!(!log.contains("BEGIN"), "jamais la CSR ni le certificat");
+
+    // Registre root : une ligne `enroll` pour cet identifiant et cette cle.
+    let registry = registry(&e.dir.0);
+    let lines: Vec<&str> = registry.lines().collect();
+    assert_eq!(lines.len(), 1, "{registry}");
+    let fields: Vec<&str> = lines[0].split(' ').collect();
+    assert!(fields[0].parse::<jiff::Timestamp>().is_ok(), "{registry}");
+    assert_eq!(
+        &fields[1..],
+        [
+            "enroll",
+            format!("server={}", e.id).as_str(),
+            format!("key={}", pki::fingerprint_sha256(e.key.public_key_der())).as_str()
+        ]
+    );
 }
 
 /// Jeton inconnu, ou pas encore utilise (aucune cle liee) : refuse.
@@ -844,7 +873,9 @@ async fn enroll_with_a_key_already_enrolled_is_refused() {
         .await;
     assert!(report.signed.is_empty(), "{report:?}");
     assert!(
-        report.refused[0].1.contains("cle publique deja certifiee"),
+        report.refused[0]
+            .1
+            .contains("cle publique deja enrolee (registre)"),
         "{report:?}"
     );
     assert_eq!(token_issue(&e.db, token).await, (false, None));
@@ -896,6 +927,276 @@ async fn issued_log_is_private_and_never_follows_a_link() {
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
     assert_eq!(mode, 0o600);
     assert_eq!(issued_log(&e.data.0).lines().count(), 1);
+}
+
+// --- Registre root des enrolements (revue T05, I1 et M3) ---------------------
+
+/// Nouveau jeton consomme par `key` pour le serveur `id`.
+async fn consumed_token(db: &sqlx::PgPool, id: ServerId, key: &pki::AgentKey) -> uuid::Uuid {
+    insert_token(
+        db,
+        &Token {
+            server_id: id,
+            used: true,
+            spki_sha256: Some(pki::fingerprint_sha256(key.public_key_der())),
+            expires_in: 3000.0,
+        },
+    )
+    .await
+}
+
+/// Service compromis : il efface la ligne `servers` et le jeton d'un
+/// serveur enrole, puis fabrique un jeton pour le meme identifiant (cle a
+/// lui) ou pour un identifiant neuf avec la meme cle. Le registre root fait
+/// foi : refuse, rien d'emis ni d'inscrit.
+#[tokio::test]
+async fn enrolled_id_is_refused_even_after_the_database_is_erased() {
+    let e = Enroll::new().await;
+    assert_eq!(e.sign(&e.request()).await.signed.len(), 1);
+    sqlx::query("DELETE FROM join_tokens")
+        .execute(&e.db)
+        .await
+        .unwrap();
+    assert!(!server_exists(&e.db, e.id).await);
+    let before = registry(&e.dir.0);
+
+    let attacker = pki::AgentKey::generate().unwrap();
+    let token = consumed_token(&e.db, e.id, &attacker).await;
+    let request = CertRequest::enroll(e.id, token, &attacker.csr_pem().unwrap()).unwrap();
+    let report = e.sign(&request).await;
+    assert!(report.signed.is_empty(), "{report:?}");
+    assert!(
+        report.refused[0].1.contains("deja enrole (registre)"),
+        "{report:?}"
+    );
+    assert_eq!(token_issue(&e.db, token).await, (false, None));
+
+    // Meme cle, identifiant neuf.
+    let other = ServerId::new();
+    let token = consumed_token(&e.db, other, &e.key).await;
+    let report = e
+        .sign(&CertRequest::enroll(other, token, &e.csr).unwrap())
+        .await;
+    assert!(
+        report.refused[0]
+            .1
+            .contains("cle publique deja enrolee (registre)"),
+        "{report:?}"
+    );
+    assert_eq!(token_issue(&e.db, token).await, (false, None));
+    assert_eq!(registry(&e.dir.0), before, "rien d'inscrit");
+    assert_eq!(issued_log(&e.data.0).lines().count(), 1);
+}
+
+/// Identifiant de l'agent local (certificat `agents/local.crt` emis par la
+/// CA) : refuse, meme sans ligne `servers` ; l'agent local est inscrit au
+/// registre (ligne `local`) au premier passage et y reste, meme si le
+/// service remplace ensuite `agents/local.crt`.
+#[tokio::test]
+async fn local_agent_id_is_refused() {
+    let e = Enroll::new().await;
+    let local = ServerId::new();
+    let local_key = pki::AgentKey::generate().unwrap();
+    let cert =
+        e.ca.issue_agent_cert(local, local_key.public_key_der())
+            .unwrap();
+    let local_crt = e.dir.0.join(servers::LOCAL_AGENT_CERT);
+    std::fs::write(&local_crt, &cert.cert_pem).unwrap();
+    assert_eq!(signer::seed_enrolled(&e.dir.0).unwrap(), Some(local));
+    assert_eq!(
+        signer::seed_enrolled(&e.dir.0).unwrap(),
+        Some(local),
+        "une fois"
+    );
+    assert_eq!(
+        registry(&e.dir.0)
+            .lines()
+            .filter(|l| l.contains(" local "))
+            .count(),
+        1
+    );
+
+    // Service compromis : certificat local remplace par celui d'un autre
+    // identifiant ; le registre garde le vrai.
+    let decoy =
+        e.ca.issue_agent_cert(ServerId::new(), local_key.public_key_der())
+            .unwrap();
+    std::fs::write(&local_crt, &decoy.cert_pem).unwrap();
+    let attacker = pki::AgentKey::generate().unwrap();
+    let token = consumed_token(&e.db, local, &attacker).await;
+    let request = CertRequest::enroll(local, token, &attacker.csr_pem().unwrap()).unwrap();
+    let report = e.sign(&request).await;
+    assert!(report.signed.is_empty(), "{report:?}");
+    assert!(
+        report.refused[0].1.contains("de l'agent local"),
+        "{report:?}"
+    );
+    assert_eq!(token_issue(&e.db, token).await, (false, None));
+    assert_eq!(enrolled_lines(&e.dir.0, local), 0);
+}
+
+/// Premier passage avec `agents/local.crt` : l'agent local est inscrit
+/// avant tout enrolement, qui reste possible pour un autre identifiant.
+#[tokio::test]
+async fn local_agent_is_seeded_on_first_enroll() {
+    let e = Enroll::new().await;
+    let local = ServerId::new();
+    let local_key = pki::AgentKey::generate().unwrap();
+    let cert =
+        e.ca.issue_agent_cert(local, local_key.public_key_der())
+            .unwrap();
+    std::fs::write(e.dir.0.join(servers::LOCAL_AGENT_CERT), &cert.cert_pem).unwrap();
+    assert_eq!(e.sign(&e.request()).await.signed.len(), 1);
+    let registry = registry(&e.dir.0);
+    let kinds: Vec<&str> = registry
+        .lines()
+        .map(|l| l.split(' ').nth(1).unwrap())
+        .collect();
+    assert_eq!(kinds, ["local", "enroll"], "{registry}");
+    assert!(registry.contains(&format!("server={local} ")));
+}
+
+/// Deux enrolements distincts : deux lignes ajoutees au registre.
+#[tokio::test]
+async fn two_enrollments_are_both_registered() {
+    let e = Enroll::new().await;
+    assert_eq!(e.sign(&e.request()).await.signed.len(), 1);
+    let second = ServerId::new();
+    let key = pki::AgentKey::generate().unwrap();
+    let token = consumed_token(&e.db, second, &key).await;
+    let report = e
+        .sign(&CertRequest::enroll(second, token, &key.csr_pem().unwrap()).unwrap())
+        .await;
+    assert_eq!(report.signed, vec![second.to_string()], "{report:?}");
+    assert_eq!(enrolled_lines(&e.dir.0, e.id), 1);
+    assert_eq!(enrolled_lines(&e.dir.0, second), 1);
+    assert_eq!(registry(&e.dir.0).lines().count(), 2);
+    assert_eq!(issued_log(&e.data.0).lines().count(), 2);
+}
+
+/// Registre illisible (contenu non UTF-8, ligne mal formee, dossier a sa
+/// place) : refus, rien d'emis.
+#[tokio::test]
+async fn unreadable_registry_refuses_enrollment() {
+    let e = Enroll::new().await;
+    let path = e.dir.0.join(signer::ENROLLED_REGISTRY);
+    for content in [
+        &b"\xff\xfe\n"[..],
+        b"pas une ligne\n",
+        b"2026-12-04T00:00:00Z enroll",
+    ] {
+        std::fs::write(&path, content).unwrap();
+        e.assert_refused(&e.request(), "registre des enrolements")
+            .await;
+        assert_eq!(std::fs::read(&path).unwrap(), content, "registre intact");
+    }
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    e.assert_refused(&e.request(), "registre des enrolements")
+        .await;
+    std::fs::remove_dir(&path).unwrap();
+    assert_eq!(e.sign(&e.request()).await.signed.len(), 1);
+}
+
+/// Registre remplace par un lien symbolique, ou fichier qui n'est pas celui
+/// du signataire (0644, deux liens durs) : refus sans suivre le lien, rien
+/// d'emis.
+#[cfg(unix)]
+#[tokio::test]
+async fn registry_link_or_foreign_file_refuses_enrollment() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = Enroll::new().await;
+    let path = e.dir.0.join(signer::ENROLLED_REGISTRY);
+    let elsewhere = common::TempDir::new();
+    let target = elsewhere.0.join("cible");
+    std::fs::write(&target, "").unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    e.assert_refused(&e.request(), "registre des enrolements")
+        .await;
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "");
+    std::fs::remove_file(&path).unwrap();
+
+    std::fs::write(&path, "").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    e.assert_refused(&e.request(), "registre des enrolements")
+        .await;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let second = elsewhere.0.join("second-lien");
+    std::fs::hard_link(&path, &second).unwrap();
+    e.assert_refused(&e.request(), "registre des enrolements")
+        .await;
+    std::fs::remove_file(&second).unwrap();
+    assert_eq!(e.sign(&e.request()).await.signed.len(), 1);
+}
+
+/// Journal d'emission preexistant qui n'est pas celui du signataire (0644,
+/// deux liens durs) : refus, rien d'emis ni d'inscrit.
+#[cfg(unix)]
+#[tokio::test]
+async fn foreign_issued_log_refuses_enrollment() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = Enroll::new().await;
+    let path = e.data.0.join(signer::ISSUED_LOG);
+    std::fs::write(&path, "").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    e.assert_refused(&e.request(), "journal d'emission").await;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let elsewhere = common::TempDir::new();
+    let second = elsewhere.0.join("second-lien");
+    std::fs::hard_link(&path, &second).unwrap();
+    e.assert_refused(&e.request(), "journal d'emission").await;
+}
+
+/// Reponse impossible a ecrire apres la validation (un dossier non vide
+/// occupe `<id>.crt`) : l'enrolement est rapporte « emis, reponse non
+/// ecrite », pas refuse ; le certificat est dans le jeton et au registre.
+#[tokio::test]
+async fn unwritten_response_is_reported_as_issued() {
+    let e = Enroll::new().await;
+    let blocker = response_path(&e.data.0, &e.id.to_string());
+    std::fs::create_dir_all(&blocker).unwrap();
+    std::fs::write(blocker.join("x"), "x").unwrap();
+    let report = e.sign(&e.request()).await;
+    assert!(report.signed.is_empty(), "{report:?}");
+    assert!(report.refused.is_empty(), "{report:?}");
+    assert_eq!(report.issued_unwritten.len(), 1, "{report:?}");
+    assert_eq!(report.issued_unwritten[0].0, e.id.to_string());
+    assert!(
+        report.issued_unwritten[0]
+            .1
+            .contains("join_tokens.cert_pem")
+    );
+    let (issued, cert) = token_issue(&e.db, e.token).await;
+    assert!(issued && cert.is_some());
+    assert_eq!(enrolled_lines(&e.dir.0, e.id), 1);
+}
+
+/// Demande `link` ou `panel` portant des champs d'enrolement : refusee.
+#[tokio::test]
+async fn own_requests_with_enroll_fields_are_refused() {
+    let e = Enroll::new().await;
+    for (usage, crt) in [
+        (Usage::Link, transport::LINK_CRT),
+        (Usage::Panel, certs::PANEL_CRT),
+    ] {
+        let pem = std::fs::read_to_string(e.dir.0.join(crt)).unwrap();
+        let mut request = CertRequest::own(usage, &pem).unwrap();
+        request.csr_pem = Some(e.csr.clone());
+        let report = e.sign(&request).await;
+        assert!(report.signed.is_empty(), "{report:?}");
+        assert!(
+            report.refused[0].1.contains("champs d'enrolement"),
+            "{report:?}"
+        );
+        let mut request = CertRequest::own(usage, &pem).unwrap();
+        request.join_token_id = Some(e.token);
+        let report = e.sign(&request).await;
+        assert!(
+            report.refused[0].1.contains("champs d'enrolement"),
+            "{report:?}"
+        );
+        assert!(!response_path(&e.data.0, &request.name()).exists());
+    }
 }
 
 /// Non-regression : un renouvellement d'agent ecrit par une version

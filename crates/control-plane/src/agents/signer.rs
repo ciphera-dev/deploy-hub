@@ -38,8 +38,12 @@
 //!    `public_key_sha256` = empreinte de la cle canonique de la CSR ; puis,
 //!    dans une transaction, ligne `join_tokens` verrouillee de cet
 //!    identifiant, du meme serveur, utilisee, liee a cette empreinte, sans
-//!    certificat emis, echue depuis moins de 10 minutes ; aucune ligne
-//!    `servers` de cet identifiant ; cle jamais certifiee par un autre jeton.
+//!    certificat emis, echue depuis moins de [`ENROLL_GRACE`] ; aucune
+//!    ligne `servers` de cet identifiant ; puis le **registre root**
+//!    [`ENROLLED_REGISTRY`] (`ca/enrolled`, hors de portee du service,
+//!    verrouille pendant tout l'enrolement) : identifiant autre que celui de
+//!    l'agent local, jamais enrole, cle jamais enrolee ; enfin, en base, cle
+//!    jamais certifiee par un autre jeton.
 //!    Le certificat est toujours celui de [`pki::Ca::issue_agent_cert`]
 //!    (SAN `urn:ciphera:agent:<id>`, usage client) : jamais de certificat
 //!    serveur, rien n'est repris de la CSR hors de la cle. Rejeu : le
@@ -47,13 +51,18 @@
 //!    (`UPDATE ... WHERE issued_at IS NULL`, une ligne exactement) dans la
 //!    meme transaction ; une seconde demande pour ce jeton est refusee, la
 //!    reponse deja ecrite reste la seule. La ligne `servers` est creee par
-//!    le service a la releve de la reponse. Chaque certificat d'enrolement
-//!    ajoute une ligne a `<data_dir>/cert-issued.log` ([`ISSUED_LOG`]) avant
-//!    la validation de la transaction : aucun certificat sans trace. Un
-//!    service compromis, qui possede la base, peut fabriquer un jeton et
-//!    obtenir un certificat d'**agent** pour une cle a lui (limite ecrite
-//!    dans `docs/security/threat-model.md`), jamais un certificat serveur
-//!    ni la cle de la CA.
+//!    le service a la releve de la reponse. Avant la validation de la
+//!    transaction, l'identifiant et la cle sont inscrits au registre, puis
+//!    une ligne est ajoutee a `<data_dir>/cert-issued.log` ([`ISSUED_LOG`]) :
+//!    si l'un echoue, rien n'est emis. Reponse non ecrite apres la
+//!    validation : enrolement « emis, reponse non ecrite »
+//!    ([`SignReport::issued_unwritten`]), certificat dans
+//!    `join_tokens.cert_pem`. Un service compromis, qui possede la base,
+//!    peut fabriquer un jeton et obtenir un certificat d'**agent** pour un
+//!    identifiant **neuf** et une cle a lui (limite ecrite dans
+//!    `docs/security/threat-model.md`), jamais pour un identifiant deja
+//!    enrole ou celui de l'agent local, jamais un certificat serveur ni la
+//!    cle de la CA.
 //! 4. La reponse `<data_dir>/cert-responses/<nom>.crt` (dossier root, groupe
 //!    du service, 0750 ; fichier 0640) porte l'identifiant de la demande en
 //!    premiere ligne, puis le certificat PEM ([`read_response`]) ; la demande
@@ -101,6 +110,18 @@ pub const REJECTED_DIR: &str = "cert-rejected";
 /// donnees (root 0600, ajout seulement) : une ligne
 /// `<date RFC 3339> enroll server=<id> cert=<empreinte> key=<empreinte>`.
 pub const ISSUED_LOG: &str = "cert-issued.log";
+/// Registre root des identifiants et cles enroles (`ca/enrolled`, relatif au
+/// dossier de configuration ; root 0600, ajout seulement, dans `ca/` que le
+/// service ne peut ni lire en dehors de `ca.crt` ni modifier) : une ligne
+/// `<date RFC 3339> <local|enroll> server=<id> key=<empreinte de la cle>`.
+/// Il fait foi pour l'enrolement, la base n'etant qu'une coherence.
+pub const ENROLLED_REGISTRY: &str = "ca/enrolled";
+/// Taille maximale du registre (environ 30 000 enrolements).
+pub const MAX_REGISTRY_BYTES: u64 = 4 * 1024 * 1024;
+/// Delai pendant lequel un jeton echu reste signable (signature en retard
+/// sur la route d'enrolement). Meme valeur que `agents::enroll::ENROLL_GRACE`
+/// (tache 6) : une seule des deux constantes sera gardee a l'integration.
+pub const ENROLL_GRACE: std::time::Duration = std::time::Duration::from_secs(600);
 /// Taille maximale d'une demande ou d'une reponse. Une demande
 /// d'enrolement porte une CSR d'au plus [`pki::MAX_CSR_PEM_BYTES`] (4 Kio) :
 /// meme echappee en JSON (fins de ligne), elle reste sous 8 Kio.
@@ -759,6 +780,11 @@ pub struct SignReport {
     /// Entrees impossibles a supprimer (nom non UTF-8, dossier non vide...)
     /// : nom lisible et ce qui en a ete fait.
     pub set_aside: Vec<(String, String)>,
+    /// Enrolements dont le certificat est emis (note dans
+    /// `join_tokens.cert_pem`, inscrit au registre) mais dont la reponse
+    /// fichier n'a pas pu etre ecrite : nom et raison. Le service le sert
+    /// depuis la base.
+    pub issued_unwritten: Vec<(String, String)>,
 }
 
 #[derive(Debug)]
@@ -891,7 +917,8 @@ pub async fn sign_requests(
         let outcome = sign_one(db, &cas, config_dir, &dirs, &name, &file).await;
         clear(&data, &requests, OsStr::new(&file), &mut report);
         match outcome {
-            Ok(()) => report.signed.push(name),
+            Ok(Signed::Written) => report.signed.push(name),
+            Ok(Signed::Unwritten(why)) => report.issued_unwritten.push((name, why)),
             Err(why) => report.refused.push((name, why)),
         }
     }
@@ -935,6 +962,15 @@ fn enroll_fields(request: &CertRequest) -> Result<(ServerId, Uuid, &str), String
     }
 }
 
+/// Issue d'une demande signee.
+enum Signed {
+    /// Reponse ecrite.
+    Written,
+    /// Enrolement : certificat emis et valide en base, reponse non ecrite
+    /// (raison).
+    Unwritten(String),
+}
+
 async fn sign_one(
     db: &PgPool,
     cas: &Cas,
@@ -942,7 +978,7 @@ async fn sign_one(
     dirs: &Dirs<'_>,
     name: &str,
     file: &str,
-) -> Result<(), String> {
+) -> Result<Signed, String> {
     if !valid_name(name) {
         return Err("nom de demande invalide".into());
     }
@@ -974,18 +1010,30 @@ async fn sign_one(
         }
         (Usage::Enroll, _, _) => match enroll {
             Some((id, token, csr)) => {
-                sign_enroll_request(db, cas, dirs.data, id, token, csr, &request).await?
+                let ctx = EnrollCtx {
+                    db,
+                    cas,
+                    config_dir,
+                    data: dirs.data,
+                };
+                sign_enroll_request(&ctx, id, token, csr, &request).await?
             }
             None => return Err("champs incoherents avec l'usage".into()),
         },
         _ => return Err("champs incoherents avec l'usage".into()),
     };
-    dirs.responses
-        .write_atomic(
-            &format!("{name}.crt"),
-            response_text(request.request_id, &cert_pem).as_bytes(),
-        )
-        .map_err(|e| format!("reponse non ecrite : {e}"))
+    let written = dirs.responses.write_atomic(
+        &format!("{name}.crt"),
+        response_text(request.request_id, &cert_pem).as_bytes(),
+    );
+    match written {
+        Ok(()) => Ok(Signed::Written),
+        // Enrolement deja valide en base : emis, pas refuse.
+        Err(e) if request.usage == Usage::Enroll => Ok(Signed::Unwritten(format!(
+            "reponse non ecrite : {e} ; certificat dans join_tokens.cert_pem"
+        ))),
+        Err(e) => Err(format!("reponse non ecrite : {e}")),
+    }
 }
 
 async fn sign_agent_request(
@@ -1040,14 +1088,166 @@ struct TokenState {
     fresh: bool,
 }
 
-/// Premier certificat d'un agent distant (voir le module) : CSR, jeton
-/// consomme par la meme cle, serveur pas encore enregistre ; certificat
-/// note dans le jeton et au journal d'emission dans la transaction qui a
-/// verifie le jeton. Les raisons de refus ne citent ni la CSR ni le jeton.
-async fn sign_enroll_request(
-    db: &PgPool,
+/// Contexte d'un enrolement.
+struct EnrollCtx<'a> {
+    db: &'a PgPool,
+    cas: &'a Cas,
+    config_dir: &'a Path,
+    data: &'a fsio::Dir,
+}
+
+/// Ligne du registre des enrolements.
+#[derive(Debug, PartialEq, Eq)]
+struct Enrolled {
+    /// Agent local (`local`) ou serveur enrole (`enroll`).
+    local: bool,
+    server: ServerId,
+    key: String,
+}
+
+/// Empreinte `AB:CD:...` (32 octets, majuscules).
+fn is_fingerprint(s: &str) -> bool {
+    s.len() == 95
+        && s.split(':')
+            .all(|b| b.len() == 2 && b.bytes().all(|c| matches!(c, b'0'..=b'9' | b'A'..=b'F')))
+}
+
+/// Lignes du registre. Toute ligne mal formee, ou une derniere ligne sans
+/// fin de ligne (ecriture interrompue), rend le registre illisible : refus
+/// de tout enrolement, jusqu'a l'examen du fichier par l'administrateur.
+fn parse_registry(text: &str) -> Result<Vec<Enrolled>, String> {
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(complete) = text.strip_suffix('\n') else {
+        return Err("derniere ligne incomplete".into());
+    };
+    let mut out = Vec::new();
+    for (n, line) in complete.split('\n').enumerate() {
+        let bad = || format!("ligne {} mal formee", n + 1);
+        let fields: Vec<&str> = line.split(' ').collect();
+        let [at, kind, server, key] = fields.as_slice() else {
+            return Err(bad());
+        };
+        at.parse::<jiff::Timestamp>().map_err(|_| bad())?;
+        let local = match *kind {
+            "local" => true,
+            "enroll" => false,
+            _ => return Err(bad()),
+        };
+        let server = server
+            .strip_prefix("server=")
+            .filter(|s| valid_name(s) && !matches!(*s, "link" | "panel"))
+            .and_then(|s| s.parse::<ServerId>().ok())
+            .ok_or_else(bad)?;
+        let key = key
+            .strip_prefix("key=")
+            .filter(|k| is_fingerprint(k))
+            .ok_or_else(bad)?;
+        out.push(Enrolled {
+            local,
+            server,
+            key: key.to_string(),
+        });
+    }
+    Ok(out)
+}
+
+/// Ligne du registre.
+fn registry_line(kind: &str, server: ServerId, key: &str) -> String {
+    format!(
+        "{} {kind} server={server} key={key}\n",
+        jiff::Timestamp::now()
+    )
+}
+
+/// Registre des enrolements ouvert et verrouille (verrou exclusif tenu
+/// jusqu'a la fin de l'enrolement : deux passages du signataire, l'unite
+/// et `ciphera admin sign-requests` lance a la main, ne se croisent pas),
+/// avec son contenu.
+fn open_registry(config_dir: &Path) -> Result<(fsio::Ledger, Vec<Enrolled>), String> {
+    let err = |e: &dyn fmt::Display| format!("registre des enrolements {ENROLLED_REGISTRY} : {e}");
+    let ca = fsio::Dir::open(&config_dir.join("ca")).map_err(|e| err(&e))?;
+    let mut ledger = ca
+        .open_ledger(file_name(ENROLLED_REGISTRY))
+        .map_err(|e| err(&e))?;
+    let text = ledger.read(MAX_REGISTRY_BYTES).map_err(|e| err(&e))?;
+    let entries = parse_registry(&text).map_err(|e| err(&e))?;
+    Ok((ledger, entries))
+}
+
+/// Agent local d'apres `agents/local.crt` (ecrit par `ciphera init`) :
+/// identifiant et empreinte de la cle, si le fichier existe. Ce fichier est
+/// au service : il n'est cru que s'il est emis par la CA, et sert surtout a
+/// inscrire l'agent local au registre a la premiere occasion (ensuite le
+/// registre fait foi).
+fn local_agent(config_dir: &Path, cas: &Cas) -> Result<Option<(ServerId, String)>, String> {
+    let rel = super::servers::LOCAL_AGENT_CERT;
+    let err = |what: &str| format!("certificat de l'agent local ({rel}) {what}");
+    let dir = match fsio::Dir::open(&config_dir.join("agents")) {
+        Ok(d) => d,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(err(&format!("illisible : {e}"))),
+    };
+    let bytes = match dir.read_file(file_name(rel), MAX_FILE_BYTES) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(err(&format!("illisible : {e}"))),
+    };
+    let der = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(pki::der_from_pem)
+        .ok_or_else(|| err("illisible"))?;
+    if !cas.issued(&der) {
+        return Err(err("non emis par la CA de l'instance"));
+    }
+    let id = pki::agent_id_from_cert(&der).ok_or_else(|| err("sans identifiant"))?;
+    let key = public_key_sha256(&der).ok_or_else(|| err("illisible"))?;
+    Ok(Some((id, key)))
+}
+
+/// Inscrit l'agent local au registre s'il n'y est pas encore (premier
+/// passage du signataire apres la mise a jour). Rend l'identifiant de
+/// l'agent local inscrit, s'il y en a un ; `entries` le contient alors.
+fn seed_local(
+    config_dir: &Path,
     cas: &Cas,
-    data: &fsio::Dir,
+    ledger: &mut fsio::Ledger,
+    entries: &mut Vec<Enrolled>,
+) -> Result<Option<ServerId>, String> {
+    if let Some(local) = entries.iter().find(|e| e.local) {
+        return Ok(Some(local.server));
+    }
+    let Some((id, key)) = local_agent(config_dir, cas)? else {
+        return Ok(None);
+    };
+    ledger
+        .append(registry_line("local", id, &key).as_bytes())
+        .map_err(|e| format!("registre des enrolements {ENROLLED_REGISTRY} : {e}"))?;
+    entries.push(Enrolled {
+        local: true,
+        server: id,
+        key,
+    });
+    Ok(Some(id))
+}
+
+/// Inscrit l'agent local au registre des enrolements s'il n'y est pas
+/// encore (`ciphera admin sign-requests`, a chaque passage, demarrage de
+/// la machine compris). Rend l'identifiant inscrit.
+pub fn seed_enrolled(config_dir: &Path) -> Result<Option<ServerId>, String> {
+    let cas = load_cas(config_dir).map_err(|e| format!("CA de l'instance illisible : {e}"))?;
+    let (mut ledger, mut entries) = open_registry(config_dir)?;
+    seed_local(config_dir, &cas, &mut ledger, &mut entries)
+}
+
+/// Premier certificat d'un agent distant (voir le module) : CSR, jeton
+/// consomme par la meme cle, serveur jamais enregistre ni enrole ;
+/// identifiant inscrit au registre root, certificat note dans le jeton et
+/// au journal d'emission dans la transaction qui a verifie le jeton. Les
+/// raisons de refus ne citent ni la CSR ni le jeton.
+async fn sign_enroll_request(
+    ctx: &EnrollCtx<'_>,
     id: ServerId,
     token: Uuid,
     csr_pem: &str,
@@ -1058,15 +1258,20 @@ async fn sign_enroll_request(
     if key != request.public_key_sha256 {
         return Err("cle publique annoncee differente de celle de la CSR".into());
     }
+    // Registre verrouille avant la transaction, jusqu'a la fin.
+    let (mut ledger, mut entries) = open_registry(ctx.config_dir)?;
+    let local = seed_local(ctx.config_dir, ctx.cas, &mut ledger, &mut entries)?;
+    let current_local = local_agent(ctx.config_dir, ctx.cas)?.map(|(id, _)| id);
     let db_err = |e: sqlx::Error| format!("base de donnees : {e}");
-    let mut tx = db.begin().await.map_err(db_err)?;
+    let mut tx = ctx.db.begin().await.map_err(db_err)?;
     let state: Option<TokenState> = sqlx::query_as(
         "SELECT server_id, used_at IS NOT NULL AS used, spki_sha256, \
                 issued_at IS NOT NULL AS issued, \
-                expires_at > now() - interval '10 minutes' AS fresh \
+                expires_at > now() - make_interval(secs => $2) AS fresh \
          FROM join_tokens WHERE id = $1 FOR UPDATE",
     )
     .bind(token)
+    .bind(ENROLL_GRACE.as_secs_f64())
     .fetch_optional(&mut *tx)
     .await
     .map_err(db_err)?;
@@ -1097,8 +1302,19 @@ async fn sign_enroll_request(
     if registered {
         return Err(format!("serveur {id} deja enregistre"));
     }
-    // `servers` ne garde que l'empreinte du certificat, pas celle de la cle :
-    // la reutilisation d'une cle se verifie sur les jetons deja signes.
+    // Registre root : fait foi, quoi que dise la base (lignes `servers` ou
+    // jetons effaces par un service compromis). Agent local : celui du
+    // registre et, en plus, celui de son certificat actuel.
+    if local == Some(id) || current_local == Some(id) {
+        return Err(format!("identifiant {id} de l'agent local"));
+    }
+    if entries.iter().any(|e| e.server == id) {
+        return Err(format!("serveur {id} deja enrole (registre)"));
+    }
+    if entries.iter().any(|e| e.key == key) {
+        return Err("cle publique deja enrolee (registre)".into());
+    }
+    // Coherence en base : jetons deja signes pour cette cle.
     let reused: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM join_tokens \
                         WHERE spki_sha256 = $1 AND id <> $2 AND issued_at IS NOT NULL)",
@@ -1111,7 +1327,7 @@ async fn sign_enroll_request(
     if reused {
         return Err("cle publique deja certifiee pour un autre jeton".into());
     }
-    let bundle = cas.issue_agent(id, &spki)?;
+    let bundle = ctx.cas.issue_agent(id, &spki)?;
     let der = pki::der_from_pem(&bundle.cert_pem).ok_or("certificat emis illisible")?;
     if pki::agent_id_from_cert(&der) != Some(id) || pki::public_key_der(&der) != Some(spki) {
         return Err("certificat emis incoherent".into());
@@ -1132,16 +1348,23 @@ async fn sign_enroll_request(
     if noted != 1 {
         return Err("certificat deja emis pour ce jeton".into());
     }
-    // Trace avant la validation : un certificat delivre a toujours sa ligne
-    // (une ligne peut rester pour un certificat jamais valide en base).
+    // Inscription au registre puis trace, avant la validation : un
+    // certificat delivre est toujours inscrit (une ligne peut rester pour
+    // un certificat jamais valide en base : l'identifiant reste alors
+    // bloque, refus sur, jamais l'inverse).
+    ledger
+        .append(registry_line("enroll", id, &key).as_bytes())
+        .map_err(|e| format!("registre des enrolements {ENROLLED_REGISTRY} : {e}"))?;
     let line = format!(
         "{} enroll server={id} cert={} key={key}\n",
         jiff::Timestamp::now(),
         bundle.fingerprint_sha256
     );
-    data.append_line(ISSUED_LOG, line.as_bytes())
+    ctx.data
+        .append_line(ISSUED_LOG, line.as_bytes())
         .map_err(|e| format!("journal d'emission {ISSUED_LOG} : {e}"))?;
     tx.commit().await.map_err(db_err)?;
+    drop(ledger);
     Ok(bundle.cert_pem)
 }
 
@@ -1357,7 +1580,23 @@ mod fsio {
         /// processus, sans droit pour le groupe ni les autres ; une seule
         /// ecriture en mode ajout, puis donnees sur disque.
         pub fn append_line(&self, name: &str, line: &[u8]) -> io::Result<()> {
-            let flags = OFlags::WRONLY
+            let mut file = self.open_private(name, OFlags::WRONLY)?;
+            file.write_all(line)?;
+            file.sync_all()?;
+            self.sync()
+        }
+
+        /// Registre `name` (memes conditions que [`Dir::append_line`]),
+        /// ouvert en lecture et ajout, verrou exclusif pris (bloquant).
+        pub fn open_ledger(&self, name: &str) -> io::Result<Ledger> {
+            let file = self.open_private(name, OFlags::RDWR)?;
+            file.lock()?;
+            self.sync()?;
+            Ok(Ledger { file })
+        }
+
+        fn open_private(&self, name: &str, access: OFlags) -> io::Result<File> {
+            let flags = access
                 | OFlags::APPEND
                 | OFlags::CREATE
                 | OFlags::NOFOLLOW
@@ -1380,10 +1619,7 @@ mod fsio {
                     "proprietaire du signataire, droits 0600 et un seul lien attendus",
                 ));
             }
-            let mut file = File::from(fd);
-            file.write_all(line)?;
-            file.sync_all()?;
-            self.sync()
+            Ok(File::from(fd))
         }
 
         pub fn remove<N: AsRef<OsStr> + ?Sized>(&self, name: &N) -> io::Result<()> {
@@ -1439,6 +1675,32 @@ mod fsio {
         }
     }
 
+    /// Registre en ajout seulement, verrouille tant qu'il est ouvert.
+    pub struct Ledger {
+        file: File,
+    }
+
+    impl Ledger {
+        /// Contenu complet (UTF-8, au plus `max` octets).
+        pub fn read(&mut self, max: u64) -> io::Result<String> {
+            use std::io::{Seek, SeekFrom};
+            self.file.seek(SeekFrom::Start(0))?;
+            let mut out = Vec::new();
+            (&self.file).take(max + 1).read_to_end(&mut out)?;
+            if out.len() as u64 > max {
+                return Err(io::Error::other("fichier trop long"));
+            }
+            String::from_utf8(out).map_err(|_| io::Error::other("contenu non UTF-8"))
+        }
+
+        /// Ajoute `line` (une seule ecriture, mode ajout), puis donnees sur
+        /// disque.
+        pub fn append(&mut self, line: &[u8]) -> io::Result<()> {
+            self.file.write_all(line)?;
+            self.file.sync_all()
+        }
+    }
+
     fn read_bounded(file: File, max: u64) -> io::Result<Vec<u8>> {
         let mut out = Vec::new();
         file.take(max + 1).read_to_end(&mut out)?;
@@ -1449,11 +1711,39 @@ mod fsio {
     }
 }
 
+/// Variante hors Unix : **developpement et tests seulement** (le signataire
+/// ne tourne en production que sous Linux) ; elle refuse les liens par
+/// chemin mais ne verifie ni proprietaire ni droits, et n'est pas protegee
+/// contre un remplacement entre controle et ouverture.
 #[cfg(not(unix))]
 mod fsio {
     use std::ffi::{OsStr, OsString};
     use std::io::{self, Read};
     use std::path::{Path, PathBuf};
+
+    /// Registre en ajout seulement, verrouille tant qu'il est ouvert.
+    pub struct Ledger {
+        file: std::fs::File,
+    }
+
+    impl Ledger {
+        pub fn read(&mut self, max: u64) -> io::Result<String> {
+            use std::io::{Seek, SeekFrom};
+            self.file.seek(SeekFrom::Start(0))?;
+            let mut out = Vec::new();
+            (&self.file).take(max + 1).read_to_end(&mut out)?;
+            if out.len() as u64 > max {
+                return Err(io::Error::other("fichier trop long"));
+            }
+            String::from_utf8(out).map_err(|_| io::Error::other("contenu non UTF-8"))
+        }
+
+        pub fn append(&mut self, line: &[u8]) -> io::Result<()> {
+            use std::io::Write;
+            self.file.write_all(line)?;
+            self.file.sync_all()
+        }
+    }
 
     pub struct Dir {
         path: PathBuf,
@@ -1571,8 +1861,23 @@ mod fsio {
             self.write_atomic(name, bytes)
         }
 
+        /// Developpement seulement : ni proprietaire, ni droits, ni nombre de
+        /// liens verifies (voir la variante Unix).
         pub fn append_line(&self, name: &str, line: &[u8]) -> io::Result<()> {
             use std::io::Write;
+            let mut file = self.open_private(name)?;
+            file.write_all(line)?;
+            file.sync_all()
+        }
+
+        /// Developpement seulement (voir [`Dir::append_line`]).
+        pub fn open_ledger(&self, name: &str) -> io::Result<Ledger> {
+            let file = self.open_private(name)?;
+            file.lock()?;
+            Ok(Ledger { file })
+        }
+
+        fn open_private(&self, name: &str) -> io::Result<std::fs::File> {
             let path = self.path.join(name);
             match refuse_link(&path) {
                 Ok(meta) if !meta.is_file() => {
@@ -1582,12 +1887,11 @@ mod fsio {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
-            let mut file = std::fs::OpenOptions::new()
+            std::fs::OpenOptions::new()
+                .read(true)
                 .append(true)
                 .create(true)
-                .open(&path)?;
-            file.write_all(line)?;
-            file.sync_all()
+                .open(&path)
         }
 
         pub fn write_atomic(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
@@ -1647,6 +1951,54 @@ mod tests {
         assert!(bytes.len() < 8 * 1024, "{}", bytes.len());
         let back: CertRequest = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(back, request);
+    }
+
+    /// Registre : lignes completes lues ; ligne incomplete ou toute autre
+    /// forme refusee.
+    #[test]
+    fn registry_lines_are_strict() {
+        let id = ServerId::new();
+        let key = pki::fingerprint_sha256(b"cle");
+        let line = registry_line("enroll", id, &key);
+        assert_eq!(
+            parse_registry(&line).unwrap(),
+            vec![Enrolled {
+                local: false,
+                server: id,
+                key: key.clone()
+            }]
+        );
+        let two = format!("{line}{}", registry_line("local", id, &key));
+        assert_eq!(parse_registry(&two).unwrap().len(), 2);
+        assert!(parse_registry("").unwrap().is_empty());
+        for bad in [
+            format!("{line}2026-12-04T00:00:00Z enr"),
+            format!(
+                "x enroll server={id} key={key}
+"
+            ),
+            format!(
+                "2026-12-04T00:00:00Z autre server={id} key={key}
+"
+            ),
+            format!(
+                "2026-12-04T00:00:00Z enroll server=link key={key}
+"
+            ),
+            format!(
+                "2026-12-04T00:00:00Z enroll server={id} key=ab
+"
+            ),
+            format!(
+                "2026-12-04T00:00:00Z enroll server={id} key={key} plus
+"
+            ),
+            "
+"
+            .to_string(),
+        ] {
+            assert!(parse_registry(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

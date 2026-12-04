@@ -4,11 +4,18 @@
 # plan de controle (compte ciphera, InaccessiblePaths= dans ciphera.service).
 # Lance par ciphera-certsign.path a chaque demande, et une fois au demarrage
 # de la machine (WantedBy=) : cle de la CA remise a root 0600 si une
-# installation anterieure l'avait laissee au compte ciphera, puis demandes
-# en attente signees seulement pour un serveur enregistre et non revoque, et
-# pour la meme cle publique ; duree et usages imposes ; liens symboliques
-# refuses (O_NOFOLLOW). Reponses dans /var/lib/ciphera/cert-responses (root,
-# groupe ciphera, 0750). Sans demande, la base n'est pas ouverte.
+# installation anterieure l'avait laissee au compte ciphera, agent local
+# inscrit au registre root des enrolements (/etc/ciphera/ca/enrolled, root
+# 0600), puis demandes en attente : renouvellement signe seulement pour un
+# serveur enregistre et non revoque, et pour la meme cle publique ;
+# enrolement (premier certificat d'un agent distant) seulement pour une CSR
+# liee a un jeton de jonction consomme, un identifiant jamais enregistre ni
+# inscrit au registre (ni celui de l'agent local) et une cle jamais inscrite,
+# toujours un certificat d'agent (jamais serveur), inscrit au registre et
+# trace dans /var/lib/ciphera/cert-issued.log (root 0600) ; duree et usages
+# imposes ; liens symboliques refuses (O_NOFOLLOW). Reponses dans
+# /var/lib/ciphera/cert-responses (root, groupe ciphera, 0750). Sans
+# demande, la base n'est pas ouverte.
 [Unit]
 Description=Ciphera - signataire des certificats de l'instance
 ConditionPathExists=/usr/local/bin/ciphera
@@ -25,7 +32,8 @@ UMask=0077
 
 NoNewPrivileges=yes
 ProtectSystem=strict
-# Demandes et reponses ; cle de la CA (proprietaire et droits corriges).
+# Demandes, reponses et journal d'emission ; cle de la CA (proprietaire et
+# droits corriges) et registre des enrolements.
 ReadWritePaths=-/var/lib/ciphera
 ReadWritePaths=-/etc/ciphera/ca
 ProtectHome=yes
