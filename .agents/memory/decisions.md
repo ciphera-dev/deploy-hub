@@ -1434,3 +1434,8 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 - Le lien écoute toujours sur `127.0.0.1` en plus de l'adresse choisie : l'agent local ne dépend jamais de l'adresse publique.
 - Protection du port ouvert avant authentification : délai de poignée de main et budgets par source (`agents/admission.rs`) ; `MAX_CONNECTIONS` seul n'est pas une protection. Risque restant écrit dans le modèle de menaces : huit sources peuvent retarder les agents distants, jamais l'agent local.
 - Consigne pour la tâche 7 : `link_server_name = "localhost"` (SAN de `tls/link.crt`), `link_addr` = IP publique de la configuration + port.
+
+## 2026-12-04 — v0.2 T06 : jetons de jonction, et écoute d'enrôlement à venir (T7)
+- La chaîne de jonction vise toujours `https://<IPv4 publique>:<port du panneau>` avec l'épingle de la clé de `tls/panel.crt`. Le panneau n'écoute qu'en IPv4 : une IP publique IPv6 seule est refusée (`public_ip_not_ipv4`). `::` sur le lien est supposé en double pile.
+- L'accès direct `:8443` se ferme quand le domaine du panneau est confirmé : la création du jeton n'est pas refusée ; la tâche 7 ouvrira une écoute HTTPS réduite sur ce port, limitée à `POST /v1/agents/enroll`, seulement tant qu'un jeton est utilisable (`enroll::has_usable_tokens`). Décision de l'orchestrateur, annoncée à l'utilisateur le 2026-12-04, à confirmer par lui.
+- Le certificat émis reste servi jusqu'à `expires_at + ENROLL_GRACE` (10 min) ; la purge ne le vide qu'après. L'origine de l'installeur (`release_base_url`) n'entre dans la commande affichée qu'après un contrôle strict, sinon l'origine par défaut.
