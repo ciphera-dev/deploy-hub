@@ -66,7 +66,7 @@ Intentions : dashboard, backend. Source : `references/stacks.md` + écrans du de
   - révocation à la suppression d'un serveur ;
   - le jeton d'enrôlement est à usage unique, expire en 1 h (décision de l'utilisateur du 2026-12-03, ADR 0004 ; 15 min auparavant) et n'est stocké que sous forme de hash.
   - État v0.1 : un seul agent, local ; révocation par `ciphera admin revoke-agent`, rotation de la CA par `ciphera admin rotate-ca`.
-  - État v0.2 (en cours) : le lien écoute par défaut en boucle locale (`127.0.0.1`) ; l'administrateur peut l'ouvrir avec `CIPHERA_AGENT_LINK_BIND` (adresse précise, `0.0.0.0` ou `::` ; IPv4 mappée en IPv6, diffusion et multicast refusés au démarrage ; avertissement journalisé quand il est ouvert). L'enrôlement par jeton (`docs/adr/0004-enrolement-des-agents.md`) n'est pas encore livré : la création d'un jeton sera refusée tant que le lien reste en boucle locale.
+  - État v0.2 (en cours) : le lien écoute toujours `127.0.0.1` (agent local) ; l'administrateur peut l'ouvrir en plus avec `CIPHERA_AGENT_LINK_BIND` (adresse précise, `0.0.0.0` ou `::` ; nom, port, IPv4 mappée ou compatible, lien-local IPv6, diffusion et multicast refusés au démarrage avec la raison ; avertissement journalisé quand il est ouvert). Poignées de main bornées : 10 s, 32 en cours hors boucle locale dont 4 par source (IPv4 ou /64 IPv6), budget séparé pour la boucle locale ; 64 agents authentifiés au plus hors boucle locale. L'enrôlement par jeton (`docs/adr/0004-enrolement-des-agents.md`) n'est pas encore livré : la création d'un jeton sera refusée tant que le lien reste en boucle locale.
 - [ ] Terminal (ADR 0002) :
   - désactivé par défaut ;
   - réservé aux rôles owner/admin, avec re-auth + MFA ;
