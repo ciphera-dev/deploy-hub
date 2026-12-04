@@ -58,6 +58,30 @@ jobs:
         working-directory: web
       - run: npm run build
         working-directory: web
+      # Bloquant : le panneau embarque dans le binaire ne livre aucune carte
+      # de sources (D2) : ni fichier .map, ni reference sourceMappingURL.
+      - name: Aucune carte de sources dans web/dist
+        run: |
+          set -eu
+          maps=$(find web/dist -type f -name '*.map')
+          if [ -n "$maps" ]; then
+            printf '%s\n' "$maps"
+            echo "::error::web/dist contient des cartes de sources"
+            exit 1
+          fi
+          rc=0
+          grep -rlF 'sourceMappingURL=' web/dist || rc=$?
+          case "$rc" in
+          0)
+            echo "::error::web/dist reference des cartes de sources"
+            exit 1
+            ;;
+          1) ;;
+          *)
+            echo "::error::grep en erreur (code $rc), controle impossible"
+            exit 1
+            ;;
+          esac
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: web-dist
@@ -65,8 +89,13 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # Prerequis de toute release : aucun secret dans l'arbre ni l'historique
+  # git (gitleaks, .github/workflows/secrets.yml, exceptions .gitleaks.toml).
+  secrets:
+    uses: ./.github/workflows/secrets.yml
+
   build:
-    needs: web
+    needs: [web, secrets]
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -108,6 +137,20 @@ jobs:
           "$RUNNER_TEMP/zig/bin/pip" install --require-hashes -r "$RUNNER_TEMP/zig-requirements.txt"
           echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
           cargo install cargo-zigbuild --locked --version 0.24.1
+      # Chemins de build absents des binaires (D1) : depot du runner,
+      # CARGO_HOME (sources du registre) et RUSTUP_HOME remappes vers des
+      # chemins fixes. Pose apres l'installation de cargo-zigbuild ; vaut pour
+      # les deux cibles et pour le ciphera-cli de test (meme dossier cible,
+      # memes options, aucune recompilation). Ce job n'utilise aucun cache.
+      - name: Chemins de build remappes (RUSTFLAGS)
+        run: |
+          set -eu
+          cargo_home=${CARGO_HOME:-$HOME/.cargo}
+          rustup_home=${RUSTUP_HOME:-$HOME/.rustup}
+          flags="--remap-path-prefix=$cargo_home=/cargo"
+          flags="$flags --remap-path-prefix=$rustup_home=/rustup"
+          flags="$flags --remap-path-prefix=$GITHUB_WORKSPACE=/ciphera"
+          echo "RUSTFLAGS=$flags" >> "$GITHUB_ENV"
       # Binaires livres : ciphera-cli sans la fonctionnalite install-test
       # (aucun mode test), seuls binaires des archives signees et publiees.
       - name: Binaires musl statiques
@@ -124,13 +167,39 @@ jobs:
           for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
             sh install/package.sh "$VERSION" "$t" "target/$t/release" dist
           done
-      # Bloquant : aucun binaire des archives a signer ne porte le mode test
-      # (ADR 0003). Sortie de strings dans un fichier : `strings | grep -q`
-      # avec pipefail echouerait sur SIGPIPE et masquerait une fuite.
-      - name: Aucun mode test dans les binaires livres (strings)
+      # Bloquant, sur chaque binaire des archives a signer :
+      # - aucun mode test (ADR 0003) ;
+      # - table des symboles retiree (strip = "symbols", D1) ;
+      # - aucun chemin de build absolu (D1) : depot du runner, CARGO_HOME
+      #   (registre, checkouts git), RUSTUP_HOME.
+      # Sortie de strings dans un fichier : `strings | grep -q` avec pipefail
+      # echouerait sur SIGPIPE et masquerait une fuite.
+      - name: Binaires livres (mode test, symboles, chemins de build)
         run: |
           set -eu
           check="$RUNNER_TEMP/shipped-check"
+          cargo_home=${CARGO_HOME:-$HOME/.cargo}
+          rustup_home=${RUSTUP_HOME:-$HOME/.rustup}
+          # absent <libelle> <options de grep...> : echec par defaut,
+          # 0 = trouve (fuite), 1 = absent, autre = erreur de grep.
+          absent() {
+            label=$1
+            shift
+            rc=0
+            grep "$@" "$check.strings" > "$check.found" || rc=$?
+            case "$rc" in
+            0)
+              echo "::error::$(basename "$a") : $(basename "$b") contient $label"
+              head -n 5 "$check.found"
+              exit 1
+              ;;
+            1) ;;
+            *)
+              echo "::error::$(basename "$a") : $(basename "$b") : grep en erreur (code $rc), controle impossible"
+              exit 1
+              ;;
+            esac
+          }
           found=0
           for a in dist/ciphera-*.tar.gz; do
             rm -rf "$check"
@@ -140,27 +209,27 @@ jobs:
             for b in "$check"/*/bin/*; do
               [ -f "$b" ] || continue
               n=$((n + 1))
-              strings -a "$b" > "$check.strings"
-              # Echec par defaut : 0 = fuite, 1 = propre, autre = erreur de grep.
-              rc=0
-              grep -E 'CIPHERA_INSTALL_TEST|CIPHERA_TEST_' "$check.strings" || rc=$?
-              case "$rc" in
-              0)
-                echo "::error::$(basename "$a") : $(basename "$b") contient le mode test"
+              case "$(file -b "$b")" in
+              *'not stripped'*)
+                echo "::error::$(basename "$a") : $(basename "$b") garde sa table des symboles"
                 exit 1
                 ;;
-              1) ;;
+              *stripped*) ;;
               *)
-                echo "::error::$(basename "$a") : $(basename "$b") : grep en erreur (code $rc), controle impossible"
+                echo "::error::$(basename "$a") : $(basename "$b") : $(file -b "$b") (symboles : etat inconnu)"
                 exit 1
                 ;;
               esac
+              strings -a "$b" > "$check.strings"
+              absent "le mode test" -E 'CIPHERA_INSTALL_TEST|CIPHERA_TEST_'
+              absent "un chemin de build" -F -e "$GITHUB_WORKSPACE/" -e "$cargo_home/" -e "$rustup_home/" -e /home/runner/
+              absent "un chemin de build" -E '[.]cargo/(registry|git)/|[.]rustup/toolchains/'
             done
             [ "$n" -eq 4 ] || { echo "::error::$(basename "$a") : 4 binaires attendus, $n verifies"; exit 1; }
             found=$((found + 1))
           done
           [ "$found" -eq 2 ] || { echo "::error::2 archives attendues, $found verifiees"; exit 1; }
-          rm -rf "$check" "$check.strings"
+          rm -rf "$check" "$check.strings" "$check.found"
       - name: Empreintes des archives
         id: sums
         run: |

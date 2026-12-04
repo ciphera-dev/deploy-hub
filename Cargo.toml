@@ -30,8 +30,13 @@ uuid = { version = "1.29.3", features = ["serde", "v4"] }
 
 # Release : un debordement arithmetique doit arreter le programme au lieu de
 # se replier silencieusement (D-GH-9). Mesure R39 : voir decisions.md.
+# Binaires livres sans table de symboles ni informations de debogage (D1,
+# revue vue de l'attaquant) : un panic garde son message et son emplacement
+# fichier:ligne, seule la trace d'appels n'est plus symbolisee. Les chemins de
+# build sont remappes par RUSTFLAGS dans release.yml.
 [profile.release]
 overflow-checks = true
+strip = "symbols"
 
 [profile.dev]
 debug = "line-tables-only"

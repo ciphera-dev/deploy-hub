@@ -15,6 +15,16 @@ Ce document complète l'ADR 0003 (installation et vérification des releases). L
 
 `releases/latest.json` (dernière version) est signé minisign par la même clé (`install/sign-latest.sh`). Le commentaire de confiance, couvert par la signature globale, porte la version et une échéance de 120 jours : `ciphera-latest version=<v> issued=<ts> expires=<ts + 120 jours>`. Le plan de contrôle et `ciphera-cli updater --latest` le vérifient avec les clés intégrées à leur binaire (`install/ciphera.pub`, jamais les clés retirées) : signature invalide, commentaire mal formé ou version différente de celle du commentaire, le fichier est ignoré et l'échec journalisé. Une échéance passée ne bloque rien : le panneau avertit qu'il ne peut pas garantir que Ciphera est à jour. `refresh-latest.yml` re-signe le fichier chaque mois (approbation de `release`). La mise à jour elle-même vérifie toujours la signature de la release visée, et l'updater refuse toute version inférieure ou égale à la version installée.
 
+## Contrôles avant signature
+
+Chaque run de `release.yml` (test ou production) s'arrête avant toute signature si l'un de ces contrôles échoue :
+
+- **Secrets** (job `secrets`, workflow `secrets.yml`, aussi lancé sur chaque pull request et sur `main`) : gitleaks 8.30.1 (binaire officiel, SHA-256 épinglé) analyse l'arbre de travail et tout l'historique git. Les exceptions (valeurs factices des tests, clés publiques, empreintes) sont dans `.gitleaks.toml`, chacune justifiée ; une modification de ce fichier se relit comme du code de sécurité.
+- **Panneau** (job `web`) : `web/dist`, embarqué dans le binaire, ne contient aucune carte de sources (`*.map`, `sourceMappingURL`).
+- **Binaires des archives** (job `build`), pour chacun des quatre binaires des deux archives : aucun mode test (`CIPHERA_INSTALL_TEST`, `CIPHERA_TEST_`), table des symboles retirée (`strip = "symbols"` du profil release, vérifié par `file`), aucun chemin de build absolu (dépôt du runner, `CARGO_HOME`, registre ou checkouts git de cargo, `RUSTUP_HOME`), remappés au build par `--remap-path-prefix`.
+
+Ces contrôles ne remplacent pas la relecture : ils empêchent qu'une régression connue parte signée. La source étant publique (AGPL), symboles et chemins ne révèlent rien de secret ; les retirer réduit seulement ce qu'un binaire publié dit de la machine qui l'a construit.
+
 ## Clés
 
 | Clé | Où | Usage |
