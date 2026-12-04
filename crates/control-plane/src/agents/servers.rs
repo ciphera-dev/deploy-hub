@@ -2,8 +2,10 @@
 //! certificat client), et enregistrement du serveur local.
 
 use std::fmt;
+use std::net::IpAddr;
 use std::path::Path;
 
+use proto::NodeInfo;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 use shared::ids::ServerId;
@@ -110,6 +112,68 @@ pub async fn set_issuer(
     .execute(db)
     .await?;
     Ok(())
+}
+
+/// Connexion acceptee de `id` : adresse distante (forme canonique : une
+/// adresse IPv4 recue en `::ffff:a.b.c.d` sur un lien ecoutant sur `::` est
+/// notee `a.b.c.d`), version du protocole negociee et `last_seen_at`.
+pub async fn record_connection(
+    db: &PgPool,
+    id: ServerId,
+    address: IpAddr,
+    proto_version: u16,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE servers SET address = $2, proto_version = $3, last_seen_at = now() \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(address.to_canonical().to_string())
+    .bind(i32::from(proto_version))
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Fin de la connexion de `id` : `last_seen_at` mis a jour.
+pub async fn record_disconnection(db: &PgPool, id: ServerId) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE servers SET last_seen_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Informations du noeud envoyees par l'agent (`NodeInfo`, deja passe par
+/// `validate`). Donnees non fiables, affichees par le panneau : caracteres
+/// de controle retires, champ vide stocke `NULL`. Le role declare n'est pas
+/// enregistre : `servers.role` vient de l'enrolement, pas de l'agent.
+pub async fn record_node_info(
+    db: &PgPool,
+    id: ServerId,
+    info: &NodeInfo,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE servers SET hostname = $2, os = $3, kernel = $4, arch = $5, \
+         agent_version = $6 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(clean(&info.hostname))
+    .bind(clean(&info.os))
+    .bind(clean(&info.kernel))
+    .bind(clean(&info.arch))
+    .bind(clean(&info.agent_version))
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Champ de `NodeInfo` sans caractere de controle ni espaces de bord ;
+/// `None` s'il ne reste rien. La longueur est deja bornee par `validate`.
+fn clean(text: &str) -> Option<String> {
+    let out: String = text.chars().filter(|c| !c.is_control()).collect();
+    let out = out.trim();
+    (!out.is_empty()).then(|| out.to_string())
 }
 
 /// Enregistre le serveur local d'apres le certificat PEM de son agent.

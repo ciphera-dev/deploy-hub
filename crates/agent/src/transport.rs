@@ -2,7 +2,8 @@
 //! controle est verifie contre les seules CA de l'instance (`ca.crt` : une,
 //! ou deux pendant une rotation ; aucune racine du systeme, aucune option
 //! pour desactiver la verification). Apres chaque (re)connexion : `Hello`,
-//! puis l'etat courant (`State`). Le plan de controle envoie alors ses CA
+//! les informations du noeud (`NodeInfo`, en v7 seulement), puis l'etat
+//! courant (`State`).Le plan de controle envoie alors ses CA
 //! (`ControlToAgent::TrustedCas`), adoptees si le lien reste joignable
 //! (voir `Identity::check_trusted`).
 //!
@@ -24,7 +25,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use proto::error_code;
 use proto::{
-    ALPN, AgentState, AgentToControl, ControlToAgent, MIN_PROTO_VERSION, NodeMetrics,
+    ALPN, AgentState, AgentToControl, ControlToAgent, MIN_PROTO_VERSION, NodeMetrics, NodeRole,
     PROTO_VERSION, codec,
 };
 use quinn::crypto::rustls::QuicClientConfig;
@@ -182,6 +183,8 @@ pub struct Agent {
     /// Version du protocole negociee a la derniere connexion (0 : jamais
     /// connecte).
     version: AtomicU16,
+    /// Role annonce dans `NodeInfo`.
+    role: NodeRole,
 }
 
 impl Agent {
@@ -208,6 +211,8 @@ impl Agent {
             metrics: None,
             retry: DEFAULT_RETRY,
             version: AtomicU16::new(0),
+            // Seul l'agent du plan de controle existe pour l'instant.
+            role: NodeRole::Control,
         })
     }
 
@@ -310,6 +315,16 @@ impl Agent {
         }
         *established = true;
         tracing::info!("connecte au plan de controle ({})", self.control_addr);
+
+        // Informations du noeud, une fois par connexion, juste apres le
+        // `Hello` : seulement si le plan de controle parle la v7 (un plan de
+        // controle v6 ne connait pas ce message).
+        if sends_node_info(self.negotiated_version()) {
+            let info = crate::config::node_info(self.role);
+            codec::write_frame(&mut send, &AgentToControl::NodeInfo(info))
+                .await
+                .map_err(|_| closed(&conn))?;
+        }
 
         let state = (self.state)().await;
         codec::write_frame(&mut send, &AgentToControl::State(state))
@@ -534,6 +549,11 @@ fn hello_accepted(version: u16) -> bool {
     (MIN_PROTO_VERSION..=PROTO_VERSION).contains(&version)
 }
 
+/// `NodeInfo` n'est envoye qu'en version negociee 7 ou plus.
+fn sends_node_info(negotiated: Option<u16>) -> bool {
+    negotiated.is_some_and(|v| v >= 7)
+}
+
 fn close(conn: &Connection, code: u32, reason: &str) {
     conn.close(VarInt::from_u32(code), reason.as_bytes());
 }
@@ -566,6 +586,14 @@ mod tests {
         assert!(hello_accepted(6));
         assert!(hello_accepted(PROTO_VERSION));
         assert!(!hello_accepted(PROTO_VERSION + 1));
+    }
+
+    #[test]
+    fn node_info_only_from_version_7() {
+        assert!(!sends_node_info(None));
+        assert!(!sends_node_info(Some(6)));
+        assert!(sends_node_info(Some(7)));
+        assert!(sends_node_info(Some(PROTO_VERSION)));
     }
 
     #[test]

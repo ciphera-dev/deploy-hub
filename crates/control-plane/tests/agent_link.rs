@@ -569,8 +569,134 @@ async fn server_op_is_sent_to_a_v7_agent() {
     assert_eq!(next_order(&mut recv).await, Some(op));
 }
 
+fn sample_node_info() -> NodeInfo {
+    NodeInfo {
+        agent_version: "0.2.0".into(),
+        role: NodeRole::Node,
+        hostname: "srv-1".into(),
+        os: "Debian GNU/Linux 13 (trixie)".into(),
+        kernel: "6.12.48+deb13-amd64".into(),
+        arch: "x86_64".into(),
+    }
+}
+
+/// Colonnes de `servers` remplies par le lien.
+#[derive(Debug, PartialEq, sqlx::FromRow)]
+struct LinkColumns {
+    address: Option<String>,
+    proto_version: Option<i32>,
+    hostname: Option<String>,
+    os: Option<String>,
+    kernel: Option<String>,
+    arch: Option<String>,
+    agent_version: Option<String>,
+    role: String,
+    /// `last_seen_at` en secondes Unix.
+    last_seen: Option<f64>,
+}
+
+async fn link_columns(db: &PgPool, id: ServerId) -> LinkColumns {
+    sqlx::query_as(
+        "SELECT address, proto_version, hostname, os, kernel, arch, agent_version, role, \
+         extract(epoch FROM last_seen_at)::float8 AS last_seen FROM servers WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await
+    .unwrap()
+}
+
+/// Attend que la connexion soit notee en base (`proto_version` rempli).
+async fn wait_recorded(db: &PgPool, id: ServerId) -> LinkColumns {
+    let db = db.clone();
+    wait_for_async("connexion notee en base", || {
+        let db = db.clone();
+        async move { link_columns(&db, id).await.proto_version.is_some() }
+    })
+    .await;
+    link_columns(&db, id).await
+}
+
+async fn assert_closed_with(conn: &quinn::Connection, code: u32) {
+    match tokio::time::timeout(WAIT, conn.closed()).await.unwrap() {
+        ConnectionError::ApplicationClosed(close) => {
+            assert_eq!(close.error_code, quinn::VarInt::from_u32(code), "{close:?}")
+        }
+        other => panic!("fermeture inattendue : {other:?}"),
+    }
+}
+
 #[tokio::test]
-async fn oversized_node_info_closes_the_link() {
+async fn node_info_is_stored_after_hello() {
+    let (db, _guard) = common::database().await;
+    let ca = Ca::generate("instance").unwrap();
+    let link = start(&db, &ca);
+    let id = ServerId::new();
+    let (identity, cert_pem) = identity(&ca, &ca, id);
+    servers::register_local(&db, &cert_pem).await.unwrap();
+
+    let (conn, mut send, _recv, _) = connect_as(&link, &identity, id, 7).await;
+    let mut events = link.registry.subscribe();
+    codec::write_frame(&mut send, &AgentToControl::NodeInfo(sample_node_info()))
+        .await
+        .unwrap();
+    let dbc = db.clone();
+    wait_for_async("NodeInfo enregistre", || {
+        let db = dbc.clone();
+        async move { link_columns(&db, id).await.hostname.is_some() }
+    })
+    .await;
+    let row = link_columns(&db, id).await;
+    assert_eq!(row.address.as_deref(), Some("127.0.0.1"));
+    assert_eq!(row.proto_version, Some(7));
+    assert_eq!(row.hostname.as_deref(), Some("srv-1"));
+    assert_eq!(row.os.as_deref(), Some("Debian GNU/Linux 13 (trixie)"));
+    assert_eq!(row.kernel.as_deref(), Some("6.12.48+deb13-amd64"));
+    assert_eq!(row.arch.as_deref(), Some("x86_64"));
+    assert_eq!(row.agent_version.as_deref(), Some("0.2.0"));
+    assert!(row.last_seen.is_some());
+    // Le role vient de l'enrolement, jamais de la declaration de l'agent.
+    assert_eq!(row.role, "control");
+    // Enregistre, pas diffuse aux abonnes du registre.
+    assert!(events.try_recv().is_err());
+    assert!(conn.close_reason().is_none());
+}
+
+#[tokio::test]
+async fn agent_sends_node_info_once_connected_in_v7() {
+    let (db, _guard) = common::database().await;
+    let ca = Ca::generate("instance").unwrap();
+    let link = start(&db, &ca);
+    let id = ServerId::new();
+    let (identity, cert_pem) = identity(&ca, &ca, id);
+    servers::register_local(&db, &cert_pem).await.unwrap();
+
+    let mut agent =
+        Agent::new(&agent_config(link.addr), &identity, fixed_state(running())).unwrap();
+    agent.retry = Duration::from_millis(50);
+    let mut events = link.registry.subscribe();
+    let (inbox_tx, _inbox) = mpsc::channel(8);
+    let (_outbox_tx, outbox) = mpsc::channel(8);
+    let runner = tokio::spawn(async move { agent.run(inbox_tx, outbox).await });
+    // `State` suit `NodeInfo` sur le meme flux : NodeInfo est deja traite.
+    next_state(&mut events, id).await;
+    let dbc = db.clone();
+    wait_for_async("NodeInfo de l'agent", || {
+        let db = dbc.clone();
+        async move { link_columns(&db, id).await.arch.is_some() }
+    })
+    .await;
+    let row = link_columns(&db, id).await;
+    assert_eq!(row.arch.as_deref(), Some(std::env::consts::ARCH));
+    assert!(row.agent_version.is_some());
+    assert_eq!(row.proto_version, Some(i32::from(PROTO_VERSION)));
+    // Toujours connecte : rien d'hors limites ni de doublon.
+    assert!(link.registry.is_connected(id));
+    runner.abort();
+}
+
+#[tokio::test]
+async fn oversized_node_info_closes_the_link_with_protocol() {
     let (db, _guard) = common::database().await;
     let ca = Ca::generate("instance").unwrap();
     let link = start(&db, &ca);
@@ -580,27 +706,172 @@ async fn oversized_node_info_closes_the_link() {
 
     let (conn, mut send, _recv, _) = connect_as(&link, &identity, id, 7).await;
     wait_until("connexion", || link.registry.is_connected(id)).await;
+    wait_recorded(&db, id).await;
     let mut events = link.registry.subscribe();
     let info = NodeInfo {
-        agent_version: "0.2.0".into(),
-        role: NodeRole::Node,
-        hostname: "h".repeat(proto::MAX_NODE_INFO_FIELD + 1),
-        os: "Debian".into(),
-        kernel: "6.12".into(),
-        arch: "x86_64".into(),
+        hostname: "h".repeat(300),
+        ..sample_node_info()
     };
+    const _: () = assert!(300 > proto::MAX_NODE_INFO_FIELD);
     codec::write_frame(&mut send, &AgentToControl::NodeInfo(info))
         .await
         .unwrap();
-    match tokio::time::timeout(WAIT, conn.closed()).await.unwrap() {
-        ConnectionError::ApplicationClosed(close) => assert_eq!(
-            close.error_code,
-            quinn::VarInt::from_u32(error_code::PROTOCOL)
-        ),
-        other => panic!("fermeture inattendue : {other:?}"),
-    }
-    // Rien n'a ete diffuse aux abonnes.
+    assert_closed_with(&conn, error_code::PROTOCOL).await;
+    // Rien n'a ete diffuse aux abonnes, rien d'ecrit.
     assert!(events.try_recv().is_err());
+    let row = link_columns(&db, id).await;
+    assert_eq!(
+        (
+            row.hostname,
+            row.os,
+            row.kernel,
+            row.arch,
+            row.agent_version
+        ),
+        (None, None, None, None, None)
+    );
+}
+
+#[tokio::test]
+async fn v6_agent_is_recorded_without_node_info() {
+    let (db, _guard) = common::database().await;
+    let ca = Ca::generate("instance").unwrap();
+    let link = start(&db, &ca);
+    let id = ServerId::new();
+    let (identity, cert_pem) = identity(&ca, &ca, id);
+    servers::register_local(&db, &cert_pem).await.unwrap();
+
+    let (conn, _send, _recv, _) = connect_as(&link, &identity, id, 6).await;
+    let row = wait_recorded(&db, id).await;
+    assert_eq!(row.address.as_deref(), Some("127.0.0.1"));
+    assert_eq!(row.proto_version, Some(6));
+    assert!(row.last_seen.is_some());
+    assert_eq!(
+        (
+            row.hostname,
+            row.os,
+            row.kernel,
+            row.arch,
+            row.agent_version
+        ),
+        (None, None, None, None, None)
+    );
+    assert!(conn.close_reason().is_none());
+}
+
+#[tokio::test]
+async fn node_info_from_a_v6_agent_closes_the_link_with_protocol() {
+    let (db, _guard) = common::database().await;
+    let ca = Ca::generate("instance").unwrap();
+    let link = start(&db, &ca);
+    let id = ServerId::new();
+    let (identity, cert_pem) = identity(&ca, &ca, id);
+    servers::register_local(&db, &cert_pem).await.unwrap();
+
+    let (conn, mut send, _recv, _) = connect_as(&link, &identity, id, 6).await;
+    wait_recorded(&db, id).await;
+    codec::write_frame(&mut send, &AgentToControl::NodeInfo(sample_node_info()))
+        .await
+        .unwrap();
+    assert_closed_with(&conn, error_code::PROTOCOL).await;
+    assert_eq!(link_columns(&db, id).await.hostname, None);
+}
+
+#[tokio::test]
+async fn second_node_info_closes_the_link_with_protocol() {
+    let (db, _guard) = common::database().await;
+    let ca = Ca::generate("instance").unwrap();
+    let link = start(&db, &ca);
+    let id = ServerId::new();
+    let (identity, cert_pem) = identity(&ca, &ca, id);
+    servers::register_local(&db, &cert_pem).await.unwrap();
+
+    let (conn, mut send, _recv, _) = connect_as(&link, &identity, id, 7).await;
+    codec::write_frame(&mut send, &AgentToControl::NodeInfo(sample_node_info()))
+        .await
+        .unwrap();
+    let second = NodeInfo {
+        hostname: "autre".into(),
+        ..sample_node_info()
+    };
+    codec::write_frame(&mut send, &AgentToControl::NodeInfo(second))
+        .await
+        .unwrap();
+    assert_closed_with(&conn, error_code::PROTOCOL).await;
+    // Le premier est garde, le second ignore.
+    assert_eq!(
+        link_columns(&db, id).await.hostname.as_deref(),
+        Some("srv-1")
+    );
+}
+
+#[tokio::test]
+async fn last_seen_advances_at_disconnection() {
+    let (db, _guard) = common::database().await;
+    let ca = Ca::generate("instance").unwrap();
+    let link = start(&db, &ca);
+    let id = ServerId::new();
+    let (identity, cert_pem) = identity(&ca, &ca, id);
+    servers::register_local(&db, &cert_pem).await.unwrap();
+
+    let (conn, _send, _recv, _) = connect_as(&link, &identity, id, 7).await;
+    wait_until("connexion", || link.registry.is_connected(id)).await;
+    let connected_at = wait_recorded(&db, id).await.last_seen.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    conn.close(0u32.into(), b"fin");
+    let dbc = db.clone();
+    wait_for_async("last_seen_at a la deconnexion", || {
+        let db = dbc.clone();
+        async move { link_columns(&db, id).await.last_seen.unwrap() > connected_at }
+    })
+    .await;
+    wait_until("deconnexion", || !link.registry.is_connected(id)).await;
+}
+
+#[tokio::test]
+async fn mapped_ipv6_address_is_stored_canonical() {
+    let (db, _guard) = common::database().await;
+    let ca = Ca::generate("instance").unwrap();
+    let id = ServerId::new();
+    let (_, cert_pem) = identity(&ca, &ca, id);
+    servers::register_local(&db, &cert_pem).await.unwrap();
+
+    // Lien ecoute sur `::` : un client IPv4 arrive en `::ffff:a.b.c.d`.
+    let mapped: std::net::IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+    servers::record_connection(&db, id, mapped, 7)
+        .await
+        .unwrap();
+    assert_eq!(
+        link_columns(&db, id).await.address.as_deref(),
+        Some("127.0.0.1")
+    );
+    let v6: std::net::IpAddr = "2001:db8::1".parse().unwrap();
+    servers::record_connection(&db, id, v6, 6).await.unwrap();
+    let row = link_columns(&db, id).await;
+    assert_eq!(row.address.as_deref(), Some("2001:db8::1"));
+    assert_eq!(row.proto_version, Some(6));
+}
+
+#[tokio::test]
+async fn node_info_is_cleaned_before_storage() {
+    let (db, _guard) = common::database().await;
+    let ca = Ca::generate("instance").unwrap();
+    let id = ServerId::new();
+    let (_, cert_pem) = identity(&ca, &ca, id);
+    servers::register_local(&db, &cert_pem).await.unwrap();
+
+    // Donnees de l'agent, non fiables : caracteres de controle retires,
+    // champ vide stocke sans valeur.
+    let info = NodeInfo {
+        hostname: "srv\u{1b}[2J-1\n".into(),
+        os: String::new(),
+        ..sample_node_info()
+    };
+    servers::record_node_info(&db, id, &info).await.unwrap();
+    let row = link_columns(&db, id).await;
+    assert_eq!(row.hostname.as_deref(), Some("srv[2J-1"));
+    assert_eq!(row.os, None);
+    assert_eq!(row.kernel.as_deref(), Some("6.12.48+deb13-amd64"));
 }
 
 #[tokio::test]

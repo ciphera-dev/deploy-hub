@@ -7,6 +7,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use proto::{MAX_NODE_INFO_FIELD, NodeInfo, NodeRole};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use shared::ids::ServerId;
@@ -335,6 +336,97 @@ pub fn replace_file(dir: &Path, name: &str, pem: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Contenu des fichiers lus pour [`node_info`] (`None` : illisible ou
+/// absent).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NodeFiles<'a> {
+    /// `/etc/os-release` (ou `/usr/lib/os-release`).
+    pub os_release: Option<&'a str>,
+    /// `/proc/sys/kernel/hostname`.
+    pub hostname: Option<&'a str>,
+    /// `/proc/sys/kernel/osrelease`.
+    pub kernel: Option<&'a str>,
+}
+
+/// Informations du noeud envoyees au plan de controle (`NodeInfo`, v7) :
+/// systeme (`PRETTY_NAME` de os-release), nom d'hote, noyau et architecture,
+/// lus dans des fichiers, sans commande externe. Un fichier illisible (autre
+/// systeme que Linux, tests) donne un champ vide, jamais une erreur.
+pub fn node_info(role: NodeRole) -> NodeInfo {
+    let read = |path: &str| std::fs::read_to_string(path).ok();
+    let os_release = read("/etc/os-release").or_else(|| read("/usr/lib/os-release"));
+    let hostname = read("/proc/sys/kernel/hostname");
+    let kernel = read("/proc/sys/kernel/osrelease");
+    node_info_from(
+        role,
+        &NodeFiles {
+            os_release: os_release.as_deref(),
+            hostname: hostname.as_deref(),
+            kernel: kernel.as_deref(),
+        },
+        std::env::consts::ARCH,
+    )
+}
+
+/// [`node_info`] a partir du contenu des fichiers : chaque champ est nettoye
+/// ([`clean_field`]).
+pub fn node_info_from(role: NodeRole, files: &NodeFiles<'_>, arch: &str) -> NodeInfo {
+    let field = |text: Option<&str>| text.map(clean_field).unwrap_or_default();
+    NodeInfo {
+        agent_version: clean_field(env!("CARGO_PKG_VERSION")),
+        role,
+        hostname: field(files.hostname),
+        os: field(files.os_release.and_then(pretty_name).as_deref()),
+        kernel: field(files.kernel),
+        arch: clean_field(arch),
+    }
+}
+
+/// `PRETTY_NAME` d'un os-release (a defaut `NAME`), sans ses guillemets ni
+/// ses echappements.
+fn pretty_name(os_release: &str) -> Option<String> {
+    let value = |key: &str| {
+        os_release.lines().find_map(|line| {
+            let (k, v) = line.trim().split_once('=')?;
+            (k == key).then(|| unquote(v.trim()))
+        })
+    };
+    value("PRETTY_NAME").or_else(|| value("NAME"))
+}
+
+fn unquote(v: &str) -> String {
+    let inner = ['"', '\'']
+        .into_iter()
+        .find_map(|q| v.strip_prefix(q).and_then(|s| s.strip_suffix(q)))
+        .unwrap_or(v);
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Champ de `NodeInfo` : sans espaces de bord ni caractere de controle, coupe
+/// a `MAX_NODE_INFO_FIELD` octets sur une frontiere UTF-8.
+pub fn clean_field(text: &str) -> String {
+    let mut out: String = text.trim().chars().filter(|c| !c.is_control()).collect();
+    if out.len() > MAX_NODE_INFO_FIELD {
+        let mut end = MAX_NODE_INFO_FIELD;
+        while !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,5 +735,90 @@ mod tests {
         assert_eq!(identity.days_left(to - 10 * 86_400), Some(10));
         assert_eq!(identity.days_left(to), Some(0));
         assert_eq!(identity.days_left(to + 1), Some(-1));
+    }
+
+    const OS_RELEASE: &str = "NAME=\"Debian GNU/Linux\"\n\
+        # commentaire\n\
+        VERSION_ID=\"13\"\n\
+        PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\n\
+        ID=debian\n";
+
+    #[test]
+    fn node_info_reads_os_release_hostname_and_kernel() {
+        let info = node_info_from(
+            NodeRole::Control,
+            &NodeFiles {
+                os_release: Some(OS_RELEASE),
+                hostname: Some("srv-1\n"),
+                kernel: Some("6.12.48+deb13-amd64\n"),
+            },
+            "x86_64",
+        );
+        assert_eq!(info.role, NodeRole::Control);
+        assert_eq!(info.os, "Debian GNU/Linux 13 (trixie)");
+        assert_eq!(info.hostname, "srv-1");
+        assert_eq!(info.kernel, "6.12.48+deb13-amd64");
+        assert_eq!(info.arch, "x86_64");
+        assert_eq!(info.agent_version, env!("CARGO_PKG_VERSION"));
+        assert!(
+            proto::AgentToControl::NodeInfo(info).validate().is_ok(),
+            "dans les limites du protocole"
+        );
+    }
+
+    #[test]
+    fn os_release_values_are_unquoted_and_fall_back_to_name() {
+        assert_eq!(
+            pretty_name("PRETTY_NAME='Alpine Linux v3.22'\n").as_deref(),
+            Some("Alpine Linux v3.22")
+        );
+        assert_eq!(
+            pretty_name("PRETTY_NAME=\"Ubuntu \\\"Noble\\\" 24.04\"\n").as_deref(),
+            Some("Ubuntu \"Noble\" 24.04")
+        );
+        assert_eq!(pretty_name("NAME=Arch\n").as_deref(), Some("Arch"));
+        assert_eq!(pretty_name("ID=x\n"), None);
+    }
+
+    #[test]
+    fn node_info_without_files_is_empty_not_an_error() {
+        let info = node_info_from(NodeRole::Node, &NodeFiles::default(), "aarch64");
+        assert_eq!(info.role, NodeRole::Node);
+        assert_eq!(info.os, "");
+        assert_eq!(info.hostname, "");
+        assert_eq!(info.kernel, "");
+        assert_eq!(info.arch, "aarch64");
+        // Sur la plateforme des tests (Windows ou Linux) : jamais d'erreur,
+        // et toujours dans les limites.
+        let local = node_info(NodeRole::Control);
+        assert_eq!(local.arch, std::env::consts::ARCH);
+        assert!(proto::AgentToControl::NodeInfo(local).validate().is_ok());
+    }
+
+    #[test]
+    fn node_info_fields_are_bounded_and_without_control_characters() {
+        // 300 octets, dont des caracteres de 2 octets a cheval sur la limite.
+        let long = format!("a{}", "é".repeat(150));
+        let hostname = "srv\u{1b}[31m-\u{7}1\r\n";
+        let os_release = format!("PRETTY_NAME=\"{long}\"\n");
+        let info = node_info_from(
+            NodeRole::Control,
+            &NodeFiles {
+                os_release: Some(&os_release),
+                hostname: Some(hostname),
+                kernel: Some("6.1\u{0}\u{9f}-x"),
+            },
+            "x86_64",
+        );
+        assert!(info.os.len() <= proto::MAX_NODE_INFO_FIELD);
+        assert!(info.os.len() > proto::MAX_NODE_INFO_FIELD - 2);
+        assert!(long.starts_with(&info.os), "coupe sur une frontiere UTF-8");
+        assert_eq!(info.hostname, "srv[31m-1");
+        assert_eq!(info.kernel, "6.1-x");
+        assert!(proto::AgentToControl::NodeInfo(info).validate().is_ok());
+        assert_eq!(
+            clean_field(&"x".repeat(1000)).len(),
+            proto::MAX_NODE_INFO_FIELD
+        );
     }
 }

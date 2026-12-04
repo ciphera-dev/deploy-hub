@@ -22,6 +22,12 @@
 //! les CA de confiance changent sur disque (`ciphera admin rotate-ca`), le
 //! lien est recharge et les agents reconnectes ([`apply_trust_change`]).
 //!
+//! Suivi en base (`servers`) : a la connexion, adresse distante (forme
+//! canonique), version negociee et `last_seen_at` ; a la reception de
+//! `NodeInfo` (v7, une fois par connexion, sinon fermeture `PROTOCOL`), les
+//! informations du noeud, qui ne sont pas diffusees aux abonnes du
+//! registre ; a la deconnexion, `last_seen_at`.
+//!
 //! Livraison : `State` est un instantane complet de l'agent, renvoye a
 //! chaque connexion (idempotent) ; `DeployProgress` et `LogLine` sont livres
 //! au moins une fois (doublon possible apres une coupure) : les abonnes du
@@ -698,6 +704,12 @@ async fn handle(
         }
     }
     tracing::info!("lien agents : agent {id} connecte ({remote}, protocole v{negotiated})");
+    // Adresse (forme canonique), version et derniere connexion ; un echec
+    // n'empeche pas la connexion.
+    if let Err(e) = servers::record_connection(db, id, conn.remote_address().ip(), negotiated).await
+    {
+        tracing::error!("lien agents : connexion de {id} non notee : {e}");
+    }
     // CA de confiance envoyees avant tout certificat renouvele (emis, pendant
     // une rotation, par la CA suivante).
     let trusted = renewals.map(certs::Renewals::trusted_cas);
@@ -749,6 +761,7 @@ async fn handle(
             }
         }
     });
+    let mut node_info_seen = false;
     loop {
         match codec::read_frame::<_, AgentToControl>(&mut recv).await {
             Ok(Some(AgentToControl::Hello { .. })) => {
@@ -762,6 +775,26 @@ async fn handle(
                     tracing::warn!("lien agents : message hors limites de {id} : {e}");
                     close(&conn, error_code::PROTOCOL, "message hors limites");
                     break;
+                }
+                // Informations du noeud : une fois par connexion, en v7
+                // seulement (comme un `Hello` en double, tout autre cas
+                // ferme le lien). Enregistrees en base, jamais diffusees ni
+                // journalisees (donnees non fiables).
+                if let AgentToControl::NodeInfo(info) = &msg {
+                    if negotiated < 7 || node_info_seen {
+                        tracing::warn!(
+                            "lien agents : informations du noeud inattendues de {id} (protocole v{negotiated})"
+                        );
+                        close(&conn, error_code::PROTOCOL, "NodeInfo inattendu");
+                        break;
+                    }
+                    node_info_seen = true;
+                    if let Err(e) = servers::record_node_info(db, id, info).await {
+                        tracing::error!(
+                            "lien agents : informations du noeud de {id} non enregistrees : {e}"
+                        );
+                    }
+                    continue;
                 }
                 // Accuses de suppression, journalises ici ; `DeploymentRemoved`
                 // (pose `cleaned_at`, `retention::removed`) et `ProjectRemoved`
@@ -789,5 +822,8 @@ async fn handle(
     writer.abort();
     registry.detach(id, generation);
     close(&conn, error_code::NONE, "fin");
+    if let Err(e) = servers::record_disconnection(db, id).await {
+        tracing::error!("lien agents : deconnexion de {id} non notee : {e}");
+    }
     tracing::info!("lien agents : agent {id} deconnecte");
 }
