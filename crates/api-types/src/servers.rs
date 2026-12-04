@@ -43,10 +43,12 @@ pub struct CreatedJoinToken {
     /// Identifiant du jeton (suivi de l'etat, jamais le jeton).
     pub id: String,
     /// Commande a lancer en root sur le serveur a ajouter.
-    pub command: String,
-    /// Chaine de jonction `cj1_…` : URL directe du panneau, empreinte de sa
-    /// cle publique et jeton a usage unique.
-    pub join: String,
+    #[schema(value_type = String)]
+    pub command: Zeroizing<String>,
+    /// Chaine de jonction `cj1_…` : URL directe du panneau (IPv4), empreinte
+    /// de sa cle publique et jeton a usage unique.
+    #[schema(value_type = String)]
+    pub join: Zeroizing<String>,
     /// RFC 3339 ; au-dela, le jeton est refuse.
     pub expires_at: String,
 }
@@ -101,7 +103,7 @@ pub struct JoinTokenStatus {
         (status = 201, description = "Jeton cree", body = CreatedJoinToken),
         (status = 401, description = "`invalid_credentials` (mot de passe incorrect), `second_factor_required` (code du second facteur absent) ou `invalid_code`"),
         (status = 403, description = "Pas proprietaire, ou jeton CSRF absent ou invalide"),
-        (status = 409, description = "`link_not_reachable` (lien agent en boucle locale), `public_ip_unknown` (IP publique inconnue), `link_family_mismatch` (le lien n'ecoute pas la famille de l'IP publique), `too_many_pending` (10 jetons en attente au plus), `name_taken` (nom deja pris), `second_factor_unavailable`"),
+        (status = 409, description = "`link_not_reachable` (lien agent en boucle locale), `public_ip_unknown` (IP publique inconnue ou inutilisable : boucle locale, non specifiee, diffusion, multicast, lien-local), `public_ip_not_ipv4` (IP publique IPv6 : l'acces direct du panneau n'ecoute qu'en IPv4), `link_family_mismatch` (le lien n'ecoute pas en IPv4), `too_many_pending` (10 jetons en attente au plus), `name_taken` (nom deja pris), `second_factor_unavailable`"),
         (status = 422, description = "Nom ou mot de passe invalide, ou nom reserve"),
         (status = 429, description = "Trop de tentatives de mot de passe"),
     )
@@ -141,8 +143,8 @@ mod tests {
         );
         let created = CreatedJoinToken {
             id: "i".into(),
-            command: "curl … --join cj1_SECRET".into(),
-            join: "cj1_SECRET".into(),
+            command: Zeroizing::new("curl … --join cj1_SECRET".into()),
+            join: Zeroizing::new("cj1_SECRET".into()),
             expires_at: "t".into(),
         };
         assert!(!format!("{created:?}").contains("SECRET"));

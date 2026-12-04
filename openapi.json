@@ -4475,7 +4475,7 @@
             "description": "Pas proprietaire, ou jeton CSRF absent ou invalide"
           },
           "409": {
-            "description": "`link_not_reachable` (lien agent en boucle locale), `public_ip_unknown` (IP publique inconnue), `link_family_mismatch` (le lien n'ecoute pas la famille de l'IP publique), `too_many_pending` (10 jetons en attente au plus), `name_taken` (nom deja pris), `second_factor_unavailable`"
+            "description": "`link_not_reachable` (lien agent en boucle locale), `public_ip_unknown` (IP publique inconnue ou inutilisable : boucle locale, non specifiee, diffusion, multicast, lien-local), `public_ip_not_ipv4` (IP publique IPv6 : l'acces direct du panneau n'ecoute qu'en IPv4), `link_family_mismatch` (le lien n'ecoute pas en IPv4), `too_many_pending` (10 jetons en attente au plus), `name_taken` (nom deja pris), `second_factor_unavailable`"
           },
           "422": {
             "description": "Nom ou mot de passe invalide, ou nom reserve"
@@ -7181,7 +7181,7 @@
           },
           "join": {
             "type": "string",
-            "description": "Chaine de jonction `cj1_…` : URL directe du panneau, empreinte de sa\ncle publique et jeton a usage unique."
+            "description": "Chaine de jonction `cj1_…` : URL directe du panneau (IPv4), empreinte\nde sa cle publique et jeton a usage unique."
           }
         }
       },

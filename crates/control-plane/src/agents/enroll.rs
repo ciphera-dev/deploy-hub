@@ -8,29 +8,34 @@
 //!
 //! Le jeton voyage dans une chaine de jonction opaque, `cj1_` +
 //! base64url(`url\npin\ntoken`) :
-//! - `url` : acces direct du panneau, `https://<IP publique>:<port du
-//!   panneau>` (le domaine du panneau, servi par le proxy avec un certificat
-//!   ACME, ne convient pas a l'epinglage) ;
+//! - `url` : acces direct du panneau, `https://<IPv4 publique>:<port de
+//!   l'acces direct>` (`Config::panel_port`, 8443 par defaut ; le domaine du
+//!   panneau, servi par le proxy avec un certificat ACME, ne convient pas a
+//!   l'epinglage). L'URL reste la meme quand l'acces direct est ferme par la
+//!   confirmation d'un domaine du panneau : la tache 7 y ouvre alors une
+//!   ecoute reduite a la route d'enrolement tant qu'un jeton est utilisable
+//!   ([`has_usable_tokens`]) ;
 //! - `pin` : SHA-256 (hexadecimal minuscule) de la cle publique (SPKI DER)
 //!   de `tls/panel.crt`, stable au renouvellement du certificat ;
 //! - `token` : le jeton.
 //!
-//! Lien agent et IP annoncee ([`check_link`]) : l'agent distant visera l'IP
-//! publique de l'instance (`Config::public_ip`) sur le port du lien. La
-//! creation est refusee si le lien est en boucle locale, si l'IP publique
-//! est inconnue, ou si l'adresse d'ecoute du lien ne couvre pas la famille
-//! de cette IP : `0.0.0.0` et une IPv4 precise ne couvrent que l'IPv4, une
-//! IPv6 precise que l'IPv6. `::` est accepte pour les deux familles : sous
-//! Linux, une socket sur `::` recoit aussi l'IPv4 en double pile
-//! (`net.ipv6.bindv6only = 0`, le defaut) ; un hote regle en IPv6 seule
-//! (`bindv6only = 1`) ne serait pas joignable en IPv4, ce que le panneau ne
-//! peut pas savoir d'ici (a ecrire dans le guide d'exploitation des
-//! serveurs, tache 17 du plan). Une adresse
-//! precise de la bonne famille est acceptee meme si elle differe de l'IP
-//! publique : derriere un NAT, le lien ecoute l'IP privee.
+//! IP annoncee et lien agent ([`check_link`]) : l'agent distant visera l'IP
+//! publique de l'instance (`Config::public_ip`), sur le port de l'acces
+//! direct pour l'enrolement puis sur le port du lien. L'acces direct
+//! n'ecoute qu'en IPv4 (`0.0.0.0`) : l'IP annoncee doit donc etre une IPv4
+//! publiable (ni boucle locale, ni non specifiee, ni diffusion, ni
+//! multicast, ni lien-local), et le lien doit couvrir l'IPv4 : `0.0.0.0`,
+//! une IPv4 precise (derriere un NAT, l'IP privee est acceptee), ou `::`.
+//! Pour `::`, la double pile est supposee : sous Linux, une socket sur `::`
+//! recoit aussi l'IPv4 (`net.ipv6.bindv6only = 0`, le defaut) ; un hote regle
+//! en IPv6 seule (`bindv6only = 1`) ne serait pas joignable, ce que le
+//! panneau ne peut pas savoir d'ici (a ecrire dans le guide d'exploitation
+//! des serveurs, tache 17 du plan). Une IPv6 precise est refusee.
+//! `Config::public_ip6` n'est pas utilisee tant que le panneau n'ecoute pas
+//! en IPv6.
 
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::Path;
 use std::time::Duration;
 
@@ -41,10 +46,11 @@ use rand::rngs::SysRng;
 use sha2::{Digest, Sha256};
 use shared::config::Config;
 use shared::ids::ServerId;
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::agents::certs::PANEL_CRT;
 use crate::auth::session::hash_token;
 
 /// Duree de validite d'un jeton de jonction (decision du 2026-12-03).
@@ -56,7 +62,8 @@ pub const JOIN_STRING_PREFIX: &str = "cj1_";
 /// Jetons non utilises et non expires au plus.
 pub const MAX_PENDING_JOIN_TOKENS: i64 = 10;
 /// Delai, apres l'expiration, pendant lequel un jeton deja utilise peut
-/// encore aboutir (meme borne que le signataire).
+/// encore aboutir et son certificat etre rendu (seule source de ces 10
+/// minutes : signataire, enrolement, etat, purge).
 pub const ENROLL_GRACE: Duration = Duration::from_secs(600);
 /// Un jeton expire depuis plus longtemps est supprime.
 pub const PURGE_AFTER: Duration = Duration::from_secs(24 * 3600);
@@ -66,7 +73,7 @@ pub const MAX_SERVER_NAME_CHARS: usize = 64;
 pub const RESERVED_SERVER_NAME: &str = "local";
 /// Origine de l'installeur par defaut (`<origine>/install.sh`) ; une
 /// origine de releases choisie par l'operateur (`CIPHERA_RELEASE_BASE_URL`)
-/// la remplace si elle est en HTTPS.
+/// la remplace si elle passe [`installer_origin_ok`].
 pub const DEFAULT_INSTALLER_ORIGIN: &str = Config::DEFAULT_RELEASE_BASE_URL;
 /// Longueur maximale d'une chaine de jonction (largement au-dessus d'une
 /// chaine valide : environ 200 caracteres en IPv6).
@@ -150,15 +157,15 @@ fn valid_token(token: &str) -> bool {
             .is_ok_and(|b| b.len() == TOKEN_BYTES)
 }
 
-/// URL d'acces direct du panneau : `https://<ip>:<port>` (`[ipv6]:port`).
-pub fn panel_url(ip: IpAddr, port: u16) -> String {
-    format!("https://{}", SocketAddr::new(ip, port))
+/// URL d'acces direct du panneau : `https://<ip>:<port>`.
+pub fn panel_url(ip: Ipv4Addr, port: u16) -> String {
+    format!("https://{}", SocketAddrV4::new(ip, port))
 }
 
 /// Epingle du panneau : SHA-256 (hexadecimal minuscule) de la cle publique
 /// (SPKI DER) de `<config_dir>/tls/panel.crt`.
 pub fn panel_pin(config_dir: &Path) -> io::Result<String> {
-    let pem = std::fs::read_to_string(config_dir.join("tls").join("panel.crt"))?;
+    let pem = std::fs::read_to_string(config_dir.join(PANEL_CRT))?;
     let spki = pki::der_from_pem(&pem)
         .and_then(|der| pki::public_key_der(&der))
         .ok_or_else(|| {
@@ -173,31 +180,67 @@ pub fn panel_pin(config_dir: &Path) -> io::Result<String> {
         .collect())
 }
 
-/// Commande a lancer sur le serveur a ajouter.
-pub fn install_command(release_base_url: &str, join: &str) -> String {
-    let origin = if release_base_url.starts_with("https://") {
-        release_base_url.trim_end_matches('/')
+/// Origine d'installeur sure a placer dans une commande shell : exactement
+/// `https://` + hote en `[a-z0-9.-]` (commencant par une lettre ou un
+/// chiffre) + port decimal facultatif, sans chemin, sans `/` final ni aucun
+/// autre caractere (ni espace, ni `;`, ni `$`, ni guillemet, ni crochet).
+pub fn installer_origin_ok(origin: &str) -> bool {
+    let Some(authority) = origin.strip_prefix("https://") else {
+        return false;
+    };
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    let host_ok = !host.is_empty()
+        && host.len() <= 253
+        && host.as_bytes()[0].is_ascii_alphanumeric()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'));
+    let port_ok = port.is_none_or(|p| {
+        !p.is_empty()
+            && p.len() <= 5
+            && p.bytes().all(|b| b.is_ascii_digit())
+            && p.parse::<u16>().is_ok_and(|n| n != 0)
+    });
+    host_ok && port_ok
+}
+
+/// Commande a lancer sur le serveur a ajouter : HTTPS seulement, y compris
+/// apres redirection (`--proto '=https'`), TLS 1.2 au moins. L'origine de
+/// l'operateur n'est reprise que si [`installer_origin_ok`] ; sinon
+/// l'origine par defaut. Contient le jeton : effacee a la liberation.
+pub fn install_command(release_base_url: &str, join: &str) -> Zeroizing<String> {
+    let origin = if installer_origin_ok(release_base_url) {
+        release_base_url
     } else {
         DEFAULT_INSTALLER_ORIGIN
     };
-    format!("curl -fsSL {origin}/install.sh | sudo sh -s -- --join {join}")
+    Zeroizing::new(format!(
+        "curl --proto '=https' --tlsv1.2 -fsSL {origin}/install.sh | sudo sh -s -- --join {join}"
+    ))
 }
 
 /// Nom de serveur refuse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NameError {
-    /// Vide, trop long ou hors de `[A-Za-z0-9._-]`.
+    /// Vide, trop long, hors de `[A-Za-z0-9._-]` ou ne commencant pas par
+    /// une lettre ou un chiffre.
     Invalid,
     /// `local` (sans tenir compte de la casse).
     Reserved,
 }
 
 /// Nom de serveur : espaces de bord retires, 1 a 64 caracteres parmi les
-/// lettres ASCII, chiffres, `-`, `_` et `.` ; `local` reserve.
+/// lettres ASCII, chiffres, `-`, `_` et `.`, le premier etant une lettre ou
+/// un chiffre (ni `.`, ni `..`, ni `-x` pris pour une option) ; `local`
+/// reserve.
 pub fn clean_server_name(raw: &str) -> Result<String, NameError> {
     let name = raw.trim();
     if name.is_empty()
         || name.len() > MAX_SERVER_NAME_CHARS
+        || !name.as_bytes()[0].is_ascii_alphanumeric()
         || !name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
@@ -215,27 +258,47 @@ pub fn clean_server_name(raw: &str) -> Result<String, NameError> {
 pub enum LinkRefusal {
     /// `CIPHERA_AGENT_LINK_BIND` est une boucle locale.
     Loopback,
-    /// Aucune IP publique connue (`Config::public_ip`).
+    /// Aucune IP publique utilisable (`Config::public_ip` absente, de boucle
+    /// locale, non specifiee, de diffusion, multicast ou lien-local).
     PublicIpUnknown,
-    /// Le lien n'ecoute pas la famille de l'IP publique.
+    /// IP publique IPv6 : l'acces direct du panneau n'ecoute qu'en IPv4.
+    PublicIpNotIpv4,
+    /// Le lien n'ecoute pas en IPv4 (IPv6 precise).
     FamilyMismatch,
 }
 
-/// IP publique annoncee aux agents distants (voir l'en-tete du module).
-pub fn check_link(cfg: &Config) -> Result<IpAddr, LinkRefusal> {
+/// IPv4 publique annoncee aux agents distants (voir l'en-tete du module).
+pub fn check_link(cfg: &Config) -> Result<Ipv4Addr, LinkRefusal> {
     if !cfg.agent_link_is_public() {
         return Err(LinkRefusal::Loopback);
     }
     let ip = cfg.public_ip.ok_or(LinkRefusal::PublicIpUnknown)?;
-    let bind = cfg.agent_link_bind;
-    let covered = match bind {
-        IpAddr::V6(v6) if v6.is_unspecified() => true,
-        _ => bind.is_ipv4() == ip.is_ipv4(),
+    let unusable = match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_link_local()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.segments()[0] & 0xffc0 == 0xfe80
+                || v6.to_ipv4_mapped().is_some()
+        }
     };
-    if covered {
-        Ok(ip)
-    } else {
-        Err(LinkRefusal::FamilyMismatch)
+    if unusable {
+        return Err(LinkRefusal::PublicIpUnknown);
+    }
+    let IpAddr::V4(v4) = ip else {
+        return Err(LinkRefusal::PublicIpNotIpv4);
+    };
+    match cfg.agent_link_bind {
+        IpAddr::V4(_) => Ok(v4),
+        IpAddr::V6(v6) if v6.is_unspecified() => Ok(v4),
+        IpAddr::V6(_) => Err(LinkRefusal::FamilyMismatch),
     }
 }
 
@@ -249,18 +312,45 @@ pub async fn lock(conn: &mut PgConnection) -> sqlx::Result<()> {
 }
 
 /// Supprime les jetons expires depuis plus de [`PURGE_AFTER`] et vide le
-/// certificat des jetons expires (il n'est plus rendu).
+/// certificat des jetons expires depuis plus de [`ENROLL_GRACE`] (il n'est
+/// plus rendu ; pendant le delai de grace, l'agent qui a utilise le jeton
+/// dans les dernieres minutes peut encore le relever).
 pub async fn purge(conn: &mut PgConnection) -> sqlx::Result<()> {
     sqlx::query("DELETE FROM join_tokens WHERE expires_at < now() - make_interval(secs => $1)")
         .bind(PURGE_AFTER.as_secs_f64())
         .execute(&mut *conn)
         .await?;
     sqlx::query(
-        "UPDATE join_tokens SET cert_pem = NULL WHERE cert_pem IS NOT NULL AND expires_at <= now()",
+        "UPDATE join_tokens SET cert_pem = NULL \
+         WHERE cert_pem IS NOT NULL AND expires_at <= now() - make_interval(secs => $1)",
     )
+    .bind(ENROLL_GRACE.as_secs_f64())
     .execute(&mut *conn)
     .await?;
     Ok(())
+}
+
+/// Jeton qui peut encore aboutir : non emis, et non expire, ou deja utilise
+/// et dans le delai de grace (`$GRACE` : secondes de [`ENROLL_GRACE`]).
+const USABLE: &str = "issued_at IS NULL \
+     AND (expires_at > now() \
+          OR (used_at IS NOT NULL AND expires_at > now() - make_interval(secs => $GRACE)))";
+
+fn usable(grace_param: &str) -> String {
+    USABLE.replace("$GRACE", grace_param)
+}
+
+/// Vrai s'il existe un jeton qui peut encore aboutir (voir [`USABLE`]) :
+/// la tache 7 n'ouvre l'ecoute d'enrolement, quand l'acces direct est
+/// ferme, que dans ce cas.
+pub async fn has_usable_tokens(db: &PgPool) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT 1 FROM join_tokens WHERE {})",
+        usable("$1")
+    )))
+    .bind(ENROLL_GRACE.as_secs_f64())
+    .fetch_one(db)
+    .await
 }
 
 /// Jetons non utilises et non expires.
@@ -276,15 +366,13 @@ pub async fn pending_count(conn: &mut PgConnection) -> sqlx::Result<i64> {
 /// distant non revoque, ou d'un jeton qui peut encore aboutir : non utilise
 /// et non expire, ou utilise sans certificat dans le delai de grace.
 pub async fn name_taken(conn: &mut PgConnection, name: &str) -> sqlx::Result<bool> {
-    sqlx::query_scalar(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT EXISTS (SELECT 1 FROM servers \
                         WHERE kind = 'remote' AND revoked_at IS NULL AND lower(name) = lower($1)) \
              OR EXISTS (SELECT 1 FROM join_tokens \
-                        WHERE lower(server_name) = lower($1) AND issued_at IS NULL \
-                          AND (expires_at > now() \
-                               OR (used_at IS NOT NULL \
-                                   AND expires_at > now() - make_interval(secs => $2))))",
-    )
+                        WHERE lower(server_name) = lower($1) AND {})",
+        usable("$2")
+    )))
     .bind(name)
     .bind(ENROLL_GRACE.as_secs_f64())
     .fetch_one(conn)
@@ -384,7 +472,22 @@ mod tests {
     fn server_names() {
         assert_eq!(clean_server_name(" web-1.eu_2 "), Ok("web-1.eu_2".into()));
         assert_eq!(clean_server_name(&"a".repeat(64)), Ok("a".repeat(64)));
-        for bad in ["", "  ", "a b", "é", "a/b", "a\tb", &"a".repeat(65)] {
+        assert_eq!(clean_server_name("9.a-b"), Ok("9.a-b".into()));
+        for bad in [
+            "",
+            "  ",
+            "a b",
+            "é",
+            "a/b",
+            "a\tb",
+            ".",
+            "..",
+            "-x",
+            "--join",
+            ".hidden",
+            "_x",
+            &"a".repeat(65),
+        ] {
             assert_eq!(clean_server_name(bad), Err(NameError::Invalid), "{bad:?}");
         }
         for reserved in ["local", "LOCAL", " Local "] {
@@ -410,15 +513,22 @@ mod tests {
         let v6 = "2001:db8::7";
         for (bind, ip, expected) in [
             ("127.0.0.1", Some(v4), Err(Loopback)),
-            ("::1", Some(v6), Err(Loopback)),
+            ("::1", Some(v4), Err(Loopback)),
             ("0.0.0.0", None, Err(PublicIpUnknown)),
+            ("0.0.0.0", Some("127.0.0.1"), Err(PublicIpUnknown)),
+            ("0.0.0.0", Some("169.254.1.1"), Err(PublicIpUnknown)),
+            ("0.0.0.0", Some("255.255.255.255"), Err(PublicIpUnknown)),
+            ("0.0.0.0", Some("224.0.0.1"), Err(PublicIpUnknown)),
+            ("0.0.0.0", Some("0.0.0.0"), Err(PublicIpUnknown)),
+            ("::", Some("::1"), Err(PublicIpUnknown)),
+            ("::", Some("fe80::1"), Err(PublicIpUnknown)),
             ("0.0.0.0", Some(v4), Ok(())),
-            ("0.0.0.0", Some(v6), Err(FamilyMismatch)),
+            ("0.0.0.0", Some(v6), Err(PublicIpNotIpv4)),
             ("::", Some(v4), Ok(())),
-            ("::", Some(v6), Ok(())),
+            ("::", Some(v6), Err(PublicIpNotIpv4)),
             ("10.0.0.2", Some(v4), Ok(())),
-            ("10.0.0.2", Some(v6), Err(FamilyMismatch)),
-            ("2001:db8::1", Some(v6), Ok(())),
+            ("10.0.0.2", Some(v6), Err(PublicIpNotIpv4)),
+            ("2001:db8::1", Some(v6), Err(PublicIpNotIpv4)),
             ("2001:db8::1", Some(v4), Err(FamilyMismatch)),
         ] {
             let got = check_link(&cfg(bind, ip)).map(|_| ());
@@ -426,29 +536,58 @@ mod tests {
         }
     }
 
+    const CURL: &str = "curl --proto '=https' --tlsv1.2 -fsSL";
+
     #[test]
-    fn command_uses_an_https_installer_origin() {
-        assert_eq!(
-            install_command("https://get.ciphera.ch", "cj1_x"),
-            "curl -fsSL https://get.ciphera.ch/install.sh | sudo sh -s -- --join cj1_x"
-        );
-        assert_eq!(
-            install_command("https://mirror.example/", "cj1_x"),
-            "curl -fsSL https://mirror.example/install.sh | sudo sh -s -- --join cj1_x"
-        );
-        // Jamais `curl http://… | sudo sh`.
-        assert!(install_command("http://127.0.0.1:9", "cj1_x").contains("https://get.ciphera.ch/"));
+    fn command_uses_a_safe_https_installer_origin() {
+        for origin in [
+            "https://get.ciphera.ch",
+            "https://mirror.example:8443",
+            "https://10.0.0.5",
+        ] {
+            assert_eq!(
+                *install_command(origin, "cj1_x"),
+                format!("{CURL} {origin}/install.sh | sudo sh -s -- --join cj1_x")
+            );
+        }
+        let fallback =
+            format!("{CURL} https://get.ciphera.ch/install.sh | sudo sh -s -- --join cj1_x");
+        for hostile in [
+            "http://127.0.0.1:9",
+            "https://",
+            "https://mirror.example/",
+            "https://mirror.example/path",
+            "https://Mirror.example",
+            "https://a.example;rm -rf /",
+            "https://a.example rm",
+            "https://$(id).example",
+            "https://`id`.example",
+            "https://a.example'",
+            "https://a.example\"",
+            "https://a.example\nid",
+            "https://[2001:db8::1]:8443",
+            "https://u@a.example",
+            "https://a.example:",
+            "https://a.example:0",
+            "https://a.example:99999",
+            "https://a.example:80:80",
+            "https://-a.example",
+            "https://.example",
+            "https://a.example#x",
+            "https://a.example?x",
+            " https://a.example",
+        ] {
+            assert!(!installer_origin_ok(hostile), "{hostile:?}");
+            assert_eq!(*install_command(hostile, "cj1_x"), fallback, "{hostile:?}");
+        }
+        assert!(installer_origin_ok(DEFAULT_INSTALLER_ORIGIN));
     }
 
     #[test]
     fn panel_urls_are_canonical() {
-        let v6 = panel_url("2001:db8::7".parse().unwrap(), 8443);
-        assert_eq!(v6, "https://[2001:db8::7]:8443");
-        assert!(valid_panel_url(&v6));
-        assert!(valid_panel_url(&panel_url(
-            "203.0.113.7".parse().unwrap(),
-            1
-        )));
+        let url = panel_url("203.0.113.7".parse().unwrap(), 8443);
+        assert_eq!(url, "https://203.0.113.7:8443");
+        assert!(valid_panel_url(&url));
         assert!(!valid_panel_url("https://0.0.0.0:8443"));
     }
 }

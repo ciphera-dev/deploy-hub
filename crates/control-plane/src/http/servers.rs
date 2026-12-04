@@ -3,7 +3,8 @@
 //! - `POST /api/servers/join-tokens { name, password, code? }` : cree un
 //!   jeton a usage unique valable 1 h (`agents::enroll`). Ordre : role
 //!   (proprietaire), corps et nom (422), lien agent et IP publique (409
-//!   `link_not_reachable`, `public_ip_unknown`, `link_family_mismatch`),
+//!   `link_not_reachable`, `public_ip_unknown`, `public_ip_not_ipv4`,
+//!   `link_family_mismatch`),
 //!   epingle du panneau, controles en base sans verrou (409 `name_taken`,
 //!   `too_many_pending`), puis step-up (mot de passe, plus le code du second
 //!   facteur si le compte en a un ; echec audite
@@ -60,15 +61,22 @@ fn link_refused(refusal: LinkRefusal) -> ApiError {
         LinkRefusal::PublicIpUnknown => ApiError::new(
             409,
             "public_ip_unknown",
-            "L'IP publique de cette instance est inconnue : définissez CIPHERA_PUBLIC_IP, \
-             puis redémarrez Ciphera.",
+            "L'IP publique de cette instance est inconnue ou inutilisable (boucle locale, \
+             adresse lien-local…) : définissez CIPHERA_PUBLIC_IP avec l'IPv4 publique du \
+             serveur, puis redémarrez Ciphera.",
+        ),
+        LinkRefusal::PublicIpNotIpv4 => ApiError::new(
+            409,
+            "public_ip_not_ipv4",
+            "L'IP publique de cette instance est une IPv6, mais l'accès direct du panneau \
+             n'écoute qu'en IPv4 : définissez CIPHERA_PUBLIC_IP avec l'IPv4 publique du \
+             serveur, puis redémarrez Ciphera.",
         ),
         LinkRefusal::FamilyMismatch => ApiError::new(
             409,
             "link_family_mismatch",
-            "Le lien des agents n'écoute pas la famille d'adresse (IPv4 ou IPv6) de l'IP \
-             publique : ajustez CIPHERA_AGENT_LINK_BIND (:: couvre les deux) ou \
-             CIPHERA_PUBLIC_IP, puis redémarrez Ciphera.",
+            "Le lien des agents n'écoute pas en IPv4 : posez CIPHERA_AGENT_LINK_BIND à \
+             0.0.0.0, à l'IPv4 du serveur ou à ::, puis redémarrez Ciphera.",
         ),
     }
 }
@@ -200,18 +208,23 @@ async fn create(
         .await
         .map_err(|e| internal("transaction des jetons de jonction", e))?;
 
+    // Port de l'acces direct tel que configure : le meme quand l'acces
+    // direct est ferme par un domaine du panneau (la tache 7 y ouvre alors
+    // une ecoute reduite a l'enrolement).
     let join = Zeroizing::new(enroll::join_string(
         &enroll::panel_url(public_ip, state.cfg.panel_port),
         &pin,
         &token,
     ));
     let command = enroll::install_command(&state.cfg.release_base_url, &join);
+    // Chaine et commande restent en `Zeroizing` jusqu'a la serialisation
+    // (le corps serialise, lui, n'est pas efface).
     let mut res = (
         StatusCode::CREATED,
         Json(CreatedJoinToken {
             id: created.id.to_string(),
             command,
-            join: join.to_string(),
+            join,
             expires_at: created.expires_at,
         }),
     )

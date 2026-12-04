@@ -5,20 +5,26 @@
 
 mod common;
 
+use std::io::Write;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use common::TempDir;
 use common::api::{Reply, Req, call};
 use control_plane::agents::enroll::{
-    self, JOIN_TOKEN_PREFIX, MAX_PENDING_JOIN_TOKENS, join_string, parse_join_string,
+    self, JOIN_TOKEN_PREFIX, MAX_PENDING_JOIN_TOKENS, has_usable_tokens, join_string,
+    parse_join_string,
 };
 use control_plane::auth::password;
+use control_plane::domain::domains::panel::Panel;
 use control_plane::state::AppState;
 use rcgen::PublicKeyData;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+
+const CURL: &str = "curl --proto '=https' --tlsv1.2 -fsSL";
 
 const PASSWORD: &str = "correct horse battery staple";
 const PUBLIC_IP: &str = "203.0.113.7";
@@ -174,9 +180,11 @@ async fn insert_server(state: &AppState, name: &str) -> Uuid {
 
 #[tokio::test]
 async fn owner_creates_a_join_token_once_shown() {
+    let logs = captured_logs();
     let inst = instance().await;
     let state = &inst.state;
     let owner = login(state, "owner").await;
+    tracing::info!("debut de la capture");
     let r = create(state, &owner, "web-1").await;
     assert_eq!(r.status, 201, "{}", r.raw);
     assert_eq!(r.cache_control.as_deref(), Some("no-store"));
@@ -185,7 +193,7 @@ async fn owner_creates_a_join_token_once_shown() {
     let command = body["command"].as_str().unwrap();
     assert_eq!(
         command,
-        format!("curl -fsSL https://get.ciphera.ch/install.sh | sudo sh -s -- --join {join}")
+        format!("{CURL} https://get.ciphera.ch/install.sh | sudo sh -s -- --join {join}")
     );
     let (url, pin, token) = parse_join_string(join).expect("chaine de jonction lisible");
     assert_eq!(url, format!("https://{PUBLIC_IP}:8443"));
@@ -208,16 +216,31 @@ async fn owner_creates_a_join_token_once_shown() {
     assert_eq!(hash, Sha256::digest(token.as_bytes()).to_vec());
     assert_eq!(name, "web-1");
     assert!((ttl - 3600.0).abs() < 5.0, "{ttl}");
+    // Secrets cherches : jeton (avec et sans prefixe), chaine de jonction
+    // (avec et sans prefixe), commande.
+    let secrets = [
+        token.as_str(),
+        &token[JOIN_TOKEN_PREFIX.len()..],
+        join,
+        &join["cj1_".len()..],
+        command,
+    ];
     for table in ["join_tokens", "audit_events"] {
-        let found: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT count(*) FROM {table} t WHERE strpos(t::text, $1) > 0 OR strpos(t::text, $2) > 0"
-        )))
-        .bind(&token)
-        .bind(&token[JOIN_TOKEN_PREFIX.len()..])
-        .fetch_one(&state.db)
-        .await
-        .unwrap();
-        assert_eq!(found, 0, "jeton en clair dans {table}");
+        for secret in secrets {
+            let found: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT count(*) FROM {table} t WHERE strpos(t::text, $1) > 0"
+            )))
+            .bind(secret)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+            assert_eq!(found, 0, "secret en clair dans {table}");
+        }
+    }
+    let logged = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    assert!(logged.contains("debut de la capture"), "capture inactive");
+    for secret in secrets {
+        assert!(!logged.contains(secret), "secret dans les journaux");
     }
     let detail: Value = sqlx::query_scalar(
         "SELECT detail FROM audit_events WHERE action = 'server.join_token.create'",
@@ -314,11 +337,14 @@ async fn refused_while_link_is_loopback() {
 #[tokio::test]
 async fn refused_while_public_ip_is_unknown() {
     let mut inst = instance().await;
-    reconfigure(&mut inst.state, "0.0.0.0", None);
     let owner = login(&inst.state, "owner").await;
-    let r = create(&inst.state, &owner, "web-1").await;
-    assert_eq!(r.status, 409, "{}", r.raw);
-    assert_eq!(r.code(), "public_ip_unknown");
+    // Absente, ou inutilisable par un serveur distant.
+    for ip in [None, Some("127.0.0.1"), Some("169.254.10.1"), Some("::1")] {
+        reconfigure(&mut inst.state, "0.0.0.0", ip);
+        let r = create(&inst.state, &owner, "web-1").await;
+        assert_eq!(r.status, 409, "{ip:?} : {}", r.raw);
+        assert_eq!(r.code(), "public_ip_unknown", "{ip:?}");
+    }
     assert_eq!(
         count(&inst.state, "SELECT count(*) FROM join_tokens").await,
         0
@@ -326,45 +352,60 @@ async fn refused_while_public_ip_is_unknown() {
 }
 
 #[tokio::test]
-async fn link_must_listen_on_the_public_ip_family() {
+async fn announced_ip_must_be_ipv4_and_covered_by_the_link() {
     let mut inst = instance().await;
     let owner = login(&inst.state, "owner").await;
-    // IPv6 seule pour une IP publique IPv4, et l'inverse : refus.
-    for (bind, ip) in [
-        ("2001:db8::1", PUBLIC_IP),
-        ("0.0.0.0", "2001:db8::7"),
-        ("198.51.100.2", "2001:db8::7"),
-    ] {
-        reconfigure(&mut inst.state, bind, Some(ip));
+    // IP publique IPv6 : l'acces direct n'ecoute qu'en IPv4.
+    for bind in ["::", "0.0.0.0", "2001:db8::1"] {
+        reconfigure(&mut inst.state, bind, Some("2001:db8::7"));
         let r = create(&inst.state, &owner, "web-1").await;
-        assert_eq!(r.status, 409, "{bind} / {ip} : {}", r.raw);
-        assert_eq!(r.code(), "link_family_mismatch", "{bind} / {ip}");
+        assert_eq!(r.status, 409, "{bind} : {}", r.raw);
+        assert_eq!(r.code(), "public_ip_not_ipv4", "{bind}");
+        assert!(
+            r.json()["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("CIPHERA_PUBLIC_IP")
+        );
     }
+    // Lien sur une IPv6 precise : il n'ecoute pas l'IPv4 annoncee.
+    reconfigure(&mut inst.state, "2001:db8::1", Some(PUBLIC_IP));
+    let r = create(&inst.state, &owner, "web-1").await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.code(), "link_family_mismatch");
     assert_eq!(
         count(&inst.state, "SELECT count(*) FROM join_tokens").await,
         0
     );
-    // `::` couvre les deux familles (double pile), adresse precise de la
-    // meme famille (derriere un NAT : IP privee) : acceptes.
-    for (n, (bind, ip)) in [
-        ("::", PUBLIC_IP),
-        ("::", "2001:db8::7"),
-        ("198.51.100.2", PUBLIC_IP),
-        ("2001:db8::1", "2001:db8::7"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        reconfigure(&mut inst.state, bind, Some(ip));
+    // `::` (double pile supposee) et IPv4 precise (derriere un NAT : IP
+    // privee) : acceptes, l'URL vise l'IPv4 publique.
+    for (n, bind) in ["::", "198.51.100.2", "0.0.0.0"].into_iter().enumerate() {
+        reconfigure(&mut inst.state, bind, Some(PUBLIC_IP));
         let r = create(&inst.state, &owner, &format!("web-{n}")).await;
-        assert_eq!(r.status, 201, "{bind} / {ip} : {}", r.raw);
+        assert_eq!(r.status, 201, "{bind} : {}", r.raw);
         let (url, _, _) = parse_join_string(r.json()["join"].as_str().unwrap()).unwrap();
-        let shown: IpAddr = ip.parse().unwrap();
-        assert_eq!(
-            url,
-            format!("https://{}", std::net::SocketAddr::new(shown, 8443))
-        );
+        assert_eq!(url, format!("https://{PUBLIC_IP}:8443"));
     }
+}
+
+#[tokio::test]
+async fn created_while_direct_access_is_closed() {
+    let inst = instance().await;
+    let state = &inst.state;
+    // Domaine du panneau confirme : l'acces direct 8443 est ferme ; la
+    // chaine vise toujours l'IPv4 publique et le port de l'acces direct.
+    state.panel.set(Some(Panel {
+        id: Uuid::new_v4(),
+        host: "panel.example.com".into(),
+        confirmed: true,
+    }));
+    assert!(!state.panel.listens_8443());
+    let owner = login(state, "owner").await;
+    let r = create(state, &owner, "web-1").await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+    let (url, pin, _) = parse_join_string(r.json()["join"].as_str().unwrap()).unwrap();
+    assert_eq!(url, format!("https://{PUBLIC_IP}:8443"));
+    assert_eq!(pin, inst.pin);
 }
 
 #[tokio::test]
@@ -375,7 +416,8 @@ async fn server_names_are_checked() {
     // Forme et nom reserve : 422.
     let long = "x".repeat(65);
     for bad in [
-        "", "   ", "local", "LOCAL", "Local", "web 1", "web/1", "é", "a\nb", &long,
+        "", "   ", "local", "LOCAL", "Local", "web 1", "web/1", "é", "a\nb", ".", "..", "-x",
+        "--join", ".web", "_web", &long,
     ] {
         let r = create(state, &owner, bad).await;
         assert_eq!(r.status, 422, "{bad:?} : {}", r.raw);
@@ -405,6 +447,23 @@ async fn server_names_are_checked() {
     insert_token(state, "db-1", "used_at = now()").await;
     let r = create(state, &owner, "DB-1").await;
     assert_eq!(r.status, 409, "{}", r.raw);
+    // Utilise sans aboutir : pris pendant le delai de grace, libre ensuite.
+    let connecting = insert_token(
+        state,
+        "app-1",
+        "created_at = now() - interval '2 hours', used_at = now() - interval '70 minutes', \
+         expires_at = now() - interval '5 minutes'",
+    )
+    .await;
+    let r = create(state, &owner, "app-1").await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    sqlx::query("UPDATE join_tokens SET expires_at = now() - interval '11 minutes' WHERE id = $1")
+        .bind(connecting)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let r = create(state, &owner, "app-1").await;
+    assert_eq!(r.status, 201, "{}", r.raw);
     // Jeton expire sans utilisation : nom libre.
     insert_token(
         state,
@@ -460,7 +519,20 @@ async fn creation_purges_expired_tokens() {
         "created_at = now() - interval '26 hours', expires_at = now() - interval '25 hours'",
     )
     .await;
-    // Expire depuis 1 h, certificat emis : garde, certificat vide.
+    // Utilise dans la derniere minute avant l'expiration, expire depuis
+    // 2 min, certificat emis : dans le delai de grace, certificat garde.
+    let grace = insert_token(
+        state,
+        "grace",
+        &format!(
+            "created_at = now() - interval '62 minutes', expires_at = now() - interval '2 minutes', \
+             used_at = now() - interval '150 seconds', issued_at = now() - interval '1 minute', \
+             cert_pem = '{cert}'"
+        ),
+    )
+    .await;
+    // Expire depuis 1 h (au-dela du delai de grace), certificat emis :
+    // garde, certificat vide.
     let recent = insert_token(
         state,
         "recent",
@@ -482,7 +554,7 @@ async fn creation_purges_expired_tokens() {
     assert_eq!(r.status, 201, "{}", r.raw);
     let rows: Vec<(Uuid, Option<String>)> =
         sqlx::query_as("SELECT id, cert_pem FROM join_tokens WHERE id = ANY($1)")
-            .bind(vec![old, recent, live])
+            .bind(vec![old, recent, live, grace])
             .fetch_all(&state.db)
             .await
             .unwrap();
@@ -490,6 +562,215 @@ async fn creation_purges_expired_tokens() {
     let get = |id| rows.iter().find(|(i, _)| *i == id).map(|(_, c)| c.clone());
     assert_eq!(get(recent), Some(None));
     assert_eq!(get(live), Some(Some(cert.to_string())));
+    assert_eq!(get(grace), Some(Some(cert.to_string())));
+}
+
+#[tokio::test]
+async fn usable_tokens_are_detected() {
+    let inst = instance().await;
+    let state = &inst.state;
+    assert!(!has_usable_tokens(&state.db).await.unwrap());
+    // Expire sans utilisation, ou emis : rien d'utilisable.
+    let expired = insert_token(
+        state,
+        "a",
+        "created_at = now() - interval '2 hours', expires_at = now() - interval '1 minute'",
+    )
+    .await;
+    insert_token(state, "b", "used_at = now(), issued_at = now()").await;
+    // Utilise, expire depuis 11 min : au-dela du delai de grace.
+    insert_token(
+        state,
+        "c",
+        "created_at = now() - interval '2 hours', used_at = now() - interval '20 minutes', \
+         expires_at = now() - interval '11 minutes'",
+    )
+    .await;
+    assert!(!has_usable_tokens(&state.db).await.unwrap());
+    // Utilise, expire depuis 5 min, pas encore emis : utilisable.
+    sqlx::query(
+        "UPDATE join_tokens SET used_at = now() - interval '10 minutes', \
+         expires_at = now() - interval '5 minutes' WHERE id = $1",
+    )
+    .bind(expired)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    assert!(has_usable_tokens(&state.db).await.unwrap());
+    sqlx::query("DELETE FROM join_tokens")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    // En attente : utilisable.
+    insert_token(state, "d", "").await;
+    assert!(has_usable_tokens(&state.db).await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_creations_respect_name_and_ceiling() {
+    let inst = instance().await;
+    let state = &inst.state;
+    let a = login(state, "owner").await;
+    let b = login(state, "owner").await;
+    // Meme nom en meme temps : une seule creation.
+    let (r1, r2) = tokio::join!(create(state, &a, "web-1"), create(state, &b, "web-1"));
+    let mut statuses = [r1.status, r2.status];
+    statuses.sort();
+    assert_eq!(statuses, [201, 409], "{} / {}", r1.raw, r2.raw);
+    assert_eq!(
+        count(
+            state,
+            "SELECT count(*) FROM join_tokens WHERE server_name = 'web-1'"
+        )
+        .await,
+        1
+    );
+    // Neuvieme et dixieme en meme temps qu'un onzieme : le plafond tient.
+    for n in 0..MAX_PENDING_JOIN_TOKENS - 2 {
+        insert_token(state, &format!("node-{n}"), "").await;
+    }
+    let (r1, r2) = tokio::join!(create(state, &a, "web-2"), create(state, &b, "web-3"));
+    let mut statuses = [r1.status, r2.status];
+    statuses.sort();
+    assert_eq!(statuses, [201, 409], "{} / {}", r1.raw, r2.raw);
+    assert_eq!(
+        count(
+            state,
+            "SELECT count(*) FROM join_tokens WHERE used_at IS NULL AND expires_at > now()"
+        )
+        .await,
+        MAX_PENDING_JOIN_TOKENS
+    );
+}
+
+#[tokio::test]
+async fn second_factor_is_required_when_the_account_has_one() {
+    let inst = instance().await;
+    let state = &inst.state;
+    let owner = login(state, "owner").await;
+    let (owner, totp) = enrol_totp(state, &owner).await;
+    let r = create(state, &owner, "web-1").await;
+    assert_eq!(r.status, 401, "{}", r.raw);
+    assert_eq!(r.code(), "second_factor_required");
+    let r = send(
+        state,
+        &owner,
+        "POST",
+        URL,
+        Some(json!({ "name": "web-1", "password": PASSWORD, "code": "abcd-efgh" })),
+    )
+    .await;
+    assert_eq!(r.status, 401, "{}", r.raw);
+    assert_eq!(r.code(), "invalid_code");
+    assert_eq!(count(state, "SELECT count(*) FROM join_tokens").await, 0);
+    away_from_step_boundary().await;
+    let code = totp.generate(unix_now()).to_string();
+    let r = send(
+        state,
+        &owner,
+        "POST",
+        URL,
+        Some(json!({ "name": "web-1", "password": PASSWORD, "code": code })),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+    // Code consomme : il ne resert pas.
+    let r = send(
+        state,
+        &owner,
+        "POST",
+        URL,
+        Some(json!({ "name": "web-2", "password": PASSWORD, "code": code })),
+    )
+    .await;
+    assert_eq!(r.status, 401, "{}", r.raw);
+    assert_eq!(r.code(), "invalid_code");
+    assert_eq!(count(state, "SELECT count(*) FROM join_tokens").await, 1);
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// Evite de calculer un code juste avant un changement de fenetre de 30 s.
+async fn away_from_step_boundary() {
+    let into = unix_now() % 30;
+    if into >= 26 {
+        tokio::time::sleep(std::time::Duration::from_secs(31 - into)).await;
+    }
+}
+
+/// TOTP enrolee par l'API (comme `tests/deploy_hooks.rs`) ; renvoie la
+/// session tournee et le generateur.
+async fn enrol_totp(state: &AppState, s: &Session) -> (Session, totp_rs::Totp) {
+    let start = send(
+        state,
+        s,
+        "POST",
+        "/api/me/mfa/totp/start",
+        Some(json!({ "current_password": PASSWORD })),
+    )
+    .await;
+    assert_eq!(start.status, 200, "{}", start.raw);
+    let uri = start.json()["otpauth_uri"].as_str().unwrap().to_string();
+    let secret = uri
+        .split(['?', '&'])
+        .find_map(|p| p.strip_prefix("secret="))
+        .unwrap()
+        .to_string();
+    let totp = totp_rs::Builder::new()
+        .with_secret(totp_rs::Secret::try_from_base32(&secret).unwrap())
+        .with_skew(0)
+        .build()
+        .unwrap();
+    away_from_step_boundary().await;
+    let confirm = send(
+        state,
+        s,
+        "POST",
+        "/api/me/mfa/totp/confirm",
+        Some(json!({ "code": totp.generate(unix_now()).to_string() })),
+    )
+    .await;
+    assert_eq!(confirm.status, 200, "{}", confirm.raw);
+    sqlx::query("UPDATE user_totp SET last_used_step = NULL")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    ((confirm.token(), confirm.csrf()), totp)
+}
+
+/// Sortie de tous les journaux `tracing` du binaire de test (comme
+/// `tests/auth_login.rs`).
+fn captured_logs() -> Arc<Mutex<Vec<u8>>> {
+    static LOGS: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
+    LOGS.get_or_init(|| {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let sink = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || Sink(sink.clone()))
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).expect("abonne tracing");
+        buf
+    })
+    .clone()
+}
+
+struct Sink(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Sink {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[tokio::test]
