@@ -4,6 +4,8 @@ import type { MouseEvent } from "react";
 import { Menu, NavItem, NavSection, Sidebar, UserMenu, type MenuItem } from "@/design-system";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 
+import { useUpdateAvailable } from "@/features/settings/update/useUpdateAvailable";
+
 import { isActivePath, NAV, SOON_BADGE, soonTooltip, USER_MENU, type NavEntry } from "./nav";
 
 export interface AppSidebarUser {
@@ -87,6 +89,8 @@ export function AppSidebar({ user, collapsed = false, onLogout, onNavigate, fill
   };
 
   const menuItems = accountMenuItems(router, onLogout, onNavigate);
+  const update = useUpdateAvailable();
+  const updateTo = { to: "/settings/$section", params: { section: "general" } } as const;
 
   return (
     <TooltipProvider delayDuration={150}>
@@ -105,6 +109,26 @@ export function AppSidebar({ user, collapsed = false, onLogout, onNavigate, fill
               {group.items.map(renderEntry)}
             </NavSection>
           ))}
+          {update && (
+            // Pastille de mise a jour (administrateurs) : mene a Parametres › General.
+            <NavItem
+              icon="CircleArrowUp"
+              label="Mise à jour"
+              collapsed={collapsed}
+              tag={update}
+              badge={collapsed ? "" : undefined}
+              aria-label={`Mise à jour vers ${update} disponible`}
+              title={`Mise à jour vers ${update} disponible`}
+              href={router.buildLocation(updateTo).href}
+              active={pathname === "/settings/general"}
+              onClick={(e) => {
+                if (!isPlainLeftClick(e)) return;
+                e.preventDefault();
+                onNavigate?.();
+                void router.navigate(updateTo);
+              }}
+            />
+          )}
         </nav>
       </Sidebar>
     </TooltipProvider>

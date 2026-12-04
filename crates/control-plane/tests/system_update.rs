@@ -153,8 +153,39 @@ async fn version_seen(server: &MockServer, signer: &Signer) -> Value {
     r.json()
 }
 
+/// Instance configuree (ligne `instance`, reglage du panneau par defaut).
+async fn instance(state: &AppState) {
+    sqlx::query(
+        "INSERT INTO instance (id, name, slug, timezone, language) \
+         VALUES ($1, 'Acme', 'acme', 'Europe/Zurich', 'fr')",
+    )
+    .bind(Uuid::new_v4())
+    .execute(&state.db)
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
-async fn version_check_is_off_by_default_and_contacts_nothing() {
+async fn version_check_is_on_by_default() {
+    let (state, _db) = common::state().await;
+    assert!(state.cfg.update_check, "activee par defaut");
+    instance(&state).await;
+    let stored: bool = sqlx::query_scalar("SELECT update_check FROM instance")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert!(stored, "reglage du panneau active par defaut");
+    let admin = login(&state, "admin").await;
+    let r = send(&state, &admin, "GET", "/api/settings/general", None).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(r.json()["update_check"], true);
+    assert_eq!(r.json()["update_check_env_off"], false);
+}
+
+/// `CIPHERA_UPDATE_CHECK=0` : prioritaire sur le reglage du panneau, rien
+/// n'est contacte, meme reglage rallume.
+#[tokio::test]
+async fn version_check_cut_by_env_contacts_nothing() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .respond_with(ResponseTemplate::new(200))
@@ -162,13 +193,32 @@ async fn version_check_is_off_by_default_and_contacts_nothing() {
         .mount(&server)
         .await;
     let (mut state, _db) = common::state().await;
-    assert!(!state.cfg.update_check, "desactivee par defaut");
     with_check(&mut state, false, &server.uri());
+    instance(&state).await;
     let admin = login(&state, "admin").await;
 
     let r = send(&state, &admin, "GET", "/api/system/version", None).await;
     assert_eq!(r.status, 200, "{}", r.raw);
-    assert_eq!(r.json(), json!({ "current": current() }));
+    assert_eq!(
+        r.json(),
+        json!({ "current": current(), "update_check_off": true })
+    );
+    let r = send(&state, &admin, "GET", "/api/settings/general", None).await;
+    assert_eq!(r.json()["update_check_env_off"], true);
+    let r = send(
+        &state,
+        &admin,
+        "PATCH",
+        "/api/settings/general",
+        Some(json!({ "update_check": true })),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let r = send(&state, &admin, "GET", "/api/system/version", None).await;
+    assert_eq!(
+        r.json(),
+        json!({ "current": current(), "update_check_off": true })
+    );
     server.verify().await;
 
     let viewer = login(&state, "viewer").await;
@@ -213,6 +263,91 @@ async fn version_check_opt_in_reads_latest_once() {
         assert_eq!(r.headers["user-agent"], "ciphera");
         assert!(r.headers.get("cookie").is_none());
     }
+}
+
+/// Interrupteur de Parametres › General : administrateur, CSRF, audit ;
+/// coupe, plus aucune requete ni cache utilise ; rallume, nouvelle lecture.
+#[tokio::test]
+async fn panel_toggle_cuts_the_check_and_its_cache() {
+    let server = MockServer::start().await;
+    let signer = Signer::new();
+    let json = json!({ "version": "v9.9.9" }).to_string();
+    let sig = signer.sign(&json, &comment("v9.9.9", now() - 3600));
+    serve_latest(&server, &json, &sig, 2).await;
+    let (mut state, _db) = common::state().await;
+    with_check(&mut state, true, &server.uri());
+    signer.trust(&mut state);
+    instance(&state).await;
+    let admin = login(&state, "admin").await;
+    let developer = login(&state, "developer").await;
+    let toggle = |on: bool| Some(json!({ "update_check": on }));
+
+    let r = send(&state, &admin, "GET", "/api/system/version", None).await;
+    assert_eq!(r.json()["latest"], "v9.9.9");
+
+    // Sans jeton CSRF ou sans droit : refuse, rien ne change.
+    let r = call(
+        &state,
+        "PATCH",
+        "/api/settings/general",
+        Req {
+            cookie: Some(&admin.0),
+            peer: Some(DIRECT),
+            body: toggle(false),
+            ..Req::default()
+        },
+    )
+    .await;
+    assert_eq!(r.status, 403, "{}", r.raw);
+    let r = send(
+        &state,
+        &developer,
+        "PATCH",
+        "/api/settings/general",
+        toggle(false),
+    )
+    .await;
+    assert_eq!(r.status, 403, "{}", r.raw);
+
+    let r = send(
+        &state,
+        &admin,
+        "PATCH",
+        "/api/settings/general",
+        toggle(false),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(r.json()["update_check"], false);
+    let detail: Value = sqlx::query_scalar(
+        "SELECT detail FROM audit_events WHERE action = 'settings.general.update'",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(detail["update_check"], false, "{detail}");
+    assert_eq!(detail["fields"], json!(["update_check"]), "{detail}");
+
+    // Coupee : la version en cache n'est plus rendue.
+    let r = send(&state, &admin, "GET", "/api/system/version", None).await;
+    assert_eq!(
+        r.json(),
+        json!({ "current": current(), "update_check_off": true })
+    );
+
+    // Rallumee : relue (cache vide a la coupure).
+    let r = send(
+        &state,
+        &admin,
+        "PATCH",
+        "/api/settings/general",
+        toggle(true),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let r = send(&state, &admin, "GET", "/api/system/version", None).await;
+    assert_eq!(r.json()["latest"], "v9.9.9");
+    server.verify().await;
 }
 
 #[tokio::test]

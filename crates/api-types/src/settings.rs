@@ -29,6 +29,11 @@ pub struct GeneralSettings {
     pub members: i64,
     /// 2FA obligatoire (rappel de l'en-tete des parametres).
     pub mfa_required: bool,
+    /// Interrupteur « Vérifier les nouvelles versions » (active par defaut).
+    pub update_check: bool,
+    /// `CIPHERA_UPDATE_CHECK=0` sur le serveur : verification coupee quel
+    /// que soit `update_check` (interrupteur grise dans le panneau).
+    pub update_check_env_off: bool,
 }
 
 /// Corps de `PATCH /api/settings/general` (champs absents : inchanges).
@@ -41,6 +46,10 @@ pub struct UpdateGeneralSettings {
     pub slug: Option<String>,
     pub timezone: Option<String>,
     pub language: Option<String>,
+    /// Verification des nouvelles versions (deux GET de `latest.json` et de
+    /// sa signature, aucune donnee de l'instance). Coupee : plus aucune
+    /// requete, la version gardee en memoire est oubliee.
+    pub update_check: Option<bool>,
 }
 
 /// Parametres › Deploiements : valeurs par defaut des projets.

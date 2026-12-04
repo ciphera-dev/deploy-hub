@@ -5,7 +5,7 @@ type S = components["schemas"];
 // Donnees factices des Parametres (Pages2.jsx#SettingsV2), ramenees au contrat de l'API.
 // Aucun secret : l'API n'en renvoie jamais (mot de passe SMTP : `password_set` seulement).
 
-export const GENERAL: S["GeneralSettings"] = { id: "7f2a4c10-1b2c-4d5e-8f90-a1b2c3d4e5f6", name: "Ciphera", slug: "ciphera", timezone: "Europe/Paris", language: "fr", members: 6, mfa_required: true };
+export const GENERAL: S["GeneralSettings"] = { id: "7f2a4c10-1b2c-4d5e-8f90-a1b2c3d4e5f6", name: "Ciphera", slug: "ciphera", timezone: "Europe/Paris", language: "fr", members: 6, mfa_required: true, update_check: true, update_check_env_off: false };
 
 /** Espace courant (en-tete, menu « Espaces ») : meme organisation que GENERAL. */
 export const WORKSPACE: S["Workspace"] = { id: GENERAL.id, name: GENERAL.name, slug: GENERAL.slug ?? null, members: GENERAL.members, avatar_color: 0, avatar_url: null, theme: { preset: "default" }, can_edit: true };

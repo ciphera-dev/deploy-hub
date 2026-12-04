@@ -2,6 +2,9 @@ import { api } from "@/lib/api/client";
 import { unwrap } from "@/lib/api/errors";
 import type { components } from "@/lib/api/schema";
 
+import { withV } from "./update/version";
+import type { Probe } from "./update/watch";
+
 export type NotificationSettings = components["schemas"]["NotificationSettings"];
 export type NotificationUpdate = components["schemas"]["UpdateNotificationSettings"];
 export type GeneralSettings = components["schemas"]["GeneralSettings"];
@@ -28,9 +31,46 @@ export const TEAM_MEMBERS_QUERY_KEY = ["team", "members"] as const;
 export const TEAM_INVITATIONS_QUERY_KEY = ["team", "invitations"] as const;
 export const SYSTEM_VERSION_QUERY_KEY = ["system", "version"] as const;
 
+/** Pastille de la barre laterale : meme route, cache a part (une erreur n'y est jamais affichee). */
+export const SYSTEM_VERSION_BADGE_QUERY_KEY = ["system", "version", "badge"] as const;
+/** Prefixe des deux caches de version (a invalider ensemble). */
+export const SYSTEM_VERSION_PREFIX = ["system", "version"] as const;
+export type UpdateRequested = components["schemas"]["UpdateRequested"];
+
 /** Version installee et derniere version publiee verifiee (`latest_expired` : signature echue). */
 export async function fetchSystemVersion(): Promise<SystemVersion> {
   return unwrap(await api.GET("/api/system/version"));
+}
+
+/** Comme [`fetchSystemVersion`], `null` en cas d'erreur (la pastille ne remplace jamais la page). */
+export async function fetchSystemVersionQuiet(): Promise<SystemVersion | null> {
+  try {
+    return await fetchSystemVersion();
+  } catch {
+    return null;
+  }
+}
+
+/** Demande de mise a jour (proprietaire) : 202 avec l'avertissement `notice`, mot de passe redemande. */
+export function requestUpdate(version: string, password: string): Promise<Result<UpdateRequested>> {
+  return settle(() => api.POST("/api/system/update", { body: { version, password } }));
+}
+
+/**
+ * Sonde de l'attente de mise a jour : version servie par `GET /api/health` (session ouverte), ou
+ * coupure (reseau, delai depasse, 502/503/504, reponse sans version).
+ */
+export async function probeHealth(timeoutMs: number): Promise<Probe> {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const { data, response } = await api.GET("/api/health", { signal: ctl.signal, cache: "no-store" });
+    return response.ok && data?.version ? { kind: "version", version: withV(data.version) } : { kind: "down" };
+  } catch {
+    return { kind: "down" };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Echec d'une ecriture : message affichable et code de l'API (ex. `ip_allowlist_lockout`). */
@@ -62,6 +102,8 @@ async function settle<T>(request: () => Promise<Raw<T>>, okWithoutBody?: T): Pro
   if (status === 403 && code !== "ip_not_allowed") message = "Accès refusé : votre rôle ne permet pas cette action.";
   else if (status === 429) message = "Trop de tentatives. Réessayez dans quelques minutes.";
   else if (serverMessage && [401, 403, 404, 409, 422, 502].includes(status)) message = serverMessage;
+  // Mise a jour indisponible (cle de l'updater absente, autre dossier de donnees) : la marche a suivre du serveur.
+  else if (serverMessage && status === 503 && code === "updates_unavailable") message = serverMessage;
   return { ok: false, status, code, message };
 }
 

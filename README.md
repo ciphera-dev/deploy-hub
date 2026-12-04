@@ -50,7 +50,7 @@ Il n'existe qu'une version de Ciphera : celle que vous installez sur vos serveur
 | **Suivi** | Vue d'ensemble, métriques des nœuds, historique des déploiements, journaux de build et d'exécution en direct (WebSocket) |
 | **Équipe et accès** | Invitations, rôles (propriétaire, admin, développeur, ops, lecteur), passkeys (WebAuthn), TOTP et codes de secours, confirmation renforcée des actions sensibles, liste d'IP autorisées, sessions révocables |
 | **Notifications** | E-mails par votre serveur SMTP (connexion chiffrée obligatoire), préférences par membre, avis de sécurité aux propriétaires |
-| **Exploitation** | Installeur à releases signées (minisign), mise à jour vérifiée avec retour arrière, vérification de nouvelle version désactivée par défaut et sans télémétrie, export de la configuration sans secret, commandes `ciphera admin` de secours |
+| **Exploitation** | Installeur à releases signées (minisign), mise à jour vérifiée avec retour arrière, mise à jour depuis le panneau (propriétaire, mot de passe redemandé), vérification de nouvelle version activée par défaut, sans télémétrie (deux requêtes GET de `latest.json` et de sa signature, aucune donnée de l'instance), coupable dans Paramètres › Général ou par `CIPHERA_UPDATE_CHECK=0`, export de la configuration sans secret, commandes `ciphera admin` de secours |
 
 ## Installation
 

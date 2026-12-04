@@ -2413,6 +2413,13 @@ export interface components {
             slug?: string | null;
             /** @description Fuseau horaire IANA. */
             timezone: string;
+            /** @description Interrupteur « Vérifier les nouvelles versions » (active par defaut). */
+            update_check: boolean;
+            /**
+             * @description `CIPHERA_UPDATE_CHECK=0` sur le serveur : verification coupee quel
+             *     que soit `update_check` (interrupteur grise dans le panneau).
+             */
+            update_check_env_off: boolean;
         };
         /** @description Reglages Git d'un projet a source Git. */
         GitSettings: {
@@ -3560,8 +3567,8 @@ export interface components {
             /** @description Version installee (`vX.Y.Z`). */
             current: string;
             /**
-             * @description Derniere version publiee, si la verification est activee
-             *     (`CIPHERA_UPDATE_CHECK=1`) et a abouti : `latest.json` signe par une
+             * @description Derniere version publiee, si la verification est active (interrupteur
+             *     de Parametres › General, sauf `CIPHERA_UPDATE_CHECK=0`) et a abouti : `latest.json` signe par une
              *     cle de confiance, version identique a celle du commentaire signe.
              *     Signature invalide : absente (fichier ignore, echec journalise).
              */
@@ -3572,6 +3579,12 @@ export interface components {
              *     panneau affiche un avertissement ; rien n'est bloque.
              */
             latest_expired?: boolean;
+            /**
+             * @description Verification coupee (interrupteur du panneau ou
+             *     `CIPHERA_UPDATE_CHECK=0`) : rien n'est contacte, aucune version en
+             *     cache n'est rendue.
+             */
+            update_check_off?: boolean;
         };
         /** @description Membre de l'organisation. */
         TeamMember: {
@@ -3660,6 +3673,12 @@ export interface components {
             /** @description `[a-z0-9-]`, 1 a 63 caracteres. */
             slug?: string | null;
             timezone?: string | null;
+            /**
+             * @description Verification des nouvelles versions (deux GET de `latest.json` et de
+             *     sa signature, aucune donnee de l'instance). Coupee : plus aucune
+             *     requete, la version gardee en memoire est oubliee.
+             */
+            update_check?: boolean | null;
         };
         /** @description Corps de `PATCH /api/projects/{id}/git` : seuls les champs presents changent. */
         UpdateGitSettings: {

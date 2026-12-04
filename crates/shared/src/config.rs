@@ -24,7 +24,7 @@
 //! | `CIPHERA_PUBLIC_IP`          | facultatif : IP publique du noeud (verification DNS des domaines, domaine genere `<projet>.<ip>.sslip.io`) ; sans valeur, l'hote de `CIPHERA_PUBLIC_URL` s'il est une IP, sinon l'IP du certificat du panneau (`ciphera init --public-ip`) |
 //! | `CIPHERA_PUBLIC_IP6`         | facultatif : IPv6 publique du noeud (enregistrements AAAA des domaines) quand `CIPHERA_PUBLIC_IP` est une IPv4 |
 //! | `CIPHERA_PANEL_ALIASES`      | facultatif : autres noms DNS du panneau, separes par des virgules, reserves comme son domaine (`CIPHERA_PUBLIC_URL`, `CIPHERA_WEBAUTHN_RP_ID`) ; l'acces direct (8443) ne sert que les IP, `localhost` et ces noms reserves (421 sinon) |
-//! | `CIPHERA_UPDATE_CHECK`       | `0` : verification de la derniere version desactivee (`1` pour l'activer ; aucune telemetrie) |
+//! | `CIPHERA_UPDATE_CHECK`       | `1` : verification de la derniere version permise, selon l'interrupteur de Parametres › General (active par defaut) ; `0` la coupe, prioritaire sur l'interrupteur. Aucune telemetrie |
 //! | `CIPHERA_RELEASE_BASE_URL`   | `https://get.ciphera.ch` (origine des releases lue par la verification ; `http` pour localhost seulement, tests) |
 //!
 //! Sans URL, la connexion est construite champ par champ : le mot de passe
@@ -215,9 +215,12 @@ pub struct Config {
     pub public_ip6: Option<IpAddr>,
     /// Autres noms du panneau (minuscules), reserves comme son domaine.
     pub panel_aliases: Vec<String>,
-    /// Verification de la derniere version publiee (opt-in, desactivee par
-    /// defaut) : une requete GET vers `release_base_url`, sans aucune donnee
-    /// de l'instance.
+    /// Verification de la derniere version publiee permise (par defaut) :
+    /// deux requetes GET vers `release_base_url`, sans aucune donnee de
+    /// l'instance, si l'interrupteur du panneau (`instance.update_check`)
+    /// est aussi actif. `CIPHERA_UPDATE_CHECK=0` la coupe, quel que soit
+    /// l'interrupteur (un administrateur systeme qui l'a coupee ne la voit
+    /// pas se rallumer).
     pub update_check: bool,
     /// Origine des releases, sans `/` final.
     pub release_base_url: String,
@@ -376,8 +379,8 @@ impl Config {
                     .collect::<Result<_, _>>()?,
             },
             update_check: match optional("CIPHERA_UPDATE_CHECK").as_deref() {
-                None | Some("0" | "false" | "no") => false,
-                Some("1" | "true" | "yes") => true,
+                None | Some("1" | "true" | "yes") => true,
+                Some("0" | "false" | "no") => false,
                 Some(_) => return Err(ConfigError::Invalid("CIPHERA_UPDATE_CHECK")),
             },
             release_base_url: match optional("CIPHERA_RELEASE_BASE_URL") {
@@ -1036,11 +1039,18 @@ mod tests {
     }
 
     #[test]
-    fn update_check_is_opt_in() {
+    fn update_check_is_on_by_default_and_cut_by_zero() {
         let base = [("CIPHERA_DATABASE_URL", "postgres://u:p@db/c")];
         let c = Config::from_lookup(lookup(&base)).unwrap();
-        assert!(!c.update_check);
+        assert!(c.update_check, "activee par defaut");
         assert_eq!(c.release_base_url, "https://get.ciphera.ch");
+        // Valeur vide = non definie : activee.
+        let c = Config::from_lookup(lookup(&[base[0], ("CIPHERA_UPDATE_CHECK", " ")])).unwrap();
+        assert!(c.update_check);
+        for off in ["0", "false", "no"] {
+            let c = Config::from_lookup(lookup(&[base[0], ("CIPHERA_UPDATE_CHECK", off)])).unwrap();
+            assert!(!c.update_check, "{off} coupe la verification");
+        }
         let c = Config::from_lookup(lookup(&[
             base[0],
             ("CIPHERA_UPDATE_CHECK", "1"),

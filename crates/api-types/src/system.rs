@@ -11,8 +11,8 @@ use zeroize::Zeroizing;
 pub struct SystemVersion {
     /// Version installee (`vX.Y.Z`).
     pub current: String,
-    /// Derniere version publiee, si la verification est activee
-    /// (`CIPHERA_UPDATE_CHECK=1`) et a abouti : `latest.json` signe par une
+    /// Derniere version publiee, si la verification est active (interrupteur
+    /// de Parametres › General, sauf `CIPHERA_UPDATE_CHECK=0`) et a abouti : `latest.json` signe par une
     /// cle de confiance, version identique a celle du commentaire signe.
     /// Signature invalide : absente (fichier ignore, echec journalise).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -25,6 +25,11 @@ pub struct SystemVersion {
     /// Notes de version de `latest` (https), si publiees.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changelog_url: Option<String>,
+    /// Verification coupee (interrupteur du panneau ou
+    /// `CIPHERA_UPDATE_CHECK=0`) : rien n'est contacte, aucune version en
+    /// cache n'est rendue.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub update_check_off: bool,
 }
 
 /// Corps de `POST /api/system/update`.

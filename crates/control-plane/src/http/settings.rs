@@ -1,6 +1,9 @@
 //! Parametres v0.1 (Parametres : Admin requis ; proprietaire seulement pour
 //! la zone de danger) :
-//! - `GET|PATCH /api/settings/general` : nom, identifiant, fuseau, langue ;
+//! - `GET|PATCH /api/settings/general` : nom, identifiant, fuseau, langue,
+//!   interrupteur de la verification des nouvelles versions (`update_check`,
+//!   active par defaut ; `CIPHERA_UPDATE_CHECK=0` reste prioritaire, voir
+//!   [`super::update`]) ;
 //! - `GET|PATCH /api/settings/deployments` : deploiement automatique des
 //!   nouveaux projets, retention (fixe : 5) ;
 //! - `GET|PATCH /api/settings/security` : 2FA obligatoire (appliquee aussi
@@ -135,17 +138,30 @@ fn body<T>(input: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
         .map_err(|_| invalid("Requête invalide."))
 }
 
-async fn load_general(conn: &mut PgConnection) -> Result<GeneralSettings, ApiError> {
-    type Row = (Uuid, String, Option<String>, String, String, bool, i64);
+/// `env_allows` : `CIPHERA_UPDATE_CHECK` n'est pas a `0`.
+async fn load_general(
+    conn: &mut PgConnection,
+    env_allows: bool,
+) -> Result<GeneralSettings, ApiError> {
+    type Row = (
+        Uuid,
+        String,
+        Option<String>,
+        String,
+        String,
+        bool,
+        bool,
+        i64,
+    );
     let row: Option<Row> = sqlx::query_as(
-        "SELECT id, name, slug, timezone, language, mfa_required, \
+        "SELECT id, name, slug, timezone, language, mfa_required, update_check, \
                 (SELECT count(*) FROM users) \
          FROM instance LIMIT 1",
     )
     .fetch_optional(conn)
     .await
     .map_err(db("lecture des parametres"))?;
-    let (id, name, slug, timezone, language, mfa_required, members) =
+    let (id, name, slug, timezone, language, mfa_required, update_check, members) =
         row.ok_or_else(not_configured)?;
     Ok(GeneralSettings {
         id: id.to_string(),
@@ -155,6 +171,8 @@ async fn load_general(conn: &mut PgConnection) -> Result<GeneralSettings, ApiErr
         language,
         members,
         mfa_required,
+        update_check,
+        update_check_env_off: !env_allows,
     })
 }
 
@@ -165,7 +183,7 @@ async fn general(State(state): State<AppState>, _auth: Admin) -> Result<Response
         .acquire()
         .await
         .map_err(db("connexion a la base"))?;
-    Ok(Json(load_general(&mut conn).await?).into_response())
+    Ok(Json(load_general(&mut conn, state.cfg.update_check).await?).into_response())
 }
 
 /// `PATCH /api/settings/general`
@@ -201,6 +219,7 @@ async fn update_general(
         ("slug", input.slug.is_some()),
         ("timezone", input.timezone.is_some()),
         ("language", input.language.is_some()),
+        ("update_check", input.update_check.is_some()),
     ] {
         if set {
             changed.push(field);
@@ -209,12 +228,14 @@ async fn update_general(
     let mut tx = state.db.begin().await.map_err(db("transaction"))?;
     let updated = sqlx::query(
         "UPDATE instance SET name = coalesce($1, name), slug = coalesce($2, slug), \
-         timezone = coalesce($3, timezone), language = coalesce($4, language)",
+         timezone = coalesce($3, timezone), language = coalesce($4, language), \
+         update_check = coalesce($5, update_check)",
     )
     .bind(&name)
     .bind(&input.slug)
     .bind(&input.timezone)
     .bind(&input.language)
+    .bind(input.update_check)
     .execute(&mut *tx)
     .await
     .map_err(db("modification des parametres"))?
@@ -226,11 +247,16 @@ async fn update_general(
         &mut tx,
         Some(auth.user.id),
         "settings.general.update",
-        json!({ "fields": changed }),
+        json!({ "fields": changed, "update_check": input.update_check }),
     )
     .await?;
-    let body = load_general(&mut tx).await?;
+    let body = load_general(&mut tx, state.cfg.update_check).await?;
     tx.commit().await.map_err(db("transaction"))?;
+    // Interrupteur modifie : la version gardee en memoire est oubliee (coupee,
+    // elle n'est plus rendue ; rallumee, elle est relue).
+    if input.update_check.is_some() {
+        state.releases.clear();
+    }
     Ok(Json(body).into_response())
 }
 

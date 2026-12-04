@@ -8,7 +8,13 @@ import { isNewer, LATEST_EXPIRED_MESSAGE, UpdateStatus } from "./UpdateStatus";
 
 let version: Record<string, unknown>;
 
-const server = setupServer(http.get("*/api/system/version", () => HttpResponse.json(version)));
+const GENERAL = { id: "7f2a4c10-0000-4000-8000-000000000000", name: "Acme", slug: "acme", timezone: "Europe/Zurich", language: "fr", members: 1, mfa_required: false, update_check: true, update_check_env_off: false };
+
+const server = setupServer(
+  http.get("*/api/system/version", () => HttpResponse.json(version)),
+  http.get("*/api/me", () => HttpResponse.json({ id: "u1", name: "Alice", email: "alice@example.com", role: "admin", csrf_token: "csrf-1" })),
+  http.get("*/api/settings/general", () => HttpResponse.json(GENERAL)),
+);
 
 beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 afterAll(() => server.close());

@@ -1,7 +1,12 @@
 //! Version et mises a jour de Ciphera :
 //! - `GET /api/system/version` (administrateur) : version installee et,
-//!   seulement si `CIPHERA_UPDATE_CHECK=1` (desactive par defaut), derniere
-//!   version publiee, lue dans `<CIPHERA_RELEASE_BASE_URL>/releases/latest.json`
+//!   si la verification est active, derniere version publiee. Active par
+//!   defaut (decision du 2026-12-04) ; coupee par l'interrupteur de
+//!   Parametres › General (`instance.update_check`) ou par
+//!   `CIPHERA_UPDATE_CHECK=0`, prioritaire sur l'interrupteur (un
+//!   administrateur systeme qui l'a coupee ne la voit pas se rallumer).
+//!   Coupee : rien n'est contacte, aucune version en cache n'est rendue
+//!   (`update_check_off`). Derniere version lue dans `<CIPHERA_RELEASE_BASE_URL>/releases/latest.json`
 //!   (`{ "version": "vX.Y.Z", "changelog_url": "https://…" }`) et sa
 //!   signature `latest.json.minisig`. Deux simples requetes GET, sans aucune
 //!   donnee de l'instance (ni identifiant, ni version dans l'agent
@@ -113,6 +118,11 @@ impl LatestRelease {
         }
     }
 
+    /// Oublie la version gardee en memoire (interrupteur du panneau modifie).
+    pub fn clear(&self) {
+        *self.cache.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
     fn cached(&self) -> Option<Cached> {
         let guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         guard.clone().filter(|c| {
@@ -200,10 +210,26 @@ async fn get_capped(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, Stri
     read_capped(res, MAX_LATEST_BYTES).await
 }
 
+/// Verification active : permise par l'environnement (`CIPHERA_UPDATE_CHECK`
+/// n'est pas a `0`, prioritaire) et interrupteur du panneau allume (active
+/// par defaut, aussi sans instance configuree).
+async fn check_enabled(state: &AppState) -> Result<bool, ApiError> {
+    if !state.cfg.update_check {
+        return Ok(false);
+    }
+    let on: Option<bool> = sqlx::query_scalar("SELECT update_check FROM instance LIMIT 1")
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| internal("lecture des parametres", e))?;
+    Ok(on.unwrap_or(true))
+}
+
 /// `GET /api/system/version`
 async fn version(State(state): State<AppState>, _auth: Admin) -> Result<Response, ApiError> {
     let now = state.clock.unix_secs() as u64;
-    let latest = if state.cfg.update_check {
+    let enabled = check_enabled(&state).await?;
+    // Coupee : rien n'est contacte, la version en cache n'est pas rendue.
+    let latest = if enabled {
         state.releases.get(&state.cfg.release_base_url, now).await
     } else {
         None
@@ -213,6 +239,7 @@ async fn version(State(state): State<AppState>, _auth: Admin) -> Result<Response
         latest: latest.as_ref().map(|l| l.version.to_string()),
         latest_expired: latest.as_ref().is_some_and(|l| now >= l.expires),
         changelog_url: latest.and_then(|l| l.changelog_url),
+        update_check_off: !enabled,
     };
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response())
 }
