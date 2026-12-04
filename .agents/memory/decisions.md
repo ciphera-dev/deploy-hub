@@ -1443,3 +1443,8 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 ## 2026-12-04 — Pas d'obfuscation ni de sécurité par l'obscurité (décision utilisateur)
 - Demande initiale de l'utilisateur : techniques anti-reverse-engineering. Refusé et expliqué : Ciphera est open source (AGPL-3.0, source publique), et son modèle de sécurité repose sur la vérifiabilité (releases signées minisign/cosign/SLSA, reproductibles, « vérifiable par tous »). Obfusquer casserait ce modèle, violerait l'AGPL et n'apporterait rien (code déjà public). La sécurité vient de la correction du code et de la vérifiabilité, pas de l'obscurité.
 - À la place, l'utilisateur a validé une revue « vue de l'attaquant » (2026-12-04) : ce qu'un attaquant tire du binaire publié et de la surface d'attaque, en particulier l'isolation entre locataires (une application déployée ou un dépôt hostile ne doit pas pouvoir attaquer le plan de contrôle, l'agent, les autres projets ou les autres serveurs).
+
+## 2026-12-04 — v0.2 T03 : informations du nœud
+- Données de NodeInfo non fiables : Cc, Cf, Zl, Zp retirés avant stockage ; champ vide = NULL ; rôle déclaré ignoré (servers.role vient de l'enrôlement).
+- last_seen_at = dernière connexion ou déconnexion observée, pas un battement de cœur ; le statut en ligne se lit sur AgentRegistry::is_connected.
+- Une connexion remplacée par une plus récente n'écrit plus rien (pas de verrou par serveur : fenêtre d'un aller-retour SQL, état final juste).
