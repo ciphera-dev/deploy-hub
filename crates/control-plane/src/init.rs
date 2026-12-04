@@ -63,12 +63,15 @@ const LOCAL_AGENT_CRT: &str = crate::agents::servers::LOCAL_AGENT_CERT;
 /// l'agent : `ciphera_agent::infra::DEFAULT_POSTGRES_PASSWORD_FILE`).
 const PG_DIR: &str = "postgres";
 const PG_PASSWORD: &str = "postgres/db_password";
-const ALL_FILES: [&str; 11] = [
+/// Registre root des enrolements (agent local inscrit des l'init).
+const ENROLLED: &str = crate::agents::signer::ENROLLED_REGISTRY;
+const ALL_FILES: [&str; 12] = [
     DB_PASSWORD,
     AGE_KEY,
     UPDATE_KEY,
     CA_CRT,
     CA_KEY,
+    ENROLLED,
     PANEL_CRT,
     PANEL_KEY,
     LINK_CRT,
@@ -81,7 +84,7 @@ const SUBDIRS: [&str; 3] = [CA_DIR, "tls", "agents"];
 
 /// Fichiers de l'agent local, relatifs a `agent_dir` (lus par `ciphera-agent`).
 const AGENT_KEY: &str = "agent.key";
-const AGENT_CRT: &str = "agent.crt";
+const AGENT_CRT: &str = crate::agents::signer::AGENT_CERT;
 const AGENT_CA_CRT: &str = "ca.crt";
 const AGENT_FILES: [&str; 3] = [AGENT_KEY, AGENT_CRT, AGENT_CA_CRT];
 
@@ -213,9 +216,16 @@ pub fn run(opts: &InitOptions) -> Result<InitReport, InitError> {
 
     // Agent local : cle generee de son cote, seule la cle publique va a la CA.
     let agent_key = pki::AgentKey::generate().map_err(|e| InitError::Crypto(e.to_string()))?;
+    let agent_id = shared::ids::ServerId::new();
     let agent_cert = ca
-        .issue_agent_cert(shared::ids::ServerId::new(), agent_key.public_key_der())
+        .issue_agent_cert(agent_id, agent_key.public_key_der())
         .map_err(|e| InitError::Crypto(e.to_string()))?;
+    // Agent local inscrit au registre root des enrolements : son identifiant
+    // ne pourra jamais etre enrole par un autre serveur.
+    let enrolled = crate::agents::signer::local_registry_line(
+        agent_id,
+        &pki::fingerprint_sha256(agent_key.public_key_der()),
+    );
 
     // 3. Ecrire (dossiers 0700, fichiers 0600 des la creation).
     let config_dir_created = ensure_dir(dir)?;
@@ -223,12 +233,13 @@ pub fn run(opts: &InitOptions) -> Result<InitReport, InitError> {
         ensure_dir(&dir.join(sub))?;
     }
     ensure_dir(agent_dir)?;
-    let files: [(&str, &[u8]); 11] = [
+    let files: [(&str, &[u8]); 12] = [
         (DB_PASSWORD, db_password.as_bytes()),
         (AGE_KEY, age_key.as_bytes()),
         (UPDATE_KEY, &update_key[..]),
         (CA_CRT, ca.cert_pem().as_bytes()),
         (CA_KEY, ca_key.as_bytes()),
+        (ENROLLED, enrolled.as_bytes()),
         (PANEL_CRT, panel.cert_pem.as_bytes()),
         (PANEL_KEY, panel_key.as_bytes()),
         (LINK_CRT, link.cert_pem.as_bytes()),
@@ -327,11 +338,12 @@ enum Owner {
 }
 
 /// Proprietaire d'un fichier du dossier de configuration : le compte du
-/// service, sauf le dossier de la CA (root, signataire separe) et la cle des
-/// demandes de mise a jour (root, lue par le groupe du service).
+/// service, sauf le dossier de la CA (root, signataire separe : cle et
+/// registre des enrolements) et la cle des demandes de mise a jour (root,
+/// lue par le groupe du service).
 fn config_owner(rel: &str) -> Owner {
     match rel {
-        CA_KEY => Owner::Root,
+        CA_KEY | ENROLLED => Owner::Root,
         CA_CRT | UPDATE_KEY => Owner::RootShared,
         _ => Owner::Instance,
     }
@@ -613,11 +625,12 @@ mod tests {
     #[test]
     fn ca_stays_with_root() {
         assert_eq!(config_owner(CA_KEY), Owner::Root);
+        assert_eq!(config_owner(ENROLLED), Owner::Root);
         assert_eq!(config_owner(CA_CRT), Owner::RootShared);
         assert_eq!(config_owner(UPDATE_KEY), Owner::RootShared);
         for rel in ALL_FILES
             .iter()
-            .filter(|r| ![CA_KEY, CA_CRT, UPDATE_KEY].contains(*r))
+            .filter(|r| ![CA_KEY, ENROLLED, CA_CRT, UPDATE_KEY].contains(*r))
         {
             assert_eq!(config_owner(rel), Owner::Instance, "{rel}");
         }

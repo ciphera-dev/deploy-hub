@@ -90,7 +90,12 @@ enum AdminCommand {
     /// Signataire root des certificats (ciphera-certsign.service) : cle de
     /// la CA remise a root (0600), puis demandes du service signees (meme
     /// cle publique, serveur enregistre et non revoque) ou refusees.
-    SignRequests,
+    SignRequests {
+        /// Dossier de l'identite de l'agent local (compte de l'agent) : son
+        /// certificat inscrit l'agent local au registre des enrolements.
+        #[arg(long, env = "CIPHERA_AGENT_DIR", default_value = "/etc/ciphera-agent")]
+        agent_dir: PathBuf,
+    },
     /// Rotation de la CA de l'instance, en root : sans option, cree la CA
     /// suivante (les agents passent a elle d'eux-memes) ; `--status` suit
     /// leur passage ; `--finish` remplace l'ancienne CA quand tous les
@@ -160,8 +165,8 @@ async fn main() {
         Some(Command::Admin(AdminCommand::RevokeAgent { id })) => {
             std::process::exit(run_revoke_agent(&id).await)
         }
-        Some(Command::Admin(AdminCommand::SignRequests)) => {
-            std::process::exit(run_sign_requests().await)
+        Some(Command::Admin(AdminCommand::SignRequests { agent_dir })) => {
+            std::process::exit(run_sign_requests(&agent_dir).await)
         }
         Some(Command::Admin(AdminCommand::RotateCa { finish, status })) => {
             std::process::exit(run_rotate_ca(finish, status).await)
@@ -413,7 +418,7 @@ fn restart_service(unit: &str) -> Result<(), String> {
 
 /// Signataire root : messages sur la sortie d'erreur (journal de
 /// ciphera-certsign.service). Sans demande, la base n'est pas ouverte.
-async fn run_sign_requests() -> i32 {
+async fn run_sign_requests(agent_dir: &std::path::Path) -> i32 {
     use control_plane::agents::signer;
     if !running_as_root() {
         eprintln!(
@@ -462,10 +467,11 @@ async fn run_sign_requests() -> i32 {
             return 1;
         }
     }
-    // Agent local inscrit au registre root des enrolements des le premier
-    // passage (demarrage de la machine compris) : ensuite, un service
-    // compromis ne peut plus faire enroler son identifiant.
-    match signer::seed_enrolled(&cfg.config_dir) {
+    // Agent local inscrit au registre root des enrolements s'il n'y est pas
+    // encore (installation anterieure ; `ciphera init` l'y inscrit), d'apres
+    // le certificat du dossier de l'agent, hors de portee du service. Tant
+    // qu'il manque, tout enrolement est refuse.
+    match signer::seed_enrolled(&cfg.config_dir, agent_dir) {
         Ok(_) => {}
         Err(e) => eprintln!("attention : agent local non inscrit au registre : {e}"),
     }

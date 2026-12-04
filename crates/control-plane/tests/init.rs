@@ -46,11 +46,12 @@ fn opts(dir: &Path) -> InitOptions {
 /// Dossier de l'agent local dans les tests (ailleurs `/etc/ciphera-agent`).
 const AGENT_DIR: &str = "agent-home";
 
-const FILES: [&str; 14] = [
+const FILES: [&str; 15] = [
     "db_password",
     "age.key",
     "ca/ca.crt",
     "ca/ca.key",
+    "ca/enrolled",
     "tls/panel.crt",
     "tls/panel.key",
     "tls/link.crt",
@@ -203,6 +204,26 @@ fn init_enrols_the_local_agent() {
     for f in FILES.iter().filter(|f| !f.starts_with(AGENT_DIR)) {
         assert!(!read(tmp.path(), f).contains(&read(tmp.path(), "agent-home/agent.key")));
     }
+
+    // Agent local inscrit au registre root des enrolements (ligne `local`),
+    // tel que le signataire le relit : rien de plus a inscrire ensuite.
+    let registry = read(tmp.path(), "ca/enrolled");
+    let key = control_plane::agents::signer::public_key_sha256(&agent_der).unwrap();
+    assert_eq!(registry.lines().count(), 1, "{registry}");
+    assert!(
+        registry.ends_with(&format!(
+            " local server={} key={key}
+",
+            identity.agent_id
+        )),
+        "{registry}"
+    );
+    assert_eq!(
+        control_plane::agents::signer::seed_enrolled(tmp.path(), &tmp.path().join(AGENT_DIR))
+            .unwrap(),
+        Some(identity.agent_id)
+    );
+    assert_eq!(read(tmp.path(), "ca/enrolled"), registry);
 
     // Certificat serveur du lien : CA de l'instance, SAN localhost et IP.
     let link_der = der(&read(tmp.path(), "tls/link.crt"));

@@ -439,14 +439,28 @@ fn enrolled_lines(config: &Path, id: ServerId) -> usize {
         .count()
 }
 
+/// Lignes `local` du registre.
+fn local_lines(config: &Path) -> Vec<String> {
+    registry(config)
+        .lines()
+        .filter(|l| l.contains(" local "))
+        .map(str::to_string)
+        .collect()
+}
+
 /// Instance prete a signer, agent distant qui a genere sa cle et sa CSR,
 /// jeton consomme par cette cle (etat laisse par la route d'enrolement).
+/// Agent local comme apres `ciphera init` : son certificat dans son propre
+/// dossier (`agent`, ailleurs `/etc/ciphera-agent`, compte de l'agent) et
+/// sa copie `agents/local.crt` (au service).
 struct Enroll {
     db: sqlx::PgPool,
     _guard: common::TestDb,
     ca: Ca,
     dir: common::TempDir,
     data: common::TempDir,
+    agent: common::TempDir,
+    local: ServerId,
     id: ServerId,
     key: pki::AgentKey,
     csr: String,
@@ -460,6 +474,14 @@ impl Enroll {
         let dir = config_dir(&ca);
         with_ca_key(&dir.0, &ca);
         let data = common::TempDir::new();
+        let agent = common::TempDir::new();
+        let local = ServerId::new();
+        let local_key = pki::AgentKey::generate().unwrap();
+        let local_cert = ca
+            .issue_agent_cert(local, local_key.public_key_der())
+            .unwrap();
+        std::fs::write(agent.0.join(signer::AGENT_CERT), &local_cert.cert_pem).unwrap();
+        std::fs::write(dir.0.join(servers::LOCAL_AGENT_CERT), &local_cert.cert_pem).unwrap();
         let id = ServerId::new();
         let key = pki::AgentKey::generate().unwrap();
         let csr = key.csr_pem().unwrap();
@@ -479,6 +501,8 @@ impl Enroll {
             ca,
             dir,
             data,
+            agent,
+            local,
             id,
             key,
             csr,
@@ -490,11 +514,22 @@ impl Enroll {
         CertRequest::enroll(self.id, self.token, &self.csr).unwrap()
     }
 
+    /// Passage du signataire comme `ciphera admin sign-requests` : graine
+    /// de l'agent local (echec : simple avertissement), puis demandes.
     async fn sign(&self, request: &CertRequest) -> signer::SignReport {
         signer::write_request(&self.data.0, request).unwrap();
+        let _ = signer::seed_enrolled(&self.dir.0, &self.agent.0);
         signer::sign_requests(&self.db, &self.dir.0, &self.data.0)
             .await
             .unwrap()
+    }
+
+    /// Nouveau serveur distant : identifiant, cle et jeton consomme neufs.
+    async fn another(&self) -> (ServerId, pki::AgentKey, uuid::Uuid) {
+        let id = ServerId::new();
+        let key = pki::AgentKey::generate().unwrap();
+        let token = consumed_token(&self.db, id, &key).await;
+        (id, key, token)
     }
 
     /// Refusee pour une raison qui contient `why` : ni reponse, ni
@@ -583,7 +618,10 @@ async fn enroll_request_is_signed_for_a_consumed_token() {
 
     // Registre root : une ligne `enroll` pour cet identifiant et cette cle.
     let registry = registry(&e.dir.0);
-    let lines: Vec<&str> = registry.lines().collect();
+    let lines: Vec<&str> = registry
+        .lines()
+        .filter(|l| !l.contains(" local "))
+        .collect();
     assert_eq!(lines.len(), 1, "{registry}");
     let fields: Vec<&str> = lines[0].split(' ').collect();
     assert!(fields[0].parse::<jiff::Timestamp>().is_ok(), "{registry}");
@@ -988,64 +1026,57 @@ async fn enrolled_id_is_refused_even_after_the_database_is_erased() {
     assert_eq!(issued_log(&e.data.0).lines().count(), 1);
 }
 
-/// Identifiant de l'agent local (certificat `agents/local.crt` emis par la
-/// CA) : refuse, meme sans ligne `servers` ; l'agent local est inscrit au
-/// registre (ligne `local`) au premier passage et y reste, meme si le
-/// service remplace ensuite `agents/local.crt`.
+/// Identifiant de l'agent local : refuse, meme sans ligne `servers`.
+/// L'agent local est inscrit au registre (ligne `local`) d'apres le
+/// certificat de son propre dossier, une seule fois, et y reste : le service
+/// peut remplacer ou supprimer `agents/local.crt`, rien n'y change.
 #[tokio::test]
 async fn local_agent_id_is_refused() {
     let e = Enroll::new().await;
-    let local = ServerId::new();
-    let local_key = pki::AgentKey::generate().unwrap();
-    let cert =
-        e.ca.issue_agent_cert(local, local_key.public_key_der())
-            .unwrap();
-    let local_crt = e.dir.0.join(servers::LOCAL_AGENT_CERT);
-    std::fs::write(&local_crt, &cert.cert_pem).unwrap();
-    assert_eq!(signer::seed_enrolled(&e.dir.0).unwrap(), Some(local));
     assert_eq!(
-        signer::seed_enrolled(&e.dir.0).unwrap(),
-        Some(local),
+        signer::seed_enrolled(&e.dir.0, &e.agent.0).unwrap(),
+        Some(e.local)
+    );
+    assert_eq!(
+        signer::seed_enrolled(&e.dir.0, &e.agent.0).unwrap(),
+        Some(e.local),
         "une fois"
     );
-    assert_eq!(
-        registry(&e.dir.0)
-            .lines()
-            .filter(|l| l.contains(" local "))
-            .count(),
-        1
-    );
+    assert_eq!(local_lines(&e.dir.0).len(), 1);
+    assert!(local_lines(&e.dir.0)[0].contains(&format!("server={} ", e.local)));
 
     // Service compromis : certificat local remplace par celui d'un autre
-    // identifiant ; le registre garde le vrai.
+    // identifiant, puis supprime ; le registre garde le vrai.
+    let local_crt = e.dir.0.join(servers::LOCAL_AGENT_CERT);
+    let decoy_key = pki::AgentKey::generate().unwrap();
     let decoy =
-        e.ca.issue_agent_cert(ServerId::new(), local_key.public_key_der())
+        e.ca.issue_agent_cert(ServerId::new(), decoy_key.public_key_der())
             .unwrap();
     std::fs::write(&local_crt, &decoy.cert_pem).unwrap();
     let attacker = pki::AgentKey::generate().unwrap();
-    let token = consumed_token(&e.db, local, &attacker).await;
-    let request = CertRequest::enroll(local, token, &attacker.csr_pem().unwrap()).unwrap();
-    let report = e.sign(&request).await;
-    assert!(report.signed.is_empty(), "{report:?}");
-    assert!(
-        report.refused[0].1.contains("de l'agent local"),
-        "{report:?}"
-    );
-    assert_eq!(token_issue(&e.db, token).await, (false, None));
-    assert_eq!(enrolled_lines(&e.dir.0, local), 0);
+    let token = consumed_token(&e.db, e.local, &attacker).await;
+    for remove in [false, true] {
+        if remove {
+            std::fs::remove_file(&local_crt).unwrap();
+        }
+        let request = CertRequest::enroll(e.local, token, &attacker.csr_pem().unwrap()).unwrap();
+        let report = e.sign(&request).await;
+        assert!(report.signed.is_empty(), "{report:?}");
+        assert!(
+            report.refused[0].1.contains("de l'agent local"),
+            "{report:?}"
+        );
+        assert_eq!(token_issue(&e.db, token).await, (false, None));
+        assert_eq!(enrolled_lines(&e.dir.0, e.local), 0);
+    }
+    assert_eq!(local_lines(&e.dir.0).len(), 1);
 }
 
-/// Premier passage avec `agents/local.crt` : l'agent local est inscrit
-/// avant tout enrolement, qui reste possible pour un autre identifiant.
+/// Premier passage : l'agent local est inscrit avant tout enrolement, qui
+/// reste possible pour un autre identifiant.
 #[tokio::test]
 async fn local_agent_is_seeded_on_first_enroll() {
     let e = Enroll::new().await;
-    let local = ServerId::new();
-    let local_key = pki::AgentKey::generate().unwrap();
-    let cert =
-        e.ca.issue_agent_cert(local, local_key.public_key_der())
-            .unwrap();
-    std::fs::write(e.dir.0.join(servers::LOCAL_AGENT_CERT), &cert.cert_pem).unwrap();
     assert_eq!(e.sign(&e.request()).await.signed.len(), 1);
     let registry = registry(&e.dir.0);
     let kinds: Vec<&str> = registry
@@ -1053,29 +1084,30 @@ async fn local_agent_is_seeded_on_first_enroll() {
         .map(|l| l.split(' ').nth(1).unwrap())
         .collect();
     assert_eq!(kinds, ["local", "enroll"], "{registry}");
-    assert!(registry.contains(&format!("server={local} ")));
+    assert!(registry.contains(&format!("server={} ", e.local)));
 }
 
-/// Deux enrolements distincts : deux lignes ajoutees au registre.
+/// Deux enrolements distincts : deux lignes ajoutees au registre (apres
+/// celle de l'agent local).
 #[tokio::test]
 async fn two_enrollments_are_both_registered() {
     let e = Enroll::new().await;
     assert_eq!(e.sign(&e.request()).await.signed.len(), 1);
-    let second = ServerId::new();
-    let key = pki::AgentKey::generate().unwrap();
-    let token = consumed_token(&e.db, second, &key).await;
+    let (second, key, token) = e.another().await;
     let report = e
         .sign(&CertRequest::enroll(second, token, &key.csr_pem().unwrap()).unwrap())
         .await;
     assert_eq!(report.signed, vec![second.to_string()], "{report:?}");
     assert_eq!(enrolled_lines(&e.dir.0, e.id), 1);
     assert_eq!(enrolled_lines(&e.dir.0, second), 1);
-    assert_eq!(registry(&e.dir.0).lines().count(), 2);
+    assert_eq!(registry(&e.dir.0).lines().count(), 3);
     assert_eq!(issued_log(&e.data.0).lines().count(), 2);
 }
 
-/// Registre illisible (contenu non UTF-8, ligne mal formee, dossier a sa
-/// place) : refus, rien d'emis.
+/// Registre illisible (contenu non UTF-8, ligne mal formee, derniere ligne
+/// incomplete, dossier a sa place) : refus, rien d'emis. Sous Unix, le
+/// fichier est mis en 0600 : c'est bien son contenu qui est refuse, pas ses
+/// droits.
 #[tokio::test]
 async fn unreadable_registry_refuses_enrollment() {
     let e = Enroll::new().await;
@@ -1086,8 +1118,18 @@ async fn unreadable_registry_refuses_enrollment() {
         b"2026-12-04T00:00:00Z enroll",
     ] {
         std::fs::write(&path, content).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         e.assert_refused(&e.request(), "registre des enrolements")
             .await;
+        let report = e.sign(&e.request()).await;
+        assert!(
+            !report.refused[0].1.contains("droits 0600"),
+            "refus du contenu, pas des droits : {report:?}"
+        );
         assert_eq!(std::fs::read(&path).unwrap(), content, "registre intact");
     }
     std::fs::remove_file(&path).unwrap();
@@ -1095,6 +1137,188 @@ async fn unreadable_registry_refuses_enrollment() {
     e.assert_refused(&e.request(), "registre des enrolements")
         .await;
     std::fs::remove_dir(&path).unwrap();
+    assert_eq!(e.sign(&e.request()).await.signed.len(), 1);
+}
+
+// --- Revue T05, tour 2 ------------------------------------------------------
+
+/// I2 : tant que l'agent local n'est pas inscrit au registre, tout
+/// enrolement est refuse (refus ferme). La copie `agents/local.crt`, au
+/// service, ne suffit pas a l'inscrire : seul le certificat du dossier de
+/// l'agent compte.
+#[tokio::test]
+async fn enroll_is_refused_until_the_local_agent_is_registered() {
+    let e = Enroll::new().await;
+    std::fs::remove_file(e.agent.0.join(signer::AGENT_CERT)).unwrap();
+    for keep_copy in [true, false] {
+        if !keep_copy {
+            std::fs::remove_file(e.dir.0.join(servers::LOCAL_AGENT_CERT)).unwrap();
+        }
+        e.assert_refused(&e.request(), "agent local non inscrit")
+            .await;
+        assert!(local_lines(&e.dir.0).is_empty(), "rien d'inscrit");
+    }
+    // L'attaque de la revue : identifiant local, cle de l'attaquant.
+    let attacker = pki::AgentKey::generate().unwrap();
+    let token = consumed_token(&e.db, e.local, &attacker).await;
+    let request = CertRequest::enroll(e.local, token, &attacker.csr_pem().unwrap()).unwrap();
+    let report = e.sign(&request).await;
+    assert!(report.signed.is_empty(), "{report:?}");
+    assert!(
+        report.refused[0].1.contains("agent local non inscrit"),
+        "{report:?}"
+    );
+    assert_eq!(token_issue(&e.db, token).await, (false, None));
+
+    // Certificat de l'agent remis (dossier de l'agent) : inscrit, puis
+    // l'enrolement passe.
+    let local_key = pki::AgentKey::generate().unwrap();
+    let cert =
+        e.ca.issue_agent_cert(e.local, local_key.public_key_der())
+            .unwrap();
+    std::fs::write(e.agent.0.join(signer::AGENT_CERT), &cert.cert_pem).unwrap();
+    assert_eq!(e.sign(&e.request()).await.signed.len(), 1);
+    assert_eq!(local_lines(&e.dir.0).len(), 1);
+}
+
+/// I2 : le service remplace `agents/local.crt` par le certificat d'un autre
+/// identifiant avant la graine : l'agent local inscrit reste celui de son
+/// propre dossier, et son identifiant reste refuse.
+#[tokio::test]
+async fn seed_ignores_the_service_copy_of_the_local_certificate() {
+    let e = Enroll::new().await;
+    let decoy_id = ServerId::new();
+    let decoy_key = pki::AgentKey::generate().unwrap();
+    let decoy =
+        e.ca.issue_agent_cert(decoy_id, decoy_key.public_key_der())
+            .unwrap();
+    std::fs::write(e.dir.0.join(servers::LOCAL_AGENT_CERT), &decoy.cert_pem).unwrap();
+    let attacker = pki::AgentKey::generate().unwrap();
+    let token = consumed_token(&e.db, e.local, &attacker).await;
+    let request = CertRequest::enroll(e.local, token, &attacker.csr_pem().unwrap()).unwrap();
+    let report = e.sign(&request).await;
+    assert!(report.signed.is_empty(), "{report:?}");
+    assert!(
+        report.refused[0].1.contains("de l'agent local"),
+        "{report:?}"
+    );
+    assert_eq!(token_issue(&e.db, token).await, (false, None));
+    let lines = local_lines(&e.dir.0);
+    assert_eq!(lines.len(), 1);
+    assert!(
+        lines[0].contains(&format!("server={} ", e.local)),
+        "{lines:?}"
+    );
+}
+
+/// I3 : rotation de la CA terminee apres l'inscription de l'agent local.
+/// `agents/local.crt` est encore celui de l'ancienne CA (la rotation ne le
+/// reecrit pas), l'agent a renouvele son propre certificat : l'enrolement
+/// d'un identifiant neuf passe, signe par la nouvelle CA, et l'identifiant
+/// local reste refuse.
+#[tokio::test]
+async fn enroll_after_a_ca_rotation_is_accepted() {
+    let e = Enroll::new().await;
+    assert_eq!(e.sign(&e.request()).await.signed.len(), 1);
+
+    // Fin de rotation : la suivante devient la CA courante, l'ancienne
+    // disparait.
+    let next = Ca::generate("instance suivante").unwrap();
+    std::fs::write(e.dir.0.join("ca/ca.crt"), next.cert_pem()).unwrap();
+    with_ca_key(&e.dir.0, &next);
+    let local_key = pki::AgentKey::generate().unwrap();
+    let renewed = next
+        .issue_agent_cert(e.local, local_key.public_key_der())
+        .unwrap();
+    std::fs::write(e.agent.0.join(signer::AGENT_CERT), &renewed.cert_pem).unwrap();
+
+    let (id, key, token) = e.another().await;
+    let report = e
+        .sign(&CertRequest::enroll(id, token, &key.csr_pem().unwrap()).unwrap())
+        .await;
+    assert_eq!(report.signed, vec![id.to_string()], "{report:?}");
+    let (_, pem) = signer::read_response(&e.data.0, &id.to_string())
+        .unwrap()
+        .unwrap();
+    assert!(pki::issued_by(
+        &pki::der_from_pem(next.cert_pem()).unwrap(),
+        &pki::der_from_pem(&pem).unwrap()
+    ));
+
+    let attacker = pki::AgentKey::generate().unwrap();
+    let token = consumed_token(&e.db, e.local, &attacker).await;
+    let report = e
+        .sign(&CertRequest::enroll(e.local, token, &attacker.csr_pem().unwrap()).unwrap())
+        .await;
+    assert!(
+        report.refused[0].1.contains("de l'agent local"),
+        "{report:?}"
+    );
+    assert_eq!(local_lines(&e.dir.0).len(), 1);
+}
+
+/// I1 : l'ecriture au journal d'emission echoue (un dossier occupe sa
+/// place) : refus, et rien n'est inscrit au registre ; le meme serveur
+/// reessaie ensuite avec le meme jeton et obtient son certificat.
+#[tokio::test]
+async fn issued_log_failure_registers_nothing() {
+    let e = Enroll::new().await;
+    let path = e.data.0.join(signer::ISSUED_LOG);
+    std::fs::create_dir(&path).unwrap();
+    e.assert_refused(&e.request(), "journal d'emission").await;
+    std::fs::remove_dir(&path).unwrap();
+    assert_eq!(e.sign(&e.request()).await.signed.len(), 1);
+    assert_eq!(enrolled_lines(&e.dir.0, e.id), 1);
+}
+
+/// m1 : panne apres l'inscription au registre (validation en base perdue) :
+/// le meme couple (identifiant, cle) est accepte de nouveau avec son jeton,
+/// sans seconde ligne au registre. Un autre identifiant pour cette cle, ou
+/// une autre cle pour cet identifiant, restent refuses.
+#[tokio::test]
+async fn same_id_and_key_are_accepted_again_after_a_failure() {
+    let e = Enroll::new().await;
+    signer::seed_enrolled(&e.dir.0, &e.agent.0).unwrap();
+    let key = pki::fingerprint_sha256(e.key.public_key_der());
+    let mut registry_file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(e.dir.0.join(signer::ENROLLED_REGISTRY))
+        .unwrap();
+    std::io::Write::write_all(
+        &mut registry_file,
+        format!("2026-12-04T00:00:00Z enroll server={} key={key}\n", e.id).as_bytes(),
+    )
+    .unwrap();
+    drop(registry_file);
+
+    assert_eq!(e.sign(&e.request()).await.signed.len(), 1);
+    assert_eq!(enrolled_lines(&e.dir.0, e.id), 1, "pas de seconde ligne");
+    let (issued, cert) = token_issue(&e.db, e.token).await;
+    assert!(issued && cert.is_some());
+
+    let other = ServerId::new();
+    let token = consumed_token(&e.db, other, &e.key).await;
+    let report = e
+        .sign(&CertRequest::enroll(other, token, &e.csr).unwrap())
+        .await;
+    assert!(
+        report.refused[0].1.contains("cle publique deja enrolee"),
+        "{report:?}"
+    );
+}
+
+/// m3 : dossier `ca/` modifiable par le groupe ou les autres : registre non
+/// digne de confiance, enrolement refuse.
+#[cfg(unix)]
+#[tokio::test]
+async fn writable_ca_dir_refuses_enrollment() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = Enroll::new().await;
+    let ca = e.dir.0.join("ca");
+    std::fs::set_permissions(&ca, std::fs::Permissions::from_mode(0o770)).unwrap();
+    e.assert_refused(&e.request(), "registre des enrolements")
+        .await;
+    std::fs::set_permissions(&ca, std::fs::Permissions::from_mode(0o750)).unwrap();
     assert_eq!(e.sign(&e.request()).await.signed.len(), 1);
 }
 

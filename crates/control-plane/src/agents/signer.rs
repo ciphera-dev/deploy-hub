@@ -41,9 +41,13 @@
 //!    certificat emis, echue depuis moins de [`ENROLL_GRACE`] ; aucune
 //!    ligne `servers` de cet identifiant ; puis le **registre root**
 //!    [`ENROLLED_REGISTRY`] (`ca/enrolled`, hors de portee du service,
-//!    verrouille pendant tout l'enrolement) : identifiant autre que celui de
-//!    l'agent local, jamais enrole, cle jamais enrolee ; enfin, en base, cle
-//!    jamais certifiee par un autre jeton.
+//!    verrouille pendant tout l'enrolement) : agent local inscrit (sinon
+//!    refus ferme), identifiant autre que celui de l'agent local, jamais
+//!    enrole, cle jamais enrolee (sauf reprise du meme couple identifiant et
+//!    cle) ; enfin, en base, cle jamais certifiee par un autre jeton.
+//!    L'agent local est inscrit (ligne `local`) par `ciphera init`, ou par le
+//!    signataire d'apres `<agent_dir>/agent.crt` ([`seed_enrolled`], dossier
+//!    du compte de l'agent, hors de portee du service).
 //!    Le certificat est toujours celui de [`pki::Ca::issue_agent_cert`]
 //!    (SAN `urn:ciphera:agent:<id>`, usage client) : jamais de certificat
 //!    serveur, rien n'est repris de la CSR hors de la cle. Rejeu : le
@@ -52,10 +56,11 @@
 //!    meme transaction ; une seconde demande pour ce jeton est refusee, la
 //!    reponse deja ecrite reste la seule. La ligne `servers` est creee par
 //!    le service a la releve de la reponse. Avant la validation de la
-//!    transaction, l'identifiant et la cle sont inscrits au registre, puis
-//!    une ligne est ajoutee a `<data_dir>/cert-issued.log` ([`ISSUED_LOG`]) :
-//!    si l'un echoue, rien n'est emis. Reponse non ecrite apres la
-//!    validation : enrolement « emis, reponse non ecrite »
+//!    transaction, une ligne est ajoutee a `<data_dir>/cert-issued.log`
+//!    ([`ISSUED_LOG`]), puis l'identifiant et la cle sont inscrits au
+//!    registre (derniere ecriture) : si l'un echoue, rien n'est emis.
+//!    Reponse non ecrite apres la validation : enrolement « emis, reponse
+//!    non ecrite »
 //!    ([`SignReport::issued_unwritten`]), certificat dans
 //!    `join_tokens.cert_pem`. Un service compromis, qui possede la base,
 //!    peut fabriquer un jeton et obtenir un certificat d'**agent** pour un
@@ -116,6 +121,10 @@ pub const ISSUED_LOG: &str = "cert-issued.log";
 /// `<date RFC 3339> <local|enroll> server=<id> key=<empreinte de la cle>`.
 /// Il fait foi pour l'enrolement, la base n'etant qu'une coherence.
 pub const ENROLLED_REGISTRY: &str = "ca/enrolled";
+/// Certificat de l'agent local dans son propre dossier (`/etc/ciphera-agent`,
+/// compte de l'agent, hors de portee du service ; l'agent le remplace a
+/// chaque renouvellement, rotation de la CA comprise).
+pub const AGENT_CERT: &str = "agent.crt";
 /// Taille maximale du registre (environ 30 000 enrolements).
 pub const MAX_REGISTRY_BYTES: u64 = 4 * 1024 * 1024;
 /// Delai pendant lequel un jeton echu reste signable (signature en retard
@@ -1168,6 +1177,7 @@ fn registry_line(kind: &str, server: ServerId, key: &str) -> String {
 fn open_registry(config_dir: &Path) -> Result<(fsio::Ledger, Vec<Enrolled>), String> {
     let err = |e: &dyn fmt::Display| format!("registre des enrolements {ENROLLED_REGISTRY} : {e}");
     let ca = fsio::Dir::open(&config_dir.join("ca")).map_err(|e| err(&e))?;
+    ca.check_private().map_err(|e| err(&e))?;
     let mut ledger = ca
         .open_ledger(file_name(ENROLLED_REGISTRY))
         .map_err(|e| err(&e))?;
@@ -1176,20 +1186,18 @@ fn open_registry(config_dir: &Path) -> Result<(fsio::Ledger, Vec<Enrolled>), Str
     Ok((ledger, entries))
 }
 
-/// Agent local d'apres `agents/local.crt` (ecrit par `ciphera init`) :
-/// identifiant et empreinte de la cle, si le fichier existe. Ce fichier est
-/// au service : il n'est cru que s'il est emis par la CA, et sert surtout a
-/// inscrire l'agent local au registre a la premiere occasion (ensuite le
-/// registre fait foi).
-fn local_agent(config_dir: &Path, cas: &Cas) -> Result<Option<(ServerId, String)>, String> {
-    let rel = super::servers::LOCAL_AGENT_CERT;
-    let err = |what: &str| format!("certificat de l'agent local ({rel}) {what}");
-    let dir = match fsio::Dir::open(&config_dir.join("agents")) {
+/// Agent d'apres le certificat `name` du dossier `dir` : identifiant et
+/// empreinte de la cle, `None` si le dossier ou le fichier n'existe pas.
+/// Le certificat doit etre emis par la CA de l'instance (courante ou
+/// suivante) ; jamais lu a travers un lien.
+fn agent_cert_in(dir: &Path, name: &str, cas: &Cas) -> Result<Option<(ServerId, String)>, String> {
+    let err = |what: &str| format!("certificat {} {what}", dir.join(name).display());
+    let d = match fsio::Dir::open(dir) {
         Ok(d) => d,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(err(&format!("illisible : {e}"))),
     };
-    let bytes = match dir.read_file(file_name(rel), MAX_FILE_BYTES) {
+    let bytes = match d.read_file(name, MAX_FILE_BYTES) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(err(&format!("illisible : {e}"))),
@@ -1206,39 +1214,33 @@ fn local_agent(config_dir: &Path, cas: &Cas) -> Result<Option<(ServerId, String)
     Ok(Some((id, key)))
 }
 
-/// Inscrit l'agent local au registre s'il n'y est pas encore (premier
-/// passage du signataire apres la mise a jour). Rend l'identifiant de
-/// l'agent local inscrit, s'il y en a un ; `entries` le contient alors.
-fn seed_local(
-    config_dir: &Path,
-    cas: &Cas,
-    ledger: &mut fsio::Ledger,
-    entries: &mut Vec<Enrolled>,
-) -> Result<Option<ServerId>, String> {
+/// Ligne `local` du registre pour l'agent local `id` (cle `key`) : posee
+/// par `ciphera init` (root) au moment ou le certificat de l'agent est emis.
+pub fn local_registry_line(id: ServerId, key: &str) -> String {
+    registry_line("local", id, key)
+}
+
+/// Inscrit l'agent local au registre des enrolements s'il n'y est pas
+/// encore, d'apres le certificat de son propre dossier (`agent_dir`,
+/// [`AGENT_CERT`] : compte de l'agent, hors de portee du service ; jamais
+/// d'apres `agents/local.crt`, qui appartient au service). Appele par
+/// `ciphera admin sign-requests` avant les demandes (installations
+/// anterieures au registre ; `ciphera init` l'inscrit des l'installation).
+/// Rend l'identifiant de l'agent local inscrit, s'il y en a un. Sans ligne
+/// `local`, tout enrolement est refuse.
+pub fn seed_enrolled(config_dir: &Path, agent_dir: &Path) -> Result<Option<ServerId>, String> {
+    let cas = load_cas(config_dir).map_err(|e| format!("CA de l'instance illisible : {e}"))?;
+    let (mut ledger, entries) = open_registry(config_dir)?;
     if let Some(local) = entries.iter().find(|e| e.local) {
         return Ok(Some(local.server));
     }
-    let Some((id, key)) = local_agent(config_dir, cas)? else {
+    let Some((id, key)) = agent_cert_in(agent_dir, AGENT_CERT, &cas)? else {
         return Ok(None);
     };
     ledger
         .append(registry_line("local", id, &key).as_bytes())
         .map_err(|e| format!("registre des enrolements {ENROLLED_REGISTRY} : {e}"))?;
-    entries.push(Enrolled {
-        local: true,
-        server: id,
-        key,
-    });
     Ok(Some(id))
-}
-
-/// Inscrit l'agent local au registre des enrolements s'il n'y est pas
-/// encore (`ciphera admin sign-requests`, a chaque passage, demarrage de
-/// la machine compris). Rend l'identifiant inscrit.
-pub fn seed_enrolled(config_dir: &Path) -> Result<Option<ServerId>, String> {
-    let cas = load_cas(config_dir).map_err(|e| format!("CA de l'instance illisible : {e}"))?;
-    let (mut ledger, mut entries) = open_registry(config_dir)?;
-    seed_local(config_dir, &cas, &mut ledger, &mut entries)
 }
 
 /// Premier certificat d'un agent distant (voir le module) : CSR, jeton
@@ -1259,9 +1261,7 @@ async fn sign_enroll_request(
         return Err("cle publique annoncee differente de celle de la CSR".into());
     }
     // Registre verrouille avant la transaction, jusqu'a la fin.
-    let (mut ledger, mut entries) = open_registry(ctx.config_dir)?;
-    let local = seed_local(ctx.config_dir, ctx.cas, &mut ledger, &mut entries)?;
-    let current_local = local_agent(ctx.config_dir, ctx.cas)?.map(|(id, _)| id);
+    let (mut ledger, entries) = open_registry(ctx.config_dir)?;
     let db_err = |e: sqlx::Error| format!("base de donnees : {e}");
     let mut tx = ctx.db.begin().await.map_err(db_err)?;
     let state: Option<TokenState> = sqlx::query_as(
@@ -1303,16 +1303,40 @@ async fn sign_enroll_request(
         return Err(format!("serveur {id} deja enregistre"));
     }
     // Registre root : fait foi, quoi que dise la base (lignes `servers` ou
-    // jetons effaces par un service compromis). Agent local : celui du
-    // registre et, en plus, celui de son certificat actuel.
-    if local == Some(id) || current_local == Some(id) {
+    // jetons effaces par un service compromis). Sans agent local inscrit,
+    // refus ferme : son identifiant ne serait pas protege.
+    let Some(local) = entries.iter().find(|e| e.local).map(|e| e.server) else {
+        return Err("agent local non inscrit au registre des enrolements \
+                    (certificat de l'agent local introuvable ou illisible)"
+            .into());
+    };
+    // En plus, la copie au service `agents/local.crt`, si elle est lisible
+    // et emise par la CA (sinon ignoree : apres une rotation de la CA, elle
+    // peut etre celle de l'ancienne).
+    let copy = agent_cert_in(
+        &ctx.config_dir.join("agents"),
+        file_name(super::servers::LOCAL_AGENT_CERT),
+        ctx.cas,
+    )
+    .ok()
+    .flatten()
+    .map(|(id, _)| id);
+    if local == id || copy == Some(id) {
         return Err(format!("identifiant {id} de l'agent local"));
     }
-    if entries.iter().any(|e| e.server == id) {
-        return Err(format!("serveur {id} deja enrole (registre)"));
-    }
-    if entries.iter().any(|e| e.key == key) {
-        return Err("cle publique deja enrolee (registre)".into());
+    // Meme identifiant et meme cle qu'une ligne `enroll` : reprise apres une
+    // panne entre l'inscription et la validation en base (le detenteur de
+    // la cle l'a prouve par la CSR ; rien de plus n'est accorde).
+    let again = entries
+        .iter()
+        .any(|e| !e.local && e.server == id && e.key == key);
+    if !again {
+        if entries.iter().any(|e| e.server == id) {
+            return Err(format!("serveur {id} deja enrole (registre)"));
+        }
+        if entries.iter().any(|e| e.key == key) {
+            return Err("cle publique deja enrolee (registre)".into());
+        }
     }
     // Coherence en base : jetons deja signes pour cette cle.
     let reused: bool = sqlx::query_scalar(
@@ -1348,13 +1372,11 @@ async fn sign_enroll_request(
     if noted != 1 {
         return Err("certificat deja emis pour ce jeton".into());
     }
-    // Inscription au registre puis trace, avant la validation : un
-    // certificat delivre est toujours inscrit (une ligne peut rester pour
-    // un certificat jamais valide en base : l'identifiant reste alors
-    // bloque, refus sur, jamais l'inverse).
-    ledger
-        .append(registry_line("enroll", id, &key).as_bytes())
-        .map_err(|e| format!("registre des enrolements {ENROLLED_REGISTRY} : {e}"))?;
+    // Trace, puis inscription au registre en derniere ecriture avant la
+    // validation : un certificat delivre est toujours inscrit ; un journal
+    // impossible a ecrire n'inscrit rien. Une ligne du registre peut rester
+    // pour un certificat jamais valide en base (validation en echec) : le
+    // meme serveur reprend alors avec le meme jeton (voir `again`).
     let line = format!(
         "{} enroll server={id} cert={} key={key}\n",
         jiff::Timestamp::now(),
@@ -1363,6 +1385,11 @@ async fn sign_enroll_request(
     ctx.data
         .append_line(ISSUED_LOG, line.as_bytes())
         .map_err(|e| format!("journal d'emission {ISSUED_LOG} : {e}"))?;
+    if !again {
+        ledger
+            .append(registry_line("enroll", id, &key).as_bytes())
+            .map_err(|e| format!("registre des enrolements {ENROLLED_REGISTRY} : {e}"))?;
+    }
     tx.commit().await.map_err(db_err)?;
     drop(ledger);
     Ok(bundle.cert_pem)
@@ -1497,6 +1524,18 @@ mod fsio {
         /// Groupe de ce dossier.
         pub fn group(&self) -> io::Result<u32> {
             Ok(rustix::fs::fstat(&self.fd)?.st_gid)
+        }
+
+        /// Ce dossier est au proprietaire du processus, sans ecriture pour
+        /// le groupe ni les autres (verifie sur le descripteur ouvert).
+        pub fn check_private(&self) -> io::Result<()> {
+            let st = rustix::fs::fstat(&self.fd)?;
+            if st.st_uid != euid() || st.st_mode & 0o022 != 0 {
+                return Err(io::Error::other(
+                    "dossier du signataire sans ecriture pour le groupe ni les autres attendu",
+                ));
+            }
+            Ok(())
         }
 
         /// Ce dossier sur disque (creations, renommages et suppressions
@@ -1797,6 +1836,11 @@ mod fsio {
 
         pub fn group(&self) -> io::Result<u32> {
             Ok(0)
+        }
+
+        /// Developpement seulement : ni proprietaire ni droits verifies.
+        pub fn check_private(&self) -> io::Result<()> {
+            Ok(())
         }
 
         pub fn sync(&self) -> io::Result<()> {

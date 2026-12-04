@@ -6,7 +6,10 @@
 # de la machine (WantedBy=) : cle de la CA remise a root 0600 si une
 # installation anterieure l'avait laissee au compte ciphera, agent local
 # inscrit au registre root des enrolements (/etc/ciphera/ca/enrolled, root
-# 0600), puis demandes en attente : renouvellement signe seulement pour un
+# 0600) s'il n'y est pas encore (ciphera init l'y inscrit ; installation
+# anterieure : d'apres /etc/ciphera-agent/agent.crt, compte ciphera-agent,
+# jamais d'apres /etc/ciphera/agents/local.crt ; sans lui, aucun enrolement
+# n'est signe), puis demandes en attente : renouvellement signe seulement pour un
 # serveur enregistre et non revoque, et pour la meme cle publique ;
 # enrolement (premier certificat d'un agent distant) seulement pour une CSR
 # liee a un jeton de jonction consomme, un identifiant jamais enregistre ni
