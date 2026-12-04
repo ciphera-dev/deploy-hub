@@ -41,7 +41,7 @@ const ST_ICON = {
 type Filter = "all" | ProjectCategory;
 type SortKey = "name" | "status" | "updated_at";
 
-export function ProjectsList({ open }: { open: (id: string) => void }) {
+export function ProjectsList({ open, openDeployment }: { open: (id: string) => void; openDeployment?: (id: string) => void }) {
   const queryClient = useQueryClient();
   // Relue tant qu'un deploiement est en cours : l'echec (ou la mise en ligne)
   // apparait sans recharger la page. Une relecture en echec garde la liste affichee.
@@ -224,6 +224,13 @@ export function ProjectsList({ open }: { open: (id: string) => void }) {
             open(id);
           }}
           onCreated={() => void queryClient.invalidateQueries({ queryKey: PROJECTS_QUERY_KEY })}
+          onOpenDeployment={
+            openDeployment &&
+            ((id) => {
+              closeModal();
+              openDeployment(id);
+            })
+          }
         />
       )}
     </div>

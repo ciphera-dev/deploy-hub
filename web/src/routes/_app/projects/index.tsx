@@ -9,5 +9,5 @@ export const Route = createFileRoute("/_app/projects/")({
 
 function ProjectsPage() {
   const navigate = useNavigate();
-  return <ProjectsList open={(projectId) => void navigate({ to: "/projects/$projectId", params: { projectId } })} />;
+  return <ProjectsList open={(projectId) => void navigate({ to: "/projects/$projectId", params: { projectId } })} openDeployment={(deploymentId) => void navigate({ to: "/deployments/$deploymentId", params: { deploymentId } })} />;
 }

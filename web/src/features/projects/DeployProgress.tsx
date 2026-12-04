@@ -1,13 +1,60 @@
+import type { CSSProperties, MouseEvent } from "react";
+
 import { Icon, StatusDot } from "@/design-system";
 import "@/features/deployments/deployments.css";
 import { isActive, type Deployment, type DeploymentStage } from "@/features/deployments/api";
 import { FailureCause } from "@/features/deployments/FailureCause";
 import { formatStepSeconds } from "@/features/deployments/format";
+import { LogViewer } from "@/features/logs/LogViewer";
 
 // Projects.jsx#DeployAnim + étape 3 de NewProjectModal : progression du premier
 // déploiement. Les 4 colonnes de la maquette (Clonage, Build, Image, En ligne)
 // viennent des étapes de l'API : « En ligne » regroupe Démarrage, Healthcheck et
-// Bascule. Les logs de build en direct arrivent avec la Task 26 (zone sans lignes factices).
+// Bascule. Dessous : le journal du déploiement en direct (GET /api/ws/logs, historique
+// puis direct, lignes masquées par le serveur), hauteur bornée dans la fenêtre, avec un
+// lien vers la page complète du déploiement.
+
+const muted: CSSProperties = { font: "400 12px/1 var(--font-sans)", color: "var(--text-subtle)" };
+
+/** Clic simple : navigation de l'application ; clic modifié (nouvel onglet...) : lien normal. */
+function plainClick(e: MouseEvent) {
+  return e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey;
+}
+
+function DeployLog({ deployment: d, onOpenDeployment }: { deployment: Deployment; onOpenDeployment?: (id: string) => void }) {
+  return (
+    <LogViewer
+      deployment={d.id}
+      maxHeight={220}
+      layout={(body, reconnecting, closed) => (
+        <section aria-label="Journal du déploiement" style={{ display: "flex", flexDirection: "column", gap: 10, minWidth: 0 }}>
+          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px 10px" }}>
+            <span style={{ font: "500 13px/1 var(--font-sans)", color: "var(--text-strong)" }}>Journal du déploiement</span>
+            {isActive(d) && !reconnecting && !closed && (
+              <span style={{ display: "flex", alignItems: "center", gap: 6, ...muted }}>
+                <span className="live-ping" style={{ width: 6, height: 6, borderRadius: 99, background: "var(--green-500)" }}></span>en direct
+              </span>
+            )}
+            <span style={{ flex: 1 }}></span>
+            <a
+              href={`/deployments/${encodeURIComponent(d.id)}`}
+              onClick={(e) => {
+                if (!onOpenDeployment || !plainClick(e)) return;
+                e.preventDefault();
+                onOpenDeployment(d.id);
+              }}
+              style={{ display: "flex", alignItems: "center", gap: 4, minHeight: 24, ...muted, color: "var(--text-muted)", textDecoration: "none" }}
+            >
+              <Icon name="ExternalLink" size={12} />
+              Ouvrir le déploiement
+            </a>
+          </div>
+          {body}
+        </section>
+      )}
+    />
+  );
+}
 
 const GROUPS: { label: string; stages: DeploymentStage[] }[] = [
   { label: "Clonage", stages: ["clone"] },
@@ -34,7 +81,7 @@ export function progressTitle(d: Deployment | null): string {
   return { queued: "En file d'attente…", running: "Build en cours…", success: "Projet en ligne", failed: "Échec du déploiement", cancelled: "Déploiement annulé" }[d.status];
 }
 
-export function DeployProgress({ deployment: d, subtitle }: { deployment: Deployment | null; subtitle?: string }) {
+export function DeployProgress({ deployment: d, subtitle, onOpenDeployment }: { deployment: Deployment | null; subtitle?: string; onOpenDeployment?: (id: string) => void }) {
   const states = GROUPS.map((g) => (d ? groupState(d, g.stages) : { state: "pending" as const, ms: null }));
   const doneCount = states.filter((s) => s.state === "done").length;
   const pct = d?.status === "success" ? 100 : (doneCount / GROUPS.length) * 100;
@@ -75,13 +122,11 @@ export function DeployProgress({ deployment: d, subtitle }: { deployment: Deploy
         </ol>
       </div>
       {d?.status === "failed" && d.error && (
-        <div role="alert" style={{ padding: "10px 14px", borderRadius: "var(--radius-lg)", background: "rgba(239,68,68,.05)", border: "1px solid rgba(239,68,68,.18)", font: "400 12px/1.4 var(--font-sans)", color: "var(--text-body)" }}>
+        <div role="alert" style={{ padding: "10px 14px", borderRadius: "var(--radius-lg)", background: "rgba(239,68,68,.05)", border: "1px solid rgba(239,68,68,.18)", font: "400 12px/1.4 var(--font-sans)", color: "var(--text-body)", overflowWrap: "anywhere" }}>
           <FailureCause message={d.error} />
         </div>
       )}
-      <section aria-label="Logs de build" style={{ padding: "18px 16px", borderRadius: "var(--radius-lg)", background: "var(--gray-0)", border: "1px solid var(--border-default)", font: "400 12px/1.5 var(--font-sans)", color: "var(--text-subtle)" }}>
-        Les logs de build en direct seront disponibles prochainement.
-      </section>
+      {d && <DeployLog deployment={d} onOpenDeployment={onOpenDeployment} />}
     </>
   );
 }

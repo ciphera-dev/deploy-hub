@@ -109,9 +109,11 @@ export interface NewProjectModalProps {
   /** « Ouvrir le projet » (etape finale) */
   onOpen: (projectId: string) => void;
   onCreated?: (project: Project) => void;
+  /** Lien « Ouvrir le déploiement » du journal (étape finale) ; absent : lien normal vers la page. */
+  onOpenDeployment?: (deploymentId: string) => void;
 }
 
-export function NewProjectModal({ onClose, onOpen, onCreated }: NewProjectModalProps) {
+export function NewProjectModal({ onClose, onOpen, onCreated, onOpenDeployment }: NewProjectModalProps) {
   const [step, setStep] = useState(0);
   const [provider, setProvider] = useState<Provider>("github");
   const [source, setSource] = useState("");
@@ -388,7 +390,7 @@ export function NewProjectModal({ onClose, onOpen, onCreated }: NewProjectModalP
             )}
           </>
         )}
-        {step === 2 && created && !launchError && <DeployProgress deployment={live} subtitle={`${created.name} · ${isImage ? source.trim() : effBranch.trim()} · production`} />}
+        {step === 2 && created && !launchError && <DeployProgress deployment={live} subtitle={`${created.name} · ${isImage ? source.trim() : effBranch.trim()} · production`} onOpenDeployment={onOpenDeployment} />}
         {step === 2 && created && launchError && (
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>

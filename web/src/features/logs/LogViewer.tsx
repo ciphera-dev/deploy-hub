@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type UIEvent } from "react";
 
 import { Button, CodeBlock, Icon, Select, StatusDot, type CodeBlockLine } from "@/design-system";
 
@@ -356,32 +356,61 @@ function ProjectLogViewer({ project, containers }: { project: string; containers
 
 const TONE: Record<LogLevel, CodeBlockLine["tone"]> = { info: "info", warn: "muted", error: "error", debug: "muted" };
 
-/** Mise en page du panneau d'un déploiement : `body` (les lignes), `reconnecting` (flux coupé). */
-export type DeploymentLogLayout = (body: ReactNode, reconnecting: boolean) => ReactNode;
+/**
+ * Mise en page du panneau d'un déploiement : `body` (les lignes, ou le message d'un flux inaccessible),
+ * `reconnecting` (flux coupé), `closed` (flux refusé par le serveur).
+ */
+export type DeploymentLogLayout = (body: ReactNode, reconnecting: boolean, closed: boolean) => ReactNode;
+
+const notice: CSSProperties = { padding: "12px 14px", borderRadius: "var(--radius-lg)", background: "var(--gray-0)", border: "1px solid var(--border-default)", font: "400 12px/1.5 var(--font-sans)", color: "var(--text-subtle)", overflowWrap: "anywhere" };
 
 /** Logs de build d'un déploiement (ProjectDeployments.jsx : CodeBlock du panneau de détail). */
-function DeploymentLogViewer({ deployment, layout }: { deployment: string; layout?: DeploymentLogLayout }) {
+function DeploymentLogViewer({ deployment, layout, maxHeight = 340 }: { deployment: string; layout?: DeploymentLogLayout; maxHeight?: number }) {
   const sources = useMemo<LogSource[]>(() => [{ deployment }], [deployment]);
-  const { lines, reconnecting } = useLogStream(sources);
+  const { lines, reconnecting, closed } = useLogStream(sources);
+  // Défilement automatique vers la dernière ligne, sauf si l'utilisateur est remonté dans le journal.
+  const box = useRef<HTMLDivElement>(null);
+  const stick = useRef(true);
+  const lastId = lines[lines.length - 1]?.id;
+  useLayoutEffect(() => {
+    const pre = box.current?.querySelector("pre");
+    if (pre && stick.current) pre.scrollTop = pre.scrollHeight;
+  }, [lastId]);
+  const onScroll = (e: UIEvent<HTMLDivElement>) => {
+    const el = e.target as HTMLElement;
+    if (el.tagName === "PRE") stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+  };
   const rows: CodeBlockLine[] = lines.length ? lines.map((l) => ({ time: l.ts.slice(0, 8), text: l.msg, tone: TONE[l.lv] })) : [{ text: "Aucun log", tone: "muted" }];
-  const body = (
+  // Flux refusé (1008 : droit de lecture des logs absent ou retiré) ou jamais ouvert (refus à
+  // l'ouverture, réseau) : un message à la place d'un cadre vide.
+  const body = closed ? (
+    <div role="status" style={notice}>
+      Accès au journal refusé : votre compte n'a pas le droit de lire les logs de ce projet. Demandez ce droit à un administrateur.
+    </div>
+  ) : reconnecting && !lines.length ? (
+    <div role="status" style={notice}>
+      Journal inaccessible pour le moment (accès refusé ou connexion impossible). Nouvel essai automatique…
+    </div>
+  ) : (
     <>
       {reconnecting && (
         <div role="status" style={{ padding: "0 2px 8px", font: "400 12px/1 var(--font-sans)", color: "var(--text-subtle)" }}>
           Connexion perdue, reconnexion…
         </div>
       )}
-      <CodeBlock maxHeight={340} lines={rows} />
+      <div ref={box} onScrollCapture={onScroll} style={{ minWidth: 0 }}>
+        <CodeBlock maxHeight={maxHeight} lines={rows} />
+      </div>
     </>
   );
-  return layout ? layout(body, reconnecting) : body;
+  return layout ? layout(body, reconnecting, closed) : body;
 }
 
-export type LogViewerProps = { project: string; containers: LogContainer[] } | { deployment: string; layout?: DeploymentLogLayout };
+export type LogViewerProps = { project: string; containers: LogContainer[] } | { deployment: string; layout?: DeploymentLogLayout; maxHeight?: number };
 
 /** Logs en direct : conteneurs d'un projet (onglet Logs) ou build d'un déploiement. */
 export function LogViewer(props: LogViewerProps) {
-  return "deployment" in props ? <DeploymentLogViewer deployment={props.deployment} layout={props.layout} /> : <ProjectLogViewer project={props.project} containers={props.containers} />;
+  return "deployment" in props ? <DeploymentLogViewer deployment={props.deployment} layout={props.layout} maxHeight={props.maxHeight} /> : <ProjectLogViewer project={props.project} containers={props.containers} />;
 }
 
 /** Lien de téléchargement du journal d'un déploiement (GET /api/deployments/{id}/logs.txt). */
