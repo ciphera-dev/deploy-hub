@@ -123,10 +123,22 @@ pub fn shown(s: &str) -> String {
     truncate(&clean(s), MAX_SHOWN_BYTES)
 }
 
-fn invisible(c: char) -> bool {
+/// Caracteres de mise en forme invisibles : trait d'union conditionnel,
+/// marques bidi, largeur nulle, separateurs de ligne et de paragraphe,
+/// selecteurs de variante et etiquettes Unicode.
+pub(crate) fn invisible(c: char) -> bool {
     matches!(
         c,
-        '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{E0000}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
     )
 }
 
@@ -1523,3 +1535,33 @@ fn listed(items: &[String]) -> String {
 
 /// Noms au plus dans une ligne d'avertissement.
 const NOTICE_ITEMS: usize = 20;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_keeps_ordinary_text_and_replaces_invisible_characters() {
+        // Texte ordinaire d'un message de la politique : inchange (sauf `;`).
+        let normal = "services.web.ports[0] : retirer (ports publies) ; voir é ü 日本";
+        assert_eq!(
+            clean(normal),
+            "services.web.ports[0] : retirer (ports publies) , voir é ü 日本"
+        );
+        for ch in [
+            '\u{00AD}',
+            '\u{061C}',
+            '\u{180E}',
+            '\u{200B}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{202E}',
+            '\u{2066}',
+            '\u{FE0F}',
+            '\u{FEFF}',
+            '\u{E0041}',
+        ] {
+            assert_eq!(clean(&format!("a{ch}b")), "a?b", "U+{:04X}", ch as u32);
+        }
+    }
+}

@@ -167,45 +167,54 @@ fn env_secrets(cmd: &Command) -> Vec<EnvValue> {
     out
 }
 
-/// `text` sans sequences d'echappement ANSI (CSI, OSC, ESC + un caractere)
-/// ; tabulation en espace.
+/// Saute un parametre de CSI jusqu'a son octet final (0x40 a 0x7E).
+fn skip_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    for c in chars.by_ref() {
+        if ('\x40'..='\x7e').contains(&c) {
+            break;
+        }
+    }
+}
+
+/// Saute une chaine de controle (OSC, DCS, SOS, PM, APC) jusqu'a son
+/// terminateur : BEL, ESC \ ou ST (U+009C).
+fn skip_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(c) = chars.next() {
+        match c {
+            '\x07' | '\u{9c}' => break,
+            '\x1b' if chars.peek() == Some(&'\\') => {
+                chars.next();
+                break;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `text` sans sequences d'echappement de terminal : CSI, chaines de
+/// controle (OSC, DCS, SOS, PM, APC), ESC + intermediaires + final, ESC +
+/// un caractere, ESC isole, et leurs formes C1 sur un caractere.
 fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '\x1b' => match chars.next() {
-                // CSI : parametres puis un octet final de 0x40 a 0x7E.
-                Some('[') => {
+                Some('[') => skip_csi(&mut chars),
+                Some(']' | 'P' | 'X' | '^' | '_') => skip_string(&mut chars),
+                // ESC, intermediaires (0x20 a 0x2F), un octet final.
+                Some('\x20'..='\x2f') => {
                     for c in chars.by_ref() {
-                        if ('\x40'..='\x7e').contains(&c) {
+                        if !('\x20'..='\x2f').contains(&c) {
                             break;
                         }
                     }
                 }
-                // OSC (titre...) : jusqu'a BEL ou ESC \.
-                Some(']') => {
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' {
-                            break;
-                        }
-                        if c == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
+                // ESC + un caractere, ou ESC isole en fin de ligne.
                 _ => {}
             },
-            // CSI sur un caractere (C1).
-            '\u{9b}' => {
-                for c in chars.by_ref() {
-                    if ('\x40'..='\x7e').contains(&c) {
-                        break;
-                    }
-                }
-            }
-            '\t' => out.push(' '),
+            '\u{9b}' => skip_csi(&mut chars),
+            '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => skip_string(&mut chars),
             c => out.push(c),
         }
     }
@@ -213,31 +222,104 @@ fn strip_ansi(text: &str) -> String {
 }
 
 /// Ligne qui dit quelque chose (au moins une lettre ou un chiffre une fois
-/// les sequences ANSI retirees).
+/// les sequences de terminal retirees).
 fn significant(line: &str) -> bool {
     strip_ansi(line).chars().any(char::is_alphanumeric)
 }
 
+/// `text` ou chaque zone couverte par une valeur de `secrets` est remplacee
+/// par `SECRET_MASK`, en une passe : les occurrences de toutes les valeurs
+/// sont reperees sur le texte d'origine puis reunies (valeurs qui se
+/// chevauchent ou dont l'une prefixe l'autre : une seule zone, rien ne
+/// reste).
 fn scrub(text: &str, secrets: &[EnvValue]) -> String {
-    let mut text = text.to_string();
+    let mut zones: Vec<(usize, usize)> = Vec::new();
     for s in secrets {
-        if text.contains(s.expose()) {
-            text = text.replace(s.expose(), SECRET_MASK);
+        let s = s.expose();
+        if s.is_empty() {
+            continue;
+        }
+        let mut from = 0;
+        while let Some(i) = text[from..].find(s) {
+            let start = from + i;
+            zones.push((start, start + s.len()));
+            // Occurrences qui se chevauchent : reprise au caractere suivant.
+            from = start + text[start..].chars().next().map_or(1, char::len_utf8);
         }
     }
-    text
+    if zones.is_empty() {
+        return text.to_string();
+    }
+    zones.sort_unstable();
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    let mut zones = zones.into_iter().peekable();
+    while let Some((start, mut end)) = zones.next() {
+        while let Some(&(s, e)) = zones.peek() {
+            if s > end {
+                break;
+            }
+            end = end.max(e);
+            zones.next();
+        }
+        out.push_str(&text[pos..start]);
+        out.push_str(SECRET_MASK);
+        pos = end;
+    }
+    out.push_str(&text[pos..]);
+    out
+}
+
+/// Texte d'une ligne de terminal : ce qui suit le dernier `\r` non vide
+/// (barre de progression reecrite), caracteres de controle en espace sauf
+/// la tabulation (forme `neutralize` du masquage du plan de controle),
+/// caracteres invisibles en `?`. `;` et le reste du texte sont gardes tels
+/// quels : le plan de controle reconnait ainsi les valeurs secretes qu'il
+/// connait.
+fn plain_line(text: &str) -> String {
+    let text = text
+        .rsplit('\r')
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or("");
+    text.chars()
+        .map(|c| match c {
+            '\t' => '\t',
+            c if c.is_control() => ' ',
+            c if compose_policy::invisible(c) => '?',
+            c => c,
+        })
+        .collect()
+}
+
+/// `text` borne a `MAX_CAUSE_BYTES` octets : coupe sur une frontiere de
+/// caractere, puis recul au dernier blanc (un mot coupe, peut-etre une
+/// valeur secrete que le plan de controle ne reconnaitrait plus, est retire
+/// entier), `...` a la fin.
+fn bound_cause(text: &str) -> String {
+    if text.len() <= MAX_CAUSE_BYTES {
+        return text.to_string();
+    }
+    let mut cut = MAX_CAUSE_BYTES - 3;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut head = &text[..cut];
+    if let Some(i) = head.rfind(char::is_whitespace) {
+        head = &head[..i];
+    }
+    format!("{}...", head.trim_end())
 }
 
 /// Cause d'un echec tiree de la derniere ligne significative de la sortie
-/// d'erreur : valeurs secretes de l'environnement retirees AVANT toute
-/// coupe (une valeur coupee ne serait plus reconnue par le masquage du plan
-/// de controle), sequences ANSI retirees, puis nettoyee et bornee comme les
-/// messages de la politique Compose (`compose_policy::shown`).
+/// d'erreur. Valeurs secretes de l'environnement retirees avant tout (et
+/// encore apres chaque nettoyage : une valeur entrecoupee de sequences est
+/// reconnue aussi), sequences de terminal retirees, ligne nettoyee
+/// (`plain_line`), puis bornee large (`bound_cause`) : le plan de controle
+/// masque les valeurs qu'il connait puis coupe a sa longueur d'affichage.
 fn failure_cause(line: &str, secrets: &[EnvValue]) -> String {
-    // Avant et apres le retrait des sequences ANSI : une valeur entrecoupee
-    // de sequences est reconnue aussi.
     let line = scrub(&strip_ansi(&scrub(line, secrets)), secrets);
-    compose_policy::shown(line.trim())
+    let line = scrub(&plain_line(&line), secrets);
+    bound_cause(line.trim())
 }
 
 /// Echec de `step` (code `status`) : la cause est ajoutee si la sortie
@@ -255,6 +337,21 @@ fn failure(
     BuildError::Tool {
         tool: step,
         message,
+    }
+}
+
+/// Taille au plus (octets) de la cause d'un echec d'outil envoyee au plan
+/// de controle, qui la masque puis la coupe a sa longueur d'affichage.
+const MAX_CAUSE_BYTES: usize = 2048;
+
+/// Echec de `railpack prepare` (code `code`), avec la derniere ligne
+/// significative de ses journaux.
+/// Son environnement ne porte aucun secret (`sandbox`) : rien a retirer ici,
+/// le plan de controle masque les valeurs du projet.
+fn prepare_failure(code: i64, last: Option<&str>) -> BuildError {
+    match last.map(|l| failure_cause(l, &[])) {
+        Some(cause) if !cause.is_empty() => prepare_err(format!("echec (code {code}) : {cause}")),
+        _ => prepare_err(format!("echec (code {code})")),
     }
 }
 
@@ -764,7 +861,13 @@ impl LocalBackend {
     /// `exited` : conteneur sorti (son attente a abouti) ; sinon (delai
     /// depasse, attente en echec) il peut ecrire encore et la ligne en
     /// attente est ecartee (`docker::assemble_logs`).
-    async fn forward_container_logs(&self, id: &str, exited: bool, sink: &ProgressSink) {
+    /// Renvoie la derniere ligne significative (`significant`).
+    async fn forward_container_logs(
+        &self,
+        id: &str,
+        exited: bool,
+        sink: &ProgressSink,
+    ) -> Option<String> {
         let options = LogsOptions {
             stdout: true,
             stderr: true,
@@ -780,9 +883,14 @@ impl LocalBackend {
             PREPARE_LOG_TAIL.window(),
             move || std::future::ready(exited),
         );
+        let mut last = None;
         while let Some(line) = lines.next().await {
             sink.log(line.stream, &line.line).await;
+            if significant(&line.line) {
+                last = Some(line.line);
+            }
         }
+        last
     }
 }
 
@@ -894,13 +1002,14 @@ impl BuildBackend for LocalBackend {
         }
         .await;
         // `Ok` : l'attente a abouti, le conteneur est sorti.
-        self.forward_container_logs(&created.id, outcome.is_ok(), sink)
+        let last = self
+            .forward_container_logs(&created.id, outcome.is_ok(), sink)
             .await;
         let output = match outcome {
             Ok(0) => tokio::time::timeout(ARCHIVE_TIMEOUT, self.read_output(&created.id))
                 .await
                 .unwrap_or_else(|_| Err(prepare_err("lecture de la sortie : delai depasse"))),
-            Ok(code) => Err(prepare_err(format!("echec (code {code})"))),
+            Ok(code) => Err(prepare_failure(code, last.as_deref())),
             Err(e) => Err(e),
         };
         // Supprime dans tous les cas avec son volume (tue d'abord s'il
@@ -1076,35 +1185,138 @@ mod tests {
     #[test]
     fn failure_cause_is_clean_bounded_and_without_secret() {
         let secrets = [EnvValue::new("pa;ss-word-42".into())];
-        // ANSI, caracteres de controle, tabulation.
+        // ANSI, caracteres de controle (en espace, comme la forme
+        // `neutralize` du plan de controle) ; la tabulation reste (le plan
+        // de controle la remplace apres son masquage).
         let cause = failure_cause(
             "\x1b[31merror\x1b[0m:\tvariable\x07 \x1b]0;titre\x07absente",
             &secrets,
         );
-        assert_eq!(cause, "error: variable? absente");
-        // Secret (avec `;`, change par le nettoyage), meme entrecoupe d'ANSI.
+        assert_eq!(cause, "error:\tvariable  absente");
+        // Secret de l'environnement (avec `;`), meme entrecoupe d'ANSI.
         let cause = failure_cause(
             "mot de passe pa;ss-word-42 et pa;\x1b[1mss-wo\x1b[0mrd-42",
             &secrets,
         );
         assert_eq!(cause, "mot de passe *** et ***");
-        // Bornee : meme borne que la politique Compose.
-        let cause = failure_cause(&"x".repeat(1000), &secrets);
-        assert!(
-            cause.len() <= compose_policy::MAX_SHOWN_BYTES,
-            "{}",
-            cause.len()
-        );
+        // Bornee large, coupee sur une frontiere de caractere.
+        let cause = failure_cause(&"é".repeat(5000), &secrets);
+        assert!(cause.len() <= MAX_CAUSE_BYTES, "{}", cause.len());
         assert!(cause.ends_with("..."));
-        // Secret a cheval sur la borne : retire avant la coupe, aucun
-        // morceau ne reste.
-        let line = format!("{}pa;ss-word-42{}", "a".repeat(120), "b".repeat(50));
+        // Secret a cheval sur la borne : retire avant la coupe.
+        let line = format!("{}pa;ss-word-42{}", "a".repeat(2040), "b".repeat(50));
         let cause = failure_cause(&line, &secrets);
-        assert!(
-            !cause.contains("pa;s") && !cause.contains("pa,s"),
-            "{cause}"
+        assert!(!cause.contains("pa;s"), "{cause}");
+        assert!(cause.len() <= MAX_CAUSE_BYTES);
+    }
+
+    /// I1 : un secret du projet absent de l'environnement de la commande
+    /// (etape `config`, `buildctl`, `git`) arrive intact au plan de
+    /// controle, qui le reconnait a sa valeur exacte : ni `;` remplace, ni
+    /// coupe a 128 octets, ni mot coupe a la borne.
+    #[test]
+    fn failure_cause_keeps_unknown_values_intact_for_the_control_plane() {
+        const SECRET: &str = "Xy;9-k2mq-77fa";
+        let cause = failure_cause(&format!("invalid value DB_PASSWORD={SECRET}"), &[]);
+        assert_eq!(cause, format!("invalid value DB_PASSWORD={SECRET}"));
+        // A cheval sur l'ancienne borne de 128 octets : garde entier.
+        let line = format!("{}{SECRET}{}", "a".repeat(120), "b".repeat(50));
+        assert!(failure_cause(&line, &[]).contains(SECRET));
+        // A cheval sur la nouvelle borne : le mot coupe est retire entier.
+        let line = format!("{} {SECRET}{}", "a".repeat(2040), "b".repeat(50));
+        let cause = failure_cause(&line, &[]);
+        assert!(cause.len() <= MAX_CAUSE_BYTES);
+        assert!(!cause.contains("Xy"), "{}", &cause[cause.len() - 20..]);
+        assert!(cause.ends_with("..."));
+    }
+
+    /// M1 : valeurs qui se chevauchent ou dont l'une prefixe l'autre :
+    /// la reunion des occurrences est masquee, rien ne reste.
+    #[test]
+    fn overlapping_secrets_are_masked_as_one_zone() {
+        let secrets = [
+            EnvValue::new("abcdefgh".into()),
+            EnvValue::new("efghijkl".into()),
+        ];
+        assert_eq!(scrub("xx abcdefghijkl yy", &secrets), "xx *** yy");
+        let secrets = [
+            EnvValue::new("abcd".into()),
+            EnvValue::new("abcd1234".into()),
+        ];
+        assert_eq!(scrub("abcd12345 abcd", &secrets), "***5 ***");
+        assert_eq!(scrub("rien", &secrets), "rien");
+    }
+
+    /// M2 : toutes les sequences d'echappement de terminal, `\r` au milieu
+    /// de la ligne, caracteres de controle C0/C1.
+    #[test]
+    fn terminal_sequences_are_removed_by_family() {
+        let c = |s: &str| failure_cause(s, &[]);
+        assert_eq!(c("\x1b[1;31mrouge\x1b[0m"), "rouge"); // CSI
+        assert_eq!(c("\u{9b}31mrouge"), "rouge"); // CSI C1
+        assert_eq!(c("\x1b]0;titre\x07ok"), "ok"); // OSC, BEL
+        assert_eq!(c("\x1b]8;;http://x\x1b\\lien"), "lien"); // OSC, ST
+        assert_eq!(c("\u{9d}0;titre\u{9c}ok"), "ok"); // OSC C1, ST C1
+        assert_eq!(c("\x1bPq#0;2;0\x1b\\ok"), "ok"); // DCS
+        assert_eq!(c("\x1bXcache\x1b\\ok"), "ok"); // SOS
+        assert_eq!(c("\x1b^prive\x1b\\ok"), "ok"); // PM
+        assert_eq!(c("\x1b_cache\x07ok"), "ok"); // APC
+        assert_eq!(c("\u{90}dcs\u{9c}ok"), "ok"); // DCS C1
+        assert_eq!(c("\x1b(Bok"), "ok"); // ESC + intermediaire + final
+        assert_eq!(c("\x1b7ok\x1b8"), "ok"); // ESC + un caractere
+        assert_eq!(c("ok\x1b"), "ok"); // ESC isole en fin
+        // Barre de progression reecrite : ce qui suit le dernier `\r`.
+        assert_eq!(
+            c("progression 10%\rprogression 100%\rerror: boom"),
+            "error: boom"
         );
-        assert!(cause.len() <= compose_policy::MAX_SHOWN_BYTES);
+        // C0 et C1 restants : en espace.
+        assert_eq!(c("a\x01b\x7fc\u{85}d"), "a b c d");
+    }
+
+    /// M3 : caracteres invisibles ou bidirectionnels, par famille.
+    #[test]
+    fn invisible_characters_are_replaced_by_family() {
+        for ch in [
+            '\u{00AD}',
+            '\u{061C}',
+            '\u{180E}',
+            '\u{200B}',
+            '\u{200F}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{202A}',
+            '\u{202E}',
+            '\u{2060}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{FE0F}',
+            '\u{FEFF}',
+            '\u{E0001}',
+            '\u{E0041}',
+            '\u{E007F}',
+        ] {
+            let cause = failure_cause(&format!("a{ch}b"), &[]);
+            assert_eq!(cause, "a?b", "U+{:04X}", ch as u32);
+        }
+    }
+
+    /// M7 : `railpack prepare` en echec : derniere ligne significative de
+    /// ses journaux, meme nettoyage.
+    #[test]
+    fn prepare_failure_carries_the_last_log_line() {
+        let e = prepare_failure(
+            1,
+            Some("\x1b[31mERROR\x1b[0m no start command could be found"),
+        );
+        assert_eq!(
+            e.to_string(),
+            "railpack : echec (code 1) : ERROR no start command could be found"
+        );
+        assert_eq!(
+            prepare_failure(2, None).to_string(),
+            "railpack : echec (code 2)"
+        );
     }
 
     #[test]
