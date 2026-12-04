@@ -386,47 +386,91 @@ async fn deployment_error_message_redacted() {
     assert!(!step.to_string().contains(SECRET), "{step}");
 }
 
-/// Cause d'un echec de `docker compose` (derniere ligne de sa sortie
-/// d'erreur, recopiee par l'agent) : une valeur interpolee du projet y est
-/// masquee avant l'enregistrement, dans la cause et dans l'etape.
+/// Plusieurs secrets fixes pour tous les projets.
+struct FixedSecrets(&'static [&'static str]);
+
+impl control_plane::domain::logs::redact::SecretValues for FixedSecrets {
+    fn values(
+        &self,
+        _project: Uuid,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = control_plane::domain::logs::redact::SecretsResult>
+                + Send
+                + '_,
+        >,
+    > {
+        let v: Vec<_> = self
+            .0
+            .iter()
+            .map(|s| zeroize::Zeroizing::new((*s).to_string()))
+            .collect();
+        Box::pin(async move { Ok(v) })
+    }
+}
+
+/// Cause d'un echec d'outil telle que l'agent l'envoie (derniere ligne de la
+/// sortie d'erreur, intacte : ni `;` remplace, ni coupe a 128 octets) pour
+/// un secret du projet ABSENT de l'environnement de la commande (etape
+/// `config`, `buildctl`, `git` : l'agent ne peut pas le retirer). Le plan de
+/// controle le masque en entier, puis coupe a la longueur d'affichage, dans
+/// la cause du deploiement et dans le message de l'etape :
+/// - secret qui contient `;` ;
+/// - secret a cheval sur l'ancienne borne de l'agent (128 octets) ;
+/// - secret a cheval sur la coupe du plan de controle (512 caracteres).
 #[tokio::test]
-async fn compose_failure_cause_redacted() {
-    const SECRET: &str = "pg-pass-0123456789";
+async fn tool_failure_cause_secret_outside_command_env_redacted() {
+    const WITH_SEMICOLON: &str = "Xy;9-k2mq-77fa";
+    const AT_OLD_BOUND: &str = "Qm7-zz81-k0pw-4410";
+    const AT_DISPLAY_CUT: &str = "Lr5-tt62-v9xc-0077";
+    const SECRETS: &[&str] = &[WITH_SEMICOLON, AT_OLD_BOUND, AT_DISPLAY_CUT];
     let mut env = Env::new().await;
     env.state.logs = control_plane::domain::logs::hub::LogHub::new(
         env.state.agents.clone(),
-        Arc::new(FixedSecret(SECRET)),
+        Arc::new(FixedSecrets(SECRETS)),
     );
-    let (p, _) = image_project(&env.state, "web").await;
-    let id = deploy(&env.state, p).await;
-    env.run_jobs().await;
-    env.orders();
-    env.progress(id, Stage::Image, StageStatus::Started).await;
-    env.progress(
-        id,
-        Stage::Image,
-        StageStatus::Failed {
-            message: format!(
-                "docker compose up web : echec (exit status: 1) : invalid value \
-                 DATABASE_URL=postgres://app:{SECRET}@postgres/app"
-            ),
-        },
-    )
-    .await;
-    let d = env.get(id).await;
-    let error = d["error"].as_str().unwrap();
-    assert!(!error.contains(SECRET), "{error}");
-    assert!(
-        error.starts_with("docker compose up web : echec (exit status: 1) : invalid value"),
-        "{error}"
-    );
-    assert!(
-        error.contains("postgres://app:••••@postgres/app"),
-        "{error}"
-    );
-    let steps = d["steps"].as_array().unwrap();
-    let step = steps.iter().find(|s| s["stage"] == "image").unwrap();
-    assert!(!step.to_string().contains(SECRET), "{step}");
+    let head = "docker compose config : echec (exit status: 1) : ";
+    let cases = [
+        (
+            "web",
+            WITH_SEMICOLON,
+            format!("{head}invalid interpolation format for DB_PASSWORD: \"{WITH_SEMICOLON}\""),
+        ),
+        (
+            "api",
+            AT_OLD_BOUND,
+            // Le secret commence avant l'octet 128 et finit apres.
+            format!("{head}{}{AT_OLD_BOUND} fin", "a".repeat(120 - head.len())),
+        ),
+        (
+            "app",
+            AT_DISPLAY_CUT,
+            format!("{head}{}{AT_DISPLAY_CUT} fin", "b".repeat(505 - head.len())),
+        ),
+    ];
+    for (name, secret, message) in cases {
+        let (p, _) = image_project(&env.state, name).await;
+        let id = deploy(&env.state, p).await;
+        env.run_jobs().await;
+        env.orders();
+        env.progress(id, Stage::Image, StageStatus::Started).await;
+        env.progress(id, Stage::Image, StageStatus::Failed { message })
+            .await;
+        let d = env.get(id).await;
+        assert_eq!(d["status"], "failed");
+        let error = d["error"].as_str().unwrap();
+        // Ni la valeur, ni un morceau de 4 caracteres (debut).
+        assert!(!error.contains(&secret[..4]), "{name} : {error}");
+        assert!(error.starts_with(head), "{name} : {error}");
+        assert!(error.chars().count() <= 513, "{name}");
+        let steps = d["steps"].as_array().unwrap();
+        let step = steps.iter().find(|s| s["stage"] == "image").unwrap();
+        let step_message = step["message"].as_str().unwrap();
+        assert!(
+            !step_message.contains(&secret[..4]),
+            "{name} : {step_message}"
+        );
+    }
 }
 
 #[tokio::test]
