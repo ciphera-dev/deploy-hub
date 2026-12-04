@@ -131,7 +131,12 @@ pub enum BuildError {
     /// Dossier de build (creation, suppression).
     Workdir(String),
     /// Un outil a echoue (code de sortie, delai, lancement impossible).
-    Tool { tool: &'static str, message: String },
+    /// `tool` : l'outil, avec sa sous-commande quand elle est connue
+    /// (`docker compose config`, `docker compose up web`...).
+    Tool {
+        tool: std::borrow::Cow<'static, str>,
+        message: String,
+    },
     /// Fichier Compose refuse par la politique (toutes ses violations).
     Policy(PolicyError),
     /// Chemin de build absent ou hors du depot.

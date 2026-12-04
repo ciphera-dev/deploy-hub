@@ -150,7 +150,7 @@ fn require_tool(path: &Path, what: &str) -> Result<(), BuildError> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.is_file() => Ok(()),
         _ => Err(BuildError::Tool {
-            tool: "railpack",
+            tool: "railpack".into(),
             message: format!(
                 "{what} epingle absent ({}) : relancer install.sh",
                 path.display()
@@ -332,7 +332,7 @@ pub struct PrepareOutput {
 
 fn output_err(name: &str, message: impl fmt::Display) -> BuildError {
     BuildError::Tool {
-        tool: "railpack",
+        tool: "railpack".into(),
         message: format!("sortie {name} refusee : {message}"),
     }
 }

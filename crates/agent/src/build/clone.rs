@@ -201,7 +201,7 @@ fn too_big(cap: u64) -> BuildError {
         format!("{} Mio", cap >> 20)
     };
     BuildError::Tool {
-        tool: AllowedBin::Git.label(),
+        tool: AllowedBin::Git.label().into(),
         message: format!("depot trop volumineux (plus de {limit}) : clone arrete"),
     }
 }

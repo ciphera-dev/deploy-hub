@@ -386,6 +386,49 @@ async fn deployment_error_message_redacted() {
     assert!(!step.to_string().contains(SECRET), "{step}");
 }
 
+/// Cause d'un echec de `docker compose` (derniere ligne de sa sortie
+/// d'erreur, recopiee par l'agent) : une valeur interpolee du projet y est
+/// masquee avant l'enregistrement, dans la cause et dans l'etape.
+#[tokio::test]
+async fn compose_failure_cause_redacted() {
+    const SECRET: &str = "pg-pass-0123456789";
+    let mut env = Env::new().await;
+    env.state.logs = control_plane::domain::logs::hub::LogHub::new(
+        env.state.agents.clone(),
+        Arc::new(FixedSecret(SECRET)),
+    );
+    let (p, _) = image_project(&env.state, "web").await;
+    let id = deploy(&env.state, p).await;
+    env.run_jobs().await;
+    env.orders();
+    env.progress(id, Stage::Image, StageStatus::Started).await;
+    env.progress(
+        id,
+        Stage::Image,
+        StageStatus::Failed {
+            message: format!(
+                "docker compose up web : echec (exit status: 1) : invalid value \
+                 DATABASE_URL=postgres://app:{SECRET}@postgres/app"
+            ),
+        },
+    )
+    .await;
+    let d = env.get(id).await;
+    let error = d["error"].as_str().unwrap();
+    assert!(!error.contains(SECRET), "{error}");
+    assert!(
+        error.starts_with("docker compose up web : echec (exit status: 1) : invalid value"),
+        "{error}"
+    );
+    assert!(
+        error.contains("postgres://app:••••@postgres/app"),
+        "{error}"
+    );
+    let steps = d["steps"].as_array().unwrap();
+    let step = steps.iter().find(|s| s["stage"] == "image").unwrap();
+    assert!(!step.to_string().contains(SECRET), "{step}");
+}
+
 #[tokio::test]
 async fn failed_healthcheck_keeps_old_serving_and_marks_failed() {
     let mut env = Env::new().await;

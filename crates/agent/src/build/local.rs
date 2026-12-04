@@ -3,6 +3,7 @@
 //! l'API Docker (bollard). Chaque outil a un delai ; un processus est tue si
 //! sa tache est annulee (`kill_on_drop`).
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -18,12 +19,13 @@ use bollard::query_parameters::{
 };
 use bytes::{Bytes, BytesMut};
 use futures_util::stream::{self, Stream, StreamExt};
-use proto::{ImageRef, LogStream};
+use proto::{EnvValue, ImageRef, LogStream};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 
 use shared::ids::ProjectId;
 
 use super::argv::AllowedBin;
+use super::compose_policy;
 use super::sandbox::{self, PrepareContainer, PrepareOutput};
 use super::{BuildBackend, BuildError, MAX_LOG_LINE, ProgressSink};
 use crate::buildkit::{BuildkitLease, ProductionBuildkit};
@@ -55,8 +57,204 @@ fn timeout_for(bin: AllowedBin) -> Duration {
 
 fn tool(bin: AllowedBin, message: impl Into<String>) -> BuildError {
     BuildError::Tool {
-        tool: bin.label(),
+        tool: bin.label().into(),
         message: message.into(),
+    }
+}
+
+/// Variables de l'environnement d'un outil dont la valeur n'est jamais
+/// secrete (chemins, reglages fixes de `argv` et `clone`). Toutes les autres
+/// (jeton Git, variables du projet passees a `docker compose up`...) sont
+/// retirees de la cause d'un echec.
+const PUBLIC_ENV: &[&str] = &[
+    "PATH",
+    "LC_ALL",
+    "HOME",
+    "GIT_TERMINAL_PROMPT",
+    "GIT_ALLOW_PROTOCOL",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_ASKPASS",
+    super::clone::ASKPASS_ENV,
+];
+/// Longueur minimale (caracteres) d'une valeur retiree de la cause (meme
+/// seuil que le masquage du plan de controle) : en dessous, des mots
+/// ordinaires seraient effaces sans rien proteger.
+const MIN_SECRET_CHARS: usize = 4;
+/// Remplacement d'une valeur retiree (comme le jeton Git dans `ProgressSink`).
+const SECRET_MASK: &str = "***";
+
+/// Options des outils suivies d'une valeur (a sauter pour trouver la
+/// sous-commande).
+const VALUE_OPTIONS: &[&str] = &[
+    "-p",
+    "-f",
+    "--env-file",
+    "--project-directory",
+    "--project-name",
+    "--file",
+    "--profile",
+    "-c",
+    "-C",
+    "--addr",
+];
+
+/// Outil et sous-commande lances, pour le message d'echec :
+/// `docker compose config`, `docker compose up web`, `git clone`,
+/// `buildctl build`. Sous-commande introuvable : l'outil seul.
+fn step_label(bin: AllowedBin, cmd: &Command) -> Cow<'static, str> {
+    let args: Vec<String> = cmd
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    // `docker compose` : le premier argument est le greffon.
+    let skip = usize::from(
+        bin == AllowedBin::DockerCompose && args.first().is_some_and(|a| a == "compose"),
+    );
+    let mut rest = args.iter().enumerate().skip(skip);
+    let mut sub = None;
+    while let Some((i, a)) = rest.next() {
+        if VALUE_OPTIONS.contains(&a.as_str()) {
+            rest.next();
+        } else if !a.starts_with('-') {
+            sub = Some((i, a));
+            break;
+        }
+    }
+    let Some((i, sub)) = sub else {
+        return bin.label().into();
+    };
+    let mut label = format!("{} {}", bin.label(), compose_policy::shown(sub));
+    // `up ... <service>` : le service est le dernier argument.
+    if bin == AllowedBin::DockerCompose
+        && sub == "up"
+        && let Some(service) = args
+            .last()
+            .filter(|s| args.len() > i + 1 && !s.starts_with('-'))
+    {
+        label.push(' ');
+        label.push_str(&compose_policy::shown(service));
+    }
+    label.into()
+}
+
+/// Valeurs de l'environnement de `cmd` a ne jamais recopier dans un message
+/// (toutes sauf `PUBLIC_ENV`), et chaque ligne d'une valeur de plusieurs
+/// lignes ; `MIN_SECRET_CHARS` caracteres au moins.
+fn env_secrets(cmd: &Command) -> Vec<EnvValue> {
+    let mut out: Vec<EnvValue> = Vec::new();
+    let mut add = |v: &str| {
+        if v.chars().count() >= MIN_SECRET_CHARS && !out.iter().any(|o| o.expose() == v) {
+            out.push(EnvValue::new(v.to_string()));
+        }
+    };
+    for (key, value) in cmd.get_envs() {
+        let Some(value) = value else { continue };
+        if PUBLIC_ENV.iter().any(|k| key == *k) {
+            continue;
+        }
+        let value = value.to_string_lossy();
+        add(&value);
+        if value.contains(['\n', '\r']) {
+            for line in value.split(['\n', '\r']) {
+                add(line.trim());
+            }
+        }
+    }
+    // Les plus longues d'abord : une valeur qui en contient une autre est
+    // retiree entiere.
+    out.sort_by_key(|v| std::cmp::Reverse(v.expose().len()));
+    out
+}
+
+/// `text` sans sequences d'echappement ANSI (CSI, OSC, ESC + un caractere)
+/// ; tabulation en espace.
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.next() {
+                // CSI : parametres puis un octet final de 0x40 a 0x7E.
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if ('\x40'..='\x7e').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // OSC (titre...) : jusqu'a BEL ou ESC \.
+                Some(']') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            // CSI sur un caractere (C1).
+            '\u{9b}' => {
+                for c in chars.by_ref() {
+                    if ('\x40'..='\x7e').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            '\t' => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Ligne qui dit quelque chose (au moins une lettre ou un chiffre une fois
+/// les sequences ANSI retirees).
+fn significant(line: &str) -> bool {
+    strip_ansi(line).chars().any(char::is_alphanumeric)
+}
+
+fn scrub(text: &str, secrets: &[EnvValue]) -> String {
+    let mut text = text.to_string();
+    for s in secrets {
+        if text.contains(s.expose()) {
+            text = text.replace(s.expose(), SECRET_MASK);
+        }
+    }
+    text
+}
+
+/// Cause d'un echec tiree de la derniere ligne significative de la sortie
+/// d'erreur : valeurs secretes de l'environnement retirees AVANT toute
+/// coupe (une valeur coupee ne serait plus reconnue par le masquage du plan
+/// de controle), sequences ANSI retirees, puis nettoyee et bornee comme les
+/// messages de la politique Compose (`compose_policy::shown`).
+fn failure_cause(line: &str, secrets: &[EnvValue]) -> String {
+    // Avant et apres le retrait des sequences ANSI : une valeur entrecoupee
+    // de sequences est reconnue aussi.
+    let line = scrub(&strip_ansi(&scrub(line, secrets)), secrets);
+    compose_policy::shown(line.trim())
+}
+
+/// Echec de `step` (code `status`) : la cause est ajoutee si la sortie
+/// d'erreur avait une ligne significative.
+fn failure(
+    step: Cow<'static, str>,
+    status: impl std::fmt::Display,
+    last: Option<&str>,
+    secrets: &[EnvValue],
+) -> BuildError {
+    let message = match last.map(|l| failure_cause(l, secrets)) {
+        Some(cause) if !cause.is_empty() => format!("echec ({status}) : {cause}"),
+        _ => format!("echec ({status})"),
+    };
+    BuildError::Tool {
+        tool: step,
+        message,
     }
 }
 
@@ -66,7 +264,7 @@ fn image_err(e: BollardError) -> BuildError {
 
 fn prepare_err(message: impl Into<String>) -> BuildError {
     BuildError::Tool {
-        tool: "railpack",
+        tool: "railpack".into(),
         message: message.into(),
     }
 }
@@ -97,10 +295,16 @@ fn push_bounded(line: &mut Vec<u8>, bytes: &[u8]) {
 
 /// Envoie chaque ligne de `reader` au journal du build. Lit tout jusqu'a la
 /// fin (le processus n'est jamais bloque sur un tube plein) ; une ligne est
-/// coupee a `MAX_LOG_LINE` octets, les octets non UTF-8 remplaces.
-async fn forward_lines<R: AsyncRead + Unpin>(reader: R, stream: LogStream, sink: &ProgressSink) {
+/// coupee a `MAX_LOG_LINE` octets, les octets non UTF-8 remplaces. Renvoie
+/// la derniere ligne significative (`significant`), telle qu'envoyee.
+async fn forward_lines<R: AsyncRead + Unpin>(
+    reader: R,
+    stream: LogStream,
+    sink: &ProgressSink,
+) -> Option<String> {
     let mut reader = BufReader::new(reader);
     let mut line = Vec::new();
+    let mut last = None;
     loop {
         let (consumed, complete, eof) = match reader.fill_buf().await {
             Err(_) => break,
@@ -119,13 +323,18 @@ async fn forward_lines<R: AsyncRead + Unpin>(reader: R, stream: LogStream, sink:
         reader.consume(consumed);
         if complete || (eof && !line.is_empty()) {
             let text = String::from_utf8_lossy(&line);
-            sink.log(stream, text.trim_end_matches('\r')).await;
+            let text = text.trim_end_matches('\r');
+            sink.log(stream, text).await;
+            if significant(text) {
+                last = Some(text.to_string());
+            }
             line.clear();
         }
         if eof {
             break;
         }
     }
+    last
 }
 
 /// Lit `reader` jusqu'au bout (au plus `MAX_CAPTURE` octets).
@@ -293,6 +502,8 @@ impl LocalBackend {
         sink: &ProgressSink,
         want_stdout: bool,
     ) -> Result<Vec<u8>, BuildError> {
+        let step = step_label(bin, &cmd);
+        let secrets = env_secrets(&cmd);
         let (mut child, mut guard) = Self::spawn(bin, cmd)?;
         let stdout = child.stdout.take().expect("stdout pipe");
         let stderr = child.stderr.take().expect("stderr pipe");
@@ -304,14 +515,14 @@ impl LocalBackend {
                 Ok(Vec::new())
             }
         };
-        let (out, (), status) = tokio::join!(
+        let (out, last, status) = tokio::join!(
             out,
             forward_lines(stderr, LogStream::Stderr, sink),
             child.wait()
         );
         let status = status.map_err(|e| tool(bin, e.to_string()))?;
         if !status.success() {
-            return Err(tool(bin, format!("echec ({status})")));
+            return Err(failure(step, status, last.as_deref(), &secrets));
         }
         guard.finished();
         out.map_err(|e| tool(bin, e))
@@ -324,6 +535,8 @@ impl LocalBackend {
         sink: &ProgressSink,
     ) -> Result<(), BuildError> {
         let bin = AllowedBin::Buildctl;
+        let step = step_label(bin, &cmd);
+        let secrets = env_secrets(&cmd);
         let (mut child, mut guard) = Self::spawn(bin, cmd)?;
         let stdout = child.stdout.take().expect("stdout pipe");
         let stderr = child.stderr.take().expect("stderr pipe");
@@ -348,7 +561,7 @@ impl LocalBackend {
             }
             result
         };
-        let (imported, (), status) = tokio::join!(
+        let (imported, last, status) = tokio::join!(
             import,
             forward_lines(stderr, LogStream::Stderr, sink),
             child.wait()
@@ -361,7 +574,7 @@ impl LocalBackend {
         }
         let status = status.map_err(|e| tool(bin, e.to_string()))?;
         if !status.success() {
-            return Err(tool(bin, format!("echec du build ({status})")));
+            return Err(failure(step, status, last.as_deref(), &secrets));
         }
         guard.finished();
         imported?;
@@ -740,6 +953,244 @@ mod tests {
         assert_eq!(lines[1], "deux\u{fffd}");
         assert_eq!(lines[2].len(), MAX_LOG_LINE);
         assert_eq!(lines[3], "fin");
+    }
+
+    #[tokio::test]
+    async fn last_significant_line_is_returned() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let sink = ProgressSink::new(shared::ids::DeploymentId::new(), tx);
+        let input = b"debut\nerreur : cause\r\n   \n\x1b[2K\n";
+        let last = forward_lines(input.as_slice(), LogStream::Stderr, &sink).await;
+        drop(sink);
+        assert_eq!(last.as_deref(), Some("erreur : cause"));
+        // Toutes les lignes vont au journal, meme vides.
+        let mut n = 0;
+        while rx.recv().await.is_some() {
+            n += 1;
+        }
+        assert_eq!(n, 4);
+    }
+
+    use super::super::{argv::ValidatedArg, clone, compose};
+
+    fn arg(s: &str) -> ValidatedArg {
+        ValidatedArg::path(s).unwrap()
+    }
+
+    #[test]
+    fn step_label_names_the_subcommand() {
+        let home = arg("/b/home");
+        // Projet nomme comme une sous-commande : valeur d'option, sautee.
+        let config =
+            compose::config_command(&arg("/b/src"), &arg("compose.yml"), &arg("build"), &home);
+        assert_eq!(
+            step_label(AllowedBin::DockerCompose, &config),
+            "docker compose config"
+        );
+        let up = crate::deploy::compose::up_command(
+            &arg("p-1"),
+            &arg("/d/compose.json"),
+            &ValidatedArg::compose_service("web").unwrap(),
+            &home,
+            &[],
+        );
+        assert_eq!(
+            step_label(AllowedBin::DockerCompose, &up),
+            "docker compose up web"
+        );
+        let c = clone::Checkout::new(
+            "https://github.com/o/r",
+            "main",
+            "0123456789abcdef0123456789abcdef01234567",
+        )
+        .unwrap();
+        let cl = clone::clone_command(&c, &arg("/b/src"), &home, std::path::Path::new("/a"), None);
+        assert_eq!(step_label(AllowedBin::Git, &cl), "git clone");
+        let rp = clone::rev_parse_command(&arg("/b/src"), &home);
+        assert_eq!(step_label(AllowedBin::Git, &rp), "git rev-parse");
+        let bk =
+            super::super::buildctl_command(&arg("/run/bk.sock"), Vec::new(), &arg("img"), &home);
+        assert_eq!(step_label(AllowedBin::Buildctl, &bk), "buildctl build");
+        // Aucune sous-commande : l'outil seul.
+        let bare = super::super::argv::command(AllowedBin::DockerCompose, &[]);
+        assert_eq!(
+            step_label(AllowedBin::DockerCompose, &bare),
+            "docker compose"
+        );
+    }
+
+    #[test]
+    fn env_secrets_keep_every_value_but_public_ones() {
+        let home = arg("/b/home");
+        let env = vec![
+            proto::EnvVar {
+                key: "DB_PASSWORD".into(),
+                value: EnvValue::new("s3cr3t-value".into()),
+            },
+            proto::EnvVar {
+                key: "SHORT".into(),
+                value: EnvValue::new("abc".into()),
+            },
+            proto::EnvVar {
+                key: "PEM".into(),
+                value: EnvValue::new("ligne-une\nligne-deux".into()),
+            },
+        ];
+        let up = crate::deploy::compose::up_command(
+            &arg("p-1"),
+            &arg("/d/compose.json"),
+            &ValidatedArg::compose_service("web").unwrap(),
+            &home,
+            &env,
+        );
+        let got: Vec<String> = env_secrets(&up)
+            .iter()
+            .map(|v| v.expose().to_string())
+            .collect();
+        assert!(got.contains(&"s3cr3t-value".to_string()), "{got:?}");
+        assert!(got.contains(&"ligne-une".to_string()), "{got:?}");
+        assert!(got.contains(&"ligne-deux".to_string()), "{got:?}");
+        assert!(!got.iter().any(|v| v == "abc" || v == "/b/home"), "{got:?}");
+        // Jeton Git : retire ; reglages fixes : gardes.
+        let c = clone::Checkout::new(
+            "https://github.com/o/r",
+            "main",
+            "0123456789abcdef0123456789abcdef01234567",
+        )
+        .unwrap();
+        let token = proto::GitToken::new("ghs_jeton_de_test".into());
+        let cl = clone::clone_command(
+            &c,
+            &arg("/b/src"),
+            &home,
+            std::path::Path::new("/a"),
+            Some(&token),
+        );
+        let got: Vec<String> = env_secrets(&cl)
+            .iter()
+            .map(|v| v.expose().to_string())
+            .collect();
+        assert_eq!(got, ["ghs_jeton_de_test"]);
+    }
+
+    #[test]
+    fn failure_cause_is_clean_bounded_and_without_secret() {
+        let secrets = [EnvValue::new("pa;ss-word-42".into())];
+        // ANSI, caracteres de controle, tabulation.
+        let cause = failure_cause(
+            "\x1b[31merror\x1b[0m:\tvariable\x07 \x1b]0;titre\x07absente",
+            &secrets,
+        );
+        assert_eq!(cause, "error: variable? absente");
+        // Secret (avec `;`, change par le nettoyage), meme entrecoupe d'ANSI.
+        let cause = failure_cause(
+            "mot de passe pa;ss-word-42 et pa;\x1b[1mss-wo\x1b[0mrd-42",
+            &secrets,
+        );
+        assert_eq!(cause, "mot de passe *** et ***");
+        // Bornee : meme borne que la politique Compose.
+        let cause = failure_cause(&"x".repeat(1000), &secrets);
+        assert!(
+            cause.len() <= compose_policy::MAX_SHOWN_BYTES,
+            "{}",
+            cause.len()
+        );
+        assert!(cause.ends_with("..."));
+        // Secret a cheval sur la borne : retire avant la coupe, aucun
+        // morceau ne reste.
+        let line = format!("{}pa;ss-word-42{}", "a".repeat(120), "b".repeat(50));
+        let cause = failure_cause(&line, &secrets);
+        assert!(
+            !cause.contains("pa;s") && !cause.contains("pa,s"),
+            "{cause}"
+        );
+        assert!(cause.len() <= compose_policy::MAX_SHOWN_BYTES);
+    }
+
+    #[test]
+    fn failure_message_names_step_and_cause() {
+        let e = failure(
+            "docker compose config".into(),
+            "exit status: 1",
+            Some("required variable POSTGRES_PASSWORD is missing a value"),
+            &[],
+        );
+        assert_eq!(
+            e.to_string(),
+            "docker compose config : echec (exit status: 1) : required variable POSTGRES_PASSWORD is missing a value"
+        );
+        let e = failure("git clone".into(), "exit status: 128", None, &[]);
+        assert_eq!(e.to_string(), "git clone : echec (exit status: 128)");
+    }
+
+    /// Faux outil : ce binaire de test relance sur ce seul test, avec
+    /// `FAKE_TOOL` ; ecrit sur sa sortie d'erreur puis sort en 1. Sans
+    /// `FAKE_TOOL` (execution normale des tests) : ne fait rien.
+    const FAKE_TOOL: &str = "CIPHERA_TEST_FAKE_TOOL";
+    const FAKE_SECRET_ENV: &str = "CIPHERA_ENV_POSTGRES_PASSWORD";
+
+    #[test]
+    fn fake_tool_child() {
+        use std::io::Write;
+        if std::env::var_os(FAKE_TOOL).is_none() {
+            return;
+        }
+        let secret = std::env::var(FAKE_SECRET_ENV).unwrap_or_default();
+        let mut err = std::io::stderr();
+        let _ = write!(
+            err,
+            "\x1b[1m[+] Running 0/1\x1b[0m\n\
+             required variable POSTGRES_PASSWORD is missing a value: \x1b[31m{secret}\x1b[0m\n\
+             \x20\x20\x20\n\
+             \x1b[2K\n"
+        );
+        let _ = err.flush();
+        std::process::exit(1);
+    }
+
+    #[tokio::test]
+    async fn failed_tool_message_carries_the_last_stderr_line() {
+        const SECRET: &str = "mot-de-passe-du-projet";
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "build::local::tests::fake_tool_child",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(FAKE_TOOL, "1")
+        .env(FAKE_SECRET_ENV, SECRET)
+        .stdin(Stdio::null());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let sink = ProgressSink::new(shared::ids::DeploymentId::new(), tx);
+        let result = LocalBackend::exec_inner(AllowedBin::DockerCompose, cmd, &sink, false).await;
+        drop(sink);
+        let Err(BuildError::Tool { tool, message }) = result else {
+            panic!("echec attendu : {result:?}");
+        };
+        assert!(tool.starts_with("docker compose"), "{tool}");
+        assert!(message.starts_with("echec ("), "{message}");
+        assert!(
+            message.ends_with(") : required variable POSTGRES_PASSWORD is missing a value: ***"),
+            "{message}"
+        );
+        assert!(
+            !message.contains(SECRET) && !message.contains('\x1b'),
+            "{message}"
+        );
+        // La sortie d'erreur va toujours au journal, ligne a ligne.
+        let mut stderr = Vec::new();
+        while let Some(m) = rx.recv().await {
+            if let proto::AgentToControl::LogLine(l) = m
+                && l.stream == LogStream::Stderr
+            {
+                stderr.push(l.line);
+            }
+        }
+        assert!(
+            stderr.iter().any(|l| l.contains("POSTGRES_PASSWORD")),
+            "{stderr:?}"
+        );
     }
 
     #[tokio::test]

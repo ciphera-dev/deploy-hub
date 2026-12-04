@@ -137,7 +137,7 @@ impl BuildBackend for FakeBackend {
         self.calls.lock().unwrap().push(Call::of(&cmd));
         if self.fail_build {
             return Err(BuildError::Tool {
-                tool: "buildctl",
+                tool: "buildctl".into(),
                 message: "echec du build (exit status: 1)".into(),
             });
         }
