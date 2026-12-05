@@ -747,8 +747,9 @@ async fn audit(
 /// CSR ne sont jamais journalises ni audites.
 ///
 /// Un jeton refuse ne coute qu'une verification de CSR et une lecture par
-/// index ([`claimable`]), sans verrou : les fichiers (`tls/link.crt`, CA) ne
-/// sont lus qu'ensuite, de facon asynchrone et **avant** de prendre le
+/// index ([`claimable`]), sans verrou, avant meme le controle du lien agent
+/// (le 503 est reserve a un jeton qui peut aboutir) : les fichiers
+/// (`tls/link.crt`, CA) ne sont lus qu'ensuite, de facon asynchrone et **avant** de prendre le
 /// verrou du jeton, pour que la fenetre du verrou ne contienne que des
 /// requetes SQL. Puis tout se passe dans la transaction du `claim`, sous ce
 /// verrou : l'etat du serveur est relu apres le verrou ([`around`]), la
@@ -759,12 +760,14 @@ pub async fn enroll(state: &AppState, token: &str, csr_pem: &str) -> Result<Enro
     let hash = hash_token(token);
     let spki = pki::csr_public_key(csr_pem).map_err(|_| EnrollError::InvalidCsr)?;
     let key = pki::fingerprint_sha256(&spki);
-    let cfg = &state.cfg;
-    let ip =
-        check_link(cfg).map_err(|why| EnrollError::Unavailable(format!("lien agent : {why:?}")))?;
+    // Jeton d'abord : un jeton qui ne peut pas aboutir est refuse (et compte
+    // dans le budget d'echecs) sans jamais apprendre l'etat du lien agent.
     if !claimable(&state.db, &hash, Some(&key)).await? {
         return Err(EnrollError::Refused);
     }
+    let cfg = &state.cfg;
+    let ip =
+        check_link(cfg).map_err(|why| EnrollError::Unavailable(format!("lien agent : {why:?}")))?;
     let config_dir = cfg.config_dir.clone();
     let (link_server_name, cas) = tokio::join!(
         link_server_name(&cfg.config_dir),
