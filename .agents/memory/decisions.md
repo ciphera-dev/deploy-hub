@@ -1448,3 +1448,13 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 - Données de NodeInfo non fiables : Cc, Cf, Zl, Zp retirés avant stockage ; champ vide = NULL ; rôle déclaré ignoré (servers.role vient de l'enrôlement).
 - last_seen_at = dernière connexion ou déconnexion observée, pas un battement de cœur ; le statut en ligne se lit sur AgentRegistry::is_connected.
 - Une connexion remplacée par une plus récente n'écrit plus rien (pas de verrou par serveur : fenêtre d'un aller-retour SQL, état final juste).
+
+## 2026-12-05 — Post-quantique : aws-lc-rs retenu (décision utilisateur)
+- Essai PQ0 (Windows) : rustls 0.23.46 + aws-lc-rs 1.19.0 compile sans cmake/NASM, négocie X25519MLKEM768 en TLS et QUIC (quinn), refuse X25519 seul ; licences ISC/Apache-2.0/MIT/BSD (pas de licence « OpenSSL »), cargo deny licences ok ; +1,3 Mo par binaire, compilation 3-4x plus longue.
+- Choix : aws-lc-rs (audité, FIPS) plutôt que du code maison avec libcrux-ml-kem 0.0.x non audité. ring n'a pas de ML-KEM.
+- Condition : essai CI Linux musl (x86_64, aarch64) réussi, sur la branche jetable pq/essai-ci (PR brouillon, jamais fusionnée). Avis RustSec à vérifier en CI.
+- Piège : ring et aws-lc dans le même binaire paniquent sans install_default(aws-lc-rs) en tête de main.
+
+## 2026-12-05 — Compose C1 : cause d'échec d'un outil
+- L'agent retire les valeurs de l'environnement de la commande (sauf liste fixe PUBLIC_ENV), les séquences de terminal et les caractères invisibles, borne la cause à 2048 octets en reculant au dernier blanc (sans blanc : cause « ... »), et ne transforme rien d'autre : le plan de contrôle masque les secrets qu'il connaît (formes brute, base64, pourcent) puis coupe à 512 caractères. Ne jamais couper ni remplacer de caractère côté agent avant ce masquage.
+- Reste : gestionnaire de buildkitd sans cause ; WebSocket refusé en 403 avant mise à niveau = message générique.

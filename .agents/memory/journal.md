@@ -591,3 +591,5 @@ Chaque entrée indique l'agent qui l'a écrite.
 - résultat : Revue opus spec ✅ qualité ✅ après un tour (1 Critique venu du plan, 2 Importants) ; servers 16/16, authz_matrix 10/10, lib 256, api-types 25, clippy 0, tsc 0
 
 - 2026-12-04 23:35 (claude) — v0.2 T03 intégrée (da8b889, 460d29e) : NodeInfo stocké, caractères invisibles et bidi retirés côté agent et plan de contrôle, connexion remplacée sans écriture (is_current), colonnes NodeInfo remises à NULL à chaque connexion. Revue tour 1 : I1 + 9 mineurs corrigés.
+
+- 2026-12-05 13:56 (claude) — Compose C1 intégrée (4f541de..2c255b7) : journal du déploiement en direct dans la fenêtre Nouveau projet ; message d'échec = commande + dernière ligne significative (docker compose, git, buildctl, railpack prepare), sans « logs prochainement ». Revue : I1 + 7 mineurs corrigés, puis coupure sans espace.
