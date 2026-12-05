@@ -732,7 +732,10 @@ fn downgrade(version: &str, restore_db: Option<PathBuf>) -> Mode {
 #[test]
 fn request_with_bad_hmac_ignored() {
     let env = env();
-    env.write_request(&UpdateRequest::sign(v("v0.2.0"), NOW, &[9u8; 32]));
+    // Cle fausse derivee de la vraie (tous les bits inverses) : differente
+    // a coup sur, et aucune valeur cryptographique ecrite en dur.
+    let wrong_key = env.key.map(|b| !b);
+    env.write_request(&UpdateRequest::sign(v("v0.2.0"), NOW, &wrong_key));
     let sys = Mock::new(&env, true);
 
     let r = updater::run(Mode::Request, &sys, &env.paths, &env.sources);
@@ -2476,7 +2479,10 @@ fn unstable_services_report_rolled_back_with_a_short_cause() {
 fn immediate_refusals_are_reported_at_once() {
     // HMAC faux : la version annoncee (non verifiee) sert a rapprocher.
     let env = env();
-    env.write_request(&UpdateRequest::sign(v("v0.2.0"), NOW, &[9u8; 32]));
+    // Cle fausse derivee de la vraie (tous les bits inverses) : differente
+    // a coup sur, et aucune valeur cryptographique ecrite en dur.
+    let wrong_key = env.key.map(|b| !b);
+    env.write_request(&UpdateRequest::sign(v("v0.2.0"), NOW, &wrong_key));
     let sys = Mock::new(&env, true);
     let r = updater::run(Mode::Request, &sys, &env.paths, &env.sources);
     assert!(matches!(r, Err(UpdateError::Ignored(_))), "{r:?}");
