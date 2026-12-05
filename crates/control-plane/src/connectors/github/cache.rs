@@ -35,7 +35,9 @@ pub const MAX_ENTRIES: usize = 256;
 
 /// Octets au plus des analyses gardees (taille serialisee, somme des
 /// entrees) : borne la memoire meme si chaque entree est proche de
-/// `compose_analysis::MAX_ANALYSIS_BYTES`.
+/// `compose_analysis::MAX_ANALYSIS_BYTES`. Poids approche : en memoire, une
+/// analyse faite de petites `String` et `Vec` occupe environ 2 a 4 fois sa
+/// taille JSON (en-tetes, allocations, capacite), soit 16 a 32 Mio au pire.
 pub const MAX_ANALYSIS_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Entree : insertion, valeur, poids en octets (0 si la table n'est bornee

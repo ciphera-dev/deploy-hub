@@ -24,6 +24,9 @@ update = ["dep:hmac", "dep:sha2", "dep:serde_json", "dep:zeroize", "dep:rustix",
 # Derniere version publiee signee (`latest.json` + minisign, cles integrees
 # `install/ciphera.pub`) : plan de controle (panneau) et updater de la CLI.
 latest = ["update", "dep:minisign-verify"]
+# Regles Compose sur les valeurs (journaux, limites, deploy, montages) :
+# agent (politique) et plan de controle (apercu).
+compose = ["dep:serde_json"]
 
 [dependencies]
 age = { version = "0.11", optional = true }

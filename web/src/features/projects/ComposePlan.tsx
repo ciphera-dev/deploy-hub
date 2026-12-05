@@ -179,7 +179,9 @@ export function VariableFields({ analysis, inputs, onChange }: { analysis: Compo
   const main = all.filter((v) => v.need !== "default");
   const defaults = all.filter((v) => v.need === "default");
   const unsettable = analysis.variables.filter((v) => !v.settable);
-  const notYet = all.some((v) => v.today !== "applied");
+  // Toutes les variables, noms non acceptés compris (`${db_pass:?}` échoue aussi).
+  const notYet = analysis.variables.some((v) => v.today !== "applied");
+  const unsettableFails = unsettable.some((v) => v.today === "fails");
   if (!all.length && !unsettable.length) return null;
   const field = (v: ComposeVariable): ReactNode => <VariableField key={v.name} v={v} input={inputs[v.name]} onChange={(next) => onChange(v.name, next)} />;
   return (
@@ -206,6 +208,7 @@ export function VariableFields({ analysis, inputs, onChange }: { analysis: Compo
         <span style={lbl}>
           {"Noms non acceptés comme variables Ciphera (à renommer dans le dépôt) : "}
           <span style={mono}>{unsettable.map((v) => v.name).join(", ")}</span>
+          {unsettableFails && ". Certains sont obligatoires dans le fichier : le déploiement échouera tant que ces noms restent."}
         </span>
       )}
     </section>

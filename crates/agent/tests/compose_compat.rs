@@ -1053,3 +1053,17 @@ fn repo_copies_are_readable_never_follow_links_and_are_bounded() {
     .unwrap_err();
     assert!(err.contains("fichiers"), "{err}");
 }
+
+/// Controle de derive avec l'apercu du plan de controle
+/// (`compose_analysis`) : l'echantillon partage est refuse exactement aux
+/// emplacements partages.
+#[test]
+fn shared_drift_sample_is_refused_where_the_preview_says() {
+    let err = compose_policy::check(&repo(shared::compose_rules::DRIFT_SAMPLE)).unwrap_err();
+    let mut expected: Vec<String> = shared::compose_rules::DRIFT_REFUSED
+        .iter()
+        .map(|p| format!("services.{p}"))
+        .collect();
+    expected.sort();
+    assert_eq!(sorted(&err), expected, "{err:?}");
+}

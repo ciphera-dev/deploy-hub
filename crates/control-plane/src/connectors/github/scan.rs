@@ -564,16 +564,14 @@ async fn analysis_of(
             .await
             .map_err(|e| internal("analyse du fichier Compose", e))?;
     Ok(match analyzed {
-        Ok(analysis) => {
-            // Filet : listes deja bornees, mais la reponse et l'entree du
-            // cache ne depassent jamais MAX_ANALYSIS_BYTES.
-            let bytes = serde_json::to_vec(&analysis).map_or(usize::MAX, |j| j.len());
-            if bytes > compose_analysis::MAX_ANALYSIS_BYTES {
-                (AnalysisOutcome::TooBig, 0)
-            } else {
+        // Filet : listes deja bornees, mais la reponse et l'entree du cache
+        // ne depassent jamais MAX_ANALYSIS_BYTES.
+        Ok(analysis) => match compose_analysis::sized(analysis) {
+            Some((analysis, bytes)) => {
                 (AnalysisOutcome::Found(std::sync::Arc::new(analysis)), bytes)
             }
-        }
+            None => (AnalysisOutcome::TooBig, 0),
+        },
         Err(ParseError::TooManyServices) => (AnalysisOutcome::TooManyServices, 0),
         Err(ParseError::Invalid | ParseError::TooComplex) => (AnalysisOutcome::Unreadable, 0),
     })

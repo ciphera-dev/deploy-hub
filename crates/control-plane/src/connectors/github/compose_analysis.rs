@@ -51,7 +51,8 @@ use api_types::github::{
 };
 use serde_json::Value;
 use shared::compose_rules::{
-    MAX_ALIASES, MOUNT_OPTIONS, ROOT_KEYS, SECURITY_OPTS, SERVICE_DENIED, SERVICE_KEYS, valid_alias,
+    self as rules, BUILD_DENIED, BUILD_KEYS, Finding, IGNORED_NETWORK_KEYS, MAX_ALIASES,
+    MOUNT_OPTIONS, ROOT_KEYS, SECURITY_OPTS, SERVICE_DENIED, SERVICE_KEYS, is_empty, valid_alias,
 };
 
 use super::detect::{self, HTTP_PORTS, ParseError, Role};
@@ -253,9 +254,6 @@ const REFUSED_KEYS: &[(&str, &str, &str)] = &[
         "Écrivez les étiquettes dans labels.",
     ),
 ];
-
-/// Cles de build acceptees (B2) ; les autres sont refusees.
-const BUILD_KEYS: &[&str] = &["context", "dockerfile", "target", "args"];
 
 // --- references ${…} ------------------------------------------------------------
 
@@ -774,6 +772,22 @@ fn strings<'a>(v: &'a Value, out: &mut Vec<(Option<String>, &'a str)>, key: Opti
     }
 }
 
+/// `text` (aux espaces pres) n'est que la reference a `name` : `$NAME`,
+/// `${NAME}` ou `${NAME<forme>defaut}` sans autre reference.
+fn only_reference(text: &str, name: &str) -> bool {
+    let t = text.trim();
+    if t.strip_prefix('$') == Some(name) {
+        return true;
+    }
+    let Some(inner) = t.strip_prefix("${").and_then(|i| i.strip_suffix('}')) else {
+        return false;
+    };
+    let Some(rest) = inner.strip_prefix(name) else {
+        return false;
+    };
+    (rest.is_empty() || rest.starts_with([':', '-', '?', '+'])) && !rest.contains(['$', '}'])
+}
+
 fn collect_vars(doc: &Value, vars: &mut BTreeMap<String, VarAcc>) {
     // `own` : cle `environment` qui porte la valeur (sinon `None`).
     let mut add = |place: String, text: &str, build: bool, own: Option<&str>| {
@@ -781,7 +795,10 @@ fn collect_vars(doc: &Value, vars: &mut BTreeMap<String, VarAcc>) {
             let acc = vars.entry(r.name.clone()).or_default();
             acc.forms.insert(r.form);
             acc.build |= build;
-            acc.elsewhere |= own != Some(r.name.as_str());
+            // Sous son propre nom ET seule dans la valeur : l'agent remplace
+            // toute la valeur, rien n'est perdu ; sinon (`prefix-${FOO}`),
+            // la composition du fichier disparait.
+            acc.elsewhere |= own != Some(r.name.as_str()) || !only_reference(text, &r.name);
             if r.default.as_deref().is_some_and(|d| !d.is_empty()) {
                 acc.default_set = true;
             }
@@ -1168,14 +1185,19 @@ fn port_class(p: &PortEntry, infra: bool, web_ports: &[u16]) -> PortClass {
     }
 }
 
-/// Valeur vide, ignoree par l'agent pour une cle refusee (meme regle que
-/// `compose_policy::is_empty`).
-fn is_empty(v: &Value) -> bool {
-    match v {
-        Value::Null | Value::Bool(false) => true,
-        Value::Array(a) => a.is_empty(),
-        Value::Object(o) => o.is_empty(),
-        _ => false,
+/// Constats d'une regle de valeur partagee avec l'agent
+/// (`shared::compose_rules`) : refuses aujourd'hui comme demain, avec la
+/// phrase de l'agent.
+fn rule_points(location: &str, construction: &str, findings: Vec<Finding>, points: &mut Points) {
+    for (suffix, reason) in findings {
+        points.push(
+            format!("{location}{suffix}"),
+            construction,
+            ComposeAction::Refused,
+            ComposeAction::Refused,
+            &format!("Refusé par Ciphera : {}.", shown(&reason)),
+            None,
+        );
     }
 }
 
@@ -1255,7 +1277,17 @@ fn service_points(
             );
         }
     }
-    if map.contains_key("container_name") {
+    if map.get("image").is_some_and(|i| !i.is_string()) {
+        points.push(
+            format!("{name}.image"),
+            "image",
+            Refused,
+            Refused,
+            "Nom d'image attendu en texte.",
+            Some("Utilisez registre/dépôt:étiquette.".into()),
+        );
+    }
+    if map.get("container_name").is_some_and(|v| !is_empty(v)) {
         points.push(
             format!("{name}.container_name"),
             "container_name",
@@ -1374,7 +1406,20 @@ fn service_points(
                         }
                     }
                     "args" => build_arg_points(name, value, points),
-                    k if BUILD_KEYS.contains(&k) => {}
+                    k if BUILD_KEYS.contains(&k) => {
+                        if !value.is_string() {
+                            points.push(
+                                format!("{name}.build.{k}"),
+                                "build",
+                                Refused,
+                                Refused,
+                                "Texte attendu.",
+                                None,
+                            );
+                        }
+                    }
+                    // Refusee par l'agent seulement si elle a une valeur.
+                    k if BUILD_DENIED.iter().any(|(d, _)| *d == k) && is_empty(value) => {}
                     k => points.push(
                         format!("{name}.build.{k}"),
                         "build",
@@ -1406,6 +1451,34 @@ fn service_points(
     if let Some(Value::Object(nets)) = map.get("networks") {
         let mut count = 0;
         for (net, def) in nets {
+            match def {
+                Value::Null => continue,
+                Value::Object(cfg) => {
+                    for k in cfg.keys() {
+                        if k != "aliases" && !IGNORED_NETWORK_KEYS.contains(&k.as_str()) {
+                            points.push(
+                                format!("{name}.networks.{net}.{k}"),
+                                "réseau du service",
+                                Refused,
+                                Refused,
+                                "Réglage de réseau que Ciphera ne prend pas en charge : chaque service est placé sur le réseau du projet.",
+                                Some("Retirez-le ; gardez seulement aliases.".into()),
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    points.push(
+                        format!("{name}.networks.{net}"),
+                        "réseau du service",
+                        Refused,
+                        Refused,
+                        "Table attendue.",
+                        None,
+                    );
+                    continue;
+                }
+            }
             let Some(aliases) = def.get("aliases").and_then(Value::as_array) else {
                 continue;
             };
@@ -1417,7 +1490,7 @@ fn service_points(
                         "alias réseau",
                         Refused,
                         Refused,
-                        "Alias égal au nom d'un autre service du fichier : les deux noms se confondraient.",
+                        "Alias égal au nom d'un service du fichier (ce service compris) : les noms se confondraient.",
                         Some("Choisissez un autre alias.".into()),
                     );
                 } else if !alias.as_str().is_some_and(valid_alias) {
@@ -1488,6 +1561,23 @@ fn service_points(
                 );
             }
         }
+    }
+    for (key, check) in [
+        ("logging", rules::logging as fn(&Value) -> Vec<Finding>),
+        ("ulimits", rules::ulimits),
+        ("deploy", rules::deploy),
+    ] {
+        if let Some(v) = map.get(key) {
+            rule_points(&format!("{name}.{key}"), key, check(v), points);
+        }
+    }
+    if let Some(reason) = map.get("scale").and_then(rules::replicas) {
+        rule_points(
+            &format!("{name}.scale"),
+            "scale",
+            vec![(String::new(), reason.into())],
+            points,
+        );
     }
     for (key, reason, alternative) in REFUSED_KEYS {
         if map.get(*key).is_some_and(|v| !is_empty(v)) {
@@ -1591,6 +1681,17 @@ fn volume_point(name: &str, i: usize, v: &Value, compose_dir: &str, points: &mut
             if parts.len() < 2 {
                 return;
             }
+            if parts[0].starts_with('.') && rules::short_mount_invalid(&parts) {
+                points.push(
+                    location,
+                    "montage invalide",
+                    Refused,
+                    Refused,
+                    "Montage du dépôt mal écrit (cible relative ou options en trop).",
+                    Some("Écrivez ./chemin:/cible:ro.".into()),
+                );
+                return;
+            }
             let opts: Vec<&str> = parts
                 .get(2)
                 .map(|m| m.split(',').collect())
@@ -1614,8 +1715,32 @@ fn volume_point(name: &str, i: usize, v: &Value, compose_dir: &str, points: &mut
             (parts[0].to_string(), !opts.is_empty())
         }
         Value::Object(long) => {
-            if long.get("type").and_then(Value::as_str) != Some("bind") {
-                return;
+            rule_points(&location, "montage", rules::long_mount_keys(long), points);
+            match long.get("type").and_then(Value::as_str) {
+                Some("bind") => {}
+                Some("volume" | "tmpfs") => return,
+                Some(_) => {
+                    points.push(
+                        format!("{location}.type"),
+                        "montage",
+                        Refused,
+                        Refused,
+                        "Type de montage refusé : volume, tmpfs ou bind (chemin du dépôt en lecture seule).",
+                        None,
+                    );
+                    return;
+                }
+                None => {
+                    points.push(
+                        location,
+                        "montage",
+                        Refused,
+                        Refused,
+                        "Montage sans type : chemin du serveur refusé.",
+                        Some("Montez un fichier du dépôt (./x:/y:ro) ou un volume nommé.".into()),
+                    );
+                    return;
+                }
             }
             (
                 long.get("source")
@@ -1946,6 +2071,13 @@ struct Candidate {
     info: ComposeCandidate,
     traefik: bool,
     score: i32,
+}
+
+/// Analyse et sa taille serialisee ; `None` au-dela de
+/// [`MAX_ANALYSIS_BYTES`] (ni renvoyee ni gardee en cache).
+pub fn sized(analysis: ComposeAnalysis) -> Option<(ComposeAnalysis, usize)> {
+    let bytes = serde_json::to_vec(&analysis).ok()?.len();
+    (bytes <= MAX_ANALYSIS_BYTES).then_some((analysis, bytes))
 }
 
 /// Lit un fichier Compose (contenu non fiable) et l'analyse.
@@ -2693,6 +2825,91 @@ mod tests {
         assert!(a.candidates.len() <= MAX_CANDIDATES);
         let json = serde_json::to_vec(&a).unwrap();
         assert!(json.len() < MAX_ANALYSIS_BYTES, "{} octets", json.len());
+    }
+
+    /// Valeur composee sous son propre nom (`FOO: "prefix-${FOO}"`) :
+    /// l'agent remplace toute la valeur, la composition est perdue.
+    #[test]
+    fn own_composed_value_is_not_applied() {
+        let text = "services:
+  app:
+    image: x
+    environment:
+      FOO: \"prefix-${FOO}\"
+      BAR: ${BAR}
+      BAZ: \"${BAZ:-x}\"
+      LIST: \" $LIST \"
+";
+        let a = analyze_text(text, "compose.yml", &Context::default()).unwrap();
+        assert_eq!(var(&a, "FOO").today, ComposeVarToday::NotApplied);
+        assert_eq!(var(&a, "BAR").today, ComposeVarToday::Applied);
+        assert_eq!(var(&a, "BAZ").today, ComposeVarToday::Applied);
+        assert_eq!(var(&a, "LIST").today, ComposeVarToday::Applied);
+        let text = "services:
+  app:
+    image: x
+    environment: [\"PATH=/app/bin:${PATH}\", \"QUX=${QUX}\"]
+";
+        let a = analyze_text(text, "compose.yml", &Context::default()).unwrap();
+        assert_eq!(var(&a, "PATH").today, ComposeVarToday::NotApplied);
+        assert_eq!(var(&a, "QUX").today, ComposeVarToday::Applied);
+    }
+
+    /// Echantillon partage avec l'agent (`shared::compose_rules`) : les
+    /// points refuses aujourd'hui sont exactement ceux de l'agent ; les
+    /// valeurs vides des cles refusees sont ignorees comme chez lui.
+    #[test]
+    fn drift_sample_matches_the_agent() {
+        let a = analyze_text(
+            shared::compose_rules::DRIFT_SAMPLE,
+            "compose.yml",
+            &Context::default(),
+        )
+        .unwrap();
+        let got: BTreeSet<&str> = a
+            .points
+            .iter()
+            .filter(|p| p.today.unwrap_or(p.action) == ComposeAction::Refused)
+            .map(|p| p.location.as_str())
+            .collect();
+        let expected: BTreeSet<&str> = shared::compose_rules::DRIFT_REFUSED
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(got, expected, "{:#?}", a.points);
+    }
+
+    /// Alias egal au nom du service lui-meme : refuse, sans parler d'un
+    /// « autre » service.
+    #[test]
+    fn alias_equal_to_its_own_service() {
+        let text = "services:
+  web:
+    image: x
+    networks:
+      default:
+        aliases: [web]
+";
+        let a = analyze_text(text, "compose.yml", &Context::default()).unwrap();
+        let p = point(&a, "web.networks.default.aliases[0]");
+        assert_eq!(p.action, ComposeAction::Refused);
+        assert!(p.reason.contains("d'un service du fichier"), "{}", p.reason);
+        assert!(!p.reason.contains("autre"), "{}", p.reason);
+    }
+
+    /// Filet de taille : une analyse au-dela de `MAX_ANALYSIS_BYTES` n'est
+    /// ni renvoyee ni gardee.
+    #[test]
+    fn oversized_analysis_is_refused() {
+        let a = analyze_text(F3, "docker-compose-3-.yml", &Context::default()).unwrap();
+        let (_, bytes) = sized(a.clone()).expect("analyse ordinaire");
+        assert_eq!(bytes, serde_json::to_vec(&a).unwrap().len());
+        let mut big = a;
+        big.notices.push(ComposeNotice {
+            service: None,
+            message: "x".repeat(MAX_ANALYSIS_BYTES),
+        });
+        assert!(sized(big).is_none());
     }
 
     #[test]

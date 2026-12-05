@@ -189,14 +189,18 @@ fn violation(path: impl Into<String>, reason: impl Into<String>) -> PolicyViolat
     }
 }
 
-const UNSUPPORTED: &str = "cle non prise en charge par Ciphera : retirez-la";
 const OUTSIDE: &str = "chemin hors du depot ou invalide : utilisez un chemin relatif du depot";
 
-// Listes partagees avec l'apercu du plan de controle (`compose_analysis`).
+// Listes et regles partagees avec l'apercu du plan de controle
+// (`compose_analysis`).
 use shared::compose_rules::{
-    BUILD_DENIED, MOUNT_OPTIONS, ROOT_KEYS, SECURITY_OPTS, SERVICE_DENIED, SERVICE_KEYS,
+    self as rules, BUILD_DENIED, BUILD_KEYS, Finding, MOUNT_OPTIONS, ROOT_KEYS, SECURITY_OPTS,
+    SERVICE_DENIED, SERVICE_KEYS, UNSUPPORTED, is_empty,
 };
-pub use shared::compose_rules::{MAX_ALIASES, valid_alias};
+pub use shared::compose_rules::{
+    IGNORED_NETWORK_KEYS, LOG_DRIVERS, MAX_ALIASES, MAX_LOG_FILES, MAX_LOG_SIZE, MAX_MEMLOCK,
+    MAX_NOFILE, MAX_NPROC, MAX_REPLICAS, allowed_ulimit, parse_size, replica_count, valid_alias,
+};
 
 /// Capacites qu'un service peut ajouter (`cap_add`, avec ou sans prefixe
 /// `CAP_`, casse indifferente) : celles du profil par defaut de Docker,
@@ -236,73 +240,6 @@ pub fn allowed_cap(cap: &str) -> bool {
     normalize_cap(cap).is_some_and(|c| ALLOWED_CAP_ADD.contains(&c.as_str()))
 }
 
-/// Taille au plus d'un fichier de journal (`logging.options.max-size`).
-pub const MAX_LOG_SIZE: u64 = 100 << 20;
-/// Fichiers de journal au plus (`logging.options.max-file`).
-pub const MAX_LOG_FILES: u64 = 10;
-/// Pilotes de journaux acceptes : locaux, lus par `docker logs`. Un pilote
-/// reseau (syslog, gelf, fluentd, awslogs...) enverrait les journaux hors du
-/// noeud, sans le filtrage de sortie des applications.
-pub const LOG_DRIVERS: &[&str] = &["json-file", "local"];
-
-/// Fichiers ouverts au plus (`ulimits.nofile`).
-pub const MAX_NOFILE: u64 = 1 << 20;
-/// Processus au plus par utilisateur (`ulimits.nproc` ; `pids_limit` borne
-/// de toute facon le conteneur).
-pub const MAX_NPROC: u64 = 65536;
-/// Memoire verrouillee au plus (`ulimits.memlock`, octets).
-pub const MAX_MEMLOCK: u64 = 64 << 20;
-
-/// Borne d'une limite `ulimits` acceptee (`core` : 0 seulement, pour
-/// couper les vidages memoire) ; `None` : limite refusee (`rtprio`,
-/// `rttime` et `nice` donneraient la main sur l'ordonnanceur de l'hote,
-/// les autres ne sont pas prises en charge).
-fn ulimit_max(name: &str) -> Option<u64> {
-    match name {
-        "nofile" => Some(MAX_NOFILE),
-        "nproc" => Some(MAX_NPROC),
-        "memlock" => Some(MAX_MEMLOCK),
-        "core" => Some(0),
-        _ => None,
-    }
-}
-
-/// Valeurs `(soft, hard)` d'une limite : entier, ou table `{soft, hard}`
-/// avec `soft <= hard`. Jamais -1 (illimite).
-fn ulimit_values(v: &Value) -> Option<(u64, u64)> {
-    match v {
-        Value::Object(o) => {
-            if o.keys().any(|k| k != "soft" && k != "hard") {
-                return None;
-            }
-            let soft = parse_count(o.get("soft")?)?;
-            let hard = parse_count(o.get("hard")?)?;
-            (soft <= hard).then_some((soft, hard))
-        }
-        other => parse_count(other).map(|n| (n, n)),
-    }
-}
-
-/// Limite `ulimits` acceptee (nom et valeurs dans les bornes).
-pub fn allowed_ulimit(name: &str, v: &Value) -> bool {
-    ulimit_max(name)
-        .zip(ulimit_values(v))
-        .is_some_and(|(max, (_, hard))| hard <= max)
-}
-
-/// Reglages d'un reseau d'un service ignores (le service est rattache au
-/// reseau du projet par Ciphera ; Docker attribue les adresses).
-pub const IGNORED_NETWORK_KEYS: &[&str] = &[
-    "ipv4_address",
-    "ipv6_address",
-    "mac_address",
-    "link_local_ips",
-    "priority",
-    "gw_priority",
-    "driver_opts",
-    "interface_name",
-];
-
 /// Cles d'un reseau declare, acceptees puisque le reseau n'est jamais cree.
 const NETWORK_DECLARATION_KEYS: &[&str] = &[
     "name",
@@ -316,42 +253,6 @@ const NETWORK_DECLARATION_KEYS: &[&str] = &[
     "enable_ipv6",
     "enable_ipv4",
 ];
-
-/// Octets d'une taille Compose ou Docker : entier, ou texte
-/// `<n>[b|k|m|g][b|ib]` (multiples de 1024).
-pub(crate) fn parse_size(v: &Value) -> Option<u64> {
-    match v {
-        Value::Number(n) => n.as_u64(),
-        Value::String(s) => {
-            let s = s.trim().to_ascii_lowercase();
-            let digits = s.bytes().take_while(u8::is_ascii_digit).count();
-            let n: u64 = s[..digits].parse().ok()?;
-            let unit = s[digits..].trim_start();
-            let unit = unit
-                .strip_suffix("ib")
-                .or_else(|| unit.strip_suffix('b'))
-                .unwrap_or(unit);
-            let shift = match unit {
-                "" => 0,
-                "k" => 10,
-                "m" => 20,
-                "g" => 30,
-                _ => return None,
-            };
-            n.checked_mul(1 << shift)
-        }
-        _ => None,
-    }
-}
-
-/// Entier positif (nombre ou texte).
-fn parse_count(v: &Value) -> Option<u64> {
-    match v {
-        Value::Number(n) => n.as_u64(),
-        Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    }
-}
 
 /// Applique la politique a `file` (forme du depot ou normalisee). Aucune
 /// image interne de Ciphera (`shared::images::is_internal_ref`).
@@ -429,19 +330,16 @@ fn check_with(file: &ComposeFile, bundle: Option<DeploymentId>) -> Checked {
     }
 }
 
-/// Valeur neutre : absente, `false`, liste ou objet vides.
-fn is_empty(value: &Value) -> bool {
-    match value {
-        Value::Null | Value::Bool(false) => true,
-        Value::Array(a) => a.is_empty(),
-        Value::Object(o) => o.is_empty(),
-        _ => false,
-    }
-}
-
 impl Policy<'_> {
     fn deny(&mut self, path: impl Into<String>, reason: impl Into<String>) {
         self.out.push(violation(path, reason));
+    }
+
+    /// Constats d'une regle partagee (`shared::compose_rules`) sous `at`.
+    fn deny_all(&mut self, at: &str, findings: Vec<Finding>) {
+        for (suffix, reason) in findings {
+            self.deny(format!("{at}{suffix}"), reason);
+        }
     }
 
     /// Table attendue ; sinon violation et `None`.
@@ -553,7 +451,7 @@ impl Policy<'_> {
                         }
                         continue;
                     }
-                    if !matches!(key.as_str(), "context" | "dockerfile" | "target") {
+                    if !BUILD_KEYS.contains(&key.as_str()) {
                         self.deny(at, UNSUPPORTED);
                     } else if !v.is_string() {
                         self.deny(at, "texte attendu");
@@ -622,8 +520,8 @@ impl Policy<'_> {
             self.deny(at, BIND_OUTSIDE);
             return;
         }
-        if parts.len() > 3 || !parts[1].starts_with('/') {
-            self.deny(at, "montage invalide : ecrivez ./chemin:/cible:ro");
+        if rules::short_mount_invalid(&parts) {
+            self.deny(at, rules::SHORT_MOUNT_INVALID);
             return;
         }
         let opts: Vec<&str> = parts
@@ -648,7 +546,7 @@ impl Policy<'_> {
     fn long_volume(&mut self, long: &Map<String, Value>, at: &str) {
         match long.get("type").and_then(Value::as_str) {
             Some("volume") => {
-                self.long_keys(long, at, "volume", &["nocopy"]);
+                self.deny_all(at, rules::long_mount_keys(long));
                 if let Some(source) = long.get("source") {
                     match source.as_str() {
                         Some(s) if named_volume(s) => {}
@@ -656,7 +554,7 @@ impl Policy<'_> {
                     }
                 }
             }
-            Some("tmpfs") => self.long_keys(long, at, "tmpfs", &["size", "mode"]),
+            Some("tmpfs") => self.deny_all(at, rules::long_mount_keys(long)),
             Some("bind") => self.bind(long, at),
             Some(other) => self.deny(
                 format!("{at}.type"),
@@ -669,65 +567,12 @@ impl Policy<'_> {
         }
     }
 
-    /// Cles d'un montage long `volume` ou `tmpfs` : `type`, `source`
-    /// (`volume`), `target`, `read_only` et la sous-table `sub` limitee a
-    /// `allowed`.
-    fn long_keys(&mut self, long: &Map<String, Value>, at: &str, sub: &str, allowed: &[&str]) {
-        for (key, v) in long {
-            let k = key.as_str();
-            if matches!(k, "type" | "target" | "read_only") || (k == "source" && sub == "volume") {
-                continue;
-            }
-            if k != sub {
-                self.deny(format!("{at}.{key}"), UNSUPPORTED);
-                continue;
-            }
-            if v.is_null() {
-                continue;
-            }
-            let Some(opts) = self.table(v, &format!("{at}.{key}")) else {
-                continue;
-            };
-            for o in opts.keys() {
-                if !allowed.contains(&o.as_str()) {
-                    self.deny(
-                        format!("{at}.{key}.{o}"),
-                        format!(
-                            "option de montage refusee : gardez seulement {}",
-                            allowed.join(", ")
-                        ),
-                    );
-                }
-            }
-        }
-    }
-
     /// Montage `bind` (forme longue) : lecture seule, d'un chemin du depot
     /// (fichier du depot : relatif ; normalise : absolu, dans le depot) ou,
     /// dans l'ensemble enregistre, de la copie faite au build
     /// (`repo_files::MARKER<n>`).
     fn bind(&mut self, long: &Map<String, Value>, at: &str) {
-        for (key, v) in long {
-            match key.as_str() {
-                "type" | "source" | "target" | "read_only" => {}
-                "bind" => {
-                    let Some(opts) = v.as_object() else {
-                        self.deny(format!("{at}.bind"), "table attendue");
-                        continue;
-                    };
-                    for (k, o) in opts {
-                        match k.as_str() {
-                            "create_host_path" if o.is_boolean() => {}
-                            _ => self.deny(
-                                format!("{at}.bind.{k}"),
-                                "option de montage refusee (propagation, SELinux...) : retirez-la",
-                            ),
-                        }
-                    }
-                }
-                _ => self.deny(format!("{at}.{key}"), UNSUPPORTED),
-            }
-        }
+        self.deny_all(at, rules::long_mount_keys(long));
         if long
             .get("target")
             .and_then(Value::as_str)
@@ -897,40 +742,9 @@ impl Policy<'_> {
         items.len()
     }
 
-    /// Limites `ulimits` : `nofile`, `nproc`, `memlock` bornees, `core` a 0 ;
-    /// les autres refusees.
+    /// Limites `ulimits` (regle partagee).
     fn ulimits(&mut self, value: &Value, path: &str) {
-        if value.is_null() {
-            return;
-        }
-        let Some(limits) = self.table(value, path) else {
-            return;
-        };
-        for (name, v) in limits {
-            if allowed_ulimit(name, v) {
-                continue;
-            }
-            let reason = match name.as_str() {
-                "rtprio" | "rttime" | "nice" => {
-                    format!("priorite d'ordonnancement de l'hote : retirez la limite {name}")
-                }
-                "nofile" => format!(
-                    "valeur hors bornes : nofile jusqu'a {MAX_NOFILE} (soft au plus hard, jamais -1)"
-                ),
-                "nproc" => format!(
-                    "valeur hors bornes : nproc jusqu'a {MAX_NPROC} (soft au plus hard, jamais -1)"
-                ),
-                "memlock" => format!(
-                    "valeur hors bornes : memlock jusqu'a {MAX_MEMLOCK} octets (64 Mio, soft au plus hard, jamais -1)"
-                ),
-                "core" => {
-                    "valeur refusee : core seulement a 0 (vidages memoire coupes)".to_string()
-                }
-                _ => "limite non prise en charge : gardez nofile, nproc, memlock ou core a 0"
-                    .to_string(),
-            };
-            self.deny(format!("{path}.{name}"), reason);
-        }
+        self.deny_all(path, rules::ulimits(value));
     }
 
     fn extends(&mut self, value: &Value, path: &str) {
@@ -946,58 +760,14 @@ impl Policy<'_> {
     }
 
     fn replicas(&mut self, value: &Value, path: &str) {
-        if value.is_null() {
-            return;
-        }
-        match replica_count(value) {
-            Some(n) if n <= MAX_REPLICAS => {}
-            Some(_) => self.deny(path, "trop de repliques : 4 au plus par service"),
-            None => self.deny(path, "nombre de repliques invalide"),
+        if let Some(reason) = rules::replicas(value) {
+            self.deny(path, reason);
         }
     }
 
-    /// Cles de `value` (table) dans `keys` ; sinon violations. Faux si ce
-    /// n'est pas une table.
-    fn only_keys(&mut self, value: &Value, at: &str, keys: &[&str]) -> bool {
-        let Some(t) = self.table(value, at) else {
-            return false;
-        };
-        for k in t.keys() {
-            if !keys.contains(&k.as_str()) {
-                self.deny(format!("{at}.{k}"), UNSUPPORTED);
-            }
-        }
-        true
-    }
-
+    /// Section `deploy` (regle partagee).
     fn deploy(&mut self, value: &Value, path: &str) {
-        if !self.only_keys(value, path, &["resources", "replicas", "restart_policy"]) {
-            return;
-        }
-        let Some(d) = value.as_object() else { return };
-        if let Some(r) = d.get("resources") {
-            let at = format!("{path}.resources");
-            if self.only_keys(r, &at, &["limits", "reservations"])
-                && let Some(r) = r.as_object()
-            {
-                if let Some(l) = r.get("limits") {
-                    self.only_keys(l, &format!("{at}.limits"), &["cpus", "memory", "pids"]);
-                }
-                if let Some(l) = r.get("reservations") {
-                    self.only_keys(l, &format!("{at}.reservations"), &["cpus", "memory"]);
-                }
-            }
-        }
-        if let Some(n) = d.get("replicas") {
-            self.replicas(n, &format!("{path}.replicas"));
-        }
-        if let Some(p) = d.get("restart_policy") {
-            self.only_keys(
-                p,
-                &format!("{path}.restart_policy"),
-                &["condition", "delay", "max_attempts", "window"],
-            );
-        }
+        self.deny_all(path, rules::deploy(value));
     }
 
     fn cap_add(&mut self, value: &Value, path: &str) {
@@ -1030,62 +800,9 @@ impl Policy<'_> {
         }
     }
 
+    /// Section `logging` (regle partagee).
     fn logging(&mut self, value: &Value, path: &str) {
-        if value.is_null() {
-            return;
-        }
-        let Some(cfg) = self.table(value, path) else {
-            return;
-        };
-        for (key, v) in cfg {
-            let at = format!("{path}.{key}");
-            match key.as_str() {
-                "driver" => match v {
-                    Value::Null => {}
-                    Value::String(d) if LOG_DRIVERS.contains(&d.as_str()) => {}
-                    _ => self.deny(
-                        at,
-                        "pilote de journaux refuse : utilisez json-file ou local (un pilote reseau enverrait les journaux hors du noeud)",
-                    ),
-                },
-                "options" => {
-                    if v.is_null() {
-                        continue;
-                    }
-                    let Some(opts) = self.table(v, &at) else {
-                        continue;
-                    };
-                    for (k, o) in opts {
-                        let at = format!("{at}.{k}");
-                        let ok = match k.as_str() {
-                            "max-size" => {
-                                parse_size(o).is_some_and(|b| b > 0 && b <= MAX_LOG_SIZE)
-                            }
-                            "max-file" => {
-                                parse_count(o).is_some_and(|n| (1..=MAX_LOG_FILES).contains(&n))
-                            }
-                            "compress" => {
-                                o.is_boolean() || matches!(o.as_str(), Some("true" | "false"))
-                            }
-                            _ => {
-                                self.deny(
-                                    at,
-                                    "option de journaux refusee : gardez max-size, max-file ou compress",
-                                );
-                                continue;
-                            }
-                        };
-                        if !ok {
-                            self.deny(
-                                at,
-                                "valeur hors bornes : max-size jusqu'a 100m, max-file de 1 a 10, compress true ou false",
-                            );
-                        }
-                    }
-                }
-                _ => self.deny(at, UNSUPPORTED),
-            }
-        }
+        self.deny_all(path, rules::logging(value));
     }
 
     /// Volumes du projet : nommes, sans pilote ni options (un pilote `local`
@@ -1261,16 +978,6 @@ fn reserved_label(key: &str) -> bool {
     key.trim_start()
         .to_ascii_lowercase()
         .starts_with(RESERVED_LABEL_PREFIX)
-}
-
-/// Repliques au plus par service (`scale`, `deploy.replicas`) ; le service
-/// expose en a exactement une (verifie au plan de deploiement).
-pub const MAX_REPLICAS: u64 = 4;
-
-/// Nombre de repliques d'un service : entier ou texte entier, au plus
-/// `MAX_REPLICAS`.
-pub(crate) fn replica_count(value: &Value) -> Option<u64> {
-    parse_count(value)
 }
 
 /// Avertissements du journal du deploiement pour un fichier accepte

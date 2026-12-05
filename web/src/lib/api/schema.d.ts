@@ -5826,7 +5826,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description `validation_failed`, `compose_file_too_large`, `compose_file_invalid` ou `compose_too_complex` (plus de 200 services) */
+            /** @description `validation_failed`, `compose_file_too_large`, `compose_file_invalid` ou `compose_too_complex` (plus de 200 services, ou analyse de plus de 256 Kio) */
             422: {
                 headers: {
                     [name: string]: unknown;

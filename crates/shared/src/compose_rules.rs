@@ -161,6 +161,28 @@ pub const SECURITY_OPTS: &[&str] = &[
 /// Options acceptees d'un montage court du depot (`./x:/y:<options>`).
 pub const MOUNT_OPTIONS: &[&str] = &["ro", "readonly"];
 
+/// Cles acceptees d'une section `build` (texte seulement) ; `BUILD_DENIED`
+/// refusees si non vides, toute autre refusee.
+pub const BUILD_KEYS: &[&str] = &["context", "dockerfile", "target"];
+
+/// Reglages d'un reseau d'un service ignores (le service est rattache au
+/// reseau du projet par Ciphera ; Docker attribue les adresses).
+pub const IGNORED_NETWORK_KEYS: &[&str] = &[
+    "ipv4_address",
+    "ipv6_address",
+    "mac_address",
+    "link_local_ips",
+    "priority",
+    "gw_priority",
+    "driver_opts",
+    "interface_name",
+];
+
+/// Phrase d'une cle inconnue de la liste blanche.
+pub const UNSUPPORTED: &str = "cle non prise en charge par Ciphera : retirez-la";
+/// Montage court du depot mal forme (plus de trois parties, cible relative).
+pub const SHORT_MOUNT_INVALID: &str = "montage invalide : ecrivez ./chemin:/cible:ro";
+
 /// Alias au plus d'un service sur le reseau du projet.
 pub const MAX_ALIASES: usize = 16;
 /// Suffixe des alias poses par Ciphera (`<service>.internal`).
@@ -182,6 +204,11 @@ pub fn valid_alias(alias: &str) -> bool {
         && !alias.ends_with(INTERNAL_SUFFIX)
         && !alias.starts_with(RESERVED_ALIAS_PREFIX)
 }
+
+#[cfg(feature = "compose")]
+mod values;
+#[cfg(feature = "compose")]
+pub use values::*;
 
 #[cfg(test)]
 mod tests {

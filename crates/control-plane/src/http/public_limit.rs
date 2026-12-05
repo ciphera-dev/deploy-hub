@@ -44,15 +44,18 @@ pub const GITHUB_SCAN_PER_USER: u32 = 80;
 /// Les memes appels pour toute l'instance, tous comptes confondus : protege
 /// le quota de l'App (5 000 requetes par heure et par installation).
 pub const GITHUB_SCAN_GLOBAL: u32 = 480;
+/// Appels a GitHub du jeton d'un depot, au pire : jeton refuse avec une
+/// installation en cache perimee, installation relue, nouveau jeton.
+const TOKEN_CALLS: u32 = 3;
 /// Appels a GitHub au plus d'une route de detection (branches, fichiers,
-/// services) sans cache : jeton du depot (installation + jeton), puis deux
-/// lectures (depot + branches, tete + arbre, tete + fichier).
-pub const GITHUB_SCAN_COST: u32 = 4;
-/// Appels a GitHub au plus de l'analyse Compose sans cache : jeton du depot
-/// (2), tete de branche, fichier Compose, arbre, `.env.example` et
+/// services) sans cache : jeton du depot, puis deux lectures (depot +
+/// branches, tete + arbre, tete + fichier).
+pub const GITHUB_SCAN_COST: u32 = TOKEN_CALLS + 2;
+/// Appels a GitHub au plus de l'analyse Compose sans cache : jeton du
+/// depot, tete de branche, fichier Compose, arbre, `.env.example` et
 /// `MAX_DOCKERFILES` Dockerfiles.
 pub const GITHUB_ANALYSIS_COST: u32 =
-    6 + crate::connectors::github::compose_analysis::MAX_DOCKERFILES as u32;
+    TOKEN_CALLS + 4 + crate::connectors::github::compose_analysis::MAX_DOCKERFILES as u32;
 /// Cles suivies au plus, par categorie.
 pub const MAX_KEYS: usize = 10_000;
 
@@ -229,12 +232,12 @@ mod tests {
         );
     }
 
-    /// L'analyse Compose coute ses appels reels (10) : un compte en fait au
-    /// plus `GITHUB_SCAN_PER_USER / 10` par fenetre, et un reste trop petit
-    /// refuse.
+    /// L'analyse Compose coute ses appels reels au pire (11) : un compte en
+    /// fait au plus `GITHUB_SCAN_PER_USER / 11` par fenetre, et un reste trop
+    /// petit refuse.
     #[test]
     fn analysis_counts_its_real_github_calls() {
-        assert_eq!(GITHUB_ANALYSIS_COST, 10);
+        assert_eq!((GITHUB_SCAN_COST, GITHUB_ANALYSIS_COST), (5, 11));
         let limits = PublicLimits::default();
         let user = uuid::Uuid::from_u128(7);
         let n = GITHUB_SCAN_PER_USER / GITHUB_ANALYSIS_COST;

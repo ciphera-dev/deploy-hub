@@ -577,6 +577,18 @@ it("analyse : fichier sans point refusé ni variable, aucune alerte et aucune pr
   expect(within(box).queryByText(/tel quel\./)).not.toBeInTheDocument();
 });
 
+it("analyse : variable obligatoire au nom non accepté, l'échec est annoncé", async () => {
+  analysisReply = () =>
+    HttpResponse.json({
+      ...REFERENCE_ANALYSIS,
+      variables: [{ name: "db_pass", need: "required", forms: ["required"], secret: true, build: false, places: ["db.environment"], settable: false, today: "fails" }],
+    });
+  await importAndCompose();
+  const fields = await screen.findByRole("region", { name: "Variables à renseigner" });
+  expect(within(fields).getByText(/interpolation par Ciphera/)).toBeInTheDocument();
+  expect(within(fields).getByText(/le déploiement échouera tant que ces noms restent/)).toBeInTheDocument();
+});
+
 it("analyse : variables avec défaut repliées, port invalide refusé avant l'envoi", async () => {
   await importAndCompose();
   await screen.findByRole("region", { name: "Variables à renseigner" });

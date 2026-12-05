@@ -577,7 +577,7 @@ pub fn github_compose_services() {}
         (status = 200, description = "Analyse, sans valeur de variable", body = ComposeAnalysis),
         (status = 403, description = "Role insuffisant, ou `github_access_denied` (GitHub refuse l'acces au contenu)"),
         (status = 404, description = "`github_not_connected`, `github_repo_not_found`, `github_branch_not_found` ou `compose_file_not_found`"),
-        (status = 422, description = "`validation_failed`, `compose_file_too_large`, `compose_file_invalid` ou `compose_too_complex` (plus de 200 services)"),
+        (status = 422, description = "`validation_failed`, `compose_file_too_large`, `compose_file_invalid` ou `compose_too_complex` (plus de 200 services, ou analyse de plus de 256 Kio)"),
         (status = 429, description = "`rate_limited` (`Retry-After`)"),
         (status = 502, description = "`github_unavailable`"),
         (status = 503, description = "`github_rate_limited` : limite de l'API GitHub atteinte"),

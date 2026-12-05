@@ -1713,7 +1713,7 @@
             "description": "`github_not_connected`, `github_repo_not_found`, `github_branch_not_found` ou `compose_file_not_found`"
           },
           "422": {
-            "description": "`validation_failed`, `compose_file_too_large`, `compose_file_invalid` ou `compose_too_complex` (plus de 200 services)"
+            "description": "`validation_failed`, `compose_file_too_large`, `compose_file_invalid` ou `compose_too_complex` (plus de 200 services, ou analyse de plus de 256 Kio)"
           },
           "429": {
             "description": "`rate_limited` (`Retry-After`)"
