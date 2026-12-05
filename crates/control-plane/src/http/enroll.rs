@@ -10,15 +10,19 @@
 //!    applique pendant la lecture, avant l'analyse), champ inconnu refuse
 //!    (400 ; 413 au-dela) ;
 //! 2. budget d'echecs de l'instance (`public_limit::ENROLL_GLOBAL` echecs par
-//!    minute, toutes adresses confondues) : une fois epuise, seul un appel
-//!    dont le jeton peut encore aboutir est traite (une lecture par index,
-//!    avant la CSR), les autres recoivent 429 ; l'epuisement est journalise
-//!    en `warn` une fois par minute au plus (nombre d'echecs seulement) ;
-//! 3. le reste dans `agents::enroll::enroll` : CSR (400 `invalid_csr`), lien
-//!    agent joignable (503 `enroll_unavailable`), jeton consomme ou relu
-//!    (403 `enroll_refused`, la meme reponse pour un jeton inconnu, expire,
-//!    lie a une autre cle ou inutilisable), puis 202 (demande deposee au
-//!    signataire root, reessayer dans 2 s) ou 200 (certificat).
+//!    minute, toutes adresses confondues, 503 compris) : une fois epuise,
+//!    seul un appel dont le jeton peut encore aboutir est traite (une lecture
+//!    par index, avant la CSR), les autres recoivent 429 ; l'epuisement est
+//!    journalise en `warn` une fois par minute au plus (nombre d'echecs
+//!    seulement) ;
+//! 3. le reste dans `agents::enroll::enroll` : CSR (400 `invalid_csr`), jeton
+//!    qui peut aboutir (lecture par index, sinon 403 `enroll_refused`, la
+//!    meme reponse pour un jeton inconnu, expire, lie a une autre cle ou
+//!    inutilisable), lien agent joignable (503 `enroll_unavailable`, jamais
+//!    pour un jeton refuse ; une ligne `error` par minute au plus, avec le
+//!    nombre de refus), jeton consomme ou relu sous verrou (403), puis 202
+//!    (demande deposee au signataire root, reessayer dans 2 s) ou 200
+//!    (certificat).
 //!
 //! Ni le jeton, ni la CSR, ni le certificat ne sont journalises.
 //!
@@ -121,6 +125,12 @@ async fn enroll_agent(
     if matches!(outcome, Err(EnrollError::Refused | EnrollError::InvalidCsr)) {
         limits.enroll_failed();
     }
+    // 503 compte aussi (un jeton valide qui insiste epuise le budget comme
+    // un autre echec) ; une ligne `error` par minute au plus.
+    let unavailable_log = match &outcome {
+        Err(EnrollError::Unavailable(_)) => limits.enroll_unavailable(),
+        _ => None,
+    };
     match outcome {
         Ok(Enrolled::Issued(cert)) => {
             tracing::info!(%ip, server_id = %cert.server_id, "enrolement : certificat rendu");
@@ -162,7 +172,13 @@ async fn enroll_agent(
         )
         .into_response(),
         Err(EnrollError::Unavailable(why)) => {
-            tracing::error!("enrolement impossible : {why}");
+            if let Some(refusals) = unavailable_log {
+                tracing::error!(
+                    "enrolement impossible : {why} ({refusals} refus depuis le dernier signalement)"
+                );
+            } else {
+                tracing::debug!("enrolement impossible : {why}");
+            }
             ApiError::new(
                 503,
                 "enroll_unavailable",

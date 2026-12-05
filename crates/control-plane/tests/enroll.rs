@@ -7,8 +7,9 @@
 
 mod common;
 
+use std::io::Write;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use common::TempDir;
@@ -765,6 +766,7 @@ async fn certificate_is_served_only_with_its_server_row() {
     assert_eq!(inst.sign().await.signed.len(), 1);
     // Releve concurrente qui marque l'echec, sous le verrou du jeton.
     let mut failing = inst.state.db.begin().await.unwrap();
+    let holder_pid = backend_pid(&mut failing).await;
     sqlx::query("SELECT 1 FROM join_tokens WHERE id = $1 FOR UPDATE")
         .bind(t.id)
         .execute(&mut *failing)
@@ -776,7 +778,7 @@ async fn certificate_is_served_only_with_its_server_row() {
         .await
         .unwrap();
     let release = async {
-        wait_for_lock_waiter(&inst.state.db).await;
+        wait_for_lock_waiter(&inst.state.db, holder_pid).await;
         failing.commit().await.unwrap();
     };
     let (r, ()) = tokio::join!(inst.post(&t.token, &csr), release);
@@ -847,15 +849,26 @@ async fn collected_enrollment_response_is_removed_by_the_signer() {
 
 // --- Tour de revue 2 ---
 
-/// Attend qu'une session de la base de test soit bloquee sur un verrou
-/// (`pg_stat_activity`), sans delai arbitraire.
-async fn wait_for_lock_waiter(db: &sqlx::PgPool) {
+/// Identifiant du processus serveur d'une transaction (`pg_backend_pid`).
+async fn backend_pid(tx: &mut sqlx::Transaction<'static, sqlx::Postgres>) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut **tx)
+        .await
+        .unwrap()
+}
+
+/// Attend qu'une session de la base de test soit bloquee par la session
+/// `holder_pid` (`pg_stat_activity`, `pg_blocking_pids`), sans delai
+/// arbitraire.
+async fn wait_for_lock_waiter(db: &sqlx::PgPool, holder_pid: i32) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         let waiting: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_stat_activity \
-             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+             WHERE datname = current_database() AND wait_event_type = 'Lock' \
+               AND $1 = ANY(pg_blocking_pids(pid))",
         )
+        .bind(holder_pid)
         .fetch_one(db)
         .await
         .unwrap();
@@ -871,11 +884,12 @@ async fn wait_for_lock_waiter(db: &sqlx::PgPool) {
 }
 
 /// Transaction qui tient le verrou du jeton `t` (emis) et cree sa ligne
-/// `servers`, comme la releve ou un sondage concurrent ; non validee.
+/// `servers`, comme la releve ou un sondage concurrent ; non validee. Rendue
+/// avec l'identifiant de son processus serveur.
 async fn holder_creating_the_server(
     inst: &Inst,
     t: &Token,
-) -> sqlx::Transaction<'static, sqlx::Postgres> {
+) -> (sqlx::Transaction<'static, sqlx::Postgres>, i32) {
     let cert_pem: String = sqlx::query_scalar("SELECT cert_pem FROM join_tokens WHERE id = $1")
         .bind(t.id)
         .fetch_one(&inst.state.db)
@@ -883,6 +897,7 @@ async fn holder_creating_the_server(
         .unwrap();
     let fingerprint = pki::fingerprint_sha256(&pki::der_from_pem(&cert_pem).unwrap());
     let mut holder = inst.state.db.begin().await.unwrap();
+    let pid = backend_pid(&mut holder).await;
     sqlx::query("SELECT 1 FROM join_tokens WHERE id = $1 FOR UPDATE")
         .bind(t.id)
         .execute(&mut *holder)
@@ -897,7 +912,7 @@ async fn holder_creating_the_server(
     .execute(&mut *holder)
     .await
     .unwrap();
-    holder
+    (holder, pid)
 }
 
 /// Sondage bloque par la releve qui cree la ligne `servers` : apres le
@@ -909,9 +924,9 @@ async fn poll_waiting_for_the_collector_sees_the_new_server_row() {
     let (_, csr) = csr();
     assert_eq!(inst.post(&t.token, &csr).await.status, 202);
     assert_eq!(inst.sign().await.signed.len(), 1);
-    let holder = holder_creating_the_server(&inst, &t).await;
+    let (holder, holder_pid) = holder_creating_the_server(&inst, &t).await;
     let release = async {
-        wait_for_lock_waiter(&inst.state.db).await;
+        wait_for_lock_waiter(&inst.state.db, holder_pid).await;
         holder.commit().await.unwrap();
     };
     let (r, ()) = tokio::join!(inst.post(&t.token, &csr), release);
@@ -929,9 +944,9 @@ async fn collector_waiting_for_the_poll_sees_the_new_server_row() {
     let (_, csr) = csr();
     assert_eq!(inst.post(&t.token, &csr).await.status, 202);
     assert_eq!(inst.sign().await.signed.len(), 1);
-    let holder = holder_creating_the_server(&inst, &t).await;
+    let (holder, holder_pid) = holder_creating_the_server(&inst, &t).await;
     let release = async {
-        wait_for_lock_waiter(&inst.state.db).await;
+        wait_for_lock_waiter(&inst.state.db, holder_pid).await;
         holder.commit().await.unwrap();
     };
     let (collected, ()) = tokio::join!(enroll::collect_enrollments(&inst.state), release);
@@ -969,7 +984,8 @@ async fn valid_token_still_enrolls_when_the_failure_budget_is_exhausted() {
 
 /// Le signataire ne retire que `<uuid a tirets>.crt` portant le certificat
 /// courant du serveur : nom non UUID, forme sans tirets, renouvellement en
-/// attente (empreinte en base differente) et lien symbolique restent.
+/// attente (le fichier porte `next_cert_fingerprint`, pas
+/// `cert_fingerprint`) et lien symbolique restent.
 #[tokio::test]
 async fn signer_keeps_responses_it_must_not_prune() {
     let inst = instance().await;
@@ -983,13 +999,18 @@ async fn signer_keeps_responses_it_must_not_prune() {
     let simple = dir.join(format!("{}.crt", first.server.0.simple()));
     std::fs::write(&not_uuid, &current).unwrap();
     std::fs::write(&simple, &current).unwrap();
-    // Renouvellement en attente : le serveur a encore un autre certificat.
+    // Renouvellement en attente : la reponse porte le certificat suivant
+    // (`next_cert_fingerprint`), le serveur a encore l'actuel.
+    let file_fingerprint = pki::fingerprint_sha256(
+        &pki::der_from_pem(std::str::from_utf8(&current).unwrap()).unwrap(),
+    );
     let pending = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO servers (id, name, kind, role, cert_fingerprint) \
-         VALUES ($1, 'web-x', 'remote', 'node', 'AA:BB')",
+        "INSERT INTO servers (id, name, kind, role, cert_fingerprint, next_cert_fingerprint) \
+         VALUES ($1, 'web-x', 'remote', 'node', 'AA:BB', $2)",
     )
     .bind(pending)
+    .bind(&file_fingerprint)
     .execute(&inst.state.db)
     .await
     .unwrap();
@@ -1016,6 +1037,85 @@ async fn signer_keeps_responses_it_must_not_prune() {
     }
     #[cfg(not(unix))]
     assert_eq!(report.collected, vec![first.server.to_string()]);
+}
+
+// --- Tour de revue 3 ---
+
+/// Sortie de tous les journaux `tracing` du binaire de test (comme
+/// `tests/servers.rs`).
+fn captured_logs() -> Arc<Mutex<Vec<u8>>> {
+    static LOGS: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
+    LOGS.get_or_init(|| {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let sink = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || Sink(sink.clone()))
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).expect("abonne tracing");
+        buf
+    })
+    .clone()
+}
+
+struct Sink(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Sink {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Lien agent en boucle locale (installation mono-serveur) : un jeton bidon
+/// est refuse (403, compte) sans jamais voir le 503 ; un jeton valide recoit
+/// 503, compte lui aussi, si bien qu'une rafale venue de nombreuses adresses
+/// epuise le budget (429 pour les bidons) ; une seule ligne `error` par
+/// minute, sans jeton ni adresse.
+#[tokio::test]
+async fn loopback_link_keeps_bogus_tokens_bounded_and_logs_once() {
+    use control_plane::http::public_limit::ENROLL_GLOBAL;
+    let logs = captured_logs();
+    let mut inst = instance().await;
+    let mut cfg = (*inst.state.cfg).clone();
+    cfg.agent_link_bind = "127.0.0.1".parse().unwrap();
+    inst.state.cfg = Arc::new(cfg);
+    let t = inst.token("web-1").await;
+    let (_, csr) = csr();
+
+    let r = inst.post_from("198.51.100.1:1000", "cj_x", &csr).await;
+    assert_eq!(r.status, 403, "jeton bidon, lien ferme : {}", r.raw);
+    for i in 1..ENROLL_GLOBAL {
+        let peer = format!("198.51.101.{}:1000", i);
+        let r = inst.post_from(&peer, &t.token, &csr).await;
+        assert_eq!(r.status, 503, "jeton valide, lien ferme : {}", r.raw);
+    }
+    let r = inst.post_from("192.0.2.200:1000", "cj_y", &csr).await;
+    assert_eq!(r.status, 429, "503 comptes dans le budget : {}", r.raw);
+    let r = inst.post_from("192.0.2.50:1000", &t.token, &csr).await;
+    assert_eq!(r.status, 503, "jeton valide, budget epuise : {}", r.raw);
+
+    let text = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("ERROR") && l.contains("enrolement impossible"))
+        .collect();
+    assert_eq!(lines.len(), 1, "une ligne par minute au plus : {lines:#?}");
+    assert!(lines[0].contains("(1 refus"), "{}", lines[0]);
+    assert!(!text.contains(&t.token), "jeton journalise");
+    assert!(!lines[0].contains("198.51.") && !lines[0].contains("192.0.2."));
+    // Jeton intact : il pourra servir une fois le lien ouvert.
+    let used: i64 = inst
+        .scalar_i64(
+            "SELECT count(*) FROM join_tokens WHERE id = $1 AND used_at IS NOT NULL",
+            t.id,
+        )
+        .await;
+    assert_eq!(used, 0);
 }
 
 // --- Ecoute reduite du port 8443 ---

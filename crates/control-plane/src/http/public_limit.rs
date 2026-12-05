@@ -61,7 +61,7 @@ pub const GITHUB_ANALYSIS_COST: u32 =
 pub const ENROLL_PER_IP: u32 = 10;
 /// Budget d'**echecs** d'enrolement de l'instance par fenetre, toutes
 /// adresses confondues (jeton inconnu, expire ou lie a une autre cle, CSR
-/// ou corps invalide). Au-dela, jusqu'a la fin de la fenetre, seul un
+/// ou corps invalide, enrolement impossible : 503). Au-dela, jusqu'a la fin de la fenetre, seul un
 /// appel dont le jeton peut encore aboutir est traite (lecture par index,
 /// avant toute verification de CSR) ; les autres recoivent 429. Une rafale
 /// soutenue venue de nombreuses adresses borne donc son propre cout sans
@@ -123,6 +123,33 @@ struct Tables {
     github_scan_global: Windows,
     enroll_ip: Windows,
     enroll_failures: FailureBudget,
+    enroll_unavailable: LogOnce,
+}
+
+/// Signalement borne d'un evenement repete : une ligne par fenetre au plus,
+/// avec le nombre d'evenements depuis la ligne precedente.
+#[derive(Default)]
+struct LogOnce {
+    /// Derniere ligne journalisee.
+    last: Option<Instant>,
+    /// Evenements non encore signales.
+    pending: u32,
+}
+
+impl LogOnce {
+    /// Compte un evenement ; `Some(n)` s'il faut journaliser (n evenements
+    /// depuis la ligne precedente, celui-ci compris), `None` sinon.
+    fn hit(&mut self, now: Instant) -> Option<u32> {
+        self.pending = self.pending.saturating_add(1);
+        if self
+            .last
+            .is_some_and(|last| now.duration_since(last) < WINDOW)
+        {
+            return None;
+        }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.pending))
+    }
 }
 
 /// Budget d'echecs d'une fenetre fixe ([`ENROLL_GLOBAL`]).
@@ -236,6 +263,17 @@ impl PublicLimits {
     /// Echec d'enrolement, compte dans le budget de l'instance.
     pub fn enroll_failed(&self) {
         self.tables().enroll_failures.record(Instant::now());
+    }
+
+    /// Enrolement impossible (503, lien agent ferme ou mal configure) :
+    /// compte comme un echec dans le budget de l'instance ; `Some(n)` au
+    /// plus une fois par fenetre, a journaliser (n refus depuis la ligne
+    /// precedente).
+    pub fn enroll_unavailable(&self) -> Option<u32> {
+        let now = Instant::now();
+        let mut tables = self.tables();
+        tables.enroll_failures.record(now);
+        tables.enroll_unavailable.hit(now)
     }
 
     /// Appel d'une route de detection GitHub par le compte `user`, compte
@@ -389,6 +427,30 @@ mod tests {
             Some(ENROLL_GLOBAL),
             "de nouveau signale"
         );
+    }
+
+    /// 503 : une ligne au premier, puis au plus une par fenetre avec le
+    /// nombre de refus depuis la precedente ; chacun compte dans le budget.
+    #[test]
+    fn enroll_unavailable_is_counted_and_logged_once_per_window() {
+        let mut log = LogOnce::default();
+        let now = Instant::now();
+        assert_eq!(log.hit(now), Some(1));
+        for _ in 0..5 {
+            assert_eq!(log.hit(now + Duration::from_secs(30)), None);
+        }
+        assert_eq!(
+            log.hit(now + WINDOW),
+            Some(6),
+            "5 non signales, plus celui-ci"
+        );
+        assert_eq!(log.hit(now + WINDOW), None);
+
+        let limits = PublicLimits::default();
+        for _ in 0..ENROLL_GLOBAL {
+            let _ = limits.enroll_unavailable();
+        }
+        assert!(limits.enroll_budget().is_err(), "503 comptes");
     }
 
     /// IPv6 /64 numero `i` (un /48 en contient 65 536).
