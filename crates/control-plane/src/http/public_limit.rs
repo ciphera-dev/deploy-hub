@@ -59,6 +59,11 @@ pub const GITHUB_ANALYSIS_COST: u32 =
 /// Appels de la route d'enrolement d'un agent par IP et par fenetre
 /// (reussis ou non), avant tout hachage de jeton ou lecture de la CSR.
 pub const ENROLL_PER_IP: u32 = 10;
+/// Les memes appels pour toute l'instance, toutes adresses confondues :
+/// borne le travail (verification de CSR, base) d'une rafale venue de
+/// nombreuses adresses. Un enrolement legitime ne fait que quelques appels ;
+/// au pire, une rafale retarde l'ajout d'un serveur d'une minute.
+pub const ENROLL_GLOBAL: u32 = 60;
 /// Cles suivies au plus, par categorie.
 pub const MAX_KEYS: usize = 10_000;
 
@@ -113,6 +118,8 @@ struct Tables {
     /// Une seule cle : jamais evincee par les comptes.
     github_scan_global: Windows,
     enroll_ip: Windows,
+    /// Une seule cle : jamais evincee par les adresses.
+    enroll_global: Windows,
 }
 
 /// Compteurs par categorie, partages par l'application.
@@ -152,11 +159,16 @@ impl PublicLimits {
             .admit(IpKey::login(ip).as_str(), WEBHOOK_PER_IP, Instant::now())
     }
 
-    /// Appel de la route d'enrolement d'un agent depuis `ip`.
+    /// Appel de la route d'enrolement d'un agent depuis `ip` : plafond de
+    /// l'adresse, puis plafond de l'instance (un appel refuse par l'adresse
+    /// n'entame pas celui de l'instance).
     pub fn enroll_ip(&self, ip: IpAddr) -> Result<(), u64> {
-        self.tables()
+        let now = Instant::now();
+        let mut tables = self.tables();
+        tables
             .enroll_ip
-            .admit(IpKey::login(ip).as_str(), ENROLL_PER_IP, Instant::now())
+            .admit(IpKey::login(ip).as_str(), ENROLL_PER_IP, now)?;
+        tables.enroll_global.admit("instance", ENROLL_GLOBAL, now)
     }
 
     /// Appel d'une route de detection GitHub par le compte `user`, compte
@@ -261,6 +273,29 @@ mod tests {
             assert_eq!(limits.github_scan(user, 1), Ok(()), "reste du credit");
         }
         assert!(limits.github_scan(user, 1).is_err());
+    }
+
+    #[test]
+    fn enroll_has_address_and_instance_caps() {
+        let limits = PublicLimits::default();
+        let first: IpAddr = "198.51.100.1".parse().unwrap();
+        for _ in 0..ENROLL_PER_IP {
+            assert_eq!(limits.enroll_ip(first), Ok(()));
+        }
+        assert!(limits.enroll_ip(first).is_err(), "plafond de l'adresse");
+        // Les refus de l'adresse n'entament pas le plafond de l'instance.
+        for _ in 0..50 {
+            let _ = limits.enroll_ip(first);
+        }
+        let mut admitted = ENROLL_PER_IP;
+        let mut i = 0usize;
+        while admitted < ENROLL_GLOBAL {
+            assert_eq!(limits.enroll_ip(v6(i)), Ok(()));
+            admitted += 1;
+            i += 1;
+        }
+        let retry = limits.enroll_ip(v6(MAX_KEYS)).unwrap_err();
+        assert!((1..=60).contains(&retry), "plafond de l'instance : {retry}");
     }
 
     /// IPv6 /64 numero `i` (un /48 en contient 65 536).

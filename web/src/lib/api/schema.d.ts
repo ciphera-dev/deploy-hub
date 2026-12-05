@@ -10194,7 +10194,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Plus de 10 appels par minute depuis cette adresse */
+            /** @description Plus de 10 appels par minute depuis cette adresse, ou plus de 60 pour toute l'instance (en-tete Retry-After) */
             429: {
                 headers: {
                     [name: string]: unknown;

@@ -631,6 +631,7 @@ fn verify_issued(cas: &TrustedCas, pem: &str, server: ServerId, key: &str) -> Op
 struct Claimed {
     id: Uuid,
     server_id: ServerId,
+    server_name: String,
     first_use: bool,
     issued: bool,
     cert_pem: Option<String>,
@@ -651,7 +652,7 @@ async fn claim(conn: &mut PgConnection, hash: &[u8], key: &str) -> sqlx::Result<
            AND ((t.used_at IS NULL AND t.expires_at > now()) \
                 OR (t.used_at IS NOT NULL AND t.spki_sha256 = $2 \
                     AND t.expires_at > now() - make_interval(secs => $3))) \
-         RETURNING t.id, t.server_id, t.used_at = now() AS first_use, \
+         RETURNING t.id, t.server_id, t.server_name, t.used_at = now() AS first_use, \
                    t.issued_at IS NOT NULL AS issued, t.cert_pem, \
                    EXISTS (SELECT 1 FROM servers s WHERE s.id = t.server_id) AS registered, \
                    EXISTS (SELECT 1 FROM servers s \
@@ -688,6 +689,14 @@ async fn audit(
 /// `http::enroll`. Le jeton est toujours hache (meme mal forme) ; un
 /// refus lie au jeton est toujours [`EnrollError::Refused`]. Le jeton et la
 /// CSR ne sont jamais journalises ni audites.
+///
+/// Un jeton refuse ne coute qu'une verification de CSR et un `UPDATE` sans
+/// ligne : les fichiers (`tls/link.crt`, CA) ne sont lus qu'apres un
+/// `claim` reussi. Tout se passe dans la transaction du `claim`, sous le
+/// verrou de la ligne du jeton : la ligne `servers` d'un certificat emis y
+/// est creee avant qu'il soit servi (jamais de 200 sans ligne `servers`), et
+/// une erreur avant la validation (lien, CA) annule la consommation du
+/// jeton.
 pub async fn enroll(state: &AppState, token: &str, csr_pem: &str) -> Result<Enrolled, EnrollError> {
     let hash = hash_token(token);
     let spki = pki::csr_public_key(csr_pem).map_err(|_| EnrollError::InvalidCsr)?;
@@ -695,14 +704,14 @@ pub async fn enroll(state: &AppState, token: &str, csr_pem: &str) -> Result<Enro
     let cfg = &state.cfg;
     let ip =
         check_link(cfg).map_err(|why| EnrollError::Unavailable(format!("lien agent : {why:?}")))?;
-    let link_server_name = link_server_name(&cfg.config_dir)?;
-    let cas = TrustedCas::load(&cfg.config_dir)
-        .map_err(|e| EnrollError::Internal(format!("CA de l'instance illisibles : {e}")))?;
 
     let mut tx = state.db.begin().await?;
     let Some(claimed) = claim(&mut tx, &hash, &key).await? else {
         return Err(EnrollError::Refused);
     };
+    let link_server_name = link_server_name(&cfg.config_dir)?;
+    let cas = TrustedCas::load(&cfg.config_dir)
+        .map_err(|e| EnrollError::Internal(format!("CA de l'instance illisibles : {e}")))?;
     if claimed.first_use {
         audit(
             &mut tx,
@@ -715,25 +724,35 @@ pub async fn enroll(state: &AppState, token: &str, csr_pem: &str) -> Result<Enro
         )
         .await?;
     }
-    tx.commit().await?;
-
     if claimed.revoked {
+        tx.commit().await?;
         return Err(EnrollError::Refused);
     }
     if claimed.issued {
+        // Echec marque, ou certificat vide apres le delai de grace.
         let Some(cert_pem) = claimed.cert_pem else {
-            // Echec marque, ou certificat vide apres le delai de grace.
+            tx.commit().await?;
             return Err(EnrollError::Refused);
         };
-        if verify_issued(&cas, &cert_pem, claimed.server_id, &key).is_none() {
-            tracing::error!(
-                server_id = %claimed.server_id,
-                "enrolement : certificat en base refuse (CA, identifiant ou cle)"
-            );
-            return Err(EnrollError::Refused);
-        }
-        if !claimed.registered
-            && register(&state.db, &cas, claimed.id).await? == Registration::Failed
+        let registration = if claimed.registered {
+            Registration::Already
+        } else {
+            create_server(
+                &mut tx,
+                &cas,
+                claimed.id,
+                claimed.server_id,
+                &claimed.server_name,
+                &cert_pem,
+                &key,
+            )
+            .await?
+        };
+        tx.commit().await?;
+        // Certificat servi seulement avec sa ligne `servers` (creee ici ou
+        // deja la) et apres verification (CA, identifiant, cle).
+        if registration == Registration::Failed
+            || verify_issued(&cas, &cert_pem, claimed.server_id, &key).is_none()
         {
             return Err(EnrollError::Refused);
         }
@@ -746,6 +765,7 @@ pub async fn enroll(state: &AppState, token: &str, csr_pem: &str) -> Result<Enro
             link_server_name,
         }));
     }
+    tx.commit().await?;
     // Jamais de demande pour un serveur deja enregistre, ni pour une cle
     // deja certifiee par un autre jeton (refus definitifs du signataire).
     if claimed.registered || claimed.key_reused {
@@ -799,16 +819,82 @@ async fn mark_failed(
     .await
 }
 
+/// Cree, dans `conn` (ligne du jeton `token` deja verrouillee par
+/// l'appelant), la ligne `servers` du certificat d'enrolement `cert_pem`
+/// apres l'avoir verifie (CA, identifiant `server`, cle d'empreinte `key`),
+/// et l'audite (`server.enroll`). Nom deja pris (`servers_active_remote_name`)
+/// ou certificat refuse : echec marque et audite une fois, sans nouvel
+/// essai. L'appelant valide la transaction.
+async fn create_server(
+    conn: &mut PgConnection,
+    cas: &TrustedCas,
+    token: Uuid,
+    server: ServerId,
+    name: &str,
+    cert_pem: &str,
+    key: &str,
+) -> sqlx::Result<Registration> {
+    let Some(fingerprint) = verify_issued(cas, cert_pem, server, key) else {
+        tracing::error!(server_id = %server, "enrolement : certificat du signataire refuse (CA, identifiant ou cle)");
+        mark_failed(conn, token, server, name, "certificate_rejected").await?;
+        return Ok(Registration::Failed);
+    };
+    // Point de reprise : un nom deja pris n'annule pas la transaction, qui
+    // marque alors l'echec.
+    sqlx::query("SAVEPOINT enroll_insert")
+        .execute(&mut *conn)
+        .await?;
+    let inserted = sqlx::query(
+        "INSERT INTO servers (id, name, kind, role, cert_fingerprint) \
+         VALUES ($1, $2, 'remote', 'node', $3)",
+    )
+    .bind(server)
+    .bind(name)
+    .bind(&fingerprint)
+    .execute(&mut *conn)
+    .await
+    .map(|_| ());
+    if inserted.is_err() {
+        sqlx::query("ROLLBACK TO SAVEPOINT enroll_insert")
+            .execute(&mut *conn)
+            .await?;
+    }
+    match inserted {
+        Ok(()) => {
+            audit(
+                conn,
+                "server.enroll",
+                json!({
+                    "token_id": token,
+                    "server_id": server.0,
+                    "name": name,
+                    "cert_fingerprint": fingerprint,
+                }),
+            )
+            .await?;
+            tracing::info!(server_id = %server, "serveur distant enregistre");
+            Ok(Registration::Registered)
+        }
+        Err(e)
+            if e.as_database_error().and_then(|d| d.constraint())
+                == Some("servers_active_remote_name") =>
+        {
+            tracing::error!(server_id = %server, "enrolement : nom de serveur deja pris, enrolement abandonne");
+            mark_failed(conn, token, server, name, "name_taken").await?;
+            Ok(Registration::Failed)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Jeton emis : serveur, nom, certificat, empreinte de la cle, serveur deja
 /// enregistre.
 type IssuedRow = (ServerId, String, Option<String>, Option<String>, bool);
 
-/// Cree la ligne `servers` du jeton `token` deja emis par le signataire (le
-/// signataire pose lui-meme `issued_at` et `cert_pem`), apres verification
-/// du certificat, et l'audite (`server.enroll`). Sous le verrou du jeton :
-/// la releve et le sondage de l'agent ne se croisent pas. Nom deja pris
-/// (`servers_active_remote_name`) ou certificat refuse : echec marque, une
-/// fois, sans nouvel essai.
+/// Releve d'un jeton emis par le signataire (le signataire pose lui-meme
+/// `issued_at` et `cert_pem`) : ligne `servers` creee ([`create_server`])
+/// sous le verrou du jeton (`FOR UPDATE`), le meme que celui du sondage de
+/// l'agent : les deux ne se croisent pas.
 async fn register(db: &PgPool, cas: &TrustedCas, token: Uuid) -> sqlx::Result<Registration> {
     let mut tx = db.begin().await?;
     let row: Option<IssuedRow> = sqlx::query_as(
@@ -825,66 +911,12 @@ async fn register(db: &PgPool, cas: &TrustedCas, token: Uuid) -> sqlx::Result<Re
     if registered {
         return Ok(Registration::Already);
     }
-    let Some(cert_pem) = cert_pem else {
+    let (Some(cert_pem), Some(key)) = (cert_pem, key) else {
         return Ok(Registration::Skipped);
     };
-    let Some(fingerprint) = key
-        .as_deref()
-        .and_then(|key| verify_issued(cas, &cert_pem, server, key))
-    else {
-        tracing::error!(server_id = %server, "enrolement : certificat du signataire refuse (CA, identifiant ou cle)");
-        mark_failed(&mut tx, token, server, &name, "certificate_rejected").await?;
-        tx.commit().await?;
-        return Ok(Registration::Failed);
-    };
-    // Point de reprise : un nom deja pris n'annule pas la transaction, qui
-    // marque alors l'echec.
-    sqlx::query("SAVEPOINT enroll_insert")
-        .execute(&mut *tx)
-        .await?;
-    let inserted = sqlx::query(
-        "INSERT INTO servers (id, name, kind, role, cert_fingerprint) \
-         VALUES ($1, $2, 'remote', 'node', $3)",
-    )
-    .bind(server)
-    .bind(&name)
-    .bind(&fingerprint)
-    .execute(&mut *tx)
-    .await
-    .map(|_| ());
-    if inserted.is_err() {
-        sqlx::query("ROLLBACK TO SAVEPOINT enroll_insert")
-            .execute(&mut *tx)
-            .await?;
-    }
-    match inserted {
-        Ok(()) => {
-            audit(
-                &mut tx,
-                "server.enroll",
-                json!({
-                    "token_id": token,
-                    "server_id": server.0,
-                    "name": name,
-                    "cert_fingerprint": fingerprint,
-                }),
-            )
-            .await?;
-            tx.commit().await?;
-            tracing::info!(server_id = %server, "serveur distant enregistre");
-            Ok(Registration::Registered)
-        }
-        Err(e)
-            if e.as_database_error().and_then(|d| d.constraint())
-                == Some("servers_active_remote_name") =>
-        {
-            tracing::error!(server_id = %server, "enrolement : nom de serveur deja pris, enrolement abandonne");
-            mark_failed(&mut tx, token, server, &name, "name_taken").await?;
-            tx.commit().await?;
-            Ok(Registration::Failed)
-        }
-        Err(e) => Err(e),
-    }
+    let outcome = create_server(&mut tx, cas, token, server, &name, &cert_pem, &key).await?;
+    tx.commit().await?;
+    Ok(outcome)
 }
 
 /// Releve des enrolements (toutes les 2 s, [`run`]) : cree la ligne

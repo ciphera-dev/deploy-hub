@@ -6660,7 +6660,7 @@
             "description": "Corps de plus de 8 Kio"
           },
           "429": {
-            "description": "Plus de 10 appels par minute depuis cette adresse"
+            "description": "Plus de 10 appels par minute depuis cette adresse, ou plus de 60 pour toute l'instance (en-tete Retry-After)"
           },
           "503": {
             "description": "`enroll_unavailable` : lien agent injoignable sur cette instance"

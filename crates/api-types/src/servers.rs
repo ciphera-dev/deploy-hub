@@ -183,7 +183,7 @@ pub struct EnrolledAgent {
         (status = 400, description = "`invalid_body` (corps illisible ou champ inconnu) ou `invalid_csr`"),
         (status = 403, description = "`enroll_refused` : jeton inconnu, expire, lie a une autre cle ou inutilisable (reponse identique)"),
         (status = 413, description = "Corps de plus de 8 Kio"),
-        (status = 429, description = "Plus de 10 appels par minute depuis cette adresse"),
+        (status = 429, description = "Plus de 10 appels par minute depuis cette adresse, ou plus de 60 pour toute l'instance (en-tete Retry-After)"),
         (status = 503, description = "`enroll_unavailable` : lien agent injoignable sur cette instance"),
     )
 )]

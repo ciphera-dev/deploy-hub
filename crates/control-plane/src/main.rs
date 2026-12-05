@@ -526,6 +526,12 @@ async fn run_sign_requests(agent_dir: &std::path::Path) -> i32 {
             for (name, why) in &report.refused {
                 eprintln!("demande {name} refusee : {why}");
             }
+            if !report.collected.is_empty() {
+                eprintln!(
+                    "{} reponse(s) deja relevee(s) retiree(s)",
+                    report.collected.len()
+                );
+            }
             0
         }
         Err(e) => {
