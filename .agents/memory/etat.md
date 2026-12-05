@@ -4,7 +4,7 @@
 Exécuter la v0.2 tranche par tranche (spec : docs/superpowers/specs/2026-11-21-ciphera-v0.2-design.md) par sous-agents (subagent-driven-development) ; tranche 1 : docs/superpowers/plans/2026-12-03-ciphera-v0.2-tranche-1-serveurs.md (17 tâches)
 
 ## Tâche en cours
-v0.2 tranche 1 (serveurs distants) — statut : EN COURS (intégrées : T01, T02, T03, T04, T06, T08 ; T05 en 2e tour de corrections ; en parallèle : C1 Compose, U1 mise à jour depuis le panneau, R71 durcissement release, essai post-quantique PQ0)
+v0.2 tranche 1 (serveurs distants) — statut : EN COURS (intégrées : T01 à T06, T08 ; T07 suivante ; en parallèle : C1 Compose, U1 mise à jour depuis le panneau, R71 durcissement release, essai post-quantique PQ0)
 
 ## Tâche précédente
 Task 35b : Domaine get.ciphera.ch, clé de production, tri CodeQL, SECURITY.md et CONTRIBUTING.md — statut : TERMINÉ (relectures propres ; CI à confirmer sur le dernier commit)
@@ -26,7 +26,7 @@ Task 35b : Domaine get.ciphera.ch, clé de production, tri CodeQL, SECURITY.md e
 - Task bump011 : Version 0.1.1
 
 ## Prochaine étape exacte
-Intégrer T05 après son 2e tour (passer par une pull request pour que la CI Linux exécute les tests Unix du signataire), puis lancer T07 (route d'enrôlement + écoute réduite 8443, consignes dans .superpowers/sdd/v0.2/consignes-suite.md) et T09–T17. Registre : .superpowers/sdd/v0.2/progress.md (non versionné)
+Lancer T07 (route d'enrôlement + écoute réduite 8443, consignes dans .superpowers/sdd/v0.2/consignes-suite.md) et T09–T17. Registre : .superpowers/sdd/v0.2/progress.md (non versionné)
 
 ## Action en cours au moment de l'arrêt (si applicable)
 - Commande / modification : aucune

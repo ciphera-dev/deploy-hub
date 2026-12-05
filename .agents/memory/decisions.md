@@ -1458,3 +1458,9 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 ## 2026-12-05 — Compose C1 : cause d'échec d'un outil
 - L'agent retire les valeurs de l'environnement de la commande (sauf liste fixe PUBLIC_ENV), les séquences de terminal et les caractères invisibles, borne la cause à 2048 octets en reculant au dernier blanc (sans blanc : cause « ... »), et ne transforme rien d'autre : le plan de contrôle masque les secrets qu'il connaît (formes brute, base64, pourcent) puis coupe à 512 caractères. Ne jamais couper ni remplacer de caractère côté agent avant ce masquage.
 - Reste : gestionnaire de buildkitd sans cause ; WebSocket refusé en 403 avant mise à niveau = message générique.
+
+## 2026-12-05 — v0.2 T05 : registre root des enrôlements
+- ca/enrolled (root, 0600, ajout seulement, verrou exclusif jusqu'au COMMIT) fait foi : identifiant ou clé déjà inscrits refusés ; même couple (id, clé) réaccepté après une panne.
+- Tout enrôlement refusé tant que la ligne local n'est pas inscrite ; elle vient de ciphera init (root) ou de /etc/ciphera-agent/agent.crt, jamais de agents/local.crt (fichier du service).
+- Un service compromis peut encore obtenir un certificat pour un identifiant NEUF seulement : remède = révocation + rotation de la CA.
+- Code Unix-only (fichiers root) : toujours le faire passer par une pull request pour que la CI Linux l'exécute avant intégration.

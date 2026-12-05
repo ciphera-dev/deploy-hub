@@ -593,3 +593,5 @@ Chaque entrée indique l'agent qui l'a écrite.
 - 2026-12-04 23:35 (claude) — v0.2 T03 intégrée (da8b889, 460d29e) : NodeInfo stocké, caractères invisibles et bidi retirés côté agent et plan de contrôle, connexion remplacée sans écriture (is_current), colonnes NodeInfo remises à NULL à chaque connexion. Revue tour 1 : I1 + 9 mineurs corrigés.
 
 - 2026-12-05 13:56 (claude) — Compose C1 intégrée (4f541de..2c255b7) : journal du déploiement en direct dans la fenêtre Nouveau projet ; message d'échec = commande + dernière ligne significative (docker compose, git, buildctl, railpack prepare), sans « logs prochainement ». Revue : I1 + 7 mineurs corrigés, puis coupure sans espace.
+
+- 2026-12-05 14:10 (claude) — v0.2 T05 intégrée (a11b0e6..c4bb2f4) : le signataire root signe les CSR d'enrôlement liées à un jeton consommé ; registre root ca/enrolled ; agent local inscrit depuis ciphera init ou /etc/ciphera-agent/agent.crt ; journal avant registre ; enrôlement possible après rotation de CA. Deux tours de revue (I1 serveur existant usurpable ; puis I1-I3 tests Linux, agent local, rotation). CI Linux verte sur la PR #1 (tests unix du signataire).
