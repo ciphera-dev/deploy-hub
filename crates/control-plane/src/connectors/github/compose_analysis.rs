@@ -32,19 +32,27 @@
 //!   `containerfile` n'est demande (jamais `.env`), [`MAX_DOCKERFILES`] au
 //!   plus.
 //!
-//! La table des regles vit ici, cote plan de controle ; l'agent applique sa
-//! propre politique (`compose_policy`). `today` dit ce qu'il fait tant que
-//! l'adaptateur (tache T3) n'est pas livre. Partager la table (`shared`)
-//! reste a faire.
+//! Les listes de l'agent (cles acceptees et refusees, options de securite et
+//! de montage, alias) viennent de `shared::compose_rules`, comme pour
+//! `compose_policy` ; les phrases et les regles cibles B2 vivent ici. `today`
+//! dit ce que fait l'agent tant que l'adaptateur (tache T3) et
+//! l'interpolation par Ciphera ne sont pas livres.
+//!
+//! Toutes les listes renvoyees sont bornees (`MAX_*`, `truncated`) ; la
+//! route refuse en plus une analyse serialisee de plus de
+//! [`MAX_ANALYSIS_BYTES`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use api_types::github::{
     ComposeAction, ComposeAnalysis, ComposeBuildTarget, ComposeCandidate, ComposeCandidateKind,
     ComposeEnvFile, ComposeNotice, ComposePoint, ComposePortSource, ComposeVarForm, ComposeVarNeed,
-    ComposeVariable,
+    ComposeVarToday, ComposeVariable,
 };
 use serde_json::Value;
+use shared::compose_rules::{
+    MAX_ALIASES, MOUNT_OPTIONS, ROOT_KEYS, SECURITY_OPTS, SERVICE_DENIED, SERVICE_KEYS, valid_alias,
+};
 
 use super::detect::{self, HTTP_PORTS, ParseError, Role};
 
@@ -64,6 +72,19 @@ pub const MAX_POINTS: usize = 300;
 pub const MAX_TEXT: usize = 96;
 /// Imbrication au plus des defauts (`${A:-${B:-…}}`).
 pub const MAX_NEST: usize = 4;
+/// Fichiers `env_file` distincts renvoyes au plus.
+pub const MAX_ENV_FILES: usize = 64;
+/// Services au plus par fichier `env_file`.
+pub const MAX_ENV_FILE_SERVICES: usize = 16;
+/// Services candidats renvoyes au plus.
+pub const MAX_CANDIDATES: usize = 32;
+/// Etages `build.target` renvoyes au plus.
+pub const MAX_BUILD_TARGETS: usize = 32;
+/// Remarques renvoyees au plus.
+pub const MAX_NOTICES: usize = 40;
+/// Taille au plus de l'analyse serialisee : au-dela, la route repond
+/// « fichier trop complexe » (filet si une borne ci-dessus manquait).
+pub const MAX_ANALYSIS_BYTES: usize = 256 * 1024;
 /// References lues au plus dans tout le fichier.
 const MAX_REFS: usize = 20_000;
 /// Remarques « defaut qui ressemble a un secret » au plus.
@@ -195,6 +216,41 @@ const REFUSED_KEYS: &[(&str, &str, &str)] = &[
         "use_api_socket",
         "Donne le contrôle de Docker, donc du serveur.",
         "Retirez-le.",
+    ),
+    (
+        "device_cgroup_rules",
+        "Accès direct à un périphérique du serveur.",
+        "Retirez-le.",
+    ),
+    (
+        "uts",
+        "Partage le nom de machine du serveur.",
+        "Retirez-le.",
+    ),
+    (
+        "isolation",
+        "Change l'isolation du conteneur.",
+        "Retirez-le.",
+    ),
+    (
+        "provider",
+        "Lance un programme sur le serveur.",
+        "Retirez-le.",
+    ),
+    (
+        "post_start",
+        "Commande lancée avec des droits élevés au démarrage.",
+        "Placez la commande dans l'image ou dans command.",
+    ),
+    (
+        "pre_stop",
+        "Commande lancée avec des droits élevés à l'arrêt.",
+        "Gérez l'arrêt dans l'application (signal stop_signal).",
+    ),
+    (
+        "label_file",
+        "Lit un fichier du serveur.",
+        "Écrivez les étiquettes dans labels.",
     ),
 ];
 
@@ -662,6 +718,9 @@ struct VarAcc {
     build: bool,
     /// Un defaut non vide existe (jamais renvoye).
     default_set: bool,
+    /// Au moins une reference ailleurs que sous son propre nom dans
+    /// `environment` (valeur composee, label, `build.args`, autre cle…).
+    elsewhere: bool,
 }
 
 struct Points {
@@ -716,11 +775,13 @@ fn strings<'a>(v: &'a Value, out: &mut Vec<(Option<String>, &'a str)>, key: Opti
 }
 
 fn collect_vars(doc: &Value, vars: &mut BTreeMap<String, VarAcc>) {
-    let mut add = |place: String, text: &str, build: bool| {
+    // `own` : cle `environment` qui porte la valeur (sinon `None`).
+    let mut add = |place: String, text: &str, build: bool, own: Option<&str>| {
         for r in refs(text) {
             let acc = vars.entry(r.name.clone()).or_default();
             acc.forms.insert(r.form);
             acc.build |= build;
+            acc.elsewhere |= own != Some(r.name.as_str());
             if r.default.as_deref().is_some_and(|d| !d.is_empty()) {
                 acc.default_set = true;
             }
@@ -745,7 +806,7 @@ fn collect_vars(doc: &Value, vars: &mut BTreeMap<String, VarAcc>) {
                 v => strings(v, &mut found, Some(key.as_str())),
             }
             for (place, text) in found {
-                add(place.unwrap_or_else(|| key.clone()), text, false);
+                add(place.unwrap_or_else(|| key.clone()), text, false, None);
             }
         }
     }
@@ -758,7 +819,7 @@ fn collect_vars(doc: &Value, vars: &mut BTreeMap<String, VarAcc>) {
                 ("environment", Value::Object(env)) => {
                     for (k, v) in env {
                         if let Some(s) = v.as_str() {
-                            add(format!("{name}.{k}"), s, false);
+                            add(format!("{name}.{k}"), s, false, Some(k));
                         }
                     }
                 }
@@ -766,7 +827,7 @@ fn collect_vars(doc: &Value, vars: &mut BTreeMap<String, VarAcc>) {
                     for e in list {
                         if let (Some(k), Some(s)) = (env_key(e, None), e.as_str()) {
                             let value = s.split_once('=').map_or("", |(_, v)| v);
-                            add(format!("{name}.{k}"), value, false);
+                            add(format!("{name}.{k}"), value, false, Some(k.as_str()));
                         }
                     }
                 }
@@ -776,7 +837,7 @@ fn collect_vars(doc: &Value, vars: &mut BTreeMap<String, VarAcc>) {
                             ("args", Value::Object(args)) => {
                                 for (k, v) in args {
                                     if let Some(s) = v.as_str() {
-                                        add(format!("{name}.build.args.{k}"), s, true);
+                                        add(format!("{name}.build.args.{k}"), s, true, None);
                                     }
                                 }
                             }
@@ -784,7 +845,7 @@ fn collect_vars(doc: &Value, vars: &mut BTreeMap<String, VarAcc>) {
                                 for e in list {
                                     if let (Some(k), Some(s)) = (env_key(e, None), e.as_str()) {
                                         let value = s.split_once('=').map_or("", |(_, v)| v);
-                                        add(format!("{name}.build.args.{k}"), value, true);
+                                        add(format!("{name}.build.args.{k}"), value, true, None);
                                     }
                                 }
                             }
@@ -792,7 +853,7 @@ fn collect_vars(doc: &Value, vars: &mut BTreeMap<String, VarAcc>) {
                                 let mut found = Vec::new();
                                 strings(v, &mut found, None);
                                 for (_, text) in found {
-                                    add(format!("{name}.build.{other}"), text, false);
+                                    add(format!("{name}.build.{other}"), text, false, None);
                                 }
                             }
                         }
@@ -802,7 +863,7 @@ fn collect_vars(doc: &Value, vars: &mut BTreeMap<String, VarAcc>) {
                     let mut found = Vec::new();
                     strings(v, &mut found, None);
                     for (_, text) in found {
-                        add(format!("{name}.{other}"), text, false);
+                        add(format!("{name}.{other}"), text, false, None);
                     }
                 }
             }
@@ -840,10 +901,18 @@ fn variables(
                 ),
             });
         }
+        let today = if need == ComposeVarNeed::Required {
+            ComposeVarToday::Fails
+        } else if acc.elsewhere {
+            ComposeVarToday::NotApplied
+        } else {
+            ComposeVarToday::Applied
+        };
         out.push(ComposeVariable {
             settable: settable(name),
             name: name.clone(),
             need,
+            today,
             forms: acc.forms.iter().copied().collect(),
             secret,
             build: acc.build,
@@ -856,6 +925,7 @@ fn variables(
                 settable: settable(name),
                 name: name.clone(),
                 need: ComposeVarNeed::Suggested,
+                today: ComposeVarToday::Applied,
                 forms: Vec::new(),
                 secret: looks_secret(name),
                 build: false,
@@ -1098,16 +1168,15 @@ fn port_class(p: &PortEntry, infra: bool, web_ports: &[u16]) -> PortClass {
     }
 }
 
-/// Alias reseau permis par l'agent (`compose_policy::valid_alias`).
-fn valid_alias(alias: &str) -> bool {
-    let b = alias.as_bytes();
-    (1..=63).contains(&b.len())
-        && b.iter()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'.'))
-        && b[0].is_ascii_alphanumeric()
-        && b[b.len() - 1].is_ascii_alphanumeric()
-        && !alias.ends_with(".internal")
-        && !alias.starts_with("ciphera-")
+/// Valeur vide, ignoree par l'agent pour une cle refusee (meme regle que
+/// `compose_policy::is_empty`).
+fn is_empty(v: &Value) -> bool {
+    match v {
+        Value::Null | Value::Bool(false) => true,
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.is_empty(),
+        _ => false,
+    }
 }
 
 fn normalize_cap(cap: &str) -> String {
@@ -1138,6 +1207,7 @@ fn service_points(
     role: Role,
     compose_dir: &str,
     web_ports: &[u16],
+    services: &HashSet<&str>,
     points: &mut Points,
 ) -> bool {
     use ComposeAction::*;
@@ -1145,6 +1215,46 @@ fn service_points(
     let Some(map) = s.as_object() else {
         return false;
     };
+    // Cles que l'agent ne connait pas : refusees telles quelles.
+    for key in map.keys() {
+        if key.starts_with("x-")
+            || SERVICE_KEYS.contains(&key.as_str())
+            || SERVICE_DENIED.iter().any(|(k, _)| k == key)
+        {
+            continue;
+        }
+        points.push(
+            format!("{name}.{key}"),
+            "clé inconnue",
+            Refused,
+            Refused,
+            "Clé que Ciphera ne prend pas en charge : le fichier est refusé tant qu'elle reste.",
+            Some("Retirez-la.".into()),
+        );
+    }
+    if let Some(image) = map.get("image").and_then(Value::as_str)
+        && shared::validate::image(image).is_err()
+    {
+        if image.contains('$') {
+            points.push(
+                format!("{name}.image"),
+                "image avec variable",
+                Kept,
+                Refused,
+                "Nom d'image composé d'une variable. Aujourd'hui, Ciphera vérifie le fichier avant d'y remplacer les variables et refuse ce nom.",
+                Some("Écrivez le nom complet de l'image (registre/dépôt:étiquette).".into()),
+            );
+        } else {
+            points.push(
+                format!("{name}.image"),
+                "image",
+                Refused,
+                Refused,
+                "Nom d'image invalide ou réservé à Ciphera.",
+                Some("Utilisez registre/dépôt:étiquette, ou une section build.".into()),
+            );
+        }
+    }
     if map.contains_key("container_name") {
         points.push(
             format!("{name}.container_name"),
@@ -1230,7 +1340,7 @@ fn service_points(
                         "ports (TCP/UDP brut)",
                         Unsupported,
                         Refused,
-                        "Pas encore pris en charge : publier un port brut sur le serveur demande une décision (qui confirme, quelle plage). En attendant, Ciphera le retire avec un avertissement.",
+                        "Pas encore pris en charge : publier un port brut sur le serveur demande une décision (qui confirme, quelle plage). Aujourd'hui, le fichier est refusé tant que cette ligne reste ; plus tard, Ciphera la retirera avec un avertissement.",
                         Some(format!(
                             "Le port {c}/{proto} ne sera pas joignable depuis l'extérieur."
                         )),
@@ -1294,12 +1404,23 @@ fn service_points(
         }
     }
     if let Some(Value::Object(nets)) = map.get("networks") {
+        let mut count = 0;
         for (net, def) in nets {
             let Some(aliases) = def.get("aliases").and_then(Value::as_array) else {
                 continue;
             };
+            count += aliases.len();
             for (i, alias) in aliases.iter().enumerate() {
-                if !alias.as_str().is_some_and(valid_alias) {
+                if alias.as_str().is_some_and(|a| services.contains(a)) {
+                    points.push(
+                        format!("{name}.networks.{net}.aliases[{i}]"),
+                        "alias réseau",
+                        Refused,
+                        Refused,
+                        "Alias égal au nom d'un autre service du fichier : les deux noms se confondraient.",
+                        Some("Choisissez un autre alias.".into()),
+                    );
+                } else if !alias.as_str().is_some_and(valid_alias) {
                     points.push(
                         format!("{name}.networks.{net}.aliases[{i}]"),
                         "alias réseau",
@@ -1312,6 +1433,16 @@ fn service_points(
                     );
                 }
             }
+        }
+        if count > MAX_ALIASES {
+            points.push(
+                format!("{name}.networks"),
+                "alias réseau",
+                Refused,
+                Refused,
+                &format!("Plus de {MAX_ALIASES} alias pour ce service."),
+                Some("Retirez des alias.".into()),
+            );
         }
     }
     if let Some(list) = map.get("cap_add").and_then(Value::as_array) {
@@ -1345,10 +1476,7 @@ fn service_points(
     }
     if let Some(list) = map.get("security_opt").and_then(Value::as_array) {
         for (i, opt) in list.iter().enumerate() {
-            let ok = opt.as_str().is_some_and(|o| {
-                let o = o.trim();
-                o == "no-new-privileges" || o == "no-new-privileges:true"
-            });
+            let ok = opt.as_str().is_some_and(|o| SECURITY_OPTS.contains(&o));
             if !ok {
                 points.push(
                     format!("{name}.security_opt[{i}]"),
@@ -1362,7 +1490,7 @@ fn service_points(
         }
     }
     for (key, reason, alternative) in REFUSED_KEYS {
-        if map.contains_key(*key) {
+        if map.get(*key).is_some_and(|v| !is_empty(v)) {
             points.push(
                 format!("{name}.{key}"),
                 key,
@@ -1438,7 +1566,7 @@ fn build_arg_points(name: &str, args: &Value, points: &mut Points) {
                 "build.args (secret)",
                 Unsupported,
                 Refused,
-                "Pas encore pris en charge : figer un secret dans l'image demande une décision (il resterait lisible dans l'historique de l'image). En attendant, Ciphera retire l'argument avec un avertissement.",
+                "Pas encore pris en charge : figer un secret dans l'image demande une décision (il resterait lisible dans l'historique de l'image). Aujourd'hui, le fichier est refusé tant que cet argument reste ; plus tard, Ciphera le retirera avec un avertissement.",
                 Some("Passez ce secret en variable d'exécution.".into()),
             );
         } else {
@@ -1463,8 +1591,27 @@ fn volume_point(name: &str, i: usize, v: &Value, compose_dir: &str, points: &mut
             if parts.len() < 2 {
                 return;
             }
-            let mode = parts.get(2).copied().unwrap_or("");
-            (parts[0].to_string(), mode.split(',').any(|m| m == "ro"))
+            let opts: Vec<&str> = parts
+                .get(2)
+                .map(|m| m.split(',').collect())
+                .unwrap_or_default();
+            if parts[0].starts_with('.')
+                && let Some(bad) = opts.iter().find(|o| !MOUNT_OPTIONS.contains(*o))
+            {
+                points.push(
+                    location,
+                    "option de montage",
+                    Refused,
+                    Refused,
+                    &format!(
+                        "Option de montage {} refusée : seule la lecture seule (:ro) est permise.",
+                        shown(bad)
+                    ),
+                    Some("Gardez seulement :ro.".into()),
+                );
+                return;
+            }
+            (parts[0].to_string(), !opts.is_empty())
         }
         Value::Object(long) => {
             if long.get("type").and_then(Value::as_str) != Some("bind") {
@@ -1618,14 +1765,34 @@ fn root_points(doc: &Value, points: &mut Points) {
             points.push(key.into(), key, Refused, Refused, reason, Some(alt.into()));
         }
     }
+    if let Some(root) = doc.as_object() {
+        for key in root.keys() {
+            if key.starts_with("x-")
+                || ROOT_KEYS.contains(&key.as_str())
+                || matches!(key.as_str(), "include" | "secrets" | "configs")
+            {
+                continue;
+            }
+            points.push(
+                key.clone(),
+                "clé inconnue",
+                Refused,
+                Refused,
+                "Clé de premier niveau que Ciphera ne prend pas en charge : le fichier est refusé tant qu'elle reste.",
+                Some("Retirez-la.".into()),
+            );
+        }
+    }
 }
 
-/// `env_file` des services, par chemin.
+/// `env_file` des services, par chemin ([`MAX_ENV_FILES`] chemins et
+/// [`MAX_ENV_FILE_SERVICES`] services par chemin au plus ; `truncated` sinon).
 fn env_files(
     doc: &Value,
     compose_dir: &str,
     tree: Option<&HashSet<String>>,
     points: &mut Points,
+    truncated: &mut bool,
 ) -> Vec<ComposeEnvFile> {
     let mut found: BTreeMap<String, ComposeEnvFile> = BTreeMap::new();
     for (name, s) in services_of(doc) {
@@ -1657,6 +1824,10 @@ fn env_files(
                 );
                 continue;
             };
+            if !found.contains_key(&path) && found.len() >= MAX_ENV_FILES {
+                *truncated = true;
+                continue;
+            }
             let entry = found.entry(path.clone()).or_insert_with(|| ComposeEnvFile {
                 present: tree.map(|t| t.contains(&path)),
                 path,
@@ -1665,7 +1836,11 @@ fn env_files(
             });
             entry.required |= required;
             if !entry.services.iter().any(|n| n == name) {
-                entry.services.push(name.to_string());
+                if entry.services.len() < MAX_ENV_FILE_SERVICES {
+                    entry.services.push(name.to_string());
+                } else {
+                    *truncated = true;
+                }
             }
         }
     }
@@ -1690,6 +1865,7 @@ fn build_targets(
     compose_dir: &str,
     ctx: &Context,
     points: &mut Points,
+    truncated: &mut bool,
 ) -> Vec<ComposeBuildTarget> {
     let mut out = Vec::new();
     for (name, s) in services_of(doc) {
@@ -1699,6 +1875,10 @@ fn build_targets(
         let Some(target) = build.get("target").and_then(Value::as_str) else {
             continue;
         };
+        if out.len() >= MAX_BUILD_TARGETS {
+            *truncated = true;
+            break;
+        }
         let dockerfile = s
             .get("build")
             .and_then(|b| dockerfile_of(compose_dir, b))
@@ -1793,6 +1973,8 @@ pub fn analyze(
         truncated: false,
     };
     let mut notices: Vec<ComposeNotice> = Vec::new();
+    let mut truncated = false;
+    let service_names: HashSet<&str> = services_of(doc).into_iter().map(|(n, _)| n).collect();
 
     root_points(doc, &mut points);
     let mut candidates: Vec<Candidate> = Vec::new();
@@ -1805,7 +1987,15 @@ pub fn analyze(
         let t_port = traefik_port(&lbl);
         let hc_port = healthcheck_port(s);
         let web_ports: Vec<u16> = t_port.iter().chain(hc_port.iter()).copied().collect();
-        let raw = service_points(name, s, info.role, compose_dir, &web_ports, &mut points);
+        let raw = service_points(
+            name,
+            s,
+            info.role,
+            compose_dir,
+            &web_ports,
+            &service_names,
+            &mut points,
+        );
         if let Some(image) = s.get("image").and_then(Value::as_str)
             && let Some(what) = dev_tool(image)
         {
@@ -1918,11 +2108,21 @@ pub fn analyze(
             ),
         });
     }
+    if candidates.len() > MAX_CANDIDATES {
+        truncated = true;
+        candidates.truncate(MAX_CANDIDATES);
+    }
     let candidates: Vec<ComposeCandidate> = candidates.into_iter().map(|c| c.info).collect();
     let recommended = candidates.iter().find(|c| c.recommended);
 
-    let env_files = env_files(doc, compose_dir, ctx.tree.as_ref(), &mut points);
-    let build_targets = build_targets(doc, compose_dir, ctx, &mut points);
+    let env_files = env_files(
+        doc,
+        compose_dir,
+        ctx.tree.as_ref(),
+        &mut points,
+        &mut truncated,
+    );
+    let build_targets = build_targets(doc, compose_dir, ctx, &mut points, &mut truncated);
     for (name, s) in services_of(doc) {
         let Some(path) = s.get("build").and_then(|b| dockerfile_of(compose_dir, b)) else {
             continue;
@@ -1947,6 +2147,10 @@ pub fn analyze(
     let mut vars: BTreeMap<String, VarAcc> = BTreeMap::new();
     collect_vars(doc, &mut vars);
     let (variables, vars_truncated) = variables(vars, &ctx.env_example, &mut notices);
+    if notices.len() > MAX_NOTICES {
+        truncated = true;
+        notices.truncate(MAX_NOTICES);
+    }
 
     Ok(ComposeAnalysis {
         recommended: recommended.map(|c| c.service.clone()),
@@ -1955,7 +2159,7 @@ pub fn analyze(
         variables,
         env_files,
         build_targets,
-        truncated: points.truncated || vars_truncated,
+        truncated: truncated || points.truncated || vars_truncated,
         points: points.list,
         candidates,
         notices,
@@ -2370,6 +2574,125 @@ mod tests {
             env_example_path("deploy/compose.yml"),
             "deploy/.env.example"
         );
+    }
+
+    fn var<'a>(a: &'a ComposeAnalysis, name: &str) -> &'a ComposeVariable {
+        a.variables
+            .iter()
+            .find(|v| v.name == name)
+            .unwrap_or_else(|| panic!("{name} absente : {:#?}", a.variables))
+    }
+
+    /// Ce que l'agent fait aujourd'hui de la valeur saisie (pas encore
+    /// d'interpolation par Ciphera).
+    #[test]
+    fn variables_say_what_happens_today() {
+        let a = analyze_text(F1, "docker-compose-1-.yml", &Context::default()).unwrap();
+        assert_eq!(var(&a, "APPA_OWNER_PASSWORD").today, ComposeVarToday::Fails);
+        // Seulement dans une autre valeur (label Traefik) : non reportee.
+        assert_eq!(var(&a, "APP_DOMAIN").today, ComposeVarToday::NotApplied);
+        let a = analyze_text(APP_E, "docker-compose.yml", &Context::default()).unwrap();
+        // Sous son propre nom partout : la valeur arrive au service.
+        assert_eq!(var(&a, "DATABASE_URL").today, ComposeVarToday::Applied);
+        // Aussi sous un autre nom (backup.PGUSER) : pas reportee la.
+        assert_eq!(var(&a, "POSTGRES_USER").today, ComposeVarToday::NotApplied);
+        let ctx = Context {
+            env_example: vec!["EXTRA".into()],
+            ..Context::default()
+        };
+        let a = analyze_text("services:\n  app:\n    image: x\n", "compose.yml", &ctx).unwrap();
+        assert_eq!(var(&a, "EXTRA").today, ComposeVarToday::Applied);
+    }
+
+    /// Refus de l'agent que l'apercu doit annoncer (et faux refus retires).
+    #[test]
+    fn agent_refusals_are_mirrored() {
+        let aliases: String = (0..17).map(|i| format!("a{i},")).collect();
+        let text = format!(
+            "foo: 1\ninclude: [x.yml]\nservices:\n  web:\n    image: nginx\n    uts: host\n    isolation: x\n    post_start: [{{command: id}}]\n    bogus: 1\n    x-ok: 1\n    security_opt: [\"no-new-privileges=true\"]\n    volumes: [\"./a:/a:ro,z\", \"./b:/b:readonly\"]\n    networks:\n      default:\n        aliases: [db]\n  db:\n    image: \"${{REGISTRY}}/pg\"\n    networks:\n      default:\n        aliases: [{aliases}]\n"
+        );
+        let a = analyze_text(&text, "compose.yml", &Context::default()).unwrap();
+        let refused_today = |loc: &str| {
+            let p = point(&a, loc);
+            assert_eq!(
+                p.today.unwrap_or(p.action),
+                ComposeAction::Refused,
+                "{loc} : {p:#?}"
+            );
+        };
+        for loc in [
+            "foo",
+            "include",
+            "web.uts",
+            "web.isolation",
+            "web.post_start",
+            "web.bogus",
+            "web.volumes[0]",
+            "web.networks.default.aliases[0]",
+            "db.image",
+            "db.networks",
+        ] {
+            refused_today(loc);
+        }
+        assert!(!a.points.iter().any(|p| p.location.starts_with("web.x-")));
+        assert!(
+            !a.points
+                .iter()
+                .any(|p| p.location.starts_with("web.security_opt"))
+        );
+        assert_eq!(point(&a, "web.volumes[1]").action, ComposeAction::Kept);
+    }
+
+    /// Chaque cle refusee par l'agent a son point dans l'apercu.
+    #[test]
+    fn denied_keys_match_the_agent() {
+        for (key, _) in shared::compose_rules::SERVICE_DENIED {
+            let special = matches!(*key, "container_name" | "ports");
+            assert!(
+                special || REFUSED_KEYS.iter().any(|(k, _, _)| k == key),
+                "{key} refusee par l'agent, absente de l'apercu"
+            );
+        }
+        for (key, _, _) in REFUSED_KEYS {
+            assert!(
+                shared::compose_rules::SERVICE_DENIED
+                    .iter()
+                    .any(|(k, _)| k == key),
+                "{key} refusee par l'apercu seulement"
+            );
+        }
+    }
+
+    /// « Pas encore pris en charge » : refuse aujourd'hui, et la raison le dit.
+    #[test]
+    fn unsupported_points_say_they_are_refused_today() {
+        let a = analyze_text(APP_E, "docker-compose.yml", &Context::default()).unwrap();
+        let p = point(&a, "backend.ports[0]");
+        assert_eq!(p.today, Some(ComposeAction::Refused));
+        assert!(p.reason.contains("Aujourd'hui"), "{}", p.reason);
+        assert!(!p.reason.contains("En attendant, Ciphera"), "{}", p.reason);
+    }
+
+    /// Ancre de 450 `env_file` reprise par 200 services aux noms longs : la
+    /// reponse reste petite et marquee partielle.
+    #[test]
+    fn env_file_bomb_stays_small() {
+        let files: Vec<String> = (0..450).map(|i| format!("a{i}.env")).collect();
+        let mut text = format!("x-f: &f [{}]\nservices:\n", files.join(","));
+        for i in 0..200 {
+            text.push_str(&format!("  s{i:0>62}: {{image: nginx, env_file: *f}}\n"));
+        }
+        let a = analyze_text(&text, "compose.yml", &Context::default()).unwrap();
+        assert!(a.truncated);
+        assert!(a.env_files.len() <= MAX_ENV_FILES);
+        assert!(
+            a.env_files
+                .iter()
+                .all(|f| f.services.len() <= MAX_ENV_FILE_SERVICES)
+        );
+        assert!(a.candidates.len() <= MAX_CANDIDATES);
+        let json = serde_json::to_vec(&a).unwrap();
+        assert!(json.len() < MAX_ANALYSIS_BYTES, "{} octets", json.len());
     }
 
     #[test]

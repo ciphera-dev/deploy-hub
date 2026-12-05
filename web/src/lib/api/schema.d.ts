@@ -2078,7 +2078,11 @@ export interface components {
             /** Format: int32 */
             recommended_port?: number | null;
             suggested_domain?: string | null;
-            /** @description Une liste a atteint sa borne (variables, points) : resultat partiel. */
+            /**
+             * @description Une liste a atteint sa borne (variables, points, fichiers
+             *     `env_file`, services par fichier, candidats, etages, remarques) :
+             *     resultat partiel.
+             */
             truncated: boolean;
             /** @description Obligatoires d'abord, puis sans defaut, avec defaut, proposees. */
             variables: components["schemas"]["ComposeVariable"][];
@@ -2223,6 +2227,15 @@ export interface components {
          * @enum {string}
          */
         ComposeVarNeed: "required" | "empty" | "default" | "suggested";
+        /**
+         * @description Ce que l'agent fait aujourd'hui d'une valeur saisie dans Ciphera, tant
+         *     que Ciphera n'interpole pas le fichier lui-meme (le build lance
+         *     `docker compose config` sans aucune variable ; au demarrage, chaque
+         *     variable du projet est ajoutee sous son nom a l'environnement de chaque
+         *     service).
+         * @enum {string}
+         */
+        ComposeVarToday: "fails" | "applied" | "not_applied";
         /** @description Variable attendue par le fichier. Jamais sa valeur, ni son defaut. */
         ComposeVariable: {
             /** @description Utilisee par `build.args` : figee dans l'image. */
@@ -2236,6 +2249,8 @@ export interface components {
             secret: boolean;
             /** @description Nom accepte comme cle de variable de Ciphera (`^[A-Z_][A-Z0-9_]*$`). */
             settable: boolean;
+            /** @description Ce que l'agent d'aujourd'hui fait de la valeur saisie. */
+            today: components["schemas"]["ComposeVarToday"];
         };
         /**
          * @description Corps de `POST /api/auth/email-verification/{token}/confirm` : mot de passe

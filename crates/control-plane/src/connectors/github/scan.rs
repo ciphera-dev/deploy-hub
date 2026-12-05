@@ -3,8 +3,9 @@
 //! par la GitHub App.
 //!
 //! - Developer et plus (`Require<Projects, Write>`, comme la liste des
-//!   depots) ; [`public_limit::GITHUB_SCAN_PER_USER`] appels par minute et
-//!   par compte, et [`public_limit::GITHUB_SCAN_GLOBAL`] pour toute
+//!   depots) ; [`public_limit::GITHUB_SCAN_PER_USER`] appels a GitHub par
+//!   minute et par compte (chaque route compte ses appels au plus sans
+//!   cache), et [`public_limit::GITHUB_SCAN_GLOBAL`] pour toute
 //!   l'instance, comptes avant toute lecture en base ou appel a GitHub.
 //! - Resultats gardes quelques minutes (`super::cache`) : branches et tete
 //!   de branche peu de temps, fichiers et services par commit. Le jeton du
@@ -50,6 +51,7 @@ use super::detect::{self, FileKind, ParseError, Role};
 use super::{load, not_connected};
 use crate::auth::internal;
 use crate::authz::{Require, lvl, res};
+use crate::http::public_limit;
 use crate::secrets::labels;
 use crate::state::AppState;
 
@@ -139,9 +141,10 @@ fn github_error(e: GithubError, context: &str, not_found: fn() -> ApiError) -> A
     }
 }
 
-/// Plafonds par compte et de l'instance : `Some(reponse 429)` au-dela.
-fn refused(state: &AppState, user: uuid::Uuid) -> Option<Response> {
-    let retry_after = state.public_limits.github_scan(user).err()?;
+/// Plafonds par compte et de l'instance, comptes en appels a GitHub (`cost`
+/// au plus pour cette route) : `Some(reponse 429)` au-dela.
+fn refused(state: &AppState, user: uuid::Uuid, cost: u32) -> Option<Response> {
+    let retry_after = state.public_limits.github_scan(user, cost).err()?;
     let mut res = ApiError::new(
         429,
         "rate_limited",
@@ -241,7 +244,7 @@ async fn branches(
     auth: Require<res::Projects, lvl::Write>,
     query: Result<Query<ScanQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
-    if let Some(res) = refused(&state, auth.user.id) {
+    if let Some(res) = refused(&state, auth.user.id, public_limit::GITHUB_SCAN_COST) {
         return Ok(res);
     }
     let Query(q) = query.map_err(|_| invalid("Paramètres invalides."))?;
@@ -280,7 +283,7 @@ async fn compose_files(
     auth: Require<res::Projects, lvl::Write>,
     query: Result<Query<ScanQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
-    if let Some(res) = refused(&state, auth.user.id) {
+    if let Some(res) = refused(&state, auth.user.id, public_limit::GITHUB_SCAN_COST) {
         return Ok(res);
     }
     let Query(q) = query.map_err(|_| invalid("Paramètres invalides."))?;
@@ -343,7 +346,7 @@ async fn compose_services(
     auth: Require<res::Projects, lvl::Write>,
     query: Result<Query<ScanQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
-    if let Some(res) = refused(&state, auth.user.id) {
+    if let Some(res) = refused(&state, auth.user.id, public_limit::GITHUB_SCAN_COST) {
         return Ok(res);
     }
     let Query(q) = query.map_err(|_| invalid("Paramètres invalides."))?;
@@ -388,7 +391,7 @@ async fn compose_analysis(
     auth: Require<res::Projects, lvl::Write>,
     query: Result<Query<ScanQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
-    if let Some(res) = refused(&state, auth.user.id) {
+    if let Some(res) = refused(&state, auth.user.id, public_limit::GITHUB_ANALYSIS_COST) {
         return Ok(res);
     }
     let Query(q) = query.map_err(|_| invalid("Paramètres invalides."))?;
@@ -401,17 +404,27 @@ async fn compose_analysis(
     let outcome = match state.github.scan.analyses.get(&key) {
         Some(outcome) => outcome,
         None => {
-            let outcome = analysis_of(&state, &repository, &path, &sha, &token).await?;
-            state.github.scan.analyses.insert(key, outcome.clone());
+            let (outcome, bytes) = analysis_of(&state, &repository, &path, &sha, &token).await?;
+            // Poids en octets : le cache des analyses est borne en taille.
+            state
+                .github
+                .scan
+                .analyses
+                .insert_sized(key, outcome.clone(), bytes);
             outcome
         }
     };
     match outcome {
-        AnalysisOutcome::Found(analysis) => Ok(Json(*analysis).into_response()),
+        AnalysisOutcome::Found(analysis) => Ok(Json(analysis.as_ref()).into_response()),
         AnalysisOutcome::NotFile => Err(file_not_found()),
         AnalysisOutcome::TooLarge => Err(too_large()),
         AnalysisOutcome::Unreadable => Err(unreadable()),
         AnalysisOutcome::TooManyServices => Err(too_complex()),
+        AnalysisOutcome::TooBig => Err(ApiError::new(
+            422,
+            "compose_too_complex",
+            "Fichier Compose trop complexe à analyser.",
+        )),
     }
 }
 
@@ -472,7 +485,7 @@ async fn analysis_of(
     path: &str,
     sha: &str,
     token: &str,
-) -> Result<AnalysisOutcome, ApiError> {
+) -> Result<(AnalysisOutcome, usize), ApiError> {
     let content = state
         .github
         .file_content(
@@ -487,19 +500,19 @@ async fn analysis_of(
         .map_err(|e| github_error(e, "fichier Compose GitHub", file_not_found))?;
     let bytes = match content {
         FileContent::Bytes(bytes) => bytes,
-        FileContent::NotFile => return Ok(AnalysisOutcome::NotFile),
-        FileContent::TooLarge => return Ok(AnalysisOutcome::TooLarge),
+        FileContent::NotFile => return Ok((AnalysisOutcome::NotFile, 0)),
+        FileContent::TooLarge => return Ok((AnalysisOutcome::TooLarge, 0)),
     };
     let Ok(text) = String::from_utf8(bytes) else {
-        return Ok(AnalysisOutcome::Unreadable);
+        return Ok((AnalysisOutcome::Unreadable, 0));
     };
     let parsed = tokio::task::spawn_blocking(move || detect::parse(&text))
         .await
         .map_err(|e| internal("lecture du fichier Compose", e))?;
     let doc = match parsed {
         Ok(doc) => doc,
-        Err(ParseError::TooManyServices) => return Ok(AnalysisOutcome::TooManyServices),
-        Err(_) => return Ok(AnalysisOutcome::Unreadable),
+        Err(ParseError::TooManyServices) => return Ok((AnalysisOutcome::TooManyServices, 0)),
+        Err(_) => return Ok((AnalysisOutcome::Unreadable, 0)),
     };
 
     let (tree, tree_truncated) = state
@@ -551,9 +564,18 @@ async fn analysis_of(
             .await
             .map_err(|e| internal("analyse du fichier Compose", e))?;
     Ok(match analyzed {
-        Ok(analysis) => AnalysisOutcome::Found(Box::new(analysis)),
-        Err(ParseError::TooManyServices) => AnalysisOutcome::TooManyServices,
-        Err(ParseError::Invalid | ParseError::TooComplex) => AnalysisOutcome::Unreadable,
+        Ok(analysis) => {
+            // Filet : listes deja bornees, mais la reponse et l'entree du
+            // cache ne depassent jamais MAX_ANALYSIS_BYTES.
+            let bytes = serde_json::to_vec(&analysis).map_or(usize::MAX, |j| j.len());
+            if bytes > compose_analysis::MAX_ANALYSIS_BYTES {
+                (AnalysisOutcome::TooBig, 0)
+            } else {
+                (AnalysisOutcome::Found(std::sync::Arc::new(analysis)), bytes)
+            }
+        }
+        Err(ParseError::TooManyServices) => (AnalysisOutcome::TooManyServices, 0),
+        Err(ParseError::Invalid | ParseError::TooComplex) => (AnalysisOutcome::Unreadable, 0),
     })
 }
 

@@ -20,7 +20,11 @@ const GROUPS: { action: ComposeAction; label: string; note?: string }[] = [
   { action: "converted", label: "Converti" },
   { action: "confirm", label: "À confirmer" },
   { action: "refused", label: "Refusé", note: "À corriger dans le dépôt avant de déployer." },
-  { action: "unsupported", label: "Pas encore pris en charge", note: "Ces points seront retirés avec un avertissement en attendant leur prise en charge." },
+  {
+    action: "unsupported",
+    label: "Pas encore pris en charge",
+    note: "Aujourd'hui, le fichier est refusé tant que ces lignes restent : retirez-les du dépôt pour déployer. Plus tard, Ciphera les retirera lui-même avec un avertissement.",
+  },
 ];
 
 const ACTION_LABEL: Record<ComposeAction, string> = {
@@ -49,9 +53,15 @@ function Point({ location, reason, alternative, today, action }: ComposeAnalysis
   );
 }
 
+/** Le fichier serait-il refusé tel quel par Ciphera aujourd'hui ? */
+export function refusedToday(analysis: ComposeAnalysis): boolean {
+  return analysis.points.some((p) => (p.today ?? p.action) === "refused");
+}
+
 /** Encadré « Ce que Ciphera va adapter ». */
 export function AdaptBox({ analysis }: { analysis: ComposeAnalysis }) {
   const id = useId();
+  const refused = refusedToday(analysis);
   const kept = analysis.points.filter((p) => p.action === "kept");
   const groups = GROUPS.map((g) => ({ ...g, points: analysis.points.filter((p) => p.action === g.action) })).filter((g) => g.points.length);
   return (
@@ -59,7 +69,12 @@ export function AdaptBox({ analysis }: { analysis: ComposeAnalysis }) {
       <h3 id={id} style={title}>
         Ce que Ciphera va adapter
       </h3>
-      {!groups.length && <span style={lbl}>Aucune adaptation : le fichier est déployé tel quel.</span>}
+      {refused && (
+        <div role="alert" style={{ padding: "10px 14px", borderRadius: "var(--radius-lg)", background: "rgba(239,68,68,.05)", border: "1px solid rgba(239,68,68,.18)", font: "400 12px/1.4 var(--font-sans)", color: "var(--text-body)" }}>
+          Tel quel, ce fichier sera refusé aujourd'hui : corrigez dans le dépôt les points « Refusé » et ceux marqués « Aujourd'hui : refusé », sinon le premier déploiement échouera.
+        </div>
+      )}
+      {!groups.length && <span style={lbl}>Aucune adaptation prévue.</span>}
       {groups.map((g) => (
         <div key={g.action} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
           <h4 style={{ margin: 0, font: "500 12px/1.2 var(--font-sans)", color: "var(--text-muted)" }}>{`${g.label} (${g.points.length})`}</h4>
@@ -124,6 +139,12 @@ export function variablesToSend(analysis: ComposeAnalysis | null, inputs: Record
     .map((v) => ({ key: v.name, value: inputs[v.name]!.value, secret: inputs[v.name]?.secret ?? v.secret }));
 }
 
+/** Ce que Ciphera fait aujourd'hui de la valeur (seulement quand elle ne sert pas telle quelle). */
+const TODAY_LABEL: Partial<Record<ComposeVariable["today"], string>> = {
+  fails: "Aujourd'hui : le déploiement échoue, Compose exige cette valeur dans le fichier",
+  not_applied: "Aujourd'hui : enregistrée, mais pas remplacée dans le fichier",
+};
+
 const NEED_LABEL: Record<ComposeVariable["need"], string> = {
   required: "Obligatoire",
   empty: "Vide si absente",
@@ -139,6 +160,7 @@ function VariableField({ v, input, onChange }: { v: ComposeVariable; input: VarI
     <div style={{ display: "flex", flexDirection: "column", gap: 8, paddingTop: 12, borderTop: hair }}>
       <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
         {v.need === "required" ? <Badge>Obligatoire</Badge> : <span style={lbl}>{NEED_LABEL[v.need]}</span>}
+        {TODAY_LABEL[v.today] && <Badge>{TODAY_LABEL[v.today]}</Badge>}
         <span style={{ flex: 1 }} />
         <span style={{ display: "flex", alignItems: "center", gap: 8, ...lbl }}>
           Secret
@@ -157,6 +179,7 @@ export function VariableFields({ analysis, inputs, onChange }: { analysis: Compo
   const main = all.filter((v) => v.need !== "default");
   const defaults = all.filter((v) => v.need === "default");
   const unsettable = analysis.variables.filter((v) => !v.settable);
+  const notYet = all.some((v) => v.today !== "applied");
   if (!all.length && !unsettable.length) return null;
   const field = (v: ComposeVariable): ReactNode => <VariableField key={v.name} v={v} input={inputs[v.name]} onChange={(next) => onChange(v.name, next)} />;
   return (
@@ -165,6 +188,13 @@ export function VariableFields({ analysis, inputs, onChange }: { analysis: Compo
         Variables à renseigner
       </h3>
       <span style={lbl}>Enregistrées dans l'environnement production. Les valeurs ne sont jamais réaffichées pour un secret.</span>
+      {notYet && (
+        <span role="note" style={{ ...lbl, color: "var(--text-body)" }}>
+          Pour l'instant, Ciphera garde ces valeurs et les donne aux services sous le même nom, mais il ne les écrit pas encore à leur place dans votre fichier
+          Compose. Tant que l'étape « interpolation par Ciphera » n'est pas livrée, un fichier qui exige une valeur (écrit {"${NOM:?}"}) ou qui assemble des
+          variables (par exemple {"${HOTE}:${PORT}"}) échouera au déploiement, avec le message d'erreur de Compose.
+        </span>
+      )}
       {main.map(field)}
       {defaults.length > 0 && (
         <details>

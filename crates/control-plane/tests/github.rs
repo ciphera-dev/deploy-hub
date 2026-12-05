@@ -2351,10 +2351,9 @@ async fn compose_scan_has_a_global_limit() {
     let mut admitted = 0;
     while admitted < GITHUB_SCAN_GLOBAL {
         let user = Uuid::new_v4();
-        for _ in 0..GITHUB_SCAN_PER_USER.min(GITHUB_SCAN_GLOBAL - admitted) {
-            state.public_limits.github_scan(user).unwrap();
-            admitted += 1;
-        }
+        let cost = GITHUB_SCAN_PER_USER.min(GITHUB_SCAN_GLOBAL - admitted);
+        state.public_limits.github_scan(user, cost).unwrap();
+        admitted += cost;
     }
     let r = send(
         &state,
@@ -2374,8 +2373,23 @@ async fn compose_scan_is_rate_limited_per_account() {
     let (state, _pg) = common::state().await;
     let dev = login(&state, "developer").await;
     let other = login(&state, "developer").await;
+    use control_plane::http::public_limit::{
+        GITHUB_ANALYSIS_COST, GITHUB_SCAN_COST, GITHUB_SCAN_PER_USER,
+    };
     let url = "/api/git/providers/github/branches?repo=acme/shop";
-    for _ in 0..control_plane::http::public_limit::GITHUB_SCAN_PER_USER {
+    // Chaque route compte ses appels a GitHub : l'analyse est refusee des
+    // qu'il reste moins que son cout, la detection ensuite.
+    let scans = (GITHUB_SCAN_PER_USER - GITHUB_ANALYSIS_COST + 1).div_ceil(GITHUB_SCAN_COST);
+    for _ in 0..scans {
+        let r = send(&state, &dev, "GET", url, None).await;
+        assert_eq!(r.code(), "github_not_connected", "{}", r.raw);
+    }
+    let analysis =
+        "/api/git/providers/github/compose-analysis?repo=acme/shop&branch=main&path=compose.yaml";
+    let r = send(&state, &dev, "GET", analysis, None).await;
+    assert_eq!(r.status, 429, "{}", r.raw);
+    // Le reste du credit sert encore a la detection.
+    for _ in 0..(GITHUB_SCAN_PER_USER - scans * GITHUB_SCAN_COST) / GITHUB_SCAN_COST {
         let r = send(&state, &dev, "GET", url, None).await;
         assert_eq!(r.code(), "github_not_connected", "{}", r.raw);
     }

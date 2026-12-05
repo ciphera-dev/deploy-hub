@@ -7034,7 +7034,7 @@
           },
           "truncated": {
             "type": "boolean",
-            "description": "Une liste a atteint sa borne (variables, points) : resultat partiel."
+            "description": "Une liste a atteint sa borne (variables, points, fichiers\n`env_file`, services par fichier, candidats, etages, remarques) :\nresultat partiel."
           },
           "variables": {
             "type": "array",
@@ -7406,12 +7406,22 @@
           "suggested"
         ]
       },
+      "ComposeVarToday": {
+        "type": "string",
+        "description": "Ce que l'agent fait aujourd'hui d'une valeur saisie dans Ciphera, tant\nque Ciphera n'interpole pas le fichier lui-meme (le build lance\n`docker compose config` sans aucune variable ; au demarrage, chaque\nvariable du projet est ajoutee sous son nom a l'environnement de chaque\nservice).",
+        "enum": [
+          "fails",
+          "applied",
+          "not_applied"
+        ]
+      },
       "ComposeVariable": {
         "type": "object",
         "description": "Variable attendue par le fichier. Jamais sa valeur, ni son defaut.",
         "required": [
           "name",
           "need",
+          "today",
           "forms",
           "secret",
           "build",
@@ -7449,6 +7459,10 @@
           "settable": {
             "type": "boolean",
             "description": "Nom accepte comme cle de variable de Ciphera (`^[A-Z_][A-Z0-9_]*$`)."
+          },
+          "today": {
+            "$ref": "#/components/schemas/ComposeVarToday",
+            "description": "Ce que l'agent d'aujourd'hui fait de la valeur saisie."
           }
         }
       },

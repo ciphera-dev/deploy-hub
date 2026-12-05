@@ -98,6 +98,13 @@ function renderModal() {
   return { onClose, onOpen };
 }
 
+/** « Créer le projet » une fois actif (inactif pendant l'analyse du fichier Compose). */
+async function clickCreate() {
+  const create = screen.getByRole("button", { name: "Créer le projet" });
+  await waitFor(() => expect(create).toBeEnabled());
+  fireEvent.click(create);
+}
+
 /** Étape « Source » (GitHub) puis passage à « Configuration ». */
 function pickRepository(repository = "https://github.com/ciphera/web") {
   fireEvent.change(screen.getByLabelText("Dépôt GitHub"), { target: { value: repository } });
@@ -110,7 +117,7 @@ it("Railpack : envoie la source Git et le build, avec le jeton CSRF", async () =
   // Nom proposé depuis le dépôt.
   expect((screen.getByLabelText("Nom du projet") as HTMLInputElement).value).toBe("web");
   fireEvent.change(screen.getByLabelText("Branche"), { target: { value: "develop" } });
-  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  await clickCreate();
   await waitFor(() => expect(posts).toHaveLength(1));
   expect(posts[0].csrf).toBe("csrf-1");
   expect(posts[0].body).toEqual({
@@ -130,7 +137,7 @@ it("Dockerfile : envoie le chemin du Dockerfile", async () => {
   pickRepository("ciphera/api");
   fireEvent.click(screen.getByRole("button", { name: /Dockerfile/ }));
   fireEvent.change(screen.getByLabelText("Chemin du Dockerfile"), { target: { value: "docker/Dockerfile.prod" } });
-  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  await clickCreate();
   await waitFor(() => expect(posts).toHaveLength(1));
   expect(posts[0].body).toEqual({
     name: "api",
@@ -144,7 +151,7 @@ it("Compose : envoie le fichier et le service exposé", async () => {
   pickRepository("ciphera/site");
   fireEvent.click(screen.getByRole("button", { name: /Compose/ }));
   fireEvent.change(screen.getByLabelText("Service exposé"), { target: { value: "web" } });
-  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  await clickCreate();
   await waitFor(() => expect(posts).toHaveLength(1));
   expect(posts[0].body).toEqual({
     name: "site",
@@ -161,7 +168,7 @@ it("Image Docker : pas de build dans le corps", async () => {
   expect((screen.getByLabelText("Nom du projet") as HTMLInputElement).value).toBe("app");
   expect(screen.queryByLabelText("Branche")).not.toBeInTheDocument();
   expect(screen.queryByText("Méthode de build")).not.toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  await clickCreate();
   await waitFor(() => expect(posts).toHaveLength(1));
   expect(posts[0].body).toEqual({ name: "app", source: { type: "image", image: "ghcr.io/org/app:1.2" } });
 });
@@ -170,7 +177,7 @@ it("refus du serveur : le message s'affiche et la saisie est conservée", async 
   reply = () => HttpResponse.json({ error: { code: "name_taken", message: "Ce nom de projet est déjà utilisé." } }, { status: 409 });
   renderModal();
   pickRepository();
-  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  await clickCreate();
   expect(await screen.findByText("Ce nom de projet est déjà utilisé.")).toBeInTheDocument();
   expect((screen.getByLabelText("Nom du projet") as HTMLInputElement).value).toBe("web");
   expect(screen.queryByText("Projet créé")).not.toBeInTheDocument();
@@ -204,7 +211,7 @@ it("GitHub App connectée : choisit un dépôt dans la liste (branche par défau
   expect((screen.getByLabelText("Nom du projet") as HTMLInputElement).value).toBe("api");
   // Branches lues sur le dépôt : liste déroulante, branche par défaut du dépôt conservée.
   expect(await screen.findByRole("combobox", { name: "Branche" })).toHaveTextContent("develop");
-  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  await clickCreate();
   await waitFor(() => expect(posts).toHaveLength(1));
   expect(posts[0].body).toEqual({
     name: "api",
@@ -220,7 +227,7 @@ it("progression : le déploiement suivi par l'API fait avancer les étapes jusqu
   polled = () => HttpResponse.json(running);
   renderModal();
   pickRepository();
-  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  await clickCreate();
   expect(await screen.findByText("Build en cours…", {}, { timeout: 6000 })).toBeInTheDocument();
   const stages = () => screen.getAllByRole("listitem").map((li) => li.getAttribute("data-state"));
   expect(stages()).toEqual(["done", "running", "pending", "pending"]);
@@ -237,7 +244,7 @@ it("échec du premier déploiement : la cause est affichée", async () => {
   polled = () => HttpResponse.json(failed);
   renderModal();
   pickRepository();
-  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  await clickCreate();
   expect(await screen.findByText("Échec du déploiement", {}, { timeout: 6000 })).toBeInTheDocument();
   expect(screen.getByRole("alert")).toHaveTextContent("pnpm install a échoué (ERR_PNPM_LOCKFILE)");
   expect(screen.getAllByRole("listitem").map((li) => li.getAttribute("data-state"))).toEqual(["done", "failed", "pending", "pending"]);
@@ -250,7 +257,7 @@ it("échec du premier déploiement sur un fichier Compose refusé : chaque point
   polled = () => HttpResponse.json({ ...failed, error: cause });
   renderModal();
   pickRepository();
-  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  await clickCreate();
   expect(await screen.findByText("Échec du déploiement", {}, { timeout: 6000 })).toBeInTheDocument();
   const alert = screen.getByRole("alert");
   expect(alert).toHaveTextContent("Fichier Compose refusé (2 points à corriger) :");
@@ -265,7 +272,7 @@ it("déploiement refusé : le projet reste créé, le message s'affiche", async 
   deployReply = () => HttpResponse.json({ error: { code: "forbidden", message: "x" } }, { status: 403 });
   const { onOpen } = renderModal();
   pickRepository();
-  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  await clickCreate();
   expect(await screen.findByText("Projet créé")).toBeInTheDocument();
   expect(screen.getByText(/Le premier déploiement n'a pas pu être lancé/)).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Ouvrir le projet" }));
@@ -282,7 +289,7 @@ it("Image Docker : « Exécuter sans root » décoché par défaut, absent pour 
   renderModal();
   pickImage();
   expect(screen.getByRole("switch", { name: "Exécuter sans root (recommandé)" })).not.toBeChecked();
-  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  await clickCreate();
   await waitFor(() => expect(deployPosts).toHaveLength(1));
   expect(securityPatches).toHaveLength(0);
 });
@@ -291,7 +298,7 @@ it("Image Docker : sans root coché, 1000:1000 est enregistré avant le premier 
   renderModal();
   pickImage();
   fireEvent.click(screen.getByRole("switch", { name: "Exécuter sans root (recommandé)" }));
-  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  await clickCreate();
   await waitFor(() => expect(deployPosts).toHaveLength(1));
   expect(securityPatches).toHaveLength(1);
   expect(securityPatches[0]!.csrf).toBe("csrf-1");
@@ -303,7 +310,7 @@ it("Image Docker : réglage refusé, le projet est créé mais aucun déploiemen
   renderModal();
   pickImage();
   fireEvent.click(screen.getByRole("switch", { name: "Exécuter sans root (recommandé)" }));
-  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  await clickCreate();
   expect(await screen.findByText(/n'a pas été enregistré/)).toBeInTheDocument();
   expect(deployPosts).toHaveLength(0);
 });
@@ -319,7 +326,7 @@ it("Image Docker : sans root coché mais projet sans service, erreur affichée e
   renderModal();
   pickImage();
   fireEvent.click(screen.getByRole("switch", { name: "Exécuter sans root (recommandé)" }));
-  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  await clickCreate();
   expect(await screen.findByText(/aucun service/)).toBeInTheDocument();
   expect(securityPatches).toHaveLength(0);
   expect(deployPosts).toHaveLength(0);
@@ -359,7 +366,7 @@ it("détection : fichier Compose et service recommandé présélectionnés depui
     "Autre…",
   ]);
   fireEvent.keyDown(options[0], { key: "Escape" });
-  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  await clickCreate();
   await waitFor(() => expect(posts).toHaveLength(1));
   // Port du service recommandé repris de l'analyse.
   expect(posts[0].body).toEqual({
@@ -381,7 +388,7 @@ it("détection : changer de fichier recharge les services et présélectionne le
   await choose("Fichier Compose", /^deploy\/compose\.prod\.yml/);
   await waitFor(() => expect(screen.getByRole("combobox", { name: "Service exposé" })).toHaveTextContent("web"));
   expect(scans).toContain("compose-services?repo=acme%2Fweb&branch=main&path=deploy%2Fcompose.prod.yml");
-  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  await clickCreate();
   await waitFor(() => expect(posts).toHaveLength(1));
   expect(posts[0].body).toMatchObject({ build: { kind: "compose", path: "deploy/compose.prod.yml", service: "web" } });
 });
@@ -391,7 +398,7 @@ it("détection : changer de branche relance la recherche des fichiers", async ()
   await screen.findByRole("combobox", { name: "Fichier Compose" });
   await choose("Branche", /^develop/);
   await waitFor(() => expect(scans).toContain("compose-files?repo=acme%2Fweb&branch=develop"));
-  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  await clickCreate();
   await waitFor(() => expect(posts).toHaveLength(1));
   expect(posts[0].body).toMatchObject({ source: { branch: "develop" } });
 });
@@ -402,7 +409,7 @@ it("détection : aucun fichier Compose, la saisie manuelle reste possible", asyn
   expect(await screen.findByText(/Aucun fichier Compose trouvé sur cette branche/)).toBeInTheDocument();
   fireEvent.change(screen.getByLabelText("Fichier Compose"), { target: { value: "ops/stack.compose.yml" } });
   fireEvent.change(screen.getByLabelText("Service exposé"), { target: { value: "front" } });
-  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  await clickCreate();
   await waitFor(() => expect(posts).toHaveLength(1));
   expect(posts[0].body).toMatchObject({ build: { kind: "compose", path: "ops/stack.compose.yml", service: "front" } });
   expect(scans.some((s) => s.startsWith("compose-services"))).toBe(false);
@@ -420,7 +427,7 @@ it("détection : fichier illisible, le service se saisit à la main", async () =
   await importAndCompose();
   expect(await screen.findByText(/Fichier Compose illisible/)).toBeInTheDocument();
   fireEvent.change(screen.getByLabelText("Service exposé"), { target: { value: "web" } });
-  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  await clickCreate();
   await waitFor(() => expect(posts).toHaveLength(1));
   expect(posts[0].body).toMatchObject({ build: { path: "docker-compose.yml", service: "web" } });
 });
@@ -435,7 +442,7 @@ it("détection : « Autre… » ouvre la saisie libre, « Choisir dans la liste 
   expect(await screen.findByRole("combobox", { name: "Service exposé" })).toHaveTextContent("app");
   await choose("Service exposé", "Autre…");
   fireEvent.change(screen.getByLabelText("Service exposé"), { target: { value: "api" } });
-  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  await clickCreate();
   await waitFor(() => expect(posts).toHaveLength(1));
   expect(posts[0].body).toMatchObject({ build: { service: "api" } });
 });
@@ -483,7 +490,7 @@ it("détection : une valeur tapée pendant le chargement n'est jamais remplacée
   // La liste arrive : la saisie reste, en champ libre, avec retour possible à la liste.
   expect(await screen.findByRole("button", { name: "Choisir dans la liste" })).toBeInTheDocument();
   expect((screen.getByLabelText("Branche") as HTMLInputElement).value).toBe("release-2");
-  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  await clickCreate();
   await waitFor(() => expect(posts).toHaveLength(1));
   expect(posts[0].body).toMatchObject({ source: { branch: "release-2" } });
 });
@@ -496,7 +503,10 @@ it("analyse : encadré « Ce que Ciphera va adapter » groupé par action, avec 
   expect(within(box).getByText("app.container_name")).toBeInTheDocument();
   // Écart avec l'agent actuel affiché tel quel.
   expect(within(box).getAllByText("Aujourd'hui : refusé")).toHaveLength(2);
-  expect(within(box).getByText(/retirés avec un avertissement/)).toBeInTheDocument();
+  // « Pas encore pris en charge » dit ce qui se passe aujourd'hui.
+  expect(within(box).getByText(/Aujourd'hui, le fichier est refusé tant que ces lignes restent/)).toBeInTheDocument();
+  // Résumé : tel quel, le fichier serait refusé.
+  expect(within(box).getByRole("alert")).toHaveTextContent(/Tel quel, ce fichier sera refusé aujourd'hui/);
   // Points gardés repliés, remarques visibles.
   expect(within(box).getByText("Gardé tel quel (1)")).toBeInTheDocument();
   expect(within(box).getByRole("list", { name: "Remarques" })).toHaveTextContent("mailhog : Outil de développement");
@@ -520,7 +530,12 @@ it("analyse : variables obligatoires en tête, création bloquée tant qu'il en 
   await waitFor(() => expect((screen.getByLabelText("Port interne") as HTMLInputElement).value).toBe("3000"));
   const create = screen.getByRole("button", { name: "Créer le projet" });
   expect(create).toBeDisabled();
-  expect(screen.getByText(/Variables obligatoires à renseigner : POSTGRES_PASSWORD, APP_DOMAIN/)).toBeInTheDocument();
+  expect(screen.getByText(/Variables obligatoires à renseigner : POSTGRES_PASSWORD, APP_DOMAIN\./)).toBeInTheDocument();
+  // Aucune promesse de déploiement : l'écran dit ce que fait Ciphera aujourd'hui.
+  expect(screen.queryByText(/sera créé et déployé/)).not.toBeInTheDocument();
+  expect(within(fields).getByText(/interpolation par Ciphera/)).toBeInTheDocument();
+  expect(within(fields).getAllByText(/Aujourd'hui : le déploiement échoue/)).toHaveLength(2);
+  expect(within(fields).getByText(/Aujourd'hui : enregistrée, mais pas remplacée dans le fichier/)).toBeInTheDocument();
   fireEvent.change(screen.getByLabelText("POSTGRES_PASSWORD"), { target: { value: "s3cret-value" } });
   expect(create).toBeDisabled();
   fireEvent.change(screen.getByLabelText("APP_DOMAIN"), { target: { value: "app.acme.dev" } });
@@ -542,6 +557,26 @@ it("analyse : variables obligatoires en tête, création bloquée tant qu'il en 
   await waitFor(() => expect(deployPosts).toHaveLength(1));
 });
 
+it("analyse : « Créer le projet » inactif pendant l'analyse du fichier", async () => {
+  let release: (r: Response) => void = () => {};
+  analysisReply = () => new Promise<Response>((resolve) => (release = resolve)) as unknown as Response;
+  await importAndCompose();
+  expect(await screen.findByText("Analyse du fichier…")).toBeInTheDocument();
+  await waitFor(() => expect(screen.getByRole("combobox", { name: "Service exposé" })).toHaveTextContent("app"));
+  expect(screen.getByRole("button", { name: "Créer le projet" })).toBeDisabled();
+  release(HttpResponse.json({ ...REFERENCE_ANALYSIS, variables: [] }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Créer le projet" })).toBeEnabled());
+});
+
+it("analyse : fichier sans point refusé ni variable, aucune alerte et aucune promesse", async () => {
+  analysisReply = () => HttpResponse.json({ ...REFERENCE_ANALYSIS, variables: [], points: REFERENCE_ANALYSIS.points.filter((p) => p.action === "kept") });
+  await importAndCompose();
+  const box = await screen.findByRole("region", { name: "Ce que Ciphera va adapter" });
+  expect(within(box).queryByRole("alert")).not.toBeInTheDocument();
+  expect(within(box).getByText("Aucune adaptation prévue.")).toBeInTheDocument();
+  expect(within(box).queryByText(/tel quel\./)).not.toBeInTheDocument();
+});
+
 it("analyse : variables avec défaut repliées, port invalide refusé avant l'envoi", async () => {
   await importAndCompose();
   await screen.findByRole("region", { name: "Variables à renseigner" });
@@ -557,7 +592,7 @@ it("analyse : fichier refusé, message affiché sans bloquer la création", asyn
   await importAndCompose();
   expect(await screen.findByText(/Analyse indisponible : Fichier Compose illisible/)).toBeInTheDocument();
   await waitFor(() => expect(screen.getByRole("combobox", { name: "Service exposé" })).toHaveTextContent("app"));
-  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  await clickCreate();
   await waitFor(() => expect(posts).toHaveLength(1));
   expect(posts[0].body).not.toHaveProperty("variables");
   expect(posts[0].body).not.toHaveProperty("internal_port");

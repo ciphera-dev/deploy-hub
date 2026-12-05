@@ -192,147 +192,11 @@ fn violation(path: impl Into<String>, reason: impl Into<String>) -> PolicyViolat
 const UNSUPPORTED: &str = "cle non prise en charge par Ciphera : retirez-la";
 const OUTSIDE: &str = "chemin hors du depot ou invalide : utilisez un chemin relatif du depot";
 
-/// Cles acceptees d'un service (avec leurs regles propres plus bas).
-const SERVICE_KEYS: &[&str] = &[
-    "image",
-    "build",
-    "command",
-    "entrypoint",
-    "environment",
-    "env_file",
-    "depends_on",
-    "healthcheck",
-    "restart",
-    "volumes",
-    "working_dir",
-    "user",
-    "labels",
-    "deploy",
-    "expose",
-    "init",
-    "stop_signal",
-    "stop_grace_period",
-    "tmpfs",
-    "ulimits",
-    "read_only",
-    "shm_size",
-    "mem_limit",
-    "memswap_limit",
-    "mem_reservation",
-    "cpus",
-    "cpu_shares",
-    "pids_limit",
-    "platform",
-    "pull_policy",
-    "profiles",
-    "scale",
-    "stdin_open",
-    "tty",
-    "hostname",
-    "domainname",
-    "extra_hosts",
-    "dns",
-    "dns_search",
-    "links",
-    "cap_add",
-    "cap_drop",
-    "security_opt",
-    "networks",
-    "extends",
-    "annotations",
-    "attach",
-    "logging",
-];
-
-/// Cles refusees d'un service, avec la phrase d'action.
-const SERVICE_DENIED: &[(&str, &str)] = &[
-    ("privileged", "privilege de l'hote : retirez privileged"),
-    (
-        "network_mode",
-        "reseau de l'hote ou d'un autre conteneur : retirez network_mode (chaque service est place sur le reseau du projet)",
-    ),
-    ("pid", "espace de noms PID de l'hote : retirez pid"),
-    ("ipc", "espace de noms IPC de l'hote : retirez ipc"),
-    ("devices", "peripherique de l'hote : retirez devices"),
-    (
-        "device_cgroup_rules",
-        "peripherique de l'hote : retirez device_cgroup_rules",
-    ),
-    ("gpus", "peripherique de l'hote : retirez gpus"),
-    (
-        "ports",
-        "port publie sur l'hote : remplacez ports par expose (le proxy publie le service expose)",
-    ),
-    ("userns_mode", "privilege de l'hote : retirez userns_mode"),
-    ("uts", "privilege de l'hote : retirez uts"),
-    ("cgroup", "privilege de l'hote : retirez cgroup"),
-    (
-        "cgroup_parent",
-        "privilege de l'hote : retirez cgroup_parent",
-    ),
-    ("sysctls", "reglage du noyau : retirez sysctls"),
-    (
-        "runtime",
-        "environnement d'execution de l'hote : retirez runtime",
-    ),
-    ("isolation", "privilege de l'hote : retirez isolation"),
-    (
-        "volumes_from",
-        "volumes d'un autre conteneur : partagez plutot un volume nomme",
-    ),
-    (
-        "external_links",
-        "conteneur hors du projet : retirez external_links",
-    ),
-    (
-        "container_name",
-        "nom de conteneur fixe : retirez container_name (Ciphera nomme les conteneurs)",
-    ),
-    ("use_api_socket", "socket Docker : retirez use_api_socket"),
-    ("provider", "programme de l'hote : retirez provider"),
-    ("post_start", "commande privilegiee : retirez post_start"),
-    ("pre_stop", "commande privilegiee : retirez pre_stop"),
-    (
-        "label_file",
-        "fichier lu sur l'hote : retirez label_file et ecrivez les etiquettes dans labels",
-    ),
-    (
-        "configs",
-        "fichier lu sur l'hote : retirez configs et montez un fichier du depot en lecture seule (./fichier:/cible:ro)",
-    ),
-    (
-        "secrets",
-        "fichier lu sur l'hote : retirez secrets et passez la valeur par les variables du projet dans Ciphera",
-    ),
-];
-
-const BUILD_DENIED: &[(&str, &str)] = &[
-    (
-        "entitlements",
-        "entitlement BuildKit (security.insecure, network.host) : retirez entitlements",
-    ),
-    ("network", "reseau du build : retirez network"),
-    ("privileged", "privilege de l'hote : retirez privileged"),
-    (
-        "additional_contexts",
-        "contexte hors du depot : retirez additional_contexts",
-    ),
-    ("ssh", "agent SSH de l'hote : retirez ssh"),
-    (
-        "secrets",
-        "fichier lu sur l'hote : retirez secrets du build",
-    ),
-    ("cache_from", "cache hors de BuildKit : retirez cache_from"),
-    ("cache_to", "cache hors de BuildKit : retirez cache_to"),
-    (
-        "extra_hosts",
-        "reseau du build : retirez extra_hosts du build",
-    ),
-    (
-        "args",
-        "arguments de build non pris en charge en v0.1 : retirez args (valeurs par defaut dans le Dockerfile)",
-    ),
-];
+// Listes partagees avec l'apercu du plan de controle (`compose_analysis`).
+use shared::compose_rules::{
+    BUILD_DENIED, MOUNT_OPTIONS, ROOT_KEYS, SECURITY_OPTS, SERVICE_DENIED, SERVICE_KEYS,
+};
+pub use shared::compose_rules::{MAX_ALIASES, valid_alias};
 
 /// Capacites qu'un service peut ajouter (`cap_add`, avec ou sans prefixe
 /// `CAP_`, casse indifferente) : celles du profil par defaut de Docker,
@@ -426,11 +290,6 @@ pub fn allowed_ulimit(name: &str, v: &Value) -> bool {
         .is_some_and(|(max, (_, hard))| hard <= max)
 }
 
-/// Alias au plus d'un service sur le reseau du projet.
-pub const MAX_ALIASES: usize = 16;
-/// Suffixe des alias poses par Ciphera (`<service>.internal`).
-const INTERNAL_SUFFIX: &str = ".internal";
-
 /// Reglages d'un reseau d'un service ignores (le service est rattache au
 /// reseau du projet par Ciphera ; Docker attribue les adresses).
 pub const IGNORED_NETWORK_KEYS: &[&str] = &[
@@ -457,24 +316,6 @@ const NETWORK_DECLARATION_KEYS: &[&str] = &[
     "enable_ipv6",
     "enable_ipv4",
 ];
-
-/// Prefixe des alias reserve a Ciphera.
-const RESERVED_ALIAS_PREFIX: &str = "ciphera-";
-
-/// Alias DNS d'un service : `[a-z0-9]`, `-` et `.` a l'interieur, 63
-/// caracteres au plus, jamais dans l'espace `.internal` ni le prefixe
-/// `ciphera-` de Ciphera. (Un alias egal au nom d'un service est refuse par
-/// la politique, qui connait les services.)
-pub fn valid_alias(alias: &str) -> bool {
-    let b = alias.as_bytes();
-    (1..=63).contains(&b.len())
-        && b.iter()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'.'))
-        && b[0].is_ascii_alphanumeric()
-        && b[b.len() - 1].is_ascii_alphanumeric()
-        && !alias.ends_with(INTERNAL_SUFFIX)
-        && !alias.starts_with(RESERVED_ALIAS_PREFIX)
-}
 
 /// Octets d'une taille Compose ou Docker : entier, ou texte
 /// `<n>[b|k|m|g][b|ib]` (multiples de 1024).
@@ -620,11 +461,10 @@ impl Policy<'_> {
         let project = doc.get("name").and_then(Value::as_str);
         for (key, value) in doc {
             match key.as_str() {
-                "name" | "version" => {}
-                k if k.starts_with("x-") => {}
                 "services" => self.services(value),
                 "volumes" => self.top_volumes(project, value),
                 "networks" => self.top_networks(project, value),
+                k if k.starts_with("x-") || ROOT_KEYS.contains(&k) => {}
                 "include" => self.deny(
                     "include",
                     "fichier inclus : copiez ses services dans ce fichier",
@@ -790,7 +630,7 @@ impl Policy<'_> {
             .get(2)
             .map(|o| o.split(',').collect())
             .unwrap_or_default();
-        if let Some(bad) = opts.iter().find(|o| !matches!(**o, "ro" | "readonly")) {
+        if let Some(bad) = opts.iter().find(|o| !MOUNT_OPTIONS.contains(*o)) {
             self.deny(
                 at,
                 format!(
@@ -970,12 +810,10 @@ impl Policy<'_> {
             self.deny(path, "liste attendue");
             return;
         };
-        if items.iter().any(|item| {
-            !matches!(
-                item.as_str(),
-                Some("no-new-privileges" | "no-new-privileges:true" | "no-new-privileges=true")
-            )
-        }) {
+        if items
+            .iter()
+            .any(|item| !item.as_str().is_some_and(|o| SECURITY_OPTS.contains(&o)))
+        {
             self.deny(
                 path,
                 "option de securite assouplie : gardez seulement no-new-privileges:true",

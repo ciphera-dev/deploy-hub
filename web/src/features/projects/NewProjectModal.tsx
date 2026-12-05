@@ -190,8 +190,9 @@ export function NewProjectModal({ onClose, onOpen, onCreated, onOpenDeployment }
   const portInvalid = Number.isNaN(port);
   const domain = candidate?.domain ?? (effService.trim() === analysis?.recommended ? analysis?.suggested_domain : null) ?? null;
 
-  // Creation (et donc premier deploiement) bloquee tant qu'une variable obligatoire manque.
-  const blocked = !isImage && kind === "compose" && (missing.length > 0 || portInvalid);
+  // Creation bloquee pendant l'analyse, et tant qu'une variable obligatoire manque.
+  const analyzing = kind === "compose" && servicesOn && analysisQuery.isLoading;
+  const blocked = !isImage && kind === "compose" && (analyzing || missing.length > 0 || portInvalid);
 
   const resetScan = () => {
     setBranchManual(false);
@@ -420,12 +421,12 @@ export function NewProjectModal({ onClose, onOpen, onCreated, onOpenDeployment }
                   </div>
                 )}
                 {kind === "compose" && servicesOn && analysisQuery.isError && <span style={lbl}>{`Analyse indisponible : ${analysisQuery.error.message}`}</span>}
-                {kind === "compose" && servicesOn && analysisQuery.isPending && <span style={lbl}>Analyse du fichier…</span>}
+                {analyzing && <span style={lbl}>Analyse du fichier…</span>}
                 {analysis && <AdaptBox analysis={analysis} />}
                 {analysis && <VariableFields analysis={analysis} inputs={varInputs} onChange={(k, next) => setVarInputs((all) => ({ ...all, [k]: next }))} />}
                 {kind === "compose" && missing.length > 0 && (
                   <div role="status" style={{ padding: "10px 14px", borderRadius: "var(--radius-lg)", border: hair, font: "400 12px/1.4 var(--font-sans)", color: "var(--text-body)" }}>
-                    {`Variables obligatoires à renseigner : ${missing.join(", ")}. Le projet sera créé et déployé une fois ces valeurs saisies.`}
+                    {`Variables obligatoires à renseigner : ${missing.join(", ")}.`}
                   </div>
                 )}
               </>

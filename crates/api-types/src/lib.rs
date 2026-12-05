@@ -258,6 +258,7 @@ use utoipa::OpenApi;
         github::ComposePoint,
         github::ComposeVarForm,
         github::ComposeVarNeed,
+        github::ComposeVarToday,
         github::ComposeVariable,
         github::ComposeEnvFile,
         github::ComposeBuildTarget,

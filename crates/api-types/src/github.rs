@@ -276,11 +276,32 @@ pub enum ComposeVarNeed {
     Suggested,
 }
 
+/// Ce que l'agent fait aujourd'hui d'une valeur saisie dans Ciphera, tant
+/// que Ciphera n'interpole pas le fichier lui-meme (le build lance
+/// `docker compose config` sans aucune variable ; au demarrage, chaque
+/// variable du projet est ajoutee sous son nom a l'environnement de chaque
+/// service).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ComposeVarToday {
+    /// `${X:?}` ou `${X?}` : le build echoue avec le message de Compose,
+    /// meme valeur saisie.
+    Fails,
+    /// Seulement sous son propre nom dans `environment` (ou nommee par
+    /// `.env.example`) : la valeur saisie arrive au service.
+    Applied,
+    /// Inseree ailleurs (dans une autre valeur, un label, `build.args`…) :
+    /// le fichier garde son defaut ou une valeur vide a cet endroit.
+    NotApplied,
+}
+
 /// Variable attendue par le fichier. Jamais sa valeur, ni son defaut.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct ComposeVariable {
     pub name: String,
     pub need: ComposeVarNeed,
+    /// Ce que l'agent d'aujourd'hui fait de la valeur saisie.
+    pub today: ComposeVarToday,
     pub forms: Vec<ComposeVarForm>,
     /// Le nom ressemble a un secret (mot de passe, jeton, cle…).
     pub secret: bool,
@@ -376,7 +397,9 @@ pub struct ComposeAnalysis {
     pub recommended_port: Option<u16>,
     pub suggested_domain: Option<String>,
     pub notices: Vec<ComposeNotice>,
-    /// Une liste a atteint sa borne (variables, points) : resultat partiel.
+    /// Une liste a atteint sa borne (variables, points, fichiers
+    /// `env_file`, services par fichier, candidats, etages, remarques) :
+    /// resultat partiel.
     pub truncated: bool,
 }
 

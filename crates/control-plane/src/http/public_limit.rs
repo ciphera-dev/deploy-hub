@@ -36,13 +36,23 @@ pub const HOOK_PER_IP: u32 = 30;
 pub const HOOK_PER_HOOK: u32 = 10;
 /// Livraisons du webhook GitHub par IP et par fenetre.
 pub const WEBHOOK_PER_IP: u32 = 120;
-/// Appels des routes de detection GitHub (branches, fichiers et services
-/// Compose) par compte et par fenetre (jusqu'a 4 appels a GitHub chacun
-/// sans cache).
-pub const GITHUB_SCAN_PER_USER: u32 = 20;
+/// Appels a GitHub permis par compte et par fenetre aux routes de detection
+/// (branches, fichiers, services et analyse Compose). Chaque route est
+/// comptee pour le nombre d'appels a GitHub qu'elle fait au plus sans cache
+/// ([`GITHUB_SCAN_COST`], [`GITHUB_ANALYSIS_COST`]).
+pub const GITHUB_SCAN_PER_USER: u32 = 80;
 /// Les memes appels pour toute l'instance, tous comptes confondus : protege
 /// le quota de l'App (5 000 requetes par heure et par installation).
-pub const GITHUB_SCAN_GLOBAL: u32 = 120;
+pub const GITHUB_SCAN_GLOBAL: u32 = 480;
+/// Appels a GitHub au plus d'une route de detection (branches, fichiers,
+/// services) sans cache : jeton du depot (installation + jeton), puis deux
+/// lectures (depot + branches, tete + arbre, tete + fichier).
+pub const GITHUB_SCAN_COST: u32 = 4;
+/// Appels a GitHub au plus de l'analyse Compose sans cache : jeton du depot
+/// (2), tete de branche, fichier Compose, arbre, `.env.example` et
+/// `MAX_DOCKERFILES` Dockerfiles.
+pub const GITHUB_ANALYSIS_COST: u32 =
+    6 + crate::connectors::github::compose_analysis::MAX_DOCKERFILES as u32;
 /// Cles suivies au plus, par categorie.
 pub const MAX_KEYS: usize = 10_000;
 
@@ -54,6 +64,12 @@ impl Windows {
     /// Compte un appel de `key` ; `Err(secondes)` (valeur de `Retry-After`)
     /// au-dela de `max` dans la fenetre (l'appel refuse n'est pas compte).
     fn admit(&mut self, key: &str, max: u32, now: Instant) -> Result<(), u64> {
+        self.admit_cost(key, 1, max, now)
+    }
+
+    /// Compte `cost` unites pour `key` ; refuse (sans rien compter) si le
+    /// total depasserait `max` dans la fenetre.
+    fn admit_cost(&mut self, key: &str, cost: u32, max: u32, now: Instant) -> Result<(), u64> {
         let map = &mut self.0;
         // Table pleine : purge et recherche de la plus ancienne en O(n), sous
         // le verrou. Borne par `MAX_KEYS` (10 000 entrees, quelques dizaines
@@ -73,11 +89,11 @@ impl Windows {
         if now.duration_since(entry.0) >= WINDOW {
             *entry = (now, 0);
         }
-        if entry.1 >= max {
+        if entry.1.saturating_add(cost) > max {
             let left = WINDOW.saturating_sub(now.duration_since(entry.0));
             return Err(left.as_secs().max(1));
         }
-        entry.1 += 1;
+        entry.1 += cost;
         Ok(())
     }
 }
@@ -129,18 +145,27 @@ impl PublicLimits {
             .admit(IpKey::login(ip).as_str(), WEBHOOK_PER_IP, Instant::now())
     }
 
-    /// Appel d'une route de detection GitHub par le compte `user` : plafond
-    /// du compte, puis plafond de l'instance (un appel refuse par le compte
-    /// n'entame pas celui de l'instance).
-    pub fn github_scan(&self, user: uuid::Uuid) -> Result<(), u64> {
+    /// Appel d'une route de detection GitHub par le compte `user`, compte
+    /// pour `cost` appels a GitHub : plafond du compte, puis plafond de
+    /// l'instance (un appel refuse par l'un n'entame pas l'autre).
+    pub fn github_scan(&self, user: uuid::Uuid, cost: u32) -> Result<(), u64> {
         let now = Instant::now();
         let mut tables = self.tables();
+        let key = user.to_string();
         tables
             .github_scan
-            .admit(&user.to_string(), GITHUB_SCAN_PER_USER, now)?;
-        tables
-            .github_scan_global
-            .admit("instance", GITHUB_SCAN_GLOBAL, now)
+            .admit_cost(&key, cost, GITHUB_SCAN_PER_USER, now)?;
+        let global =
+            tables
+                .github_scan_global
+                .admit_cost("instance", cost, GITHUB_SCAN_GLOBAL, now);
+        if global.is_err()
+            && let Some(entry) = tables.github_scan.0.get_mut(&key)
+        {
+            // Refuse par l'instance : le compte n'est pas debite.
+            entry.1 = entry.1.saturating_sub(cost);
+        }
+        global
     }
 }
 
@@ -174,24 +199,54 @@ mod tests {
     fn github_scan_has_user_and_global_caps() {
         let limits = PublicLimits::default();
         let first = uuid::Uuid::from_u128(1);
-        for _ in 0..GITHUB_SCAN_PER_USER {
-            assert_eq!(limits.github_scan(first), Ok(()));
+        let per_user = GITHUB_SCAN_PER_USER / GITHUB_SCAN_COST;
+        for _ in 0..per_user {
+            assert_eq!(limits.github_scan(first, GITHUB_SCAN_COST), Ok(()));
         }
-        assert!(limits.github_scan(first).is_err(), "plafond du compte");
+        assert!(limits.github_scan(first, 1).is_err(), "plafond du compte");
         // Les refus du compte n'entament pas le plafond global.
         for _ in 0..50 {
-            let _ = limits.github_scan(first);
+            let _ = limits.github_scan(first, GITHUB_ANALYSIS_COST);
         }
         let mut admitted = GITHUB_SCAN_PER_USER;
         let mut user = 2u128;
         while admitted < GITHUB_SCAN_GLOBAL {
-            assert_eq!(limits.github_scan(uuid::Uuid::from_u128(user)), Ok(()));
-            admitted += 1;
+            assert_eq!(
+                limits.github_scan(uuid::Uuid::from_u128(user), GITHUB_SCAN_COST),
+                Ok(())
+            );
+            admitted += GITHUB_SCAN_COST;
             user += 1;
         }
         let fresh = uuid::Uuid::from_u128(1_000_000);
-        let retry = limits.github_scan(fresh).unwrap_err();
+        let retry = limits.github_scan(fresh, 1).unwrap_err();
         assert!((1..=60).contains(&retry), "plafond global : {retry}");
+        // Refuse par l'instance : le compte garde tout son credit.
+        let tables = limits.tables();
+        assert_eq!(
+            tables.github_scan.0.get(&fresh.to_string()).map(|e| e.1),
+            Some(0)
+        );
+    }
+
+    /// L'analyse Compose coute ses appels reels (10) : un compte en fait au
+    /// plus `GITHUB_SCAN_PER_USER / 10` par fenetre, et un reste trop petit
+    /// refuse.
+    #[test]
+    fn analysis_counts_its_real_github_calls() {
+        assert_eq!(GITHUB_ANALYSIS_COST, 10);
+        let limits = PublicLimits::default();
+        let user = uuid::Uuid::from_u128(7);
+        let n = GITHUB_SCAN_PER_USER / GITHUB_ANALYSIS_COST;
+        for _ in 0..n {
+            assert_eq!(limits.github_scan(user, GITHUB_ANALYSIS_COST), Ok(()));
+        }
+        assert!(limits.github_scan(user, GITHUB_ANALYSIS_COST).is_err());
+        let left = GITHUB_SCAN_PER_USER - n * GITHUB_ANALYSIS_COST;
+        for _ in 0..left {
+            assert_eq!(limits.github_scan(user, 1), Ok(()), "reste du credit");
+        }
+        assert!(limits.github_scan(user, 1).is_err());
     }
 
     /// IPv6 /64 numero `i` (un /48 en contient 65 536).
