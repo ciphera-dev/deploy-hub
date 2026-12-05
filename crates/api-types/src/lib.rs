@@ -144,6 +144,7 @@ use utoipa::OpenApi;
         metrics::stream_metrics,
         servers::create_join_token,
         servers::get_join_token,
+        servers::enroll_agent,
         panel_domain::get_panel_domain,
         panel_domain::put_panel_domain,
         panel_domain::confirm_panel_domain,
@@ -326,6 +327,9 @@ use utoipa::OpenApi;
         servers::CreatedJoinToken,
         servers::JoinTokenState,
         servers::JoinTokenStatus,
+        servers::EnrollRequest,
+        servers::EnrollAccepted,
+        servers::EnrolledAgent,
         panel_domain::PanelDomainStatus,
         panel_domain::PanelDomain,
         panel_domain::SetPanelDomain,
@@ -378,8 +382,9 @@ enum Need {
 /// Exigence de securite de `path`.
 ///
 /// Sans session par conception : assistant d'installation, connexion,
-/// inscription, invitations, mot de passe et e-mail, sonde, deploy hook et
-/// webhook (ces deux derniers portent leur propre secret). La deconnexion lit
+/// inscription, invitations, mot de passe et e-mail, sonde, deploy hook,
+/// webhook et enrolement d'un agent (ces trois derniers portent leur propre
+/// secret). La deconnexion lit
 /// le cookie et exige le jeton CSRF. La verification du second facteur lit le
 /// cookie de la session en attente de MFA (sans CSRF : exemptee), et les
 /// assertions WebAuthn le lisent seulement pour le second facteur.
@@ -396,7 +401,8 @@ fn need(method: &str, path: &str) -> Need {
             || path.starts_with("/api/setup/")
             || path.starts_with("/api/auth/")
             || path.starts_with("/v1/hooks/deploy/")
-            || path == "/v1/webhooks/github" =>
+            || path == "/v1/webhooks/github"
+            || path == "/v1/agents/enroll" =>
         {
             Need::Nothing
         }

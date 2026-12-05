@@ -1,5 +1,5 @@
 //! Limitation de debit en memoire des routes publiques (deploy hooks,
-//! webhook GitHub), appliquee AVANT toute lecture ou ecriture en base : une
+//! webhook GitHub, enrolement d'un agent), appliquee AVANT toute lecture ou ecriture en base : une
 //! rafale ne remplit pas `login_attempts` et ne fait pas dechiffrer le
 //! secret du webhook a chaque requete. Sert aussi aux routes de detection
 //! de l'assistant « Nouveau projet » (branches, fichiers Compose), qui
@@ -56,6 +56,9 @@ pub const GITHUB_SCAN_COST: u32 = TOKEN_CALLS + 2;
 /// `MAX_DOCKERFILES` Dockerfiles.
 pub const GITHUB_ANALYSIS_COST: u32 =
     TOKEN_CALLS + 4 + crate::connectors::github::compose_analysis::MAX_DOCKERFILES as u32;
+/// Appels de la route d'enrolement d'un agent par IP et par fenetre
+/// (reussis ou non), avant tout hachage de jeton ou lecture de la CSR.
+pub const ENROLL_PER_IP: u32 = 10;
 /// Cles suivies au plus, par categorie.
 pub const MAX_KEYS: usize = 10_000;
 
@@ -109,6 +112,7 @@ struct Tables {
     github_scan: Windows,
     /// Une seule cle : jamais evincee par les comptes.
     github_scan_global: Windows,
+    enroll_ip: Windows,
 }
 
 /// Compteurs par categorie, partages par l'application.
@@ -146,6 +150,13 @@ impl PublicLimits {
         self.tables()
             .webhook_ip
             .admit(IpKey::login(ip).as_str(), WEBHOOK_PER_IP, Instant::now())
+    }
+
+    /// Appel de la route d'enrolement d'un agent depuis `ip`.
+    pub fn enroll_ip(&self, ip: IpAddr) -> Result<(), u64> {
+        self.tables()
+            .enroll_ip
+            .admit(IpKey::login(ip).as_str(), ENROLL_PER_IP, Instant::now())
     }
 
     /// Appel d'une route de detection GitHub par le compte `user`, compte
