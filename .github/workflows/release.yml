@@ -22,6 +22,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/release.yml"
+      - ".github/tools/check-no-sourcemaps.sh"
   workflow_dispatch:
 
 permissions:
@@ -60,28 +61,9 @@ jobs:
         working-directory: web
       # Bloquant : le panneau embarque dans le binaire ne livre aucune carte
       # de sources (D2) : ni fichier .map, ni reference sourceMappingURL.
+      # Meme controle dans ci.yml (job web), sur chaque pull request.
       - name: Aucune carte de sources dans web/dist
-        run: |
-          set -eu
-          maps=$(find web/dist -type f -name '*.map')
-          if [ -n "$maps" ]; then
-            printf '%s\n' "$maps"
-            echo "::error::web/dist contient des cartes de sources"
-            exit 1
-          fi
-          rc=0
-          grep -rlF 'sourceMappingURL=' web/dist || rc=$?
-          case "$rc" in
-          0)
-            echo "::error::web/dist reference des cartes de sources"
-            exit 1
-            ;;
-          1) ;;
-          *)
-            echo "::error::grep en erreur (code $rc), controle impossible"
-            exit 1
-            ;;
-          esac
+        run: sh .github/tools/check-no-sourcemaps.sh web/dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: web-dist
@@ -140,16 +122,19 @@ jobs:
       # Chemins de build absents des binaires (D1) : depot du runner,
       # CARGO_HOME (sources du registre) et RUSTUP_HOME remappes vers des
       # chemins fixes. Pose apres l'installation de cargo-zigbuild ; vaut pour
-      # les deux cibles et pour le ciphera-cli de test (meme dossier cible,
-      # memes options, aucune recompilation). Ce job n'utilise aucun cache.
+      # les deux cibles et pour le ciphera-cli de test, recompile ensuite avec
+      # les memes options (fonctionnalite install-test en plus). Ce job
+      # n'utilise aucun cache. rustc applique la derniere regle qui
+      # correspond : le depot en premier, pour que CARGO_HOME et RUSTUP_HOME
+      # l'emportent meme s'ils etaient un jour sous le depot.
       - name: Chemins de build remappes (RUSTFLAGS)
         run: |
           set -eu
           cargo_home=${CARGO_HOME:-$HOME/.cargo}
           rustup_home=${RUSTUP_HOME:-$HOME/.rustup}
-          flags="--remap-path-prefix=$cargo_home=/cargo"
+          flags="--remap-path-prefix=$GITHUB_WORKSPACE=/ciphera"
+          flags="$flags --remap-path-prefix=$cargo_home=/cargo"
           flags="$flags --remap-path-prefix=$rustup_home=/rustup"
-          flags="$flags --remap-path-prefix=$GITHUB_WORKSPACE=/ciphera"
           echo "RUSTFLAGS=$flags" >> "$GITHUB_ENV"
       # Binaires livres : ciphera-cli sans la fonctionnalite install-test
       # (aucun mode test), seuls binaires des archives signees et publiees.

@@ -1,8 +1,9 @@
 # Configuration de gitleaks (.github/workflows/secrets.yml) : regles par
 # defaut de gitleaks, plus des exceptions pour les faux positifs connus du
 # depot. Chaque exception dit pourquoi la valeur n'est pas un secret ; elle
-# vise une valeur precise ou un fichier precis, jamais un dossier entier de
-# code. Toute modification de ce fichier se relit comme du code de securite.
+# vise une valeur precise, ou des fichiers nommes et une regle precise,
+# jamais un dossier entier ni du code. Fichier proprietaire (CODEOWNERS) ;
+# sur une pull request, le scan lit la version de la branche de base.
 
 title = "Ciphera"
 
@@ -33,11 +34,18 @@ regexes = [
   '''^golden-path-2026-test-secret$''',
   # Noms de conteneurs Compose des tests de l'agent.
   '''^(?:cid-)?shop-production-[a-z]+-[0-9]+$''',
-  # Cle PUBLIQUE minisign (RW + 54 caracteres base64, 56 au total) : cle de
-  # test install/tests/ciphera-test.pub et cle de production publiee. Une cle
-  # secrete minisign est bien plus longue et reste detectee.
-  '''^RW[A-Za-z0-9+/]{54}$''',
 ]
+
+# Cles PUBLIQUES minisign (RW + 54 caracteres base64, 56 au total), seulement
+# dans les fichiers qui en portent : cles de confiance et cle retiree
+# (install/*.pub), cle de test (install/tests/ciphera-test.pub, tests de
+# l'updater) et cle de l'auteur de minisign citee dans release.yml. Une cle
+# secrete minisign est bien plus longue et reste detectee partout.
+[[allowlists]]
+description = "Cles publiques minisign des fichiers de cles et de tests"
+condition = "AND"
+paths = ['''(?:^|/)(?:install/(?:tests/)?[^/]+\.pub|crates/cli/tests/updater\.rs|\.github/workflows/release\.yml)$''']
+regexes = ['''^RW[A-Za-z0-9+/]{54}$''']
 
 # Empreintes SHA-256 (64 caracteres hexadecimaux) du verrou du kit de
 # securite : valeurs publiques, verifiees par `design-to-dev security-kit
@@ -48,12 +56,17 @@ condition = "AND"
 paths = ['''(?:^|/)\.claude/security-kit\.lock\.json$''']
 regexes = ['''^[0-9a-f]{64}$''']
 
-# Skills du kit de securite : documentation tierce epinglee par empreinte
-# (security-kit.lock.json), qui decrit des formats de secrets avec des
-# exemples factices. Ne se modifie pas a la main.
+# Documentation tierce des 9 skills epinglees du kit de securite (dossiers
+# nommes un par un, ceux de .claude/security-kit.lock.json ; fichiers .md
+# seulement) : elle decrit des formats de secrets et des motifs de
+# recherche que la regle generique prend pour des cles. Seule la regle
+# generic-api-key est ignoree ici ; toutes les autres regles, les scripts
+# (.cjs, .json) de ces dossiers et les skills du projet (ciphera-design)
+# restent analyses. Dossier proprietaire (CODEOWNERS).
 [[allowlists]]
-description = "Documentation tierce des skills du kit de securite"
-paths = ['''(?:^|/)\.claude/skills/''']
+description = "Documentation des skills epinglees : regle generique seulement"
+targetRules = ["generic-api-key"]
+paths = ['''(?:^|/)\.claude/skills/(?:api-security|dependency-scanning|differential-review|owasp-top-10-web|secrets-management|secure-code-review|security-audit|sharp-edges|threat-modeling)/(?:[^/]+/)?[^/]+\.md$''']
 
 # Maquettes de l'export design : la « cle privee » affichee est une chaine
 # assemblee au hasard dans le navigateur ('...' + body + '...'), pas une cle.
