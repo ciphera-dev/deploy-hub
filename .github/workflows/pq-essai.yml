@@ -1,0 +1,221 @@
+name: Essai PQ
+
+# Essai jetable PQ0 (branche pq/essai-ci, pull request en brouillon, jamais
+# fusionnee) : rustls 0.23.46 + aws-lc-rs se construit-il en musl statique
+# (zig 0.17.1 / cargo-zigbuild 0.24.1 comme release.yml, et musl-gcc comme
+# ci.yml), et X25519MLKEM768 est-il negocie en TLS et en QUIC, X25519 seul
+# refuse, en x86_64 natif et en aarch64 sous qemu-user ?
+# Crates de l'essai : experiments/pq0/ (workspaces a part, hors du workspace
+# racine). Aucun secret, aucune ecriture.
+
+on:
+  pull_request:
+    paths:
+      - "experiments/pq0/**"
+      - ".github/workflows/pq-essai.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pq-essai-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Tailles comparables entre crates (taille a deja strip = true).
+  CARGO_PROFILE_RELEASE_STRIP: "true"
+  # Ne jamais lier une AWS-LC du systeme (binaires reproductibles).
+  AWS_LC_SYS_USE_SYSTEM: "0"
+
+jobs:
+  zigbuild:
+    name: zigbuild ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            arch: x86-64
+            runner: ""
+          - target: aarch64-unknown-linux-musl
+            arch: ARM aarch64
+            runner: qemu-aarch64-static
+    env:
+      TARGET: ${{ matrix.target }}
+      ARCH: ${{ matrix.arch }}
+      RUNNER_CMD: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: rustup show
+      - run: rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+      # Meme methode que release.yml (job build) : zig par pip, epingle par
+      # empreinte, et cargo-zigbuild a version fixe.
+      - name: zig et cargo-zigbuild (versions epinglees)
+        run: |
+          cmake --version
+          python3 -m venv "$RUNNER_TEMP/zig"
+          printf '%s\n' 'ziglang==0.17.1 --hash=sha256:ea6cc5d87b033cf0aedfbc8f9549a908cae6c50ac31f1698188fa48a74524b54' \
+            > "$RUNNER_TEMP/zig-requirements.txt"
+          "$RUNNER_TEMP/zig/bin/pip" install --require-hashes -r "$RUNNER_TEMP/zig-requirements.txt"
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+          cargo install cargo-zigbuild --locked --version 0.24.1
+      - name: qemu-user-static (aarch64)
+        if: matrix.target == 'aarch64-unknown-linux-musl'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user-static
+          qemu-aarch64-static --version
+      # Trois constructions a froid (dossiers cibles separes) : temoin ring
+      # (Ciphera aujourd'hui), taille avec aws-lc-rs, test pq_check.
+      - name: Construction (temps et taille)
+        run: |
+          set -euo pipefail
+          zig version
+          cargo zigbuild --version
+          mesures="$RUNNER_TEMP/mesures.tsv"
+          construit() {
+            # $1 libelle, $2 dossier de la crate, $3 binaire produit, puis arguments cargo
+            local nom=$1 dir=$2 bin=$3
+            shift 3
+            echo "::group::$nom"
+            local debut=$SECONDS
+            (cd "$dir" && time cargo zigbuild --release --locked --target "$TARGET" "$@")
+            local duree=$((SECONDS - debut))
+            echo "::endgroup::"
+            local info
+            info=$(file "$bin")
+            printf '%s\n' "$info"
+            grep -qF "$ARCH" <<<"$info" || { echo "::error::$bin : architecture attendue $ARCH"; exit 1; }
+            grep -Eq 'statically linked|static-pie linked' <<<"$info" || { echo "::error::$bin n'est pas statique"; exit 1; }
+            ls -l "$bin"
+            printf '%s\t%s\t%s\t%s\n' "$TARGET" "$nom" "$duree" "$(stat -c %s "$bin")" >> "$mesures"
+          }
+          t=experiments/pq0/taille
+          e=experiments/pq0/essai
+          construit "taille ring (temoin)" "$t" "$t/target-ring/$TARGET/release/taille" --features ring --target-dir target-ring
+          construit "taille aws-lc-rs" "$t" "$t/target-aws/$TARGET/release/taille" --features aws --target-dir target-aws
+          construit "pq_check (TLS + QUIC)" "$e" "$e/target/$TARGET/release/pq_check" --bin pq_check
+      - name: Execution --pq (natif ou qemu-user)
+        run: |
+          set -euo pipefail
+          lance() {
+            if [ -n "$RUNNER_CMD" ]; then "$RUNNER_CMD" "$@"; else "$@"; fi
+          }
+          ring="experiments/pq0/taille/target-ring/$TARGET/release/taille"
+          aws="experiments/pq0/taille/target-aws/$TARGET/release/taille"
+          check="experiments/pq0/essai/target/$TARGET/release/pq_check"
+          echo "== taille aws-lc-rs --pq (X25519MLKEM768 seul)"
+          lance "$aws" --pq
+          echo "== pq_check --pq (TLS et QUIC, X25519 seul refuse)"
+          lance "$check" --pq
+          echo "== temoin ring : X25519 attendu"
+          out=$(lance "$ring")
+          printf '%s\n' "$out"
+          [ "$out" = "groupe = Some(X25519)" ] || { echo "::error::temoin ring : groupe inattendu"; exit 1; }
+          echo "== controle negatif : temoin ring avec --pq doit sortir en erreur"
+          if lance "$ring" --pq; then
+            echo "::error::taille --pq accepte un groupe autre que X25519MLKEM768"
+            exit 1
+          fi
+          echo "controle negatif OK (code de sortie non nul)"
+      - name: Bilan
+        if: always()
+        run: |
+          mesures="$RUNNER_TEMP/mesures.tsv"
+          {
+            echo "### Essai PQ, zigbuild $TARGET"
+            echo
+            echo "| cible | binaire | construction a froid (s) | taille (octets) |"
+            echo "|---|---|---|---|"
+            if [ -f "$mesures" ]; then
+              while IFS=$'\t' read -r c n d s; do echo "| $c | $n | $d | $s |"; done < "$mesures"
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # Variante ci.yml (jobs install-docker) : musl-gcc de musl-tools, une cible.
+  musl-gcc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      TARGET: x86_64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: rustup show
+      - run: rustup target add x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Construction (temps et taille)
+        run: |
+          set -euo pipefail
+          musl-gcc --version
+          mesures="$RUNNER_TEMP/mesures.tsv"
+          construit() {
+            local nom=$1 dir=$2 bin=$3
+            shift 3
+            echo "::group::$nom"
+            local debut=$SECONDS
+            (cd "$dir" && time cargo build --release --locked --target "$TARGET" "$@")
+            local duree=$((SECONDS - debut))
+            echo "::endgroup::"
+            local info
+            info=$(file "$bin")
+            printf '%s\n' "$info"
+            grep -Eq 'statically linked|static-pie linked' <<<"$info" || { echo "::error::$bin n'est pas statique"; exit 1; }
+            ls -l "$bin"
+            printf '%s\t%s\t%s\t%s\n' "$TARGET" "$nom" "$duree" "$(stat -c %s "$bin")" >> "$mesures"
+          }
+          t=experiments/pq0/taille
+          e=experiments/pq0/essai
+          construit "taille aws-lc-rs (musl-gcc)" "$t" "$t/target/$TARGET/release/taille" --features aws
+          construit "pq_check (musl-gcc)" "$e" "$e/target/$TARGET/release/pq_check" --bin pq_check
+      - name: Execution --pq
+        run: |
+          set -euo pipefail
+          "experiments/pq0/taille/target/$TARGET/release/taille" --pq
+          "experiments/pq0/essai/target/$TARGET/release/pq_check" --pq
+      - name: Bilan
+        if: always()
+        run: |
+          mesures="$RUNNER_TEMP/mesures.tsv"
+          {
+            echo "### Essai PQ, musl-gcc $TARGET"
+            echo
+            echo "| cible | binaire | construction a froid (s) | taille (octets) |"
+            echo "|---|---|---|---|"
+            if [ -f "$mesures" ]; then
+              while IFS=$'\t' read -r c n d s; do echo "| $c | $n | $d | $s |"; done < "$mesures"
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # Licences, avis RustSec, interdits et sources des Cargo.lock de l'essai,
+  # avec le deny.toml du depot (trouve en remontant depuis la crate : aucune
+  # copie dans experiments/) et la meme action (donc la meme version de
+  # cargo-deny) que le job cargo-deny de ci.yml.
+  cargo-deny:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [essai, taille]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Aucun deny.toml propre a l'essai
+        run: |
+          if find experiments/pq0 -name deny.toml -o -name .deny.toml | grep .; then
+            echo "::error::deny.toml local dans experiments/pq0 : la configuration du depot doit s'appliquer"
+            exit 1
+          fi
+      - uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2.1.3
+        with:
+          manifest-path: experiments/pq0/${{ matrix.crate }}/Cargo.toml
+          command: check

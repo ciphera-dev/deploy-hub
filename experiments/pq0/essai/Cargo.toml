@@ -1,0 +1,31 @@
+[package]
+name = "pq0-essai"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "AGPL-3.0-only"
+description = "Essai jetable PQ0 (Ciphera) : X25519MLKEM768 avec rustls"
+
+# Versions alignees sur le Cargo.lock de Ciphera (rustls 0.23.46, quinn 0.11.12,
+# quinn-proto 0.11.19, tokio-rustls 0.26.6, ring 0.17.14, rcgen 0.14.10).
+# Workspace a part : jamais ramasse par le workspace racine de Ciphera
+# (essai PQ0, branche d'essai CI, jamais fusionnee).
+[workspace]
+
+[dependencies]
+rustls = { version = "=0.23.46", default-features = false, features = ["std", "tls12", "ring", "aws_lc_rs"] }
+ring = "=0.17.14"
+rcgen = { version = "=0.14.10", default-features = false, features = ["ring", "pem"] }
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+quinn-proto = { version = "=0.11.19", default-features = false }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "macros", "time", "io-util"] }
+tokio-rustls = { version = "=0.26.6", default-features = false }
+# Voie B : ML-KEM-768 en Rust pur
+ml-kem = "0.3.4"
+libcrux-ml-kem = "0.0.12"
+# Question 5 : chemin TLS de Pingora (pingora-core n'est pas compile sous Windows)
+pingora-rustls = "=0.9.1"
+
+[profile.release]
+debug = false
+

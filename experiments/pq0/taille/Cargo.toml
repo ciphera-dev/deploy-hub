@@ -1,0 +1,30 @@
+[package]
+name = "taille"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "AGPL-3.0-only"
+
+# Binaire minimal : une poignee de main TLS 1.3 en memoire.
+# --features ring : rustls + ring seul (Ciphera aujourd'hui)
+# --features aws  : rustls + aws-lc-rs (ring reste, via rcgen, comme dans Ciphera)
+# Workspace a part : jamais ramasse par le workspace racine de Ciphera
+# (essai PQ0, branche d'essai CI, jamais fusionnee).
+[workspace]
+
+[features]
+ring = ["rustls/ring"]
+aws = ["rustls/aws_lc_rs"]
+# --features b : ring + groupe hybride maison (libcrux-ml-kem), voie B
+b = ["ring", "dep:libcrux-ml-kem", "dep:ring"]
+
+[dependencies]
+rustls = { version = "=0.23.46", default-features = false, features = ["std", "tls12"] }
+rcgen = { version = "=0.14.10", default-features = false, features = ["ring"] }
+ring = { version = "=0.17.14", optional = true }
+libcrux-ml-kem = { version = "0.0.12", optional = true }
+
+[profile.release]
+debug = false
+strip = true
+
