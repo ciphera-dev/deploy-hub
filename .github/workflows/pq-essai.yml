@@ -77,7 +77,9 @@ jobs:
       - name: Construction (temps et taille)
         run: |
           set -euo pipefail
-          zig version
+          # zig vient du paquet pip ziglang (module python, pas de binaire zig
+          # dans le PATH) : cargo-zigbuild le trouve par python3 -m ziglang.
+          python3 -m ziglang version
           cargo zigbuild --version
           mesures="$RUNNER_TEMP/mesures.tsv"
           construit() {
