@@ -222,6 +222,7 @@ pub async fn state() -> (AppState, TestDb) {
             public_limits: Default::default(),
             login_flights: Default::default(),
             metrics: Default::default(),
+            enrollments: Default::default(),
         },
         container,
     )

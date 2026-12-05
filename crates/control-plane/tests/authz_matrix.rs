@@ -92,6 +92,16 @@ const MATRIX: &[(&str, &str, Guard)] = &[
         "/v1/webhooks/github",
         Public("webhook GitHub : signature HMAC-SHA256 X-Hub-Signature-256"),
     ),
+    (
+        "POST",
+        "/v1/agents/enroll",
+        Public(
+            "enrôlement d'un agent par jeton : appel d'une machine sans session (hors CSRF), \
+             depuis un serveur distant que la liste d'IP du panneau ne connait pas (exempte) ; \
+             jeton cj_ a usage unique compare par hache, lie a la cle de la CSR, 10 appels \
+             par minute et par IP",
+        ),
+    ),
     ("GET", "/api/ws/logs", R(Logs, Rd)),
     ("GET", "/api/deployments/{id}/logs.txt", R(Logs, Rd)),
     // Compte connecte.

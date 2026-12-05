@@ -99,6 +99,9 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::certs::CA_KEY;
+// Delai pendant lequel un jeton echu reste signable (signature en retard sur
+// la route d'enrolement) : une seule constante, celle de l'enrolement.
+use super::enroll::ENROLL_GRACE;
 use super::transport::{CA_CRT, CA_NEXT_CRT, LINK_CRT};
 
 /// Cle privee de la CA suivante, pendant une rotation (root 0600).
@@ -127,10 +130,6 @@ pub const ENROLLED_REGISTRY: &str = "ca/enrolled";
 pub const AGENT_CERT: &str = "agent.crt";
 /// Taille maximale du registre (environ 30 000 enrolements).
 pub const MAX_REGISTRY_BYTES: u64 = 4 * 1024 * 1024;
-/// Delai pendant lequel un jeton echu reste signable (signature en retard
-/// sur la route d'enrolement). Meme valeur que `agents::enroll::ENROLL_GRACE`
-/// (tache 6) : une seule des deux constantes sera gardee a l'integration.
-pub const ENROLL_GRACE: std::time::Duration = std::time::Duration::from_secs(600);
 /// Taille maximale d'une demande ou d'une reponse. Une demande
 /// d'enrolement porte une CSR d'au plus [`pki::MAX_CSR_PEM_BYTES`] (4 Kio) :
 /// meme echappee en JSON (fins de ligne), elle reste sous 8 Kio.

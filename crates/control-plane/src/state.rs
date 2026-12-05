@@ -56,6 +56,9 @@ pub struct AppState {
     pub login_flights: crate::auth::rate_limit::LoginFlights,
     /// Mesures des agents diffusees en direct aux pages Monitoring.
     pub metrics: crate::domain::monitoring::live::MetricsHub,
+    /// Demandes d'enrolement deposees au signataire root, par serveur
+    /// (en memoire : un redemarrage fait seulement redeposer plus tot).
+    pub enrollments: crate::agents::enroll::Deposits,
 }
 
 impl AppState {
