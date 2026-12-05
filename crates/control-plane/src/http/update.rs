@@ -31,14 +31,25 @@
 //!   n'est lu que dans `/var/lib/ciphera` (`shared::update::REQUEST_DIR`) :
 //!   avec un autre `CIPHERA_DATA_DIR`, 503 `updates_unavailable`. En cas
 //!   d'echec, l'updater revient a la version et a la base d'avant : la
-//!   reponse le dit (`notice`).
+//!   reponse le dit (`notice`) ;
+//! - avancement (`update_status` de `GET /api/system/version`, et
+//!   `GET /api/system/update-status`, administrateur, lecture locale
+//!   seulement) : `/var/lib/ciphera/update-status.json`, ecrit par l'updater
+//!   (root, `root:ciphera 0640`) a chaque etape. Le dossier appartient au
+//!   compte `ciphera` : le fichier est une donnee non fiable (taille bornee,
+//!   lecture stricte, `detail` nettoye), rapprochee de la derniere demande
+//!   journalisee (`system.update.request`) : autre version, date anterieure
+//!   a la demande ou trop eloignee, ou plus de mise a jour depuis 35 min,
+//!   ignore.
 
 use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use api_types::system::{RequestUpdate, SystemVersion, UpdateRequested};
+use api_types::system::{
+    RequestUpdate, SystemUpdateStatus, SystemVersion, UpdateProgress, UpdateRequested, UpdateStep,
+};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{StatusCode, header};
@@ -48,7 +59,10 @@ use axum::{Json, Router};
 use serde_json::json;
 use shared::error::ApiError;
 use shared::latest::{MAX_LATEST_BYTES, embedded_pubkeys, verify_latest};
-use shared::update::{KEY_FILE, KeyError, REQUEST_FILE, UpdateRequest, Version, load_key};
+use shared::update::status::{STATUS_FILE, UpdateState, UpdateStatus, read_status};
+use shared::update::{
+    KEY_FILE, KeyError, MAX_SKEW_SECS, REQUEST_FILE, UpdateRequest, Version, load_key,
+};
 
 use crate::auth::{internal, rate_limit};
 use crate::http::client_ip::ClientIp;
@@ -70,6 +84,7 @@ const NOTICE: &str = "Mise à jour demandée. Le panneau redémarre pendant l'op
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/system/version", get(version))
+        .route("/api/system/update-status", get(update_status))
         .route("/api/system/update", post(request_update))
         .layer(DefaultBodyLimit::max(MAX_BODY))
 }
@@ -240,6 +255,84 @@ async fn version(State(state): State<AppState>, _auth: Admin) -> Result<Response
         latest_expired: latest.as_ref().is_some_and(|l| now >= l.expires),
         changelog_url: latest.and_then(|l| l.changelog_url),
         update_check_off: !enabled,
+        update_status: progress(&state, now).await?,
+    };
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response())
+}
+
+/// Delai au-dela duquel une etape non finale est perimee : l'updater tourne
+/// 30 min au plus (`TimeoutStartSec=30min`), plus une marge.
+const STATUS_STALE_SECS: u64 = 35 * 60;
+/// Ecart maximal entre la demande et une etape : demande acceptee 15 min
+/// (`MAX_AGE_SECS`), updater 30 min au plus, plus une marge.
+const STATUS_WINDOW_SECS: u64 = 50 * 60;
+
+/// `status` retenu s'il correspond a la derniere demande (`version` et date
+/// `requested_at`) : meme version, date dans
+/// `[requested_at - MAX_SKEW_SECS, requested_at + STATUS_WINDOW_SECS]`, pas
+/// dans le futur, et etape de moins de [`STATUS_STALE_SECS`].
+fn relevant(
+    status: UpdateStatus,
+    version: &str,
+    requested_at: u64,
+    now: u64,
+) -> Option<UpdateStatus> {
+    let fits = status.version == version
+        && status.at.saturating_add(MAX_SKEW_SECS) >= requested_at
+        && status.at <= requested_at.saturating_add(STATUS_WINDOW_SECS)
+        && status.at <= now.saturating_add(MAX_SKEW_SECS)
+        && now.saturating_sub(status.at) <= STATUS_STALE_SECS;
+    fits.then_some(status)
+}
+
+fn step(state: UpdateState) -> UpdateStep {
+    match state {
+        UpdateState::Requested => UpdateStep::Requested,
+        UpdateState::Downloading => UpdateStep::Downloading,
+        UpdateState::Verifying => UpdateStep::Verifying,
+        UpdateState::BackingUp => UpdateStep::BackingUp,
+        UpdateState::Installing => UpdateStep::Installing,
+        UpdateState::Restarting => UpdateStep::Restarting,
+        UpdateState::Stabilizing => UpdateStep::Stabilizing,
+        UpdateState::Done => UpdateStep::Done,
+        UpdateState::RolledBack => UpdateStep::RolledBack,
+        UpdateState::Refused => UpdateStep::Refused,
+    }
+}
+
+/// Avancement de la derniere demande du panneau (voir [`relevant`]).
+async fn progress(state: &AppState, now: u64) -> Result<Option<UpdateProgress>, ApiError> {
+    let last: Option<(Option<String>, i64)> = sqlx::query_as(
+        "SELECT detail->>'to', extract(epoch FROM at)::bigint FROM audit_events \
+         WHERE action = 'system.update.request' ORDER BY at DESC, id DESC LIMIT 1",
+    )
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| internal("derniere demande de mise a jour", e))?;
+    let Some((Some(version), requested_at)) = last else {
+        return Ok(None);
+    };
+    let path = state.update_request_dir.join(STATUS_FILE);
+    let status = tokio::task::spawn_blocking(move || read_status(&path))
+        .await
+        .map_err(|e| internal("avancement de la mise a jour", e))?;
+    let requested_at = u64::try_from(requested_at).unwrap_or(0);
+    Ok(status
+        .and_then(|s| relevant(s, &version, requested_at, now))
+        .map(|s| UpdateProgress {
+            version: s.version,
+            from: s.from,
+            state: step(s.state),
+            at: s.at,
+            detail: Some(s.detail).filter(|d| !d.is_empty()),
+        }))
+}
+
+/// `GET /api/system/update-status`
+async fn update_status(State(state): State<AppState>, _auth: Admin) -> Result<Response, ApiError> {
+    let now = state.clock.unix_secs() as u64;
+    let body = SystemUpdateStatus {
+        update_status: progress(&state, now).await?,
     };
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response())
 }
@@ -405,6 +498,41 @@ async fn read_capped(mut res: reqwest::Response, max: usize) -> Result<Vec<u8>, 
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn status(version: &str, state: UpdateState, at: u64) -> UpdateStatus {
+        UpdateStatus {
+            version: version.into(),
+            from: "v0.1.0".into(),
+            state,
+            at,
+            detail: String::new(),
+        }
+    }
+
+    /// Rapprochement avec la derniere demande : meme version, date dans la
+    /// fenetre de la demande, pas dans le futur, pas perimee.
+    #[test]
+    fn status_must_match_the_last_request() {
+        let req = 1_800_000_000;
+        let now = req + 60;
+        let ok = status("v0.2.0", UpdateState::Installing, req + 30);
+        assert!(relevant(ok.clone(), "v0.2.0", req, now).is_some());
+        // Autre version que la demande.
+        assert!(relevant(ok.clone(), "v0.3.0", req, now).is_none());
+        // Ecrit avant la demande (reste d'une mise a jour precedente).
+        let old = status("v0.2.0", UpdateState::Done, req - MAX_SKEW_SECS - 1);
+        assert!(relevant(old, "v0.2.0", req, now).is_none());
+        // Dans le futur.
+        let future = status("v0.2.0", UpdateState::Done, now + MAX_SKEW_SECS + 1);
+        assert!(relevant(future, "v0.2.0", req, now).is_none());
+        // Perime : plus rien depuis 35 min.
+        let stalled = status("v0.2.0", UpdateState::BackingUp, req + 10);
+        assert!(relevant(stalled.clone(), "v0.2.0", req, req + 10 + STATUS_STALE_SECS).is_some());
+        assert!(relevant(stalled, "v0.2.0", req, req + 11 + STATUS_STALE_SECS).is_none());
+        // Trop loin apres la demande.
+        let late = status("v0.2.0", UpdateState::Done, req + STATUS_WINDOW_SECS + 1);
+        assert!(relevant(late, "v0.2.0", req, req + STATUS_WINDOW_SECS + 2).is_none());
+    }
 
     /// Un serveur qui envoie un corps `chunked` sans fin : la lecture
     /// s'arrete a la limite au lieu de tout garder en memoire.

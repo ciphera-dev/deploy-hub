@@ -24,6 +24,8 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
+pub mod status;
+
 /// Dossier des demandes, surveille par `ciphera-updater.path` : le dossier
 /// de donnees par defaut du plan de controle (`CIPHERA_DATA_DIR`). Avec un
 /// autre dossier de donnees, les mises a jour par le panneau sont refusees.

@@ -36,6 +36,12 @@
 //!    la migrer ; ce qui a ete ecrit depuis la sauvegarde, au plus la duree
 //!    de la mise a jour, est perdu), puis nouveau redemarrage.
 //!
+//! Demande du panneau : chaque etape est ecrite dans
+//! `/var/lib/ciphera/update-status.json` (`root:ciphera 0640`, ecriture
+//! atomique), puis l'issue (`done`, `rolled_back` ou `refused`, avec une
+//! cause courte) ; une execution interrompue est notee a la reprise
+//! suivante. Le panneau suit ce fichier pendant la mise a jour.
+//!
 //! Retour a une version anterieure : `--version vX.Y.Z --allow-downgrade
 //! --restore-db <sauvegarde>`, en root ; la base est remise a la sauvegarde
 //! donnee avant le demarrage de l'ancien binaire. La sauvegarde doit etre
@@ -61,6 +67,7 @@ pub mod config;
 pub mod host;
 mod release;
 
+use std::cell::Cell;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -68,6 +75,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use shared::update::status::{STATUS_FILE, UpdateState, UpdateStatus, read_status, write_status};
 use shared::update::{
     KEY_FILE, KeyError, MAX_REQUEST_BYTES, REQUEST_FILE, RequestKey, UpdateRequest, Version,
 };
@@ -295,6 +303,9 @@ pub struct Paths {
     pub config_dir: PathBuf,
     /// Demande du plan de controle (`/var/lib/ciphera/update-request.json`).
     pub request: PathBuf,
+    /// Avancement d'une demande du panneau, a cote de la demande
+    /// (`/var/lib/ciphera/update-status.json`, `root:ciphera 0640`).
+    pub status: PathBuf,
     /// Etat de l'updater : journal, copies, telechargements
     /// (`/var/lib/ciphera-updater`, root, 0700).
     pub state_dir: PathBuf,
@@ -332,6 +343,9 @@ impl Paths {
             request: root
                 .join(shared::update::REQUEST_DIR.trim_start_matches('/'))
                 .join(REQUEST_FILE),
+            status: root
+                .join(shared::update::REQUEST_DIR.trim_start_matches('/'))
+                .join(STATUS_FILE),
             state_dir: root.join("var/lib/ciphera-updater"),
             backup_dir: root.join("var/backups/ciphera"),
             lock: root.join("run/ciphera/update.lock"),
@@ -590,12 +604,174 @@ fn io_err(what: &str) -> impl Fn(io::Error) -> UpdateError + '_ {
     move |e| UpdateError::Io(format!("{what} : {e}"))
 }
 
-/// Applique une mise a jour (voir la documentation du module).
+/// Avancement d'une demande du panneau, ecrit dans `update-status.json`
+/// ([`Paths::status`], `root:ciphera 0640`, voir
+/// [`shared::update::status`]) : chaque etape, puis l'issue. Seulement pour
+/// une demande du panneau ([`Mode::Request`]) ; une ecriture en echec
+/// n'arrete jamais la mise a jour. La cause ecrite est un texte court et
+/// fixe par type d'echec : jamais le message complet (chemins).
+struct Progress<'a> {
+    sys: &'a dyn System,
+    paths: &'a Paths,
+    on: bool,
+    /// Version visee et version de depart.
+    target: Cell<Option<(Version, Version)>>,
+    /// Derniere etape ecrite.
+    reached: Cell<Option<UpdateState>>,
+}
+
+impl<'a> Progress<'a> {
+    fn new(sys: &'a dyn System, paths: &'a Paths, on: bool) -> Self {
+        Progress {
+            sys,
+            paths,
+            on,
+            target: Cell::new(None),
+            reached: Cell::new(None),
+        }
+    }
+
+    fn begin(&self, to: Version, from: Version) {
+        self.target.set(Some((to, from)));
+    }
+
+    fn step(&self, state: UpdateState) {
+        self.reached.set(Some(state));
+        self.write(state, "");
+    }
+
+    fn write(&self, state: UpdateState, detail: &str) {
+        if !self.on {
+            return;
+        }
+        let Some((to, from)) = self.target.get() else {
+            return;
+        };
+        self.publish(&UpdateStatus::new(to, from, state, self.sys.now(), detail));
+    }
+
+    fn publish(&self, status: &UpdateStatus) {
+        let group = group_id(self.paths, SERVICE_GROUP);
+        if let Err(e) = write_status(&self.paths.status, status, group) {
+            eprintln!("attention : avancement pour le panneau non ecrit : {e}");
+        }
+    }
+
+    /// Avancement laisse non final par une execution interrompue (arret
+    /// brutal) : `rolled_back` si un journal a ete rejoue, sinon `refused`
+    /// (rien n'avait ete modifie). Quel que soit le mode.
+    fn interrupted(&self, recovered: bool) {
+        let Some(old) = read_status(&self.paths.status) else {
+            return;
+        };
+        if old.state.is_final() {
+            return;
+        }
+        let (Ok(to), Ok(from)) = (old.version.parse(), old.from.parse()) else {
+            return;
+        };
+        let (state, detail) = if recovered {
+            (
+                UpdateState::RolledBack,
+                "Mise à jour interrompue (arrêt brutal) : version précédente remise en place.",
+            )
+        } else {
+            (
+                UpdateState::Refused,
+                "Mise à jour interrompue avant toute modification.",
+            )
+        };
+        self.publish(&UpdateStatus::new(to, from, state, self.sys.now(), detail));
+    }
+
+    fn finish(&self, result: &Result<Outcome, UpdateError>) {
+        let (state, detail) = match result {
+            Ok(Outcome::Updated { .. }) => (UpdateState::Done, ""),
+            Ok(_) => return,
+            Err(e) => self.failure(e),
+        };
+        self.write(state, detail);
+    }
+
+    fn failure(&self, e: &UpdateError) -> (UpdateState, &'static str) {
+        let reached = self.reached.get();
+        let modified = matches!(
+            reached,
+            Some(UpdateState::Installing | UpdateState::Restarting | UpdateState::Stabilizing)
+        );
+        let refused = UpdateState::Refused;
+        let rolled_back = UpdateState::RolledBack;
+        match e {
+            UpdateError::Ignored(_) => (
+                refused,
+                "Demande refusée par l'updater (signature ou date invalide) : rien n'a été modifié.",
+            ),
+            UpdateError::Refused(_) if reached == Some(UpdateState::Verifying) => (
+                refused,
+                "Outil requis absent de la machine (voir journalctl -u ciphera-updater.service) : \
+                 rien n'a été modifié.",
+            ),
+            UpdateError::Refused(_) => (
+                refused,
+                "Version refusée (pas plus récente que la version installée) : rien n'a été modifié.",
+            ),
+            UpdateError::Verification(_) => (
+                refused,
+                "Release invalide (téléchargement, signature ou empreinte) : rien n'a été modifié.",
+            ),
+            UpdateError::Backup(_) => (
+                refused,
+                "Sauvegarde de la base impossible : rien n'a été modifié.",
+            ),
+            UpdateError::RolledBack(_) => match reached {
+                Some(UpdateState::Stabilizing) => (
+                    rolled_back,
+                    "Services instables après le redémarrage : version précédente remise en \
+                     place, base restaurée.",
+                ),
+                Some(UpdateState::Restarting) => (
+                    rolled_back,
+                    "Le panneau ne répondait pas après le redémarrage : version précédente \
+                     remise en place, base restaurée.",
+                ),
+                _ => (
+                    rolled_back,
+                    "Échec de l'installation : version précédente remise en place.",
+                ),
+            },
+            UpdateError::Io(_) if modified => (
+                rolled_back,
+                "Erreur pendant l'installation : voir journalctl -u ciphera-updater.service.",
+            ),
+            UpdateError::Io(_) => (
+                refused,
+                "Erreur locale avant l'installation (voir journalctl -u \
+                 ciphera-updater.service) : rien n'a été modifié.",
+            ),
+        }
+    }
+}
+
+/// Applique une mise a jour (voir la documentation du module). Une demande
+/// du panneau ecrit son avancement ([`Progress`]).
 pub fn run(
     mode: Mode,
     sys: &dyn System,
     paths: &Paths,
     sources: &Sources,
+) -> Result<Outcome, UpdateError> {
+    let progress = Progress::new(sys, paths, matches!(mode, Mode::Request));
+    let result = run_with(mode, sys, paths, sources, &progress);
+    progress.finish(&result);
+    result
+}
+
+fn run_with(
+    mode: Mode,
+    sys: &dyn System,
+    paths: &Paths,
+    sources: &Sources,
+    progress: &Progress,
 ) -> Result<Outcome, UpdateError> {
     // 1. Version demandee.
     let live = !matches!(mode, Mode::Recover);
@@ -627,7 +803,7 @@ pub fn run(
             let _ = fs::remove_dir_all(&dir);
             (Some(latest?), false, None)
         }
-        Mode::Request => (read_request(sys, paths)?, false, None),
+        Mode::Request => (read_request(sys, paths, progress)?, false, None),
         Mode::Recover => (None, false, None),
     };
     let given = match (allow_downgrade, target) {
@@ -640,6 +816,7 @@ pub fn run(
         _ => None,
     };
     if let Some(to) = target {
+        progress.begin(to, installed(paths));
         check_newer(installed(paths), to, allow_downgrade)?;
     }
 
@@ -665,6 +842,7 @@ pub fn run(
         restore(sys, paths, live)?;
         recovered = true;
     }
+    progress.interrupted(recovered);
     let Some(to) = target else {
         return Ok(if recovered {
             Outcome::Recovered
@@ -673,14 +851,26 @@ pub fn run(
         });
     };
     let from = installed(paths);
+    progress.begin(to, from);
     check_newer(from, to, allow_downgrade)?;
+    progress.step(UpdateState::Requested);
 
     // 4. Telechargement et verification, sans rien modifier.
     let staging = paths.state_dir.join(STAGING);
     reset_dir(&staging)?;
+    progress.step(UpdateState::Downloading);
     let staged = release::fetch(sys, &staging, sources, to).map_err(UpdateError::Verification);
-    let result =
-        staged.and_then(|staged| install(sys, paths, &staging, &staged, from, to, given.as_ref()));
+    let result = staged.and_then(|staged| {
+        install(
+            sys,
+            paths,
+            &staging,
+            &staged,
+            (from, to),
+            given.as_ref(),
+            progress,
+        )
+    });
     let _ = fs::remove_dir_all(&staging);
     result
 }
@@ -978,9 +1168,9 @@ fn install(
     paths: &Paths,
     staging: &Path,
     staged: &release::Staged,
-    from: Version,
-    to: Version,
+    (from, to): (Version, Version),
     given: Option<&GivenDump>,
+    progress: &Progress,
 ) -> Result<Outcome, UpdateError> {
     // Retour arriere : la sauvegarde donnee porte les migrations de la
     // release visee.
@@ -998,6 +1188,7 @@ fn install(
     // Outils de l'hote appeles par les nouvelles unites (`nft` pour le
     // filtrage des builds) : absents, l'unite ne demarrerait pas. Refus
     // avant toute modification.
+    progress.step(UpdateState::Verifying);
     check_host_tools(paths, staged)?;
     // Services en marche avant la mise a jour : ils doivent tourner de
     // nouveau, sur les nouveaux binaires, et rester stables.
@@ -1006,6 +1197,7 @@ fn install(
         .map_err(io_err("etat des services"))?;
 
     // 5. Sauvegarde de la base, puis anciennes sauvegardes retirees.
+    progress.step(UpdateState::BackingUp);
     let dump = backup(sys, paths, from)?;
     let mut keep = vec![dump.as_path()];
     keep.extend(given.map(|g| g.path.as_path()));
@@ -1021,6 +1213,7 @@ fn install(
     let (units, change) = unit_changes(sys, paths, staged)?;
     let apparmor = apparmor_source(sys, paths, staged);
     let plan = plan(paths, staged, apparmor, &version_file, &units_file);
+    progress.step(UpdateState::Installing);
     if let Err(e) = replace(paths, &plan, from, to, &dump, &units) {
         if paths.state_dir.join(JOURNAL).exists()
             && let Err(r) = restore(sys, paths, true)
@@ -1065,8 +1258,12 @@ fn install(
     // Succes : panneau servi et base jointe, puis chaque service qui
     // tournait avant relance sur les nouveaux binaires et stable.
     let s = HEALTH_TIMEOUT.as_secs();
+    progress.step(UpdateState::Restarting);
     let verdict = match sys.restart_services() {
-        Ok(()) if sys.wait_healthy(HEALTH_TIMEOUT) => sys.services_settled(&running, SETTLE_WINDOW),
+        Ok(()) if sys.wait_healthy(HEALTH_TIMEOUT) => {
+            progress.step(UpdateState::Stabilizing);
+            sys.services_settled(&running, SETTLE_WINDOW)
+        }
         Ok(()) => Err(format!(
             "/api/health ne repond pas (ou sans la base) en {s} s"
         )),
@@ -1284,7 +1481,11 @@ fn request_key(paths: &Paths) -> Result<RequestKey, UpdateError> {
 /// Lit puis retire la demande ; `None` sans demande. La cle des demandes
 /// est creee si elle manque, meme sans demande : lancer l'updater
 /// (`systemctl start ciphera-updater.service`) suffit a la poser.
-fn read_request(sys: &dyn System, paths: &Paths) -> Result<Option<Version>, UpdateError> {
+fn read_request(
+    sys: &dyn System,
+    paths: &Paths,
+    progress: &Progress,
+) -> Result<Option<Version>, UpdateError> {
     let key = request_key(paths);
     let bytes = match open_request(&paths.request) {
         Ok(mut file) => {
@@ -1316,6 +1517,13 @@ fn read_request(sys: &dyn System, paths: &Paths) -> Result<Option<Version>, Upda
     };
     let key = key?;
     UpdateRequest::from_json(&bytes)
+        .inspect(|req| {
+            // Version annoncee, non verifiee : sert seulement a rapprocher un
+            // refus de la demande du panneau.
+            if let Ok(to) = req.version.parse() {
+                progress.begin(to, installed(paths));
+            }
+        })
         .and_then(|req| req.verify(&*key, sys.now()))
         .map(Some)
         .map_err(|e| UpdateError::Ignored(e.to_string()))

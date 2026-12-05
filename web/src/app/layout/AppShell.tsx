@@ -9,6 +9,8 @@ import { ServerError } from "@/app/errors/ServerError";
 import { MUTATION_ERROR_MESSAGES, fatalError, mutationErrors, useFatalError } from "@/app/errors/fatal-error-store";
 import { useToast } from "@/design-system";
 import { fetchMe, logout, ME_QUERY_KEY, MFA_PENDING } from "@/features/auth/api";
+import { useRunningUpdate } from "@/features/settings/update/update-store";
+import { UpdateHost } from "@/features/settings/update/UpdateHost";
 import { WORKSPACE_QUERY_KEY, type Workspace } from "@/features/workspace/api";
 import { applyTheme, useThemePreview } from "@/features/workspace/theme";
 import { useWorkspace, WorkspaceList } from "@/features/workspace/WorkspaceMenu";
@@ -35,6 +37,8 @@ export function AppShell() {
   const router = useRouter();
   const queryClient = useQueryClient();
   const fatal = useFatalError();
+  // Mise a jour en cours : tout le shell est inerte sous l'ecran d'attente (UpdateHost).
+  const updating = !!useRunningUpdate();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const title = useMatches({ select: (m) => m.findLast((x) => x.staticData.title)?.staticData.title });
   const mobile = useMedia(MOBILE_QUERY);
@@ -122,7 +126,7 @@ export function AppShell() {
   else if (fatal === "server") body = <ServerError onRetry={retry} />;
 
   return (
-    <div ref={shellRef} className="app-shell" style={{ display: "flex", flexDirection: "column", height: "100dvh" }}>
+    <div ref={shellRef} className="app-shell" inert={updating || undefined} style={{ display: "flex", flexDirection: "column", height: "100dvh" }}>
       <AppHeader
         user={user}
         collapsed={collapsed}
@@ -173,7 +177,7 @@ export function AppShell() {
             <AppSidebar user={user} collapsed={collapsed} onLogout={() => signOut.mutate()} />
           </div>
         )}
-        <main style={{ flex: 1, minWidth: 0, overflowY: "auto", overflowX: "hidden" }}>
+        <main tabIndex={-1} style={{ flex: 1, minWidth: 0, overflowY: "auto", overflowX: "hidden", outline: "none" }}>
           <div style={{ maxWidth: 1180, margin: "0 auto", padding: "14px 8px 0" }}>
             {title && !fatal && <DashboardHeader title={title} />}
             {body}
@@ -182,6 +186,7 @@ export function AppShell() {
       </div>
       {mobile && <MobileTabBar moreRef={moreRef} moreOpen={drawerOpen} onMore={() => setDrawerOpen(true)} />}
       {editing && workspace && <WorkspaceModal workspace={workspace} onClose={() => setEditing(false)} onSaved={onWorkspaceSaved} returnFocus={switcherRef} />}
+      <UpdateHost />
     </div>
   );
 }

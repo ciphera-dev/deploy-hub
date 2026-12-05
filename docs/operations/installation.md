@@ -96,3 +96,34 @@ Sur le serveur, avec la configuration du service (`sudo ciphera admin <commande>
 | `rotate-ca [--status \| --finish]` | rotation de l'autorité de certification de l'instance |
 
 Mises à jour : `sudo ciphera-cli updater --latest` (dernière version publiée, signature vérifiée) ou `--version vX.Y.Z` ; le retour à une version antérieure exige `--allow-downgrade --restore-db <sauvegarde.sql.zst>`.
+
+## Mettre à jour Ciphera
+
+### Depuis le panneau
+
+Quand une version plus récente est publiée, une pastille « Mise à jour » apparaît dans la barre latérale (sur mobile : sur l'onglet « Plus ») des administrateurs. Elle mène à Paramètres › Général, carte « Version de Ciphera ».
+
+- Seul le **propriétaire** peut lancer la mise à jour : bouton « Mettre à jour vers vX.Y.Z », puis son mot de passe. Les autres administrateurs voient « Seul le propriétaire peut lancer la mise à jour ».
+- Le panneau dépose une demande signée (`/var/lib/ciphera/update-request.json`). `ciphera-updater.service` (root) la vérifie, télécharge et vérifie la release (minisign, SHA-256), sauvegarde la base, installe, redémarre les services et contrôle leur stabilité.
+- Pendant ce temps, un écran d'attente couvre le panneau et affiche l'étape en cours : Téléchargement, Vérification, Sauvegarde, Installation, Redémarrage, Vérification de stabilité. L'updater les écrit dans `/var/lib/ciphera/update-status.json` (`root:ciphera 0640`). Recharger la page ou ouvrir un second onglet reprend l'attente.
+- Succès : la page se recharge sur la nouvelle version. Échec : l'updater revient à la version et à la base d'avant, et l'écran en donne la cause. Le détail est dans `sudo journalctl -u ciphera-updater.service`.
+- Sans réponse du serveur pendant 5 minutes, l'écran l'indique et propose de réessayer. État des services : `sudo systemctl status ciphera ciphera-updater`.
+
+### En ligne de commande
+
+`sudo ciphera-cli updater --latest` (dernière version publiée, signature vérifiée) ou `--version vX.Y.Z`. Le retour à une version antérieure exige `--allow-downgrade --restore-db <sauvegarde.sql.zst>`. Une mise à jour lancée ainsi n'écrit pas d'avancement pour le panneau.
+
+### Vérification des nouvelles versions
+
+Le panneau lit `latest.json` et sa signature sur le site des releases : deux requêtes GET, sans aucune donnée de l'instance, résultat gardé 6 heures. Pour la couper :
+
+- dans le panneau : Paramètres › Général, interrupteur « Vérifier les nouvelles versions » (administrateur) ;
+- sur le serveur : `CIPHERA_UPDATE_CHECK=0` dans `/etc/ciphera/ciphera.env`, puis `sudo systemctl restart ciphera`. Ce réglage l'emporte sur l'interrupteur.
+
+Coupée, le panneau ne contacte rien et n'affiche ni pastille ni dernière version.
+
+### Note de mise à niveau : vérification activée par défaut
+
+À partir de la version qui suit v0.1.3, la vérification des nouvelles versions est **activée par défaut**, y compris sur une instance existante mise à jour. Avant, elle était désactivée tant que `CIPHERA_UPDATE_CHECK=1` n'était pas posé.
+
+Pour garder une instance sans aucune requête sortante vers le site des releases, posez `CIPHERA_UPDATE_CHECK=0` avant la mise à jour, ou coupez l'interrupteur juste après.

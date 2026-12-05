@@ -7,8 +7,9 @@ import { FormError } from "@/features/auth/ui";
 
 import { fetchGeneral, fetchSystemVersion, GENERAL_QUERY_KEY, requestUpdate, saveGeneral, SYSTEM_VERSION_PREFIX, SYSTEM_VERSION_QUERY_KEY, type UpdateRequested } from "../api";
 import { Card, Note, Pill, Row } from "../ui";
-import { UpdateOverlay } from "../update/UpdateOverlay";
+import { runningUpdate, useRunningUpdate } from "../update/update-store";
 import { isNewer } from "../update/version";
+import { isFinalStep } from "../update/watch";
 
 export { isNewer };
 
@@ -129,14 +130,15 @@ function CheckToggle() {
  * (coupee, injoignable, signature invalide) : « Non vérifiée ».
  */
 export function UpdateStatus() {
-  const client = useQueryClient();
   const role = useRole();
   const query = useQuery({ queryKey: SYSTEM_VERSION_QUERY_KEY, queryFn: fetchSystemVersion });
   const [confirming, setConfirming] = useState(false);
-  const [running, setRunning] = useState<{ from: string; to: string; notice: string } | null>(null);
+  const running = useRunningUpdate();
   if (!query.data) return null;
-  const { current, latest, latest_expired, changelog_url, update_check_off } = query.data;
+  const { current, latest, latest_expired, changelog_url, update_check_off, update_status } = query.data;
   const newer = latest ? isNewer(latest, current) : false;
+  // Demande acceptee (ici, dans un autre onglet, ou en cours sur le serveur) : pas de seconde demande.
+  const inProgress = !!running || (!!update_status && !isFinalStep(update_status.state));
   return (
     <Card title="Version de Ciphera" desc="Version installée et dernière version publiée, lue dans les métadonnées signées des releases.">
       <Row t="Version installée" first>
@@ -170,8 +172,8 @@ export function UpdateStatus() {
       {latest && newer && (
         <Row t="Mise à jour" d="Téléchargée, vérifiée (signature et SHA-256) puis installée par l'updater du serveur, base sauvegardée avant.">
           {role === "owner" ? (
-            <Button variant="inverse" icon="Download" onClick={() => setConfirming(true)}>
-              {`Mettre à jour vers ${latest}`}
+            <Button variant="inverse" icon={inProgress ? "Loader" : "Download"} disabled={inProgress} aria-busy={inProgress || undefined} data-update-action="" onClick={() => setConfirming(true)}>
+              {inProgress ? "Mise à jour en cours…" : `Mettre à jour vers ${latest}`}
             </Button>
           ) : (
             <span style={{ font: "400 12px/1.4 var(--font-sans)", color: "var(--text-subtle)" }}>Seul le propriétaire peut lancer la mise à jour</span>
@@ -191,18 +193,8 @@ export function UpdateStatus() {
           onClose={() => setConfirming(false)}
           onAccepted={(r) => {
             setConfirming(false);
-            setRunning({ from: current, to: r.version, notice: r.notice });
-          }}
-        />
-      )}
-      {running && (
-        <UpdateOverlay
-          from={running.from}
-          to={running.to}
-          notice={running.notice}
-          onClose={() => {
-            setRunning(null);
-            void client.invalidateQueries({ queryKey: SYSTEM_VERSION_PREFIX });
+            // Ecran d'attente rendu par le shell (UpdateHost), au-dessus de tout le panneau.
+            runningUpdate.start({ from: current, to: r.version, notice: r.notice });
           }}
         />
       )}

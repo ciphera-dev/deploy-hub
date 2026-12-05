@@ -30,6 +30,56 @@ pub struct SystemVersion {
     /// cache n'est rendue.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub update_check_off: bool,
+    /// Avancement de la derniere mise a jour demandee depuis le panneau,
+    /// ecrit par l'updater (`update-status.json`). Absent sans demande, ou
+    /// si le fichier est absent, illisible, trop long, d'une autre version
+    /// que la derniere demande, ou trop ancien.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_status: Option<UpdateProgress>,
+}
+
+/// Etape d'une mise a jour demandee depuis le panneau.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateStep {
+    Requested,
+    Downloading,
+    Verifying,
+    BackingUp,
+    Installing,
+    Restarting,
+    Stabilizing,
+    /// Nouvelle version en place et stable.
+    Done,
+    /// Nouvelle version retiree, version precedente remise (cause dans
+    /// `detail`).
+    RolledBack,
+    /// Refusee avant toute modification (version, HMAC, signature).
+    Refused,
+}
+
+/// Avancement ecrit par l'updater, rapproche de la derniere demande.
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct UpdateProgress {
+    /// Version visee (`vX.Y.Z`).
+    pub version: String,
+    /// Version de depart (`vX.Y.Z`).
+    pub from: String,
+    pub state: UpdateStep,
+    /// Date de l'etape (secondes Unix).
+    pub at: u64,
+    /// Cause courte d'un echec (texte brut, 200 caracteres au plus, sans
+    /// caractere de controle ni invisible).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Reponse de `GET /api/system/update-status`.
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct SystemUpdateStatus {
+    /// Voir [`SystemVersion::update_status`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_status: Option<UpdateProgress>,
 }
 
 /// Corps de `POST /api/system/update`.
@@ -76,6 +126,22 @@ pub struct UpdateRequested {
 )]
 #[allow(dead_code)]
 pub fn get_system_version() {}
+
+/// Avancement de la derniere mise a jour demandee depuis le panneau
+/// (administrateur) : lecture locale seulement, sans contacter les
+/// releases ; interroge par le panneau pendant une mise a jour.
+#[utoipa::path(
+    get,
+    path = "/api/system/update-status",
+    tag = "system",
+    responses(
+        (status = 200, description = "Avancement", body = SystemUpdateStatus),
+        (status = 401, description = "Session absente"),
+        (status = 403, description = "Administrateur requis"),
+    )
+)]
+#[allow(dead_code)]
+pub fn get_update_status() {}
 
 /// Demande une mise a jour de Ciphera : proprietaire, re-authentification
 /// par mot de passe. La demande signee est deposee pour l'updater (root),

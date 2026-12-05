@@ -5408,6 +5408,38 @@
         ]
       }
     },
+    "/api/system/update-status": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Avancement de la derniere mise a jour demandee depuis le panneau\n(administrateur) : lecture locale seulement, sans contacter les\nreleases ; interroge par le panneau pendant une mise a jour.",
+        "operationId": "get_update_status",
+        "responses": {
+          "200": {
+            "description": "Avancement",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SystemUpdateStatus"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Session absente"
+          },
+          "403": {
+            "description": "Administrateur requis"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/api/system/version": {
       "get": {
         "tags": [
@@ -10433,6 +10465,23 @@
         },
         "additionalProperties": false
       },
+      "SystemUpdateStatus": {
+        "type": "object",
+        "description": "Reponse de `GET /api/system/update-status`.",
+        "properties": {
+          "update_status": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UpdateProgress",
+                "description": "Voir [`SystemVersion::update_status`]."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
       "SystemVersion": {
         "type": "object",
         "description": "Reponse de `GET /api/system/version`.",
@@ -10465,6 +10514,17 @@
           "update_check_off": {
             "type": "boolean",
             "description": "Verification coupee (interrupteur du panneau ou\n`CIPHERA_UPDATE_CHECK=0`) : rien n'est contacte, aucune version en\ncache n'est rendue."
+          },
+          "update_status": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UpdateProgress",
+                "description": "Avancement de la derniere mise a jour demandee depuis le panneau,\necrit par l'updater (`update-status.json`). Absent sans demande, ou\nsi le fichier est absent, illisible, trop long, d'une autre version\nque la derniere demande, ou trop ancien."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -10955,6 +11015,42 @@
         },
         "additionalProperties": false
       },
+      "UpdateProgress": {
+        "type": "object",
+        "description": "Avancement ecrit par l'updater, rapproche de la derniere demande.",
+        "required": [
+          "version",
+          "from",
+          "state",
+          "at"
+        ],
+        "properties": {
+          "at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Date de l'etape (secondes Unix).",
+            "minimum": 0
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cause courte d'un echec (texte brut, 200 caracteres au plus, sans\ncaractere de controle ni invisible)."
+          },
+          "from": {
+            "type": "string",
+            "description": "Version de depart (`vX.Y.Z`)."
+          },
+          "state": {
+            "$ref": "#/components/schemas/UpdateStep"
+          },
+          "version": {
+            "type": "string",
+            "description": "Version visee (`vX.Y.Z`)."
+          }
+        }
+      },
       "UpdateProject": {
         "type": "object",
         "description": "Corps de `PATCH /api/projects/{id}` : seuls les champs presents changent.",
@@ -11037,6 +11133,22 @@
           }
         },
         "additionalProperties": false
+      },
+      "UpdateStep": {
+        "type": "string",
+        "description": "Etape d'une mise a jour demandee depuis le panneau.",
+        "enum": [
+          "requested",
+          "downloading",
+          "verifying",
+          "backing_up",
+          "installing",
+          "restarting",
+          "stabilizing",
+          "done",
+          "rolled_back",
+          "refused"
+        ]
       },
       "UpdateWorkspace": {
         "type": "object",

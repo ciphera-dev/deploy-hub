@@ -3,6 +3,8 @@ import { RouterProvider } from "@tanstack/react-router";
 
 import { ToastProvider } from "@/design-system";
 
+import { runningUpdate } from "@/features/settings/update/update-store";
+
 import { fatalError, mutationErrors } from "./errors/fatal-error-store";
 import { setSessionExpiredHandler } from "@/lib/api/session";
 import { createQueryClient } from "./query-client";
@@ -20,7 +22,11 @@ export function createAppQueryClient(target: AppRouter): QueryClient {
   };
   const client: QueryClient = createQueryClient({
     onUnauthorized: expire,
-    onFatal: (kind) => fatalError.set(kind),
+    // Pendant une mise a jour, le panneau redemarre : les coupures attendues (reseau, 502/503)
+    // ne remplacent pas la page ; l'ecran d'attente suit lui-meme le serveur.
+    onFatal: (kind) => {
+      if (!runningUpdate.get()) fatalError.set(kind);
+    },
     onMutationError: (kind) => mutationErrors.notify(kind),
   });
   // Les formulaires qui appellent l'API directement (mot de passe redemande) signalent

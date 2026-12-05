@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use ciphera_cli::updater::{self, Limit, Mode, Outcome, Paths, Sources, System, UpdateError};
 use sha2::{Digest, Sha256};
+use shared::update::status::{UpdateState, UpdateStatus, read_status};
 use shared::update::{KEY_FILE, UpdateRequest, Version};
 
 const TARGET: &str = "x86_64-unknown-linux-musl";
@@ -232,6 +233,10 @@ struct Mock {
     /// `restore.sql` observe a chaque arret des services : evenement
     /// `restore.sql <octets>` s'il existe a ce moment.
     watch_restore_sql: Option<PathBuf>,
+    /// Avancement pour le panneau (`update-status.json`), lu a chaque appel
+    /// au systeme : etats successifs observes (sans repetition).
+    status: Option<PathBuf>,
+    seen: Mutex<Vec<String>>,
 }
 
 /// Base simulee : schema (numero de migration) et donnees.
@@ -347,8 +352,25 @@ impl Mock {
             bin_dir: env.paths.bin_dir.clone(),
             backup_dir: env.paths.backup_dir.clone(),
             apparmor_major: Some(4),
+            status: Some(env.paths.status.clone()),
             ..Mock::default()
         }
+    }
+
+    /// Note l'etat ecrit dans `update-status.json`, s'il a change.
+    fn see(&self) {
+        let Some(path) = &self.status else { return };
+        let Some(s) = read_status(path) else { return };
+        let state = serde_json::to_value(s.state).unwrap();
+        let state = state.as_str().unwrap().to_string();
+        let mut seen = self.seen.lock().unwrap();
+        if seen.last() != Some(&state) {
+            seen.push(state);
+        }
+    }
+
+    fn seen(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
     }
 
     fn events(&self) -> Vec<String> {
@@ -375,6 +397,7 @@ impl System for Mock {
     /// Sert le fichier tel quel, sans appliquer la borne : l'updater
     /// reverifie la taille du fichier obtenu.
     fn download(&self, url: &str, dest: &Path, limit: Limit) -> std::io::Result<()> {
+        self.see();
         self.events.lock().unwrap().push(format!("download {url}"));
         self.limits.lock().unwrap().push((url.to_string(), limit));
         let data = self.files.lock().unwrap().get(url).cloned();
@@ -385,6 +408,7 @@ impl System for Mock {
     }
 
     fn pg_dump(&self, dest: &Path) -> std::io::Result<()> {
+        self.see();
         let n = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_active.fetch_max(n, Ordering::SeqCst);
         self.events.lock().unwrap().push("pg_dump".into());
@@ -428,6 +452,7 @@ impl System for Mock {
     /// Demarre le `ciphera` installe : il migre la base vers son schema, ou
     /// refuse de demarrer sur un schema plus recent que le sien.
     fn restart_services(&self) -> std::io::Result<()> {
+        self.see();
         self.events.lock().unwrap().push("restart".into());
         if let Some((paths, sources)) = self.recover_on_restart.clone() {
             // systemctl restart attend la fin de l'unite de reprise : elle
@@ -501,12 +526,14 @@ impl System for Mock {
     }
 
     fn wait_healthy(&self, timeout: Duration) -> bool {
+        self.see();
         assert_eq!(timeout, Duration::from_secs(60));
         self.events.lock().unwrap().push("health".into());
         self.healthy
     }
 
     fn running_services(&self) -> std::io::Result<Vec<(String, String)>> {
+        self.see();
         Ok(vec![
             ("ciphera.service".into(), "avant".into()),
             ("ciphera-proxy.service".into(), "avant".into()),
@@ -518,6 +545,7 @@ impl System for Mock {
         before: &[(String, String)],
         window: Duration,
     ) -> Result<(), String> {
+        self.see();
         assert_eq!(window, updater::SETTLE_WINDOW);
         assert_eq!(before.len(), 2);
         self.events.lock().unwrap().push("settled".into());
@@ -536,12 +564,14 @@ impl System for Mock {
     }
 
     fn apply_units(&self, change: &updater::UnitChange) -> std::io::Result<()> {
+        self.see();
         self.events.lock().unwrap().push("units".into());
         self.unit_changes.lock().unwrap().push(change.clone());
         Ok(())
     }
 
     fn post_install(&self, from: Version, to: Version) -> std::io::Result<()> {
+        self.see();
         // Lance sur le nouveau binaire, deja en place.
         let bin = std::fs::read(self.bin_dir.join("ciphera-cli"))?;
         assert_eq!(bin, binary("ciphera-cli", to));
@@ -560,6 +590,7 @@ impl System for Mock {
     }
 
     fn now(&self) -> u64 {
+        self.see();
         NOW
     }
 }
@@ -2358,4 +2389,186 @@ fn expired_latest_warns_not_blocks() {
         "{r:?}"
     );
     assert_eq!(env.installed(), "v0.2.0");
+}
+
+// --- avancement pour le panneau (update-status.json) ------------------------
+
+fn final_status(env: &Env) -> UpdateStatus {
+    read_status(&env.paths.status).expect("update-status.json lisible")
+}
+
+/// Demande du panneau reussie : chaque etape est ecrite dans l'ordre, puis
+/// `done` seulement une fois la stabilite acquise.
+#[test]
+fn panel_update_reports_each_step_then_done() {
+    let env = env();
+    env.write_request(&UpdateRequest::sign(v("v0.2.0"), NOW, &env.key));
+    let sys = Mock::new(&env, true);
+    let r = updater::run(Mode::Request, &sys, &env.paths, &env.sources);
+    assert!(matches!(r, Ok(Outcome::Updated { .. })), "{r:?}");
+    assert_eq!(
+        sys.seen(),
+        [
+            "requested",
+            "downloading",
+            "verifying",
+            "backing_up",
+            "installing",
+            "restarting",
+            "stabilizing"
+        ]
+    );
+    assert_eq!(
+        final_status(&env),
+        UpdateStatus {
+            version: "v0.2.0".into(),
+            from: "v0.1.0".into(),
+            state: UpdateState::Done,
+            at: NOW,
+            detail: String::new(),
+        }
+    );
+}
+
+/// Services instables pendant la fenetre de stabilite : `rolled_back`, avec
+/// une cause courte, sans chemin (le message complet cite la sauvegarde).
+#[test]
+fn unstable_services_report_rolled_back_with_a_short_cause() {
+    let env = env();
+    env.write_request(&UpdateRequest::sign(v("v0.2.0"), NOW, &env.key));
+    let sys = Mock {
+        unsettled: Some("ciphera-proxy.service redemarre en boucle".into()),
+        ..Mock::new(&env, true)
+    };
+    let r = updater::run(Mode::Request, &sys, &env.paths, &env.sources);
+    assert!(matches!(r, Err(UpdateError::RolledBack(_))), "{r:?}");
+    assert_eq!(sys.seen().last().map(String::as_str), Some("stabilizing"));
+    let s = final_status(&env);
+    assert_eq!(s.state, UpdateState::RolledBack);
+    assert_eq!((s.version.as_str(), s.from.as_str()), ("v0.2.0", "v0.1.0"));
+    assert!(s.detail.contains("stab"), "{}", s.detail);
+    assert!(
+        !s.detail.contains('/'),
+        "chemin dans la cause : {}",
+        s.detail
+    );
+    env.assert_untouched();
+
+    // Panneau muet apres le redemarrage : meme etat, autre cause.
+    let env = self::env();
+    env.write_request(&UpdateRequest::sign(v("v0.2.0"), NOW, &env.key));
+    let sys = Mock::new(&env, false);
+    let r = updater::run(Mode::Request, &sys, &env.paths, &env.sources);
+    assert!(matches!(r, Err(UpdateError::RolledBack(_))), "{r:?}");
+    let s = final_status(&env);
+    assert_eq!(s.state, UpdateState::RolledBack);
+    assert!(
+        !s.detail.is_empty() && !s.detail.contains('/'),
+        "{}",
+        s.detail
+    );
+}
+
+/// Refus immediat (HMAC, version, signature de la release) : `refused`
+/// ecrit aussitot, rien n'est modifie.
+#[test]
+fn immediate_refusals_are_reported_at_once() {
+    // HMAC faux : la version annoncee (non verifiee) sert a rapprocher.
+    let env = env();
+    env.write_request(&UpdateRequest::sign(v("v0.2.0"), NOW, &[9u8; 32]));
+    let sys = Mock::new(&env, true);
+    let r = updater::run(Mode::Request, &sys, &env.paths, &env.sources);
+    assert!(matches!(r, Err(UpdateError::Ignored(_))), "{r:?}");
+    let s = final_status(&env);
+    assert_eq!(s.state, UpdateState::Refused);
+    assert_eq!(s.version, "v0.2.0");
+    assert!(!s.detail.is_empty());
+    assert_eq!(sys.count("download"), 0);
+
+    // Version pas superieure a l'installee.
+    let env = self::env();
+    env.write_request(&UpdateRequest::sign(v("v0.0.9"), NOW, &env.key));
+    let sys = Mock::new(&env, true);
+    let r = updater::run(Mode::Request, &sys, &env.paths, &env.sources);
+    assert!(matches!(r, Err(UpdateError::Refused(_))), "{r:?}");
+    let s = final_status(&env);
+    assert_eq!(
+        (s.state, s.version.as_str()),
+        (UpdateState::Refused, "v0.0.9")
+    );
+
+    // Release mal signee : refusee pendant le telechargement, avant toute
+    // sauvegarde.
+    let env = self::env();
+    env.write_request(&UpdateRequest::sign(v("v0.2.0"), NOW, &env.key));
+    let mut sys = Mock::new(&env, true);
+    let sums = format!("{BASE}/releases/v0.2.0/SHA256SUMS");
+    let data = env.files[&sums].clone();
+    sys.files
+        .get_mut()
+        .unwrap()
+        .insert(format!("{sums}.minisig"), sign(&keys(), &data));
+    let r = updater::run(Mode::Request, &sys, &env.paths, &env.sources);
+    assert!(matches!(r, Err(UpdateError::Verification(_))), "{r:?}");
+    assert!(!sys.seen().contains(&"backing_up".to_string()));
+    let s = final_status(&env);
+    assert_eq!(s.state, UpdateState::Refused);
+    assert!(!s.detail.contains('/'), "{}", s.detail);
+    env.assert_untouched();
+}
+
+/// Arret brutal pendant le redemarrage : l'etat reste `restarting`, puis la
+/// reprise suivante le passe a `rolled_back` (interrompue).
+#[test]
+fn interrupted_panel_update_is_marked_rolled_back_by_recovery() {
+    let env = env();
+    env.write_request(&UpdateRequest::sign(v("v0.2.0"), NOW, &env.key));
+    let sys = Mock {
+        crash_on_restart: true,
+        ..Mock::new(&env, true)
+    };
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        updater::run(Mode::Request, &sys, &env.paths, &env.sources)
+    }));
+    assert!(crashed.is_err());
+    assert_eq!(final_status(&env).state, UpdateState::Restarting);
+    let r = updater::run(Mode::Recover, &sys, &env.paths, &env.sources);
+    assert_eq!(r.unwrap(), Outcome::Recovered);
+    let s = final_status(&env);
+    assert_eq!(s.state, UpdateState::RolledBack);
+    assert!(s.detail.contains("interrompu"), "{}", s.detail);
+    env.assert_untouched();
+}
+
+/// Mise a jour en ligne de commande : aucun avancement ecrit (le panneau
+/// ne suit que ses demandes).
+#[test]
+fn command_line_update_writes_no_status() {
+    let env = env();
+    let sys = Mock::new(&env, true);
+    let r = updater::run(manual("v0.2.0"), &sys, &env.paths, &env.sources);
+    assert!(matches!(r, Ok(Outcome::Updated { .. })), "{r:?}");
+    assert!(!env.paths.status.exists());
+}
+
+/// `root:ciphera 0640` : le plan de controle (groupe `ciphera`) le lit sans
+/// pouvoir l'ecrire.
+#[cfg(unix)]
+#[test]
+fn status_file_is_readable_by_the_service_group_only() {
+    use std::os::unix::fs::MetadataExt;
+    let env = env();
+    let gid = std::fs::metadata(&env.paths.root).unwrap().gid();
+    std::fs::write(
+        env.paths.root.join("etc/group"),
+        format!("root:x:0:\nciphera:x:{gid}:\n"),
+    )
+    .unwrap();
+    env.write_request(&UpdateRequest::sign(v("v0.2.0"), NOW, &env.key));
+    let sys = Mock::new(&env, true);
+    updater::run(Mode::Request, &sys, &env.paths, &env.sources).unwrap();
+    let meta = std::fs::metadata(&env.paths.status).unwrap();
+    assert_eq!(meta.mode() & 0o7777, 0o640);
+    assert_eq!(meta.gid(), gid);
+    assert_eq!(meta.nlink(), 1);
 }

@@ -2,6 +2,7 @@ import { useRouter, useRouterState } from "@tanstack/react-router";
 import type { MouseEvent, Ref } from "react";
 
 import { Icon } from "@/design-system";
+import { useUpdateAvailable } from "@/features/settings/update/useUpdateAvailable";
 
 import { isActivePath, NAV, type NavEntry } from "./nav";
 
@@ -25,6 +26,9 @@ export function MobileTabBar({ moreOpen, onMore, moreRef }: MobileTabBarProps) {
   const router = useRouter();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const onTab = TABS.some((t) => isActivePath(pathname, t.to));
+  // Mise a jour disponible (administrateurs) : pastille sur « Plus », dont la feuille montre
+  // l'entree « Mise à jour ».
+  const update = useUpdateAvailable();
   return (
     <nav aria-label="Navigation principale" className="app-tabbar">
       {TABS.map((t) => {
@@ -50,6 +54,12 @@ export function MobileTabBar({ moreOpen, onMore, moreRef }: MobileTabBarProps) {
       <button ref={moreRef} type="button" className="app-tabbar__item" aria-haspopup="dialog" aria-expanded={moreOpen} data-active={!onTab || moreOpen ? "true" : undefined} onClick={onMore}>
         <Icon name="Ellipsis" size={20} />
         <span>Plus</span>
+        {update && (
+          <>
+            <b className="app-tabbar__dot" aria-hidden="true" />
+            <span className="sr-only">{`, mise à jour vers ${update} disponible`}</span>
+          </>
+        )}
       </button>
     </nav>
   );

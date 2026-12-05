@@ -164,6 +164,7 @@ use utoipa::OpenApi;
         workspace::put_workspace_avatar,
         workspace::delete_workspace_avatar,
         system::get_system_version,
+        system::get_update_status,
         system::request_update
     ),
     components(schemas(
@@ -333,7 +334,10 @@ use utoipa::OpenApi;
         workspace::WorkspaceAvatarUpdated,
         system::SystemVersion,
         system::RequestUpdate,
-        system::UpdateRequested
+        system::UpdateRequested,
+        system::UpdateStep,
+        system::UpdateProgress,
+        system::SystemUpdateStatus
     ))
 )]
 struct ApiDoc;

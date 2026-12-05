@@ -129,6 +129,70 @@
   color: var(--text-muted);
 }
 
+/* Echec : annonce en clair, cause de l'updater en texte brut. */
+.upd-text[data-tone="strong"] {
+  color: var(--text-strong);
+}
+
+.upd-cause {
+  color: var(--text-muted);
+}
+
+/* Etapes de l'updater : faites, en cours, a venir. */
+.upd-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  text-align: left;
+}
+
+.upd-step {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font: 400 12px/1.4 var(--font-sans);
+  color: var(--text-subtle);
+}
+
+.upd-step[data-state="done"] {
+  color: var(--text-muted);
+}
+
+.upd-step[data-state="current"] {
+  color: var(--text-strong);
+  font-weight: 500;
+}
+
+.upd-step__dot {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 50%;
+  border: 1.5px solid var(--border-strong);
+  transition: background-color 0.2s ease-out, border-color 0.2s ease-out;
+}
+
+.upd-step[data-state="done"] .upd-step__dot {
+  background: var(--green-500);
+  border-color: var(--green-500);
+}
+
+.upd-step[data-state="current"] .upd-step__dot {
+  border-color: var(--text-strong);
+  background: var(--text-strong);
+  animation: upd-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes upd-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
 @keyframes upd-spin {
   to {
     transform: rotate(360deg);
@@ -164,8 +228,13 @@
 @media (prefers-reduced-motion: reduce) {
   .upd-overlay,
   .upd-card,
-  .upd-check {
+  .upd-check,
+  .upd-step[data-state="current"] .upd-step__dot {
     animation: none;
+  }
+
+  .upd-step__dot {
+    transition: none;
   }
 
   .upd-check path {

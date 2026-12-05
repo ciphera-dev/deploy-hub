@@ -1,17 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { probeHealth } from "../api";
+import { probeUpdate } from "../api";
 import { page } from "./reload";
-import { initialWatch, isSettled, POLL_MS, RELOAD_DELAY_MS, REQUEST_TIMEOUT_MS, resume, step, type Phase, type WatchState } from "./watch";
+import { initialWatch, isSettled, POLL_MS, RELOAD_DELAY_MS, REQUEST_TIMEOUT_MS, resume, step, type Phase, type Step, type WatchState } from "./watch";
 
 /**
- * Interroge `GET /api/health` toutes les [`POLL_MS`] apres une demande acceptee, jusqu'a une phase
- * terminale ; version demandee servie : rechargement de la page apres [`RELOAD_DELAY_MS`].
- * `retry` relance l'attente apres « le serveur ne répond pas encore ».
+ * Interroge `GET /api/health` et `GET /api/system/update-status` toutes les [`POLL_MS`] apres une
+ * demande acceptee (ou reprise : `initialStep`), jusqu'a une phase terminale ; `done` :
+ * rechargement de la page apres [`RELOAD_DELAY_MS`]. `retry` relance l'attente apres « le serveur
+ * ne répond pas encore ». Demonte : plus aucune sonde.
  */
-export function useUpdateWatch(from: string, to: string): { phase: Phase; retry: () => void } {
+export function useUpdateWatch(from: string, to: string, initialStep: Step | null = null): { phase: Phase; retry: () => void } {
   // Debut de l'attente : rendu du premier affichage (initialisation paresseuse, une seule fois).
-  const [start] = useState(() => initialWatch(Date.now()));
+  const [start] = useState(() => initialWatch(Date.now(), initialStep));
   const state = useRef<WatchState>(start);
   const [phase, setPhase] = useState<Phase>(start.phase);
   const [round, setRound] = useState(0);
@@ -20,7 +21,7 @@ export function useUpdateWatch(from: string, to: string): { phase: Phase; retry:
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const poll = async () => {
-      const probe = await probeHealth(REQUEST_TIMEOUT_MS);
+      const probe = await probeUpdate(REQUEST_TIMEOUT_MS);
       if (stopped) return;
       state.current = step(state.current, probe, Date.now(), from, to);
       setPhase(state.current.phase);

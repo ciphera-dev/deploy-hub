@@ -1582,6 +1582,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/system/update-status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Avancement de la derniere mise a jour demandee depuis le panneau
+         *     (administrateur) : lecture locale seulement, sans contacter les
+         *     releases ; interroge par le panneau pendant une mise a jour.
+         */
+        get: operations["get_update_status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/system/version": {
         parameters: {
             query?: never;
@@ -3560,6 +3581,10 @@ export interface components {
              */
             password: string;
         };
+        /** @description Reponse de `GET /api/system/update-status`. */
+        SystemUpdateStatus: {
+            update_status?: components["schemas"]["UpdateProgress"] | null;
+        };
         /** @description Reponse de `GET /api/system/version`. */
         SystemVersion: {
             /** @description Notes de version de `latest` (https), si publiees. */
@@ -3585,6 +3610,7 @@ export interface components {
              *     cache n'est rendue.
              */
             update_check_off?: boolean;
+            update_status?: components["schemas"]["UpdateProgress"] | null;
         };
         /** @description Membre de l'organisation. */
         TeamMember: {
@@ -3787,6 +3813,24 @@ export interface components {
              */
             mfa_required?: boolean | null;
         };
+        /** @description Avancement ecrit par l'updater, rapproche de la derniere demande. */
+        UpdateProgress: {
+            /**
+             * Format: int64
+             * @description Date de l'etape (secondes Unix).
+             */
+            at: number;
+            /**
+             * @description Cause courte d'un echec (texte brut, 200 caracteres au plus, sans
+             *     caractere de controle ni invisible).
+             */
+            detail?: string | null;
+            /** @description Version de depart (`vX.Y.Z`). */
+            from: string;
+            state: components["schemas"]["UpdateStep"];
+            /** @description Version visee (`vX.Y.Z`). */
+            version: string;
+        };
         /** @description Corps de `PATCH /api/projects/{id}` : seuls les champs presents changent. */
         UpdateProject: {
             /** @description Source Git seulement. */
@@ -3822,6 +3866,11 @@ export interface components {
              */
             run_as?: string | null;
         };
+        /**
+         * @description Etape d'une mise a jour demandee depuis le panneau.
+         * @enum {string}
+         */
+        UpdateStep: "requested" | "downloading" | "verifying" | "backing_up" | "installing" | "restarting" | "stabilizing" | "done" | "rolled_back" | "refused";
         /** @description Corps de `PATCH /api/workspace` (champs absents : inchanges). */
         UpdateWorkspace: {
             /**
@@ -8741,6 +8790,40 @@ export interface operations {
             };
             /** @description `updates_unavailable` : dossier de donnees different de celui surveille par l'updater (/var/lib/ciphera), ou cle des demandes de mise a jour (update-hmac.key) absente */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_update_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Avancement */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SystemUpdateStatus"];
+                };
+            };
+            /** @description Session absente */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Administrateur requis */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -220,6 +220,7 @@ const MATRIX: &[(&str, &str, Guard)] = &[
     ("POST", "/api/connectors/github/manifest", R(Settings, A)),
     ("GET", "/api/connectors/github/callback", R(Settings, A)),
     ("GET", "/api/system/version", R(Settings, A)),
+    ("GET", "/api/system/update-status", R(Settings, A)),
     // Espace (en-tete, menu « Espaces ») : lecture par tout membre,
     // modification comme Parametres › General.
     ("GET", "/api/workspace", Session),

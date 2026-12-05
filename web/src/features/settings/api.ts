@@ -57,15 +57,21 @@ export function requestUpdate(version: string, password: string): Promise<Result
 }
 
 /**
- * Sonde de l'attente de mise a jour : version servie par `GET /api/health` (session ouverte), ou
- * coupure (reseau, delai depasse, 502/503/504, reponse sans version).
+ * Sonde de l'attente de mise a jour : version servie par `GET /api/health` (session ouverte) et
+ * avancement de l'updater (`GET /api/system/update-status`, lecture locale cote serveur ; absent si
+ * la requete echoue), ou coupure (reseau, delai depasse, 502/503/504, reponse sans version).
  */
-export async function probeHealth(timeoutMs: number): Promise<Probe> {
+export async function probeUpdate(timeoutMs: number): Promise<Probe> {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
   try {
-    const { data, response } = await api.GET("/api/health", { signal: ctl.signal, cache: "no-store" });
-    return response.ok && data?.version ? { kind: "version", version: withV(data.version) } : { kind: "down" };
+    const [health, status] = await Promise.all([
+      api.GET("/api/health", { signal: ctl.signal, cache: "no-store" }),
+      api.GET("/api/system/update-status", { signal: ctl.signal, cache: "no-store" }).catch(() => null),
+    ]);
+    if (!health.response.ok || !health.data?.version) return { kind: "down" };
+    const progress = status?.response.ok ? (status.data?.update_status ?? null) : null;
+    return { kind: "version", version: withV(health.data.version), progress };
   } catch {
     return { kind: "down" };
   } finally {
