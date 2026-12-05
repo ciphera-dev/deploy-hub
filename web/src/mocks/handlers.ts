@@ -5,7 +5,7 @@ import { DEPLOYMENTS, queuedDeployment } from "./fixtures/deployments";
 import { liveMetrics, LOCAL_ID, serverMetrics } from "./fixtures/monitoring";
 import { WEB_DOMAINS } from "./fixtures/domains";
 import { createdHook, DEPLOY_HOOKS, gitSettings } from "./fixtures/git";
-import { COMPOSE_FILES, composeServices, GITHUB_BRANCHES, githubScenario } from "./fixtures/github";
+import { COMPOSE_FILES, composeServices, GITHUB_BRANCHES, GITHUB_REPOS, githubScenario, REFERENCE_ANALYSIS } from "./fixtures/github";
 import { emptyOverview, WEB_OVERVIEW, WEB_SERVICES } from "./fixtures/overview";
 import { PROJECT_SUMMARIES, projectDetail } from "./fixtures/projects";
 import { DANGER, DEPLOY, GENERAL, NOTIFICATIONS, PANEL_DOMAIN, SECURITY, TEAM_INVITATIONS, TEAM_MEMBERS, WORKSPACE } from "./fixtures/settings";
@@ -65,10 +65,14 @@ export const handlers: AnyHandler[] = [
   http.patch("*/api/variables/:id", ({ params }) => HttpResponse.json(GLOBAL_VARIABLES.find((v) => v.id === params.id) ?? GLOBAL_VARIABLES[0])),
   http.delete("*/api/variables/:id", () => new HttpResponse(null, { status: 204 })),
   http.get("*/api/connectors/github", () => HttpResponse.json(githubScenario(mswScenario("ciphera.msw.github")))),
-  http.get("*/api/git/providers/github/repos", () => HttpResponse.json({ error: { code: "github_not_connected", message: "GitHub n'est pas connecté." } }, { status: 404 })),
+  // App installee (scenario `ciphera.msw.github`) : depots importables ; sinon, non connectee.
+  http.get("*/api/git/providers/github/repos", () =>
+    githubScenario(mswScenario("ciphera.msw.github")).installations.length ? HttpResponse.json(GITHUB_REPOS) : HttpResponse.json({ error: { code: "github_not_connected", message: "GitHub n'est pas connecté." } }, { status: 404 }),
+  ),
   http.get("*/api/git/providers/github/branches", () => HttpResponse.json(GITHUB_BRANCHES)),
   http.get("*/api/git/providers/github/compose-files", () => HttpResponse.json(COMPOSE_FILES)),
   http.get("*/api/git/providers/github/compose-services", ({ request }) => HttpResponse.json(composeServices(new URL(request.url).searchParams.get("path") ?? ""))),
+  http.get("*/api/git/providers/github/compose-analysis", () => HttpResponse.json(REFERENCE_ANALYSIS)),
   http.get("*/api/projects", () => HttpResponse.json(PROJECT_SUMMARIES)),
   http.get("*/api/projects/:id", ({ params }) => {
     const found = PROJECT_SUMMARIES.find((p) => p.id === params.id);

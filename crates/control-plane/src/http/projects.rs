@@ -11,7 +11,9 @@
 //! reconnexion jusqu'a l'accuse de l'agent. Nom, depot, branche, chemins et
 //! image sont valides en liste blanche avant toute ecriture.
 
-use api_types::projects::{Build, NewProject, Source, UpdateProject};
+use std::collections::HashSet;
+
+use api_types::projects::{Build, NewProject, NewProjectVariable, Source, UpdateProject};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
@@ -25,14 +27,18 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::auth::internal;
-use crate::authz::{Require, lvl, res};
+use crate::authz::{Level, Require, Resource, allowed, forbidden, lvl, res};
 use crate::connectors::github::app::{RepoLink, resolve_link};
 use crate::domain::deployments::orchestrator;
-use crate::domain::projects::store::{self, Draft, StoreError};
+use crate::domain::projects::store::{self, Draft, PRODUCTION, StoreError};
 use crate::domain::projects::validate;
+use crate::domain::variables::{self as vars, VarError, Wanted};
 use crate::state::AppState;
 
-const MAX_BODY: usize = 16 * 1024;
+/// Corps au plus (variables de la creation comprises).
+const MAX_BODY: usize = 1024 * 1024;
+/// Variables au plus ecrites avec le projet.
+const MAX_NEW_VARIABLES: usize = 200;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -123,6 +129,104 @@ async fn list(
     Ok(Json(projects).into_response())
 }
 
+/// Port interne et variables de la creation : port 1 a 65535, au plus
+/// [`MAX_NEW_VARIABLES`] cles valides et distinctes, valeur obligatoire pour
+/// un secret (aucune valeur dans les messages).
+fn valid_extras(port: Option<u16>, variables: &[NewProjectVariable]) -> Result<(), ApiError> {
+    if port == Some(0) {
+        return Err(invalid("Port interne invalide (1 à 65535)."));
+    }
+    if variables.len() > MAX_NEW_VARIABLES {
+        return Err(invalid(&format!(
+            "{MAX_NEW_VARIABLES} variables au plus à la création."
+        )));
+    }
+    let mut seen = HashSet::new();
+    for v in variables {
+        if !vars::valid_key(&v.key) {
+            return Err(var_error(vars::invalid_key(&v.key)));
+        }
+        if !seen.insert(v.key.as_str()) {
+            return Err(invalid(&format!("Variable {} en double.", v.key)));
+        }
+        if v.secret && v.value.is_empty() {
+            return Err(invalid(&format!(
+                "Valeur requise pour le secret {}.",
+                v.key
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn var_error(e: VarError) -> ApiError {
+    match e {
+        VarError::Invalid(m) => invalid(&m),
+        other => internal("variables du projet", other),
+    }
+}
+
+/// Ecrit les variables de l'environnement `production` du projet cree, dans
+/// la transaction de la creation (plafonds verifies, audit sans valeur).
+async fn write_variables(
+    state: &AppState,
+    tx: &mut PgConnection,
+    actor: Uuid,
+    project: Uuid,
+    variables: &[NewProjectVariable],
+) -> Result<(), ApiError> {
+    let environment = vars::environment(tx, project, PRODUCTION)
+        .await
+        .map_err(|e| internal("environnement du projet", e))?
+        .ok_or_else(not_found)?;
+    vars::lock_environment(tx, environment)
+        .await
+        .map_err(|e| internal("verrou de l'environnement", e))?;
+    let now = state.clock.unix_secs();
+    for v in variables {
+        vars::put(
+            tx,
+            &state.secrets,
+            environment,
+            &v.key,
+            None,
+            Wanted {
+                value: Some(v.value.as_str()),
+                secret: v.secret,
+            },
+            actor,
+            now,
+        )
+        .await
+        .map_err(var_error)?;
+    }
+    vars::check_caps(
+        tx,
+        &state.secrets,
+        project,
+        &[(environment, PRODUCTION.to_string())],
+    )
+    .await
+    .map_err(var_error)?;
+    vars::touch(tx, environment, now)
+        .await
+        .map_err(|e| internal("environnement des variables", e))?;
+    let keys: Vec<&str> = variables.iter().map(|v| v.key.as_str()).collect();
+    sqlx::query(
+        "INSERT INTO audit_events (id, actor_id, action, target, detail) \
+         VALUES ($1, $2, 'variable.bulk', 'project_variable', $3)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(actor)
+    .bind(
+        json!({ "project_id": project, "environment": PRODUCTION, "changed": keys, "removed": [] }),
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| internal("audit des variables", e))?;
+    Ok(())
+}
+
 /// `POST /api/projects`
 async fn create(
     State(state): State<AppState>,
@@ -130,6 +234,11 @@ async fn create(
     body: Result<Json<NewProject>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(input) = body.map_err(|_| invalid("Requête invalide."))?;
+    valid_extras(input.internal_port, &input.variables)?;
+    // Variables ecrites avec le projet : droit d'ecriture des variables aussi.
+    if !input.variables.is_empty() && !allowed(auth.role, Resource::Variables, Level::Write) {
+        return Err(forbidden());
+    }
     let draft = valid_draft(input.name, input.source, input.build)?;
     let link = match &draft.source {
         Source::Git(git) => resolve_link(&state, &git.repository).await?,
@@ -140,6 +249,20 @@ async fn create(
         .await
         .map_err(|e| store_error("creation du projet", e))?;
     audit(&mut tx, auth.user.id, "project.create", id, &draft.name).await?;
+    if let Some(port) = input.internal_port {
+        sqlx::query(
+            "UPDATE services SET internal_port = $2 \
+             WHERE environment_id IN (SELECT id FROM environments WHERE project_id = $1)",
+        )
+        .bind(id)
+        .bind(i32::from(port))
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| internal("port du service", e))?;
+    }
+    if !input.variables.is_empty() {
+        write_variables(&state, &mut tx, auth.user.id, id, &input.variables).await?;
+    }
     // Domaine genere `<projet>.<ip>.sslip.io` (desactivable).
     crate::domain::domains::ensure_generated(&mut tx, &state.cfg, id, true)
         .await
@@ -151,6 +274,9 @@ async fn create(
     tx.commit()
         .await
         .map_err(|e| internal("transaction des projets", e))?;
+    if !input.variables.is_empty() {
+        state.logs.invalidate(id);
+    }
     Ok((StatusCode::CREATED, Json(project)).into_response())
 }
 

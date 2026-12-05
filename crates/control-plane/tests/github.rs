@@ -1581,6 +1581,185 @@ async fn compose_scan_results_are_cached() {
     }
 }
 
+// --- Analyse d'un fichier Compose (compose-analysis) --------------------------
+
+const APP_E_COMPOSE: &str = include_str!("fixtures/compose-reels/docker-compose.yml");
+const APP_E_FRONT: &str = include_str!("fixtures/compose-reels/Dockerfile.txt");
+/// Commit de la branche `app-e` (arbre distinct de `main`).
+const APP_E_COMMIT: &str = "fedcba9876543210fedcba9876543210fedcba98";
+
+fn content_mock(path_in_repo: &str, text: &str) -> Mock {
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/acme/shop/contents/{path_in_repo}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "type": "file",
+            "path": path_in_repo,
+            "size": text.len(),
+            "encoding": "base64",
+            "content": STANDARD.encode(text.as_bytes()),
+        })))
+}
+
+/// `scan_server` plus une branche `app-e` : le fichier Compose a trois services (app-e), le
+/// Dockerfile du frontend, un `.env.example` et un `.env` (jamais lu).
+async fn analysis_server() -> MockServer {
+    let server = scan_server().await;
+    let mocks = vec![
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/shop/commits/app-e"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "sha": APP_E_COMMIT }))),
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/acme/shop/git/trees/{APP_E_COMMIT}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "truncated": false,
+                "tree": [
+                    { "path": "docker-compose.yml", "type": "blob" },
+                    { "path": "frontend/Dockerfile", "type": "blob" },
+                    { "path": ".env.example", "type": "blob" },
+                    { "path": ".env", "type": "blob" }
+                ]
+            }))),
+        content_mock("docker-compose.yml", APP_E_COMPOSE),
+        content_mock("frontend/Dockerfile", APP_E_FRONT),
+        content_mock(
+            ".env.example",
+            "POSTGRES_USER=valeur-exemple-sentinelle\nTRACKER_SECRET_TOKEN=autre-sentinelle\n",
+        ),
+        content_mock(".env", "POSTGRES_PASSWORD=jamais-lu-sentinelle\n"),
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/shop/contents/backend/Dockerfile"))
+            .respond_with(ResponseTemplate::new(404)),
+    ];
+    for mock in mocks {
+        // Branche `app-e` : priorite sur les reponses de `scan_server`.
+        mock.with_priority(1).mount(&server).await;
+    }
+    server
+}
+
+#[tokio::test]
+async fn compose_analysis_reads_dockerfiles_and_env_example_names_only() {
+    let (mut state, _pg) = common::state().await;
+    let server = analysis_server().await;
+    use_github(&mut state, &server);
+    install_app(&state).await;
+    let dev = login(&state, "developer").await;
+    let url = "/api/git/providers/github/compose-analysis?repo=acme/shop&branch=app-e&path=docker-compose.yml";
+    let r = send(&state, &dev, "GET", url, None).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let a = r.json();
+    assert_eq!(a["recommended"], "frontend");
+    assert_eq!(a["recommended_port"], 80);
+    let backend = a["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["service"] == "backend")
+        .unwrap();
+    assert_eq!(backend["kind"], "tcp");
+    assert_eq!(backend["port"], 38471);
+    let tcp = a["points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["location"] == "backend.ports[0]")
+        .unwrap();
+    assert_eq!(tcp["action"], "unsupported");
+    assert_eq!(tcp["today"], "refused");
+    // Nom propose par .env.example, jamais sa valeur ; .env jamais lu.
+    let names: Vec<&str> = a["variables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"TRACKER_SECRET_TOKEN"), "{names:?}");
+    assert!(!r.raw.contains("sentinelle"), "{}", r.raw);
+    assert!(!r.raw.contains(INSTALLATION_TOKEN));
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|q| q.url.path() != "/repos/acme/shop/contents/.env"),
+        "fichier .env demande"
+    );
+    let dockerfile = requests
+        .iter()
+        .find(|q| q.url.path() == "/repos/acme/shop/contents/frontend/Dockerfile")
+        .expect("Dockerfile du frontend lu");
+    assert_eq!(
+        dockerfile.url.query(),
+        Some(format!("ref={APP_E_COMMIT}").as_str())
+    );
+
+    // Deuxieme appel : rien n'est relu sur GitHub.
+    let before = requests.len();
+    let r = send(&state, &dev, "GET", url, None).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let after = server.received_requests().await.unwrap().len();
+    assert_eq!(after, before, "analyse non gardee en cache");
+}
+
+#[tokio::test]
+async fn compose_analysis_refuses_hostile_files_cleanly() {
+    let (mut state, _pg) = common::state().await;
+    let server = scan_server().await;
+    let mut laughs = String::from("l0: &l0 [lol,lol,lol,lol,lol,lol,lol,lol,lol]\n");
+    for i in 1..9 {
+        let p = i - 1;
+        laughs.push_str(&format!(
+            "l{i}: &l{i} [*l{p},*l{p},*l{p},*l{p},*l{p},*l{p},*l{p},*l{p},*l{p}]\n"
+        ));
+    }
+    content_mock("compose.laughs.yml", &laughs)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/shop/contents/compose.big.yml"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "type": "file", "path": "compose.big.yml", "size": 300_000,
+            "encoding": "base64", "content": ""
+        })))
+        .mount(&server)
+        .await;
+    use_github(&mut state, &server);
+    install_app(&state).await;
+    let dev = login(&state, "developer").await;
+    let viewer = login(&state, "viewer").await;
+    let base = "/api/git/providers/github/compose-analysis?repo=acme/shop&branch=main";
+    for (p, status, code) in [
+        ("compose.laughs.yml", 422, "compose_file_invalid"),
+        ("compose.big.yml", 422, "compose_file_too_large"),
+        (".env", 422, "validation_failed"),
+        ("../compose.yml", 422, "validation_failed"),
+    ] {
+        let r = send(&state, &dev, "GET", &format!("{base}&path={p}"), None).await;
+        assert_eq!(r.status, status, "{p} : {}", r.raw);
+        assert_eq!(r.code(), code, "{p}");
+    }
+    let r = send(
+        &state,
+        &viewer,
+        "GET",
+        &format!("{base}&path=docker-compose.yml"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 403, "{}", r.raw);
+    // Fichier de reference : analyse complete, sans valeur de variable.
+    let r = send(
+        &state,
+        &dev,
+        "GET",
+        &format!("{base}&path=docker-compose.yml"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(r.json()["recommended"], "app");
+    assert!(!r.raw.contains("sentinel"), "{}", r.raw);
+}
+
 /// Webhook `installation_repositories` (depot retire de l'App) : jetons,
 /// installations et resultats de detection oublies, GitHub est rappele.
 #[tokio::test]

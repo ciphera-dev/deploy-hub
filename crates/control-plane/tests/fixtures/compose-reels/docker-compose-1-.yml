@@ -1,0 +1,204 @@
+name: ${STACK_NAME:-app_a}
+
+x-restart: &restart
+  restart: unless-stopped
+
+services:
+  migrate:
+    container_name: ${STACK_NAME:-app_a}_migrate
+    build:
+      context: .
+      target: migrate
+    restart: on-failure:3
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DIRECT_DATABASE_URL: postgresql://appa_owner:${APPA_OWNER_PASSWORD:?}@postgres:5432/${POSTGRES_DB:?}
+      DIRECT_DATABASE_URL_FILE: ${DIRECT_DATABASE_URL_FILE:-}
+    labels: ["traefik.enable=false"]
+    networks: [internal]
+
+  app:
+    <<: *restart
+    container_name: ${STACK_NAME:-app_a}_app
+    build:
+      context: .
+      target: runner
+      args:
+        APP_PORT: ${APP_PORT:-3000}
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      pgbouncer: { condition: service_started }
+      redis: { condition: service_healthy }
+      minio: { condition: service_healthy }
+    environment:
+      NODE_ENV: production
+      PORT: ${APP_PORT:-3000}
+      HOSTNAME: 0.0.0.0
+      BETTER_AUTH_URL: ${BETTER_AUTH_URL:?}
+      DATABASE_URL: postgresql://appa_app:${APPA_APP_PASSWORD:?}@pgbouncer:6432/${POSTGRES_DB:?}
+      DIRECT_DATABASE_URL: postgresql://appa_owner:${APPA_OWNER_PASSWORD:?}@postgres:5432/${POSTGRES_DB:?}
+      REDIS_URL: redis://redis:6379
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:-}
+      ADMIN_BOOTSTRAP_TOKEN: ${ADMIN_BOOTSTRAP_TOKEN:-}
+      INVITATION_TTL_MINUTES: ${INVITATION_TTL_MINUTES:-15}
+      CAPTCHA_SECRET_KEY: ${CAPTCHA_SECRET_KEY:-}
+      NEXT_PUBLIC_CAPTCHA_SITE_KEY: ${NEXT_PUBLIC_CAPTCHA_SITE_KEY:?}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:-}
+      ENCRYPTION_KEY_VERSION: ${ENCRYPTION_KEY_VERSION:-1}
+      MINIO_ENDPOINT: minio
+      MINIO_PORT: 9000
+      MINIO_USE_SSL: "false"
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:?}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-}
+      MINIO_BUCKET: ${MINIO_BUCKET:-appa}
+      SMTP_HOST: mailserver
+      SMTP_PORT: 587
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_REQUIRE_TLS: ${SMTP_REQUIRE_TLS:-false}
+      SMTP_TLS_REJECT_UNAUTHORIZED: ${SMTP_TLS_REJECT_UNAUTHORIZED:-false}
+      SMTP_FROM: ${SMTP_FROM:?}
+      CRON_ENGINE_TOKEN: ${CRON_ENGINE_TOKEN:-}
+      BETTER_AUTH_SECRET_FILE: ${BETTER_AUTH_SECRET_FILE:-}
+      ENCRYPTION_KEY_FILE: ${ENCRYPTION_KEY_FILE:-}
+      ADMIN_BOOTSTRAP_TOKEN_FILE: ${ADMIN_BOOTSTRAP_TOKEN_FILE:-}
+      CAPTCHA_SECRET_KEY_FILE: ${CAPTCHA_SECRET_KEY_FILE:-}
+      CRON_ENGINE_TOKEN_FILE: ${CRON_ENGINE_TOKEN_FILE:-}
+      MINIO_SECRET_KEY_FILE: ${MINIO_SECRET_KEY_FILE:-}
+      SMTP_PASSWORD_FILE: ${SMTP_PASSWORD_FILE:-}
+      DATABASE_URL_FILE: ${DATABASE_URL_FILE:-}
+      DIRECT_DATABASE_URL_FILE: ${DIRECT_DATABASE_URL_FILE:-}
+    networks: [internal]
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.${STACK_NAME:-app_a}.rule=Host(`${APP_DOMAIN:-appa.localhost}`)"
+      - "traefik.http.routers.${STACK_NAME:-app_a}.entrypoints=${TRAEFIK_ENTRYPOINT:-websecure}"
+      - "traefik.http.routers.${STACK_NAME:-app_a}.tls=true"
+      - "traefik.http.routers.${STACK_NAME:-app_a}.tls.certresolver=${TRAEFIK_CERT_RESOLVER:-letsencrypt}"
+      - "traefik.http.services.${STACK_NAME:-app_a}.loadbalancer.server.port=${APP_PORT:-3000}"
+      - "traefik.http.routers.${STACK_NAME:-app_a}-http.rule=Host(`${APP_DOMAIN:-appa.localhost}`)"
+      - "traefik.http.routers.${STACK_NAME:-app_a}-http.entrypoints=${TRAEFIK_ENTRYPOINT_HTTP:-web}"
+      - "traefik.http.routers.${STACK_NAME:-app_a}-http.middlewares=${STACK_NAME:-app_a}-to-https"
+      - "traefik.http.middlewares.${STACK_NAME:-app_a}-to-https.redirectscheme.scheme=https"
+      - "traefik.http.middlewares.${STACK_NAME:-app_a}-to-https.redirectscheme.permanent=true"
+
+  postgres:
+    <<: *restart
+    container_name: ${STACK_NAME:-app_a}_postgres
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: ${POSTGRES_DB:?}
+      APPA_OWNER_PASSWORD: ${APPA_OWNER_PASSWORD:?}
+      APPA_APP_PASSWORD: ${APPA_APP_PASSWORD:?}
+      APPA_READONLY_PASSWORD: ${APPA_READONLY_PASSWORD:?}
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./docker/postgres/init.sh:/docker-entrypoint-initdb.d/01-init.sh:ro
+      - ./docker/postgres/01-roles.sql:/opt/appa/01-roles.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    labels: ["traefik.enable=false"]
+    networks: [internal]
+
+  pgbouncer:
+    <<: *restart
+    container_name: ${STACK_NAME:-app_a}_pgbouncer
+    image: edoburu/pgbouncer:v1.25.2-p0
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USER: appa_app
+      DB_PASSWORD: ${APPA_APP_PASSWORD:?}
+      LISTEN_PORT: 6432
+      AUTH_TYPE: scram-sha-256
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: 200
+      DEFAULT_POOL_SIZE: 20
+      MIN_POOL_SIZE: 5
+      RESERVE_POOL_SIZE: 5
+      RESERVE_POOL_TIMEOUT: 3
+      SERVER_RESET_QUERY: DISCARD ALL
+      IGNORE_STARTUP_PARAMETERS: extra_float_digits,options
+      LOG_CONNECTIONS: 1
+      LOG_DISCONNECTIONS: 1
+      LOG_POOLER_ERRORS: 1
+      STATS_USERS: appa_readonly
+    labels: ["traefik.enable=false"]
+    networks: [internal]
+
+  redis:
+    <<: *restart
+    container_name: ${STACK_NAME:-app_a}_redis
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--save", "60", "1"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    labels: ["traefik.enable=false"]
+    networks: [internal]
+
+  minio:
+    <<: *restart
+    container_name: ${STACK_NAME:-app_a}_minio
+    image: minio/minio:RELEASE.2025-09-07T16-13-09Z
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-}
+      MINIO_ROOT_PASSWORD_FILE: ${MINIO_ROOT_PASSWORD_FILE:-}
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    labels: ["traefik.enable=false"]
+    networks: [internal]
+
+  mailserver:
+    <<: *restart
+    container_name: ${STACK_NAME:-app_a}_mailserver
+    image: boky/postfix:v5.1.0-alpine
+    environment:
+      ALLOWED_SENDER_DOMAINS: ${SMTP_ALLOWED_DOMAINS:?}
+      RELAYHOST: ${SMTP_RELAY_HOST:-}
+      RELAYHOST_USERNAME: ${SMTP_RELAY_USER:-}
+      RELAYHOST_PASSWORD: ${SMTP_RELAY_PASSWORD:-}
+      POSTFIX_smtp_tls_security_level: ${SMTP_RELAY_TLS:-may}
+      DKIM_AUTOGENERATE: ${SMTP_DKIM:-}
+      DKIM_SELECTOR: ${SMTP_DKIM_SELECTOR:-mail}
+    volumes:
+      - dkim-keys:/etc/opendkim/keys
+    labels: ["traefik.enable=false"]
+    networks: [internal]
+
+volumes:
+  dkim-keys:
+    name: ${STACK_NAME:-app_a}_dkim_keys
+  postgres-data:
+    name: ${STACK_NAME:-app_a}_postgres_data
+  redis-data:
+    name: ${STACK_NAME:-app_a}_redis_data
+  minio-data:
+    name: ${STACK_NAME:-app_a}_minio_data
+
+networks:
+  internal:
+    name: ${STACK_NAME:-app_a}_net
+    driver: bridge

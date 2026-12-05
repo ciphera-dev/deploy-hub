@@ -1,0 +1,89 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: appb
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD est obligatoire}
+      POSTGRES_DB: appb
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U appb -d appb']
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    labels:
+      - traefik.enable=false
+    networks:
+      internal:
+        aliases:
+          - ciphera-postgres
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: '3000'
+      APP_URL: ${APP_URL:?APP_URL est obligatoire}
+      DATABASE_URL: postgresql://appb:${POSTGRES_PASSWORD}@ciphera-postgres:5432/appb?schema=public
+      AUTH_SECRET: ${AUTH_SECRET:?AUTH_SECRET est obligatoire}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?ENCRYPTION_KEY est obligatoire}
+      CRON_SECRET: ${CRON_SECRET:?CRON_SECRET est obligatoire}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
+      BROKER_TOKEN: ${BROKER_TOKEN:-}
+      BROKER_REGION: ${BROKER_REGION:-new-york}
+      PRICE_API_URL: ${PRICE_API_URL:-https://api.example.com/price}
+    ports:
+      - '127.0.0.1:3000:3000'
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          node -e "fetch('http://127.0.0.1:3000/api/health')
+          .then(r=>r.json())
+          .then(j=>process.exit(j.ok?0:1))
+          .catch(()=>process.exit(1))"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=dokploy-network
+      - traefik.http.routers.appb.rule=Host(`${APP_DOMAIN:-localhost}`)
+      - traefik.http.routers.appb.entrypoints=websecure
+      - traefik.http.routers.appb.tls.certresolver=letsencrypt
+      - traefik.http.services.appb.loadbalancer.server.port=3000
+      - traefik.http.routers.appb.middlewares=appb-headers@docker
+      - traefik.http.middlewares.appb-headers.headers.stsSeconds=31536000
+      - traefik.http.middlewares.appb-headers.headers.stsIncludeSubdomains=true
+      - traefik.http.middlewares.appb-headers.headers.stsPreload=true
+      - traefik.http.middlewares.appb-headers.headers.contentTypeNosniff=true
+      - traefik.http.middlewares.appb-headers.headers.frameDeny=true
+      - traefik.http.middlewares.appb-headers.headers.referrerPolicy=strict-origin-when-cross-origin
+      - traefik.http.routers.appb-web.rule=Host(`${APP_DOMAIN:-localhost}`)
+      - traefik.http.routers.appb-web.entrypoints=web
+      - traefik.http.routers.appb-web.middlewares=appb-redirect@docker
+      - traefik.http.middlewares.appb-redirect.redirectscheme.scheme=https
+      - traefik.http.middlewares.appb-redirect.redirectscheme.permanent=true
+    networks:
+      - internal
+      - dokploy-network
+
+networks:
+  internal:
+    driver: bridge
+  dokploy-network:
+    external: true
+
+volumes:
+  postgres-data:

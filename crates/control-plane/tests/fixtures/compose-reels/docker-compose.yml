@@ -1,0 +1,103 @@
+networks:
+  dokploy-network:
+    external: true
+  internal:
+    driver: bridge
+
+volumes:
+  pgdata:
+  pg_backups:
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      DATABASE_URL: ${DATABASE_URL}
+      API_PREFIX: ${API_PREFIX:-api/v1}
+      JWT_SECRET: ${JWT_SECRET}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET}
+      SETTINGS_ENC_KEY: ${SETTINGS_ENC_KEY}
+      JWT_ACCESS_TTL: ${JWT_ACCESS_TTL:-900}
+      JWT_REFRESH_TTL: ${JWT_REFRESH_TTL:-604800}
+      COOKIE_DOMAIN: ${COOKIE_DOMAIN}
+      CORS_ORIGIN: ${CORS_ORIGIN}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-50}
+      JOBS_ENABLED: ${JOBS_ENABLED:-true}
+      TRACKER_INGEST_TOKEN_SHA256: ${TRACKER_INGEST_TOKEN_SHA256:-}
+      TRACKER_PUBLIC_HOST: ${TRACKER_PUBLIC_HOST:-}
+      TRACKER_TCP_PORT: ${TRACKER_TCP_PORT-38471}
+      TRACKER_TCP_HOST: ${TRACKER_TCP_HOST:-0.0.0.0}
+      TRACKER_IDLE_TIMEOUT_S: ${TRACKER_IDLE_TIMEOUT_S:-900}
+    networks:
+      - internal
+    ports:
+      - "38471:38471/tcp"
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:3000/${API_PREFIX:-api/v1}/health',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_URL: ${VITE_API_URL:-/api/v1}
+    restart: unless-stopped
+    environment:
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-50}
+    depends_on:
+      - backend
+    networks:
+      - dokploy-network
+      - internal
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:80/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  backup:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGUSER: ${POSTGRES_USER}
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: ${POSTGRES_DB}
+      PGHOST: postgres
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
+      BACKUP_CRON: ${BACKUP_CRON:-0 2 * * *}
+    volumes:
+      - pg_backups:/backups
+      - ./infra/backup:/scripts:ro
+    networks:
+      - internal
+    entrypoint: ["/bin/sh", "/scripts/entrypoint.sh"]

@@ -1659,6 +1659,79 @@
         ]
       }
     },
+    "/api/git/providers/github/compose-analysis": {
+      "get": {
+        "tags": [
+          "connectors"
+        ],
+        "summary": "Analyse d'un fichier Compose (developer et plus) : variables attendues,\n`env_file`, etages `build.target`, points de politique prevus, service,\nport et domaine proposes. Memes droits, limites et bornes que\n`compose-services` ; le Dockerfile des services construits (128 Kio, 4 au\nplus) et `.env.example` (noms seulement) sont lus, jamais `.env`.",
+        "operationId": "github_compose_analysis",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "`proprietaire/nom` ou URL GitHub",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "branch",
+            "in": "query",
+            "description": "Branche",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "description": "Chemin d'un fichier Compose du depot",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Analyse, sans valeur de variable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ComposeAnalysis"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role insuffisant, ou `github_access_denied` (GitHub refuse l'acces au contenu)"
+          },
+          "404": {
+            "description": "`github_not_connected`, `github_repo_not_found`, `github_branch_not_found` ou `compose_file_not_found`"
+          },
+          "422": {
+            "description": "`validation_failed`, `compose_file_too_large`, `compose_file_invalid` ou `compose_too_complex` (plus de 200 services)"
+          },
+          "429": {
+            "description": "`rate_limited` (`Retry-After`)"
+          },
+          "502": {
+            "description": "`github_unavailable`"
+          },
+          "503": {
+            "description": "`github_rate_limited` : limite de l'API GitHub atteinte"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/api/git/providers/github/compose-files": {
       "get": {
         "tags": [
@@ -6884,6 +6957,213 @@
           }
         }
       },
+      "ComposeAction": {
+        "type": "string",
+        "description": "Ce que Ciphera fait d'une construction du fichier (regle B2 de l'analyse\ndes Compose reels).",
+        "enum": [
+          "kept",
+          "removed",
+          "converted",
+          "confirm",
+          "refused",
+          "unsupported"
+        ]
+      },
+      "ComposeAnalysis": {
+        "type": "object",
+        "description": "Analyse d'un fichier Compose avant le premier deploiement\n(`GET /api/git/providers/github/compose-analysis`). Ni valeur de\nvariable, ni defaut, ni contenu de fichier.",
+        "required": [
+          "variables",
+          "env_files",
+          "build_targets",
+          "points",
+          "candidates",
+          "notices",
+          "truncated"
+        ],
+        "properties": {
+          "build_targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ComposeBuildTarget"
+            }
+          },
+          "candidates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ComposeCandidate"
+            }
+          },
+          "env_files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ComposeEnvFile"
+            }
+          },
+          "notices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ComposeNotice"
+            }
+          },
+          "points": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ComposePoint"
+            }
+          },
+          "recommended": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recommended_port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "suggested_domain": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "Une liste a atteint sa borne (variables, points) : resultat partiel."
+          },
+          "variables": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ComposeVariable"
+            },
+            "description": "Obligatoires d'abord, puis sans defaut, avec defaut, proposees."
+          }
+        }
+      },
+      "ComposeBuildTarget": {
+        "type": "object",
+        "description": "Etage `build.target` et Dockerfile qui doit le porter.",
+        "required": [
+          "service",
+          "target",
+          "dockerfile",
+          "stages"
+        ],
+        "properties": {
+          "dockerfile": {
+            "type": "string",
+            "description": "Chemin du Dockerfile dans le depot (`inline` : `dockerfile_inline`)."
+          },
+          "found": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "L'etage existe ; `null` si le Dockerfile n'a pas pu etre lu."
+          },
+          "service": {
+            "type": "string"
+          },
+          "stages": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Etages nommes du Dockerfile (16 au plus)."
+          },
+          "target": {
+            "type": "string"
+          }
+        }
+      },
+      "ComposeCandidate": {
+        "type": "object",
+        "description": "Service candidat a l'exposition, du plus sur au moins sur.",
+        "required": [
+          "service",
+          "kind",
+          "sources",
+          "recommended"
+        ],
+        "properties": {
+          "domain": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Domaine lu dans une regle `Host(…)` (ni `localhost`, ni variable sans\ndefaut)."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ComposeCandidateKind"
+          },
+          "port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Port propose (HTTP pour `web`, port brut pour `tcp`).",
+            "minimum": 0
+          },
+          "recommended": {
+            "type": "boolean"
+          },
+          "service": {
+            "type": "string"
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ComposePortSource"
+            },
+            "description": "Indices qui donnent ce port, du plus sur au moins sur."
+          }
+        }
+      },
+      "ComposeCandidateKind": {
+        "type": "string",
+        "description": "Genre d'un service candidat.",
+        "enum": [
+          "web",
+          "tcp"
+        ]
+      },
+      "ComposeEnvFile": {
+        "type": "object",
+        "description": "Fichier `env_file` attendu par un service.",
+        "required": [
+          "path",
+          "required",
+          "services"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Chemin dans le depot."
+          },
+          "present": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Present dans l'arbre du commit ; `null` si l'arbre est inconnu."
+          },
+          "required": {
+            "type": "boolean"
+          },
+          "services": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "ComposeFileEntry": {
         "type": "object",
         "description": "Fichier Compose du depot.",
@@ -6937,6 +7217,80 @@
             "description": "Arbre tronque par GitHub, ou plus de 50 fichiers : liste incomplete."
           }
         }
+      },
+      "ComposeNotice": {
+        "type": "object",
+        "description": "Remarque sans action de Ciphera (outil de developpement, defaut qui\nressemble a un secret…).",
+        "required": [
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "service": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "ComposePoint": {
+        "type": "object",
+        "description": "Point de politique prevu pour le fichier.",
+        "required": [
+          "location",
+          "construction",
+          "action",
+          "reason"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ComposeAction",
+            "description": "Ce que Ciphera fera (regle cible)."
+          },
+          "alternative": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "construction": {
+            "type": "string",
+            "description": "Construction concernee (`container_name`, `ports`, `build.args`…)."
+          },
+          "location": {
+            "type": "string",
+            "description": "Emplacement (`service.cle`), texte du fichier nettoye et borne."
+          },
+          "reason": {
+            "type": "string"
+          },
+          "today": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ComposeAction",
+                "description": "Ce que l'agent de cette version fait aujourd'hui, quand il ne fait pas\nencore `action` (adaptateur a venir) ; absent sinon."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "ComposePortSource": {
+        "type": "string",
+        "description": "Origine d'un port propose.",
+        "enum": [
+          "traefik_label",
+          "expose",
+          "ports",
+          "healthcheck",
+          "port_variable",
+          "dockerfile_expose"
+        ]
       },
       "ComposeRole": {
         "type": "string",
@@ -7028,6 +7382,73 @@
             "items": {
               "$ref": "#/components/schemas/ComposeServiceInfo"
             }
+          }
+        }
+      },
+      "ComposeVarForm": {
+        "type": "string",
+        "description": "Forme d'une reference `${…}` du fichier.",
+        "enum": [
+          "required_non_empty",
+          "required",
+          "default",
+          "alternative",
+          "bare"
+        ]
+      },
+      "ComposeVarNeed": {
+        "type": "string",
+        "description": "Besoin d'une variable pour le premier deploiement.",
+        "enum": [
+          "required",
+          "empty",
+          "default",
+          "suggested"
+        ]
+      },
+      "ComposeVariable": {
+        "type": "object",
+        "description": "Variable attendue par le fichier. Jamais sa valeur, ni son defaut.",
+        "required": [
+          "name",
+          "need",
+          "forms",
+          "secret",
+          "build",
+          "places",
+          "settable"
+        ],
+        "properties": {
+          "build": {
+            "type": "boolean",
+            "description": "Utilisee par `build.args` : figee dans l'image."
+          },
+          "forms": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ComposeVarForm"
+            }
+          },
+          "name": {
+            "type": "string"
+          },
+          "need": {
+            "$ref": "#/components/schemas/ComposeVarNeed"
+          },
+          "places": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Lieux d'utilisation (`service.cle`), 8 au plus."
+          },
+          "secret": {
+            "type": "boolean",
+            "description": "Le nom ressemble a un secret (mot de passe, jeton, cle…)."
+          },
+          "settable": {
+            "type": "boolean",
+            "description": "Nom accepte comme cle de variable de Ciphera (`^[A-Z_][A-Z0-9_]*$`)."
           }
         }
       },
@@ -8881,12 +9302,52 @@
               }
             ]
           },
+          "internal_port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Port ecoute par le service expose sur le reseau du projet (1 a\n65535), enregistre des la creation (sonde de sante, domaines).",
+            "minimum": 0
+          },
           "name": {
             "type": "string",
             "description": "`^[a-z0-9][a-z0-9-]{0,62}$`."
           },
           "source": {
             "$ref": "#/components/schemas/Source"
+          },
+          "variables": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NewProjectVariable"
+            },
+            "description": "Variables de l'environnement `production`, ecrites avec le projet\n(200 au plus, cles distinctes). Demande aussi le droit d'ecriture des\nvariables."
+          }
+        },
+        "additionalProperties": false
+      },
+      "NewProjectVariable": {
+        "type": "object",
+        "description": "Variable ecrite a la creation du projet. Jamais renvoyee ni journalisee.",
+        "required": [
+          "key",
+          "value",
+          "secret"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "`^[A-Z_][A-Z0-9_]{0,127}$`."
+          },
+          "secret": {
+            "type": "boolean"
+          },
+          "value": {
+            "type": "string",
+            "format": "password",
+            "description": "32 Kio au plus ; obligatoire pour un secret."
           }
         },
         "additionalProperties": false

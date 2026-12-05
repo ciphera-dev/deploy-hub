@@ -116,6 +116,39 @@ const PROD_SERVICES: ComposeServices = {
   ],
 };
 
+type ComposeAnalysis = components["schemas"]["ComposeAnalysis"];
+
+/** Analyse du fichier de reference : noms de variables seulement, jamais de valeur. */
+export const REFERENCE_ANALYSIS: ComposeAnalysis = {
+  variables: [
+    { name: "POSTGRES_PASSWORD", need: "required", forms: ["required_non_empty"], secret: true, build: false, places: ["postgres.environment", "app.environment"], settable: true },
+    { name: "APP_DOMAIN", need: "required", forms: ["required"], secret: false, build: false, places: ["app.labels"], settable: true },
+    { name: "SMTP_HOST", need: "empty", forms: ["bare"], secret: false, build: false, places: ["app.environment"], settable: true },
+    { name: "LOG_LEVEL", need: "default", forms: ["default"], secret: false, build: false, places: ["app.environment"], settable: true },
+    { name: "SENTRY_DSN", need: "suggested", forms: [], secret: false, build: false, places: [".env.example"], settable: true },
+  ],
+  env_files: [{ path: ".env", required: false, services: ["app"], present: false }],
+  build_targets: [{ service: "app", target: "runner", dockerfile: "Dockerfile", found: true, stages: ["deps", "builder", "runner"] }],
+  points: [
+    { location: "app.container_name", construction: "container_name", action: "removed", today: "refused", reason: "Ciphera nomme les conteneurs du projet.", alternative: null },
+    { location: "app.ports", construction: "ports", action: "converted", today: null, reason: "Le trafic HTTP passe par le proxy de Ciphera.", alternative: "expose" },
+    { location: "postgres.cap_add", construction: "cap_add", action: "confirm", today: null, reason: "Capacité SYS_NICE demandée.", alternative: "Retirez-la si le service s'en passe." },
+    { location: "redis.privileged", construction: "privileged", action: "refused", today: null, reason: "Conteneur privilégié.", alternative: "Retirez privileged." },
+    { location: "pgbouncer.ports", construction: "ports", action: "unsupported", today: "refused", reason: "Port TCP 6432 exposé hors HTTP.", alternative: null },
+    { location: "postgres.volumes", construction: "volumes", action: "kept", today: null, reason: "Volume nommé du projet.", alternative: null },
+  ],
+  candidates: [
+    { service: "app", kind: "web", port: 3000, sources: ["healthcheck", "dockerfile_expose"], domain: "app.example.com", recommended: true },
+    { service: "worker", kind: "web", port: 3000, sources: ["port_variable"], domain: null, recommended: false },
+    { service: "pgbouncer", kind: "tcp", port: 6432, sources: ["ports"], domain: null, recommended: false },
+  ],
+  recommended: "app",
+  recommended_port: 3000,
+  suggested_domain: "app.example.com",
+  notices: [{ service: "mailhog", message: "Outil de développement : à retirer en production." }],
+  truncated: false,
+};
+
 /** Services du fichier `path` (fichier de reference sauf `deploy/compose.prod.yml`). */
 export function composeServices(path: string): ComposeServices {
   return path === "deploy/compose.prod.yml" ? PROD_SERVICES : REFERENCE_SERVICES;

@@ -105,7 +105,11 @@ export class ScanError extends Error {
   }
 }
 
-type ScanPath = "/api/git/providers/github/branches" | "/api/git/providers/github/compose-files" | "/api/git/providers/github/compose-services";
+export type ComposeAnalysis = components["schemas"]["ComposeAnalysis"];
+export type ComposeAction = components["schemas"]["ComposeAction"];
+export type ComposeVariable = components["schemas"]["ComposeVariable"];
+
+type ScanPath = "/api/git/providers/github/branches" | "/api/git/providers/github/compose-files" | "/api/git/providers/github/compose-services" | "/api/git/providers/github/compose-analysis";
 
 async function scan<T>(path: ScanPath, query: Record<string, string>, fallback: string): Promise<T> {
   let result;
@@ -132,6 +136,13 @@ export function fetchGithubBranches(repo: string): Promise<GithubBranches> {
 /** GET /api/git/providers/github/compose-files : fichiers Compose de la branche. */
 export function fetchComposeFiles(repo: string, branch: string): Promise<ComposeFiles> {
   return scan("/api/git/providers/github/compose-files", { repo, branch }, "Analyse du dépôt impossible.");
+}
+
+export const composeAnalysisQueryKey = (repo: string, branch: string, path: string) => ["git", "github", "compose-analysis", repo, branch, path] as const;
+
+/** GET /api/git/providers/github/compose-analysis : variables, points adaptes et candidats (jamais de valeur). */
+export function fetchComposeAnalysis(repo: string, branch: string, path: string): Promise<ComposeAnalysis> {
+  return scan("/api/git/providers/github/compose-analysis", { repo, branch, path }, "Analyse du fichier Compose impossible.");
 }
 
 /** GET /api/git/providers/github/compose-services : services du fichier, recommande en tete. */

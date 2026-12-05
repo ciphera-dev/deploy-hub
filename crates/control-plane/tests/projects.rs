@@ -125,6 +125,124 @@ async fn create_project_creates_production_env() {
     assert_eq!(dup.code(), "name_taken");
 }
 
+fn compose_project(name: &str) -> Value {
+    json!({
+        "name": name,
+        "source": { "type": "git", "repository": "acme/shop", "branch": "main" },
+        "build": { "kind": "compose", "path": "docker-compose.yml", "service": "frontend" }
+    })
+}
+
+/// Assistant : le projet est cree avec son port interne et ses variables
+/// (secret chiffre, jamais renvoye ni audite en clair).
+#[tokio::test]
+async fn create_project_with_port_and_variables() {
+    let (state, _pg) = common::state().await;
+    let dev = login(&state, "developer").await;
+    let mut body = compose_project("app-e");
+    body["internal_port"] = json!(80);
+    body["variables"] = json!([
+        { "key": "POSTGRES_USER", "value": "app-e", "secret": false },
+        { "key": "POSTGRES_PASSWORD", "value": "mot-de-passe-sentinelle", "secret": true }
+    ]);
+    let r = send(&state, &dev, "POST", "/api/projects", Some(body)).await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+    assert!(!r.raw.contains("sentinelle"));
+    let id = r.json()["id"].as_str().unwrap().to_string();
+
+    let port: Option<i32> = sqlx::query_scalar(
+        "SELECT s.internal_port FROM services s JOIN environments e ON e.id = s.environment_id \
+         WHERE e.project_id = $1::uuid",
+    )
+    .bind(&id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(port, Some(80));
+
+    let vars = send(
+        &state,
+        &dev,
+        "GET",
+        &format!("/api/projects/{id}/variables"),
+        None,
+    )
+    .await;
+    assert_eq!(vars.status, 200, "{}", vars.raw);
+    let list = vars.json();
+    let get = |k: &str| {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["key"] == k)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(get("POSTGRES_USER")["value"], "app-e");
+    assert_eq!(get("POSTGRES_PASSWORD")["secret"], true);
+    assert_eq!(get("POSTGRES_PASSWORD")["value"], Value::Null);
+    let sealed: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT v.value_sealed FROM project_variables v JOIN environments e ON e.id = v.environment_id \
+         WHERE e.project_id = $1::uuid AND v.key = 'POSTGRES_PASSWORD'",
+    )
+    .bind(&id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert!(sealed.is_some_and(|b| !b.windows(11).any(|w| w == b"sentinelle-")));
+    let audit: Vec<String> =
+        sqlx::query_scalar("SELECT detail::text FROM audit_events WHERE action LIKE 'variable.%'")
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+    assert!(!audit.is_empty());
+    assert!(audit.iter().all(|d| !d.contains("sentinelle")), "{audit:?}");
+}
+
+#[tokio::test]
+async fn create_project_variables_and_port_are_validated() {
+    let (state, _pg) = common::state().await;
+    let dev = login(&state, "developer").await;
+    for (field, value) in [
+        ("internal_port", json!(0)),
+        ("internal_port", json!(70000)),
+        (
+            "variables",
+            json!([{ "key": "bad-key", "value": "x", "secret": false }]),
+        ),
+        (
+            "variables",
+            json!([
+                { "key": "A", "value": "1", "secret": false },
+                { "key": "A", "value": "2", "secret": false }
+            ]),
+        ),
+        (
+            "variables",
+            json!([{ "key": "S", "value": "", "secret": true }]),
+        ),
+        (
+            "variables",
+            Value::Array(
+                (0..201)
+                    .map(|i| json!({ "key": format!("K{i}"), "value": "v", "secret": false }))
+                    .collect(),
+            ),
+        ),
+    ] {
+        let mut body = compose_project("refuse");
+        body[field] = value;
+        let r = send(&state, &dev, "POST", "/api/projects", Some(body)).await;
+        assert_eq!(r.status, 422, "{field} : {}", r.raw);
+    }
+    // Rien n'a ete cree.
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM projects")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
 #[tokio::test]
 async fn create_project_for_each_build_and_image_source() {
     let (state, _pg) = common::state().await;

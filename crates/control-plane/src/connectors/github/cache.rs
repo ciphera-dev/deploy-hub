@@ -20,7 +20,7 @@ use std::hash::Hash;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use api_types::github::{ComposeFiles, ComposeServices, GithubBranches};
+use api_types::github::{ComposeAnalysis, ComposeFiles, ComposeServices, GithubBranches};
 
 /// Installation d'un depot (`GET /repos/{depot}/installation`).
 pub const INSTALLATION_TTL: Duration = Duration::from_secs(5 * 60);
@@ -114,6 +114,17 @@ pub enum ServicesOutcome {
     TooManyServices,
 }
 
+/// Resultat de l'analyse d'un fichier Compose pour l'assistant (memes
+/// issues que `ServicesOutcome`).
+#[derive(Clone)]
+pub enum AnalysisOutcome {
+    Found(Box<ComposeAnalysis>),
+    NotFile,
+    TooLarge,
+    Unreadable,
+    TooManyServices,
+}
+
 /// Tables de la detection.
 pub struct ScanCache {
     /// Depot -> branches.
@@ -124,6 +135,8 @@ pub struct ScanCache {
     pub files: TtlCache<(String, String), ComposeFiles>,
     /// (depot, commit, chemin) -> services.
     pub services: TtlCache<(String, String, String), ServicesOutcome>,
+    /// (depot, commit, chemin) -> analyse (sans valeur de variable).
+    pub analyses: TtlCache<(String, String, String), AnalysisOutcome>,
 }
 
 impl Default for ScanCache {
@@ -133,6 +146,7 @@ impl Default for ScanCache {
             heads: TtlCache::new(HEAD_TTL, MAX_ENTRIES),
             files: TtlCache::new(COMMIT_TTL, MAX_ENTRIES),
             services: TtlCache::new(COMMIT_TTL, MAX_ENTRIES),
+            analyses: TtlCache::new(COMMIT_TTL, MAX_ENTRIES),
         }
     }
 }
@@ -143,6 +157,7 @@ impl ScanCache {
         self.heads.clear();
         self.files.clear();
         self.services.clear();
+        self.analyses.clear();
     }
 }
 

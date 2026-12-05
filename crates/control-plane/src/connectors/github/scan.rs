@@ -18,8 +18,13 @@
 //!   contenu (`repository_token`), sinon `github_repo_not_found`.
 //! - Seul un fichier dont le nom est celui d'un fichier Compose est lu
 //!   (jamais un `.env` ni un autre fichier du depot), 256 Kio au plus.
+//!   L'analyse (`compose-analysis`) lit en plus l'arbre du commit, les
+//!   Dockerfiles presents des services construits (nom contenant
+//!   `dockerfile`, 128 Kio, 4 au plus) et `.env.example` (64 Kio, noms
+//!   seulement) ; jamais `.env`.
 //! - La reponse ne porte que des noms de services et des indices (voir
-//!   `detect`) : jamais le contenu du fichier ni une valeur de variable.
+//!   `detect` et `compose_analysis`) : jamais le contenu du fichier ni une
+//!   valeur de variable.
 //!
 //! [`public_limit::GITHUB_SCAN_PER_USER`]: crate::http::public_limit::GITHUB_SCAN_PER_USER
 //! [`public_limit::GITHUB_SCAN_GLOBAL`]: crate::http::public_limit::GITHUB_SCAN_GLOBAL
@@ -39,7 +44,8 @@ use shared::error::ApiError;
 use zeroize::Zeroizing;
 
 use super::app::{FileContent, GithubError};
-use super::cache::ServicesOutcome;
+use super::cache::{AnalysisOutcome, ServicesOutcome};
+use super::compose_analysis;
 use super::detect::{self, FileKind, ParseError, Role};
 use super::{load, not_connected};
 use crate::auth::internal;
@@ -57,6 +63,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/git/providers/github/compose-services",
             get(compose_services),
+        )
+        .route(
+            "/api/git/providers/github/compose-analysis",
+            get(compose_analysis),
         )
 }
 
@@ -370,6 +380,181 @@ async fn compose_services(
             "Fichier Compose trop complexe (200 services au plus).",
         )),
     }
+}
+
+/// `GET /api/git/providers/github/compose-analysis?repo=&branch=&path=`
+async fn compose_analysis(
+    State(state): State<AppState>,
+    auth: Require<res::Projects, lvl::Write>,
+    query: Result<Query<ScanQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    if let Some(res) = refused(&state, auth.user.id) {
+        return Ok(res);
+    }
+    let Query(q) = query.map_err(|_| invalid("Paramètres invalides."))?;
+    let repository = repo_of(&q)?;
+    let branch = branch_of(&q)?;
+    let path = compose_path_of(&q)?;
+    let token = repo_token(&state, &repository).await?;
+    let sha = head(&state, &repository, &branch, &token).await?;
+    let key = (repository.to_ascii_lowercase(), sha.clone(), path.clone());
+    let outcome = match state.github.scan.analyses.get(&key) {
+        Some(outcome) => outcome,
+        None => {
+            let outcome = analysis_of(&state, &repository, &path, &sha, &token).await?;
+            state.github.scan.analyses.insert(key, outcome.clone());
+            outcome
+        }
+    };
+    match outcome {
+        AnalysisOutcome::Found(analysis) => Ok(Json(*analysis).into_response()),
+        AnalysisOutcome::NotFile => Err(file_not_found()),
+        AnalysisOutcome::TooLarge => Err(too_large()),
+        AnalysisOutcome::Unreadable => Err(unreadable()),
+        AnalysisOutcome::TooManyServices => Err(too_complex()),
+    }
+}
+
+fn too_large() -> ApiError {
+    ApiError::new(
+        422,
+        "compose_file_too_large",
+        "Fichier Compose trop volumineux (256 Kio au plus).",
+    )
+}
+
+fn unreadable() -> ApiError {
+    ApiError::new(
+        422,
+        "compose_file_invalid",
+        "Fichier Compose illisible (YAML invalide ou trop complexe).",
+    )
+}
+
+fn too_complex() -> ApiError {
+    ApiError::new(
+        422,
+        "compose_too_complex",
+        "Fichier Compose trop complexe (200 services au plus).",
+    )
+}
+
+/// Fichier texte borne du depot ; `None` s'il est absent, trop gros, pas
+/// un fichier ou pas en UTF-8. Les erreurs de GitHub autres que 404
+/// remontent.
+async fn optional_text(
+    state: &AppState,
+    repository: &str,
+    path: &str,
+    sha: &str,
+    token: &str,
+    max: u64,
+) -> Result<Option<String>, ApiError> {
+    match state
+        .github
+        .file_content(&state.cfg.github_api_url, repository, path, sha, token, max)
+        .await
+    {
+        Ok(FileContent::Bytes(bytes)) => Ok(String::from_utf8(bytes).ok()),
+        Ok(FileContent::NotFile | FileContent::TooLarge) => Ok(None),
+        Err(GithubError::Status(404)) => Ok(None),
+        Err(e) => Err(github_error(e, "fichier du depot GitHub", file_not_found)),
+    }
+}
+
+/// Lit `path` au commit `sha`, l'arbre (presence des `env_file`), les
+/// Dockerfiles des services construits et les noms de `.env.example`, puis
+/// analyse. Jamais `.env` : seuls des noms de Dockerfile et `.env.example`
+/// sont demandes a cote du fichier Compose.
+async fn analysis_of(
+    state: &AppState,
+    repository: &str,
+    path: &str,
+    sha: &str,
+    token: &str,
+) -> Result<AnalysisOutcome, ApiError> {
+    let content = state
+        .github
+        .file_content(
+            &state.cfg.github_api_url,
+            repository,
+            path,
+            sha,
+            token,
+            detect::MAX_FILE_BYTES,
+        )
+        .await
+        .map_err(|e| github_error(e, "fichier Compose GitHub", file_not_found))?;
+    let bytes = match content {
+        FileContent::Bytes(bytes) => bytes,
+        FileContent::NotFile => return Ok(AnalysisOutcome::NotFile),
+        FileContent::TooLarge => return Ok(AnalysisOutcome::TooLarge),
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Ok(AnalysisOutcome::Unreadable);
+    };
+    let parsed = tokio::task::spawn_blocking(move || detect::parse(&text))
+        .await
+        .map_err(|e| internal("lecture du fichier Compose", e))?;
+    let doc = match parsed {
+        Ok(doc) => doc,
+        Err(ParseError::TooManyServices) => return Ok(AnalysisOutcome::TooManyServices),
+        Err(_) => return Ok(AnalysisOutcome::Unreadable),
+    };
+
+    let (tree, tree_truncated) = state
+        .github
+        .tree_files(&state.cfg.github_api_url, repository, sha, token)
+        .await
+        .map_err(|e| github_error(e, "arbre Git GitHub", branch_not_found))?;
+    let tree: std::collections::HashSet<String> = tree.into_iter().collect();
+    let mut ctx = compose_analysis::Context {
+        tree_truncated,
+        ..Default::default()
+    };
+    for dockerfile in compose_analysis::dockerfile_paths(&doc, path) {
+        let text = if tree.contains(&dockerfile) {
+            optional_text(
+                state,
+                repository,
+                &dockerfile,
+                sha,
+                token,
+                compose_analysis::MAX_DOCKERFILE_BYTES,
+            )
+            .await?
+        } else {
+            None
+        };
+        ctx.dockerfiles.insert(dockerfile, text);
+    }
+    let example = compose_analysis::env_example_path(path);
+    if tree.contains(&example)
+        && let Some(text) = optional_text(
+            state,
+            repository,
+            &example,
+            sha,
+            token,
+            compose_analysis::MAX_ENV_EXAMPLE_BYTES,
+        )
+        .await?
+    {
+        // Noms seulement : le contenu (valeurs d'exemple) est oublie ici.
+        ctx.env_example = compose_analysis::env_example_names(&text);
+    }
+    ctx.tree = Some(tree);
+    let compose_path = path.to_string();
+    // Analyse bornee mais couteuse en CPU : hors de la boucle asynchrone.
+    let analyzed =
+        tokio::task::spawn_blocking(move || compose_analysis::analyze(&doc, &compose_path, &ctx))
+            .await
+            .map_err(|e| internal("analyse du fichier Compose", e))?;
+    Ok(match analyzed {
+        Ok(analysis) => AnalysisOutcome::Found(Box::new(analysis)),
+        Err(ParseError::TooManyServices) => AnalysisOutcome::TooManyServices,
+        Err(ParseError::Invalid | ParseError::TooComplex) => AnalysisOutcome::Unreadable,
+    })
 }
 
 /// Lit et analyse `path` au commit `sha`. Les erreurs de GitHub (reseau,

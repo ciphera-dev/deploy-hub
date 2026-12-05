@@ -6,7 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vite
 
 import { ToastProvider } from "@/design-system";
 import { setCsrfToken } from "@/lib/api/csrf";
-import { COMPOSE_FILES, composeServices, GITHUB_BRANCHES, GITHUB_REPOS } from "@/mocks/fixtures/github";
+import { COMPOSE_FILES, composeServices, GITHUB_BRANCHES, GITHUB_REPOS, REFERENCE_ANALYSIS } from "@/mocks/fixtures/github";
 import { DEPLOYMENTS, queuedDeployment } from "@/mocks/fixtures/deployments";
 import { PROJECT_SUMMARIES, projectDetail } from "@/mocks/fixtures/projects";
 
@@ -23,7 +23,9 @@ let securityReply: () => Response;
 let branchesReply: () => Response;
 let filesReply: () => Response;
 let servicesReply: (path: string) => Response;
+let analysisReply: () => Response;
 let scans: string[];
+let analyses: string[];
 
 const NOT_CONNECTED = () => HttpResponse.json({ error: { code: "github_not_connected", message: "GitHub n'est pas connecté." } }, { status: 404 });
 
@@ -46,6 +48,10 @@ const server = setupServer(
     scans.push(url.pathname.split("/").pop() + url.search);
     return servicesReply(url.searchParams.get("path") ?? "");
   }),
+  http.get("*/api/git/providers/github/compose-analysis", ({ request }) => {
+    analyses.push(new URL(request.url).search);
+    return analysisReply();
+  }),
   http.post("*/api/projects/:id/redeploy", async ({ request }) => {
     deployPosts.push({ path: new URL(request.url).pathname, csrf: request.headers.get("x-csrf-token"), body: (await request.text()) || null });
     return deployReply();
@@ -66,7 +72,10 @@ beforeEach(() => {
   branchesReply = () => HttpResponse.json(GITHUB_BRANCHES);
   filesReply = () => HttpResponse.json(COMPOSE_FILES);
   servicesReply = (path) => HttpResponse.json(composeServices(path));
+  // Par defaut : aucune variable obligatoire (les tests de detection existants creent sans saisie).
+  analysisReply = () => HttpResponse.json({ ...REFERENCE_ANALYSIS, variables: REFERENCE_ANALYSIS.variables.filter((v) => v.need !== "required") });
   scans = [];
+  analyses = [];
   deployPosts = [];
   securityPatches = [];
   securityReply = () => HttpResponse.json({});
@@ -352,10 +361,12 @@ it("détection : fichier Compose et service recommandé présélectionnés depui
   fireEvent.keyDown(options[0], { key: "Escape" });
   fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
   await waitFor(() => expect(posts).toHaveLength(1));
+  // Port du service recommandé repris de l'analyse.
   expect(posts[0].body).toEqual({
     name: "web",
     source: { type: "git", repository: "acme/web", branch: "main" },
     build: { kind: "compose", path: "docker-compose.yml", service: "app" },
+    internal_port: 3000,
   });
   expect(scans).toEqual([
     "branches?repo=acme%2Fweb",
@@ -475,6 +486,81 @@ it("détection : une valeur tapée pendant le chargement n'est jamais remplacée
   fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
   await waitFor(() => expect(posts).toHaveLength(1));
   expect(posts[0].body).toMatchObject({ source: { branch: "release-2" } });
+});
+
+it("analyse : encadré « Ce que Ciphera va adapter » groupé par action, avec l'état d'aujourd'hui", async () => {
+  await importAndCompose();
+  const box = await screen.findByRole("region", { name: "Ce que Ciphera va adapter" });
+  const groups = within(box).getAllByRole("heading", { level: 4 }).map((h) => h.textContent);
+  expect(groups).toEqual(["Retiré (1)", "Converti (1)", "À confirmer (1)", "Refusé (1)", "Pas encore pris en charge (1)"]);
+  expect(within(box).getByText("app.container_name")).toBeInTheDocument();
+  // Écart avec l'agent actuel affiché tel quel.
+  expect(within(box).getAllByText("Aujourd'hui : refusé")).toHaveLength(2);
+  expect(within(box).getByText(/retirés avec un avertissement/)).toBeInTheDocument();
+  // Points gardés repliés, remarques visibles.
+  expect(within(box).getByText("Gardé tel quel (1)")).toBeInTheDocument();
+  expect(within(box).getByRole("list", { name: "Remarques" })).toHaveTextContent("mailhog : Outil de développement");
+  // Domaine suggéré affiché.
+  expect(screen.getByText("app.example.com")).toBeInTheDocument();
+  expect(analyses).toEqual(["?repo=acme%2Fweb&branch=main&path=docker-compose.yml"]);
+});
+
+it("analyse : variables obligatoires en tête, création bloquée tant qu'il en manque, puis envoyées avec le port", async () => {
+  analysisReply = () => HttpResponse.json(REFERENCE_ANALYSIS);
+  await importAndCompose();
+  const fields = await screen.findByRole("region", { name: "Variables à renseigner" });
+  const names = within(fields).getAllByText(/^[A-Z][A-Z0-9_]*$/).map((n) => n.textContent);
+  // Obligatoires, sans défaut, proposées par .env.example, puis (repliées) celles qui ont un défaut.
+  expect(names).toEqual(["POSTGRES_PASSWORD", "APP_DOMAIN", "SMTP_HOST", "SENTRY_DSN", "LOG_LEVEL"]);
+  // Secret masqué par défaut, lieux d'utilisation affichés.
+  expect(screen.getByLabelText("POSTGRES_PASSWORD")).toHaveAttribute("type", "password");
+  expect(screen.getByRole("switch", { name: "Secret POSTGRES_PASSWORD" })).toBeChecked();
+  expect(within(fields).getByText(/postgres\.environment, app\.environment/)).toBeInTheDocument();
+  // Port prérempli depuis l'analyse.
+  await waitFor(() => expect((screen.getByLabelText("Port interne") as HTMLInputElement).value).toBe("3000"));
+  const create = screen.getByRole("button", { name: "Créer le projet" });
+  expect(create).toBeDisabled();
+  expect(screen.getByText(/Variables obligatoires à renseigner : POSTGRES_PASSWORD, APP_DOMAIN/)).toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText("POSTGRES_PASSWORD"), { target: { value: "s3cret-value" } });
+  expect(create).toBeDisabled();
+  fireEvent.change(screen.getByLabelText("APP_DOMAIN"), { target: { value: "app.acme.dev" } });
+  expect(create).toBeEnabled();
+  fireEvent.change(screen.getByLabelText("Port interne"), { target: { value: "8080" } });
+  fireEvent.click(create);
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0].body).toEqual({
+    name: "web",
+    source: { type: "git", repository: "acme/web", branch: "main" },
+    build: { kind: "compose", path: "docker-compose.yml", service: "app" },
+    internal_port: 8080,
+    // Variables facultatives vides : non envoyées.
+    variables: [
+      { key: "POSTGRES_PASSWORD", value: "s3cret-value", secret: true },
+      { key: "APP_DOMAIN", value: "app.acme.dev", secret: false },
+    ],
+  });
+  await waitFor(() => expect(deployPosts).toHaveLength(1));
+});
+
+it("analyse : variables avec défaut repliées, port invalide refusé avant l'envoi", async () => {
+  await importAndCompose();
+  await screen.findByRole("region", { name: "Variables à renseigner" });
+  expect(screen.getByText("Avec une valeur par défaut (1)")).toBeInTheDocument();
+  await waitFor(() => expect((screen.getByLabelText("Port interne") as HTMLInputElement).value).toBe("3000"));
+  fireEvent.change(screen.getByLabelText("Port interne"), { target: { value: "70000" } });
+  expect(screen.getByRole("button", { name: "Créer le projet" })).toBeDisabled();
+  expect(screen.getByText(/Port entre 1 et 65535/)).toBeInTheDocument();
+});
+
+it("analyse : fichier refusé, message affiché sans bloquer la création", async () => {
+  analysisReply = () => HttpResponse.json({ error: { code: "compose_file_invalid", message: "Fichier Compose illisible (YAML invalide ou trop complexe)." } }, { status: 422 });
+  await importAndCompose();
+  expect(await screen.findByText(/Analyse indisponible : Fichier Compose illisible/)).toBeInTheDocument();
+  await waitFor(() => expect(screen.getByRole("combobox", { name: "Service exposé" })).toHaveTextContent("app"));
+  fireEvent.click(screen.getByRole("button", { name: "Créer le projet" }));
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0].body).not.toHaveProperty("variables");
+  expect(posts[0].body).not.toHaveProperty("internal_port");
 });
 
 it("détection : la liste est nommée par son libellé et décrite par sa note", async () => {

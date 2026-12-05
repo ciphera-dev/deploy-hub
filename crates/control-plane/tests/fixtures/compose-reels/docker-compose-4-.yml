@@ -1,0 +1,302 @@
+name: app_d
+
+x-app-image: &app-image
+  build:
+    context: .
+    dockerfile: Dockerfile
+    target: runner
+  image: app_d_app:local
+
+x-app-env: &app-env
+  NODE_ENV: ${NODE_ENV:-production}
+  APP_URL: ${APP_URL:-http://localhost:3000}
+  PORT: '3000'
+  DATABASE_URL: ${DATABASE_URL:-postgresql://app_d_app:change-me@pgbouncer:6432/app_d}
+  DIRECT_DATABASE_URL: ${DIRECT_DATABASE_URL:-postgresql://app_d_migrate:change-me@postgres:5432/app_d}
+  REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+  BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:-}
+  BETTER_AUTH_URL: ${BETTER_AUTH_URL:-http://localhost:3000}
+  SESSION_MAX_AGE: ${SESSION_MAX_AGE:-604800}
+  ENCRYPTION_KEY_VERSION: ${ENCRYPTION_KEY_VERSION:-1}
+  ENCRYPTION_KEY_V1: ${ENCRYPTION_KEY_V1:-}
+  LLM_PROVIDER: ${LLM_PROVIDER:-openai}
+  LLM_API_KEY: ${LLM_API_KEY:-}
+  LLM_MODEL: ${LLM_MODEL:-gpt-4o}
+  LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-512}
+  BROKER_TOKEN: ${BROKER_TOKEN:-}
+  BROKER_REGION: ${BROKER_REGION:-}
+  SIGNUP_ENABLED: ${SIGNUP_ENABLED:-true}
+  WEBHOOK_BASE_URL: ${WEBHOOK_BASE_URL:-http://localhost:3000/api/hooks}
+  WEBHOOK_PUBLIC_EXPOSURE: ${WEBHOOK_PUBLIC_EXPOSURE:-true}
+  WEBHOOK_RATE_LIMIT_PER_MIN: ${WEBHOOK_RATE_LIMIT_PER_MIN:-120}
+  S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}
+  S3_REGION: ${S3_REGION:-us-east-1}
+  S3_BUCKET: ${S3_BUCKET:-app-d-private}
+  S3_ACCESS_KEY: ${S3_ACCESS_KEY:-app-d-dev}
+  S3_SECRET_KEY: ${S3_SECRET_KEY:-xxxxxxxx}
+  S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-true}
+  CLAMAV_HOST: ${CLAMAV_HOST:-clamav}
+  CLAMAV_PORT: ${CLAMAV_PORT:-3310}
+  SENTRY_DSN: ${SENTRY_DSN:-}
+  SENTRY_TRACES_SAMPLE_RATE: ${SENTRY_TRACES_SAMPLE_RATE:-0.1}
+
+x-hardening: &hardening
+  security_opt:
+    - no-new-privileges:true
+  cap_drop: [ALL]
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: '10m'
+      max-file: '3'
+
+services:
+  app:
+    <<: [*app-image, *hardening]
+    environment: *app-env
+    env_file:
+      - path: .env
+        required: false
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+      - /app/.next/cache:size=256m
+    expose:
+      - '3000'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      db-grants:
+        condition: service_completed_successfully
+      pgbouncer:
+        condition: service_started
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -qO- http://127.0.0.1:3000/api/health || exit 1']
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks: [app_d]
+
+  worker:
+    <<: [*app-image, *hardening]
+    command: ['node', 'worker/index.js']
+    environment:
+      <<: *app-env
+      WORKER_ROLE: 'watcher,queue'
+    env_file:
+      - path: .env
+        required: false
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      db-grants:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      app:
+        condition: service_started
+    networks: [app_d]
+
+  postgres:
+    image: postgres:16.11-alpine
+    <<: *hardening
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-app_d}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
+      POSTGRES_DB: ${POSTGRES_DB:-app_d}
+      POSTGRES_INITDB_ARGS: '--data-checksums'
+    command:
+      - postgres
+      - -c
+      - log_statement=ddl
+      - -c
+      - log_connections=on
+      - -c
+      - log_disconnections=on
+      - -c
+      - log_line_prefix=%m [%p] %u@%d %a %h
+      - -c
+      - shared_preload_libraries=
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          'CMD-SHELL',
+          'pg_isready -U ${POSTGRES_USER:-app_d} -d ${POSTGRES_DB:-app_d}',
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    networks: [app_d]
+
+  db-init:
+    image: postgres:16.11-alpine
+    <<: *hardening
+    restart: 'no'
+    cap_add: [DAC_READ_SEARCH]
+    environment:
+      PGHOST: postgres
+      PGPORT: '5432'
+      PGUSER: ${POSTGRES_USER:-app_d}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-change-me}
+      PGDATABASE: ${POSTGRES_DB:-app_d}
+      APPD_MIGRATE_PASSWORD: ${APPD_MIGRATE_PASSWORD:-}
+      APPD_APP_PASSWORD: ${APPD_APP_PASSWORD:-}
+      APPD_READONLY_PASSWORD: ${APPD_READONLY_PASSWORD:-}
+    volumes:
+      - ./prisma/rls:/rls:ro
+    entrypoint: ['/bin/sh', '/rls/docker-init.sh']
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [app_d]
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: builder
+    <<: *hardening
+    restart: 'no'
+    environment:
+      DATABASE_URL: ${DIRECT_DATABASE_URL:-}
+      DIRECT_DATABASE_URL: ${DIRECT_DATABASE_URL:-}
+    command: ['npx', 'prisma', 'migrate', 'deploy']
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    networks: [app_d]
+
+  db-grants:
+    image: postgres:16.11-alpine
+    <<: *hardening
+    restart: 'no'
+    cap_add: [DAC_READ_SEARCH]
+    environment:
+      PGHOST: postgres
+      PGPORT: '5432'
+      PGUSER: ${POSTGRES_USER:-app_d}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-}
+      PGDATABASE: ${POSTGRES_DB:-app_d}
+      APPD_MIGRATE_PASSWORD: ${APPD_MIGRATE_PASSWORD:-}
+      APPD_APP_PASSWORD: ${APPD_APP_PASSWORD:-}
+      APPD_READONLY_PASSWORD: ${APPD_READONLY_PASSWORD:-}
+    volumes:
+      - ./prisma/rls:/rls:ro
+    entrypoint: ['/bin/sh', '/rls/docker-init.sh']
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    networks: [app_d]
+
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.24.1-p1
+    <<: *hardening
+    environment:
+      DB_HOST: postgres
+      DB_PORT: '5432'
+      DB_USER: ${POSTGRES_USER:-app_d}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
+      DB_NAME: ${POSTGRES_DB:-app_d}
+      POOL_MODE: transaction
+      AUTH_TYPE: scram-sha-256
+      LISTEN_PORT: '6432'
+      MAX_CLIENT_CONN: '200'
+      DEFAULT_POOL_SIZE: '20'
+    depends_on:
+      postgres:
+        condition: service_healthy
+    expose:
+      - '6432'
+    networks: [app_d]
+
+  redis:
+    image: redis:7.4-alpine
+    <<: *hardening
+    user: redis
+    command:
+      - redis-server
+      - --appendonly
+      - 'yes'
+      - --maxmemory-policy
+      - noeviction
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+    networks: [app_d]
+
+  minio:
+    image: minio/minio:RELEASE.2025-09-07T16-13-09Z
+    <<: *hardening
+    command: ['server', '/data', '--console-address', ':9001']
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-app-d-dev}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-xxxxxxxx}
+      MINIO_BROWSER_REDIRECT_URL: ${MINIO_CONSOLE_URL:-http://localhost:9001}
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ['CMD-SHELL', 'mc ready local || exit 1']
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    networks: [app_d]
+
+  clamav:
+    image: clamav/clamav:1.4.3
+    <<: *hardening
+    cap_add: [CHOWN, SETGID, SETUID]
+    environment:
+      CLAMAV_NO_MILTERD: 'true'
+      FRESHCLAM_CHECKS: '1'
+    volumes:
+      - clamav-db:/var/lib/clamav
+    healthcheck:
+      test: ['CMD-SHELL', 'clamdcheck.sh || exit 1']
+      interval: 30s
+      timeout: 20s
+      retries: 6
+      start_period: 180s
+    networks: [app_d]
+
+  mailhog:
+    image: mailhog/mailhog:v1.0.1
+    <<: *hardening
+    user: '1001:1001'
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m
+    networks: [app_d]
+
+volumes:
+  postgres-data:
+    name: app_d_postgres_data
+  redis-data:
+    name: app_d_redis_data
+  minio-data:
+    name: app_d_minio_data
+  clamav-db:
+    name: app_d_clamav_db
+
+networks:
+  app_d:
+    name: app_d
+    driver: bridge

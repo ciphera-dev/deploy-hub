@@ -123,23 +123,10 @@ pub fn shown(s: &str) -> String {
     truncate(&clean(s), MAX_SHOWN_BYTES)
 }
 
-/// Caracteres de mise en forme invisibles : trait d'union conditionnel,
-/// marques bidi, largeur nulle, separateurs de ligne et de paragraphe,
-/// selecteurs de variante et etiquettes Unicode.
+/// Caracteres de mise en forme invisibles : liste partagee avec l'analyse
+/// du plan de controle (`shared::text::invisible`).
 pub(crate) fn invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{00AD}'
-            | '\u{061C}'
-            | '\u{180E}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'..='\u{2069}'
-            | '\u{FE00}'..='\u{FE0F}'
-            | '\u{FEFF}'
-            | '\u{E0000}'..='\u{E007F}'
-            | '\u{E0100}'..='\u{E01EF}'
-    )
+    shared::text::invisible(c)
 }
 
 /// `s` borne a `max` octets (sur une limite de caractere), `...` a la fin

@@ -579,6 +579,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/git/providers/github/compose-analysis": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Analyse d'un fichier Compose (developer et plus) : variables attendues,
+         *     `env_file`, etages `build.target`, points de politique prevus, service,
+         *     port et domaine proposes. Memes droits, limites et bornes que
+         *     `compose-services` ; le Dockerfile des services construits (128 Kio, 4 au
+         *     plus) et `.env.example` (noms seulement) sont lus, jamais `.env`.
+         */
+        get: operations["github_compose_analysis"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/git/providers/github/compose-files": {
         parameters: {
             query?: never;
@@ -2034,6 +2057,75 @@ export interface components {
             /** Format: double */
             value: number;
         };
+        /**
+         * @description Ce que Ciphera fait d'une construction du fichier (regle B2 de l'analyse
+         *     des Compose reels).
+         * @enum {string}
+         */
+        ComposeAction: "kept" | "removed" | "converted" | "confirm" | "refused" | "unsupported";
+        /**
+         * @description Analyse d'un fichier Compose avant le premier deploiement
+         *     (`GET /api/git/providers/github/compose-analysis`). Ni valeur de
+         *     variable, ni defaut, ni contenu de fichier.
+         */
+        ComposeAnalysis: {
+            build_targets: components["schemas"]["ComposeBuildTarget"][];
+            candidates: components["schemas"]["ComposeCandidate"][];
+            env_files: components["schemas"]["ComposeEnvFile"][];
+            notices: components["schemas"]["ComposeNotice"][];
+            points: components["schemas"]["ComposePoint"][];
+            recommended?: string | null;
+            /** Format: int32 */
+            recommended_port?: number | null;
+            suggested_domain?: string | null;
+            /** @description Une liste a atteint sa borne (variables, points) : resultat partiel. */
+            truncated: boolean;
+            /** @description Obligatoires d'abord, puis sans defaut, avec defaut, proposees. */
+            variables: components["schemas"]["ComposeVariable"][];
+        };
+        /** @description Etage `build.target` et Dockerfile qui doit le porter. */
+        ComposeBuildTarget: {
+            /** @description Chemin du Dockerfile dans le depot (`inline` : `dockerfile_inline`). */
+            dockerfile: string;
+            /** @description L'etage existe ; `null` si le Dockerfile n'a pas pu etre lu. */
+            found?: boolean | null;
+            service: string;
+            /** @description Etages nommes du Dockerfile (16 au plus). */
+            stages: string[];
+            target: string;
+        };
+        /** @description Service candidat a l'exposition, du plus sur au moins sur. */
+        ComposeCandidate: {
+            /**
+             * @description Domaine lu dans une regle `Host(…)` (ni `localhost`, ni variable sans
+             *     defaut).
+             */
+            domain?: string | null;
+            kind: components["schemas"]["ComposeCandidateKind"];
+            /**
+             * Format: int32
+             * @description Port propose (HTTP pour `web`, port brut pour `tcp`).
+             */
+            port?: number | null;
+            recommended: boolean;
+            service: string;
+            /** @description Indices qui donnent ce port, du plus sur au moins sur. */
+            sources: components["schemas"]["ComposePortSource"][];
+        };
+        /**
+         * @description Genre d'un service candidat.
+         * @enum {string}
+         */
+        ComposeCandidateKind: "web" | "tcp";
+        /** @description Fichier `env_file` attendu par un service. */
+        ComposeEnvFile: {
+            /** @description Chemin dans le depot. */
+            path: string;
+            /** @description Present dans l'arbre du commit ; `null` si l'arbre est inconnu. */
+            present?: boolean | null;
+            required: boolean;
+            services: string[];
+        };
         /** @description Fichier Compose du depot. */
         ComposeFileEntry: {
             kind: components["schemas"]["ComposeFileKind"];
@@ -2060,6 +2152,31 @@ export interface components {
             /** @description Arbre tronque par GitHub, ou plus de 50 fichiers : liste incomplete. */
             truncated: boolean;
         };
+        /**
+         * @description Remarque sans action de Ciphera (outil de developpement, defaut qui
+         *     ressemble a un secret…).
+         */
+        ComposeNotice: {
+            message: string;
+            service?: string | null;
+        };
+        /** @description Point de politique prevu pour le fichier. */
+        ComposePoint: {
+            /** @description Ce que Ciphera fera (regle cible). */
+            action: components["schemas"]["ComposeAction"];
+            alternative?: string | null;
+            /** @description Construction concernee (`container_name`, `ports`, `build.args`…). */
+            construction: string;
+            /** @description Emplacement (`service.cle`), texte du fichier nettoye et borne. */
+            location: string;
+            reason: string;
+            today?: components["schemas"]["ComposeAction"] | null;
+        };
+        /**
+         * @description Origine d'un port propose.
+         * @enum {string}
+         */
+        ComposePortSource: "traefik_label" | "expose" | "ports" | "healthcheck" | "port_variable" | "dockerfile_expose";
         /**
          * @description Role devine d'un service Compose.
          * @enum {string}
@@ -2095,6 +2212,30 @@ export interface components {
             /** @description Nom du service recommande, s'il y en a un. */
             recommended?: string | null;
             services: components["schemas"]["ComposeServiceInfo"][];
+        };
+        /**
+         * @description Forme d'une reference `${…}` du fichier.
+         * @enum {string}
+         */
+        ComposeVarForm: "required_non_empty" | "required" | "default" | "alternative" | "bare";
+        /**
+         * @description Besoin d'une variable pour le premier deploiement.
+         * @enum {string}
+         */
+        ComposeVarNeed: "required" | "empty" | "default" | "suggested";
+        /** @description Variable attendue par le fichier. Jamais sa valeur, ni son defaut. */
+        ComposeVariable: {
+            /** @description Utilisee par `build.args` : figee dans l'image. */
+            build: boolean;
+            forms: components["schemas"]["ComposeVarForm"][];
+            name: string;
+            need: components["schemas"]["ComposeVarNeed"];
+            /** @description Lieux d'utilisation (`service.cle`), 8 au plus. */
+            places: string[];
+            /** @description Le nom ressemble a un secret (mot de passe, jeton, cle…). */
+            secret: boolean;
+            /** @description Nom accepte comme cle de variable de Ciphera (`^[A-Z_][A-Z0-9_]*$`). */
+            settable: boolean;
         };
         /**
          * @description Corps de `POST /api/auth/email-verification/{token}/confirm` : mot de passe
@@ -2926,9 +3067,32 @@ export interface components {
         /** @description Corps de `POST /api/projects`. */
         NewProject: {
             build?: components["schemas"]["Build"] | null;
+            /**
+             * Format: int32
+             * @description Port ecoute par le service expose sur le reseau du projet (1 a
+             *     65535), enregistre des la creation (sonde de sante, domaines).
+             */
+            internal_port?: number | null;
             /** @description `^[a-z0-9][a-z0-9-]{0,62}$`. */
             name: string;
             source: components["schemas"]["Source"];
+            /**
+             * @description Variables de l'environnement `production`, ecrites avec le projet
+             *     (200 au plus, cles distinctes). Demande aussi le droit d'ecriture des
+             *     variables.
+             */
+            variables?: components["schemas"]["NewProjectVariable"][];
+        };
+        /** @description Variable ecrite a la creation du projet. Jamais renvoyee ni journalisee. */
+        NewProjectVariable: {
+            /** @description `^[A-Z_][A-Z0-9_]{0,127}$`. */
+            key: string;
+            secret: boolean;
+            /**
+             * Format: password
+             * @description 32 Kio au plus ; obligatoire pour un secret.
+             */
+            value: string;
         };
         /** @description Preferences de notification du compte : canal e-mail seulement (v0.1). */
         NotificationPrefs: {
@@ -5579,6 +5743,75 @@ export interface operations {
                 content?: never;
             };
             /** @description `validation_failed` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `rate_limited` (`Retry-After`) */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `github_unavailable` */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `github_rate_limited` : limite de l'API GitHub atteinte */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    github_compose_analysis: {
+        parameters: {
+            query: {
+                /** @description `proprietaire/nom` ou URL GitHub */
+                repo: string;
+                /** @description Branche */
+                branch: string;
+                /** @description Chemin d'un fichier Compose du depot */
+                path: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Analyse, sans valeur de variable */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ComposeAnalysis"];
+                };
+            };
+            /** @description Role insuffisant, ou `github_access_denied` (GitHub refuse l'acces au contenu) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `github_not_connected`, `github_repo_not_found`, `github_branch_not_found` ou `compose_file_not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `validation_failed`, `compose_file_too_large`, `compose_file_invalid` ou `compose_too_complex` (plus de 200 services) */
             422: {
                 headers: {
                     [name: string]: unknown;

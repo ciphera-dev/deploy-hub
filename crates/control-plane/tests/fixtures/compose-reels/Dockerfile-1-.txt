@@ -1,0 +1,47 @@
+ARG NODE_IMAGE=node:22.23.2-alpine3.23
+
+FROM ${NODE_IMAGE} AS deps
+RUN apk add --no-cache libc6-compat
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci --no-audit --no-fund
+
+FROM ${NODE_IMAGE} AS builder
+RUN apk add --no-cache libc6-compat
+WORKDIR /app
+ENV NEXT_TELEMETRY_DISABLED=1
+COPY --from=deps /app/node_modules ./node_modules
+COPY . .
+RUN if [ -f prisma/schema.prisma ]; then npx prisma generate; fi
+RUN mkdir -p public worker
+RUN BETTER_AUTH_SECRET=xxxxxxxx \
+    DATABASE_URL=postgresql://appa_app@pgbouncer:6432/appa \
+    REDIS_URL=redis://redis:6379 \
+    npm run build
+RUN node scripts/collect-worker-deps.mjs /app/worker_modules
+
+FROM ${NODE_IMAGE} AS runner
+RUN apk add --no-cache libc6-compat wget
+WORKDIR /app
+
+ENV NODE_ENV=production \
+    NEXT_TELEMETRY_DISABLED=1 \
+    PORT=3000 \
+    HOSTNAME=0.0.0.0
+
+RUN addgroup -g 1001 -S appa && adduser -S -u 1001 -G appa appa
+
+COPY --from=builder --chown=appa:appa /app/.next/standalone ./
+COPY --from=builder --chown=appa:appa /app/.next/static ./.next/static
+COPY --from=builder --chown=appa:appa /app/public ./public
+COPY --from=builder --chown=appa:appa /app/worker ./worker
+COPY --from=builder --chown=appa:appa /app/src ./src
+COPY --from=builder --chown=appa:appa /app/worker_modules ./node_modules
+
+USER appa
+EXPOSE 3000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD wget -qO- "http://127.0.0.1:${PORT}/api/health" || exit 1
+
+CMD ["node", "server.js"]

@@ -8,6 +8,7 @@ pub mod images;
 pub mod latest;
 #[cfg(feature = "age")]
 pub mod secretbox;
+pub mod text;
 #[cfg(feature = "update")]
 pub mod update;
 pub mod validate;

@@ -84,6 +84,37 @@ pub struct NewProject {
     /// Obligatoire pour une source Git, interdit pour une image.
     #[serde(default)]
     pub build: Option<Build>,
+    /// Port ecoute par le service expose sur le reseau du projet (1 a
+    /// 65535), enregistre des la creation (sonde de sante, domaines).
+    #[serde(default)]
+    pub internal_port: Option<u16>,
+    /// Variables de l'environnement `production`, ecrites avec le projet
+    /// (200 au plus, cles distinctes). Demande aussi le droit d'ecriture des
+    /// variables.
+    #[serde(default)]
+    pub variables: Vec<NewProjectVariable>,
+}
+
+/// Variable ecrite a la creation du projet. Jamais renvoyee ni journalisee.
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewProjectVariable {
+    /// `^[A-Z_][A-Z0-9_]{0,127}$`.
+    pub key: String,
+    /// 32 Kio au plus ; obligatoire pour un secret.
+    #[schema(value_type = String, format = Password)]
+    pub value: zeroize::Zeroizing<String>,
+    pub secret: bool,
+}
+
+impl std::fmt::Debug for NewProjectVariable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewProjectVariable")
+            .field("key", &self.key)
+            .field("value", &"***")
+            .field("secret", &self.secret)
+            .finish()
+    }
 }
 
 /// Corps de `PATCH /api/projects/{id}` : seuls les champs presents changent.

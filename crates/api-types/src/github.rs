@@ -208,6 +208,178 @@ pub struct ComposeServices {
     pub recommended: Option<String>,
 }
 
+/// Ce que Ciphera fait d'une construction du fichier (regle B2 de l'analyse
+/// des Compose reels).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ComposeAction {
+    /// Garde tel quel.
+    Kept,
+    /// Retire (propre a Dokploy, Traefik ou a l'hote, sans effet sous
+    /// Ciphera).
+    Removed,
+    /// Converti vers une forme sure (`ports` -> `expose`…).
+    Converted,
+    /// Demande une confirmation explicite.
+    Confirm,
+    /// Refuse : le deploiement echoue tant qu'il reste.
+    Refused,
+    /// Pas encore pris en charge (decision ouverte) : retire, avec un
+    /// avertissement, en attendant.
+    Unsupported,
+}
+
+/// Point de politique prevu pour le fichier.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ComposePoint {
+    /// Emplacement (`service.cle`), texte du fichier nettoye et borne.
+    pub location: String,
+    /// Construction concernee (`container_name`, `ports`, `build.args`…).
+    pub construction: String,
+    /// Ce que Ciphera fera (regle cible).
+    pub action: ComposeAction,
+    /// Ce que l'agent de cette version fait aujourd'hui, quand il ne fait pas
+    /// encore `action` (adaptateur a venir) ; absent sinon.
+    pub today: Option<ComposeAction>,
+    pub reason: String,
+    pub alternative: Option<String>,
+}
+
+/// Forme d'une reference `${…}` du fichier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ComposeVarForm {
+    /// `${X:?}` : obligatoire et non vide.
+    RequiredNonEmpty,
+    /// `${X?}` : obligatoire (vide accepte).
+    Required,
+    /// `${X:-defaut}` ou `${X-defaut}`.
+    Default,
+    /// `${X:+autre}` ou `${X+autre}`.
+    Alternative,
+    /// `${X}` ou `$X` sans defaut.
+    Bare,
+}
+
+/// Besoin d'une variable pour le premier deploiement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ComposeVarNeed {
+    /// `:?` ou `?` : le deploiement echoue sans elle.
+    Required,
+    /// Sans defaut : vide si elle n'est pas renseignee.
+    Empty,
+    /// Toutes ses references ont un defaut dans le fichier.
+    Default,
+    /// Seulement nommee par `.env.example` (aucune reference dans le
+    /// fichier) : proposee.
+    Suggested,
+}
+
+/// Variable attendue par le fichier. Jamais sa valeur, ni son defaut.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ComposeVariable {
+    pub name: String,
+    pub need: ComposeVarNeed,
+    pub forms: Vec<ComposeVarForm>,
+    /// Le nom ressemble a un secret (mot de passe, jeton, cle…).
+    pub secret: bool,
+    /// Utilisee par `build.args` : figee dans l'image.
+    pub build: bool,
+    /// Lieux d'utilisation (`service.cle`), 8 au plus.
+    pub places: Vec<String>,
+    /// Nom accepte comme cle de variable de Ciphera (`^[A-Z_][A-Z0-9_]*$`).
+    pub settable: bool,
+}
+
+/// Fichier `env_file` attendu par un service.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ComposeEnvFile {
+    /// Chemin dans le depot.
+    pub path: String,
+    pub required: bool,
+    pub services: Vec<String>,
+    /// Present dans l'arbre du commit ; `null` si l'arbre est inconnu.
+    pub present: Option<bool>,
+}
+
+/// Etage `build.target` et Dockerfile qui doit le porter.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ComposeBuildTarget {
+    pub service: String,
+    pub target: String,
+    /// Chemin du Dockerfile dans le depot (`inline` : `dockerfile_inline`).
+    pub dockerfile: String,
+    /// L'etage existe ; `null` si le Dockerfile n'a pas pu etre lu.
+    pub found: Option<bool>,
+    /// Etages nommes du Dockerfile (16 au plus).
+    pub stages: Vec<String>,
+}
+
+/// Origine d'un port propose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ComposePortSource {
+    TraefikLabel,
+    Expose,
+    Ports,
+    Healthcheck,
+    PortVariable,
+    DockerfileExpose,
+}
+
+/// Genre d'un service candidat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ComposeCandidateKind {
+    /// Sert du HTTP : peut recevoir un domaine.
+    Web,
+    /// Publie un port TCP/UDP brut (pas encore pris en charge).
+    Tcp,
+}
+
+/// Service candidat a l'exposition, du plus sur au moins sur.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ComposeCandidate {
+    pub service: String,
+    pub kind: ComposeCandidateKind,
+    /// Port propose (HTTP pour `web`, port brut pour `tcp`).
+    pub port: Option<u16>,
+    /// Indices qui donnent ce port, du plus sur au moins sur.
+    pub sources: Vec<ComposePortSource>,
+    /// Domaine lu dans une regle `Host(…)` (ni `localhost`, ni variable sans
+    /// defaut).
+    pub domain: Option<String>,
+    pub recommended: bool,
+}
+
+/// Remarque sans action de Ciphera (outil de developpement, defaut qui
+/// ressemble a un secret…).
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ComposeNotice {
+    pub service: Option<String>,
+    pub message: String,
+}
+
+/// Analyse d'un fichier Compose avant le premier deploiement
+/// (`GET /api/git/providers/github/compose-analysis`). Ni valeur de
+/// variable, ni defaut, ni contenu de fichier.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ComposeAnalysis {
+    /// Obligatoires d'abord, puis sans defaut, avec defaut, proposees.
+    pub variables: Vec<ComposeVariable>,
+    pub env_files: Vec<ComposeEnvFile>,
+    pub build_targets: Vec<ComposeBuildTarget>,
+    pub points: Vec<ComposePoint>,
+    pub candidates: Vec<ComposeCandidate>,
+    pub recommended: Option<String>,
+    pub recommended_port: Option<u16>,
+    pub suggested_domain: Option<String>,
+    pub notices: Vec<ComposeNotice>,
+    /// Une liste a atteint sa borne (variables, points) : resultat partiel.
+    pub truncated: bool,
+}
+
 /// Etat de la GitHub App de l'instance et de ses installations (owner et
 /// admin). Les installations sont relues aupres de GitHub au plus une fois
 /// par 20 s pour toute l'instance (et apres chaque webhook `installation`
@@ -363,6 +535,33 @@ pub fn github_compose_files() {}
 )]
 #[allow(dead_code)]
 pub fn github_compose_services() {}
+
+/// Analyse d'un fichier Compose (developer et plus) : variables attendues,
+/// `env_file`, etages `build.target`, points de politique prevus, service,
+/// port et domaine proposes. Memes droits, limites et bornes que
+/// `compose-services` ; le Dockerfile des services construits (128 Kio, 4 au
+/// plus) et `.env.example` (noms seulement) sont lus, jamais `.env`.
+#[utoipa::path(
+    get,
+    path = "/api/git/providers/github/compose-analysis",
+    tag = "connectors",
+    params(
+        ("repo" = String, Query, description = "`proprietaire/nom` ou URL GitHub"),
+        ("branch" = String, Query, description = "Branche"),
+        ("path" = String, Query, description = "Chemin d'un fichier Compose du depot"),
+    ),
+    responses(
+        (status = 200, description = "Analyse, sans valeur de variable", body = ComposeAnalysis),
+        (status = 403, description = "Role insuffisant, ou `github_access_denied` (GitHub refuse l'acces au contenu)"),
+        (status = 404, description = "`github_not_connected`, `github_repo_not_found`, `github_branch_not_found` ou `compose_file_not_found`"),
+        (status = 422, description = "`validation_failed`, `compose_file_too_large`, `compose_file_invalid` ou `compose_too_complex` (plus de 200 services)"),
+        (status = 429, description = "`rate_limited` (`Retry-After`)"),
+        (status = 502, description = "`github_unavailable`"),
+        (status = 503, description = "`github_rate_limited` : limite de l'API GitHub atteinte"),
+    )
+)]
+#[allow(dead_code)]
+pub fn github_compose_analysis() {}
 
 /// Livraison de webhook de la GitHub App (evenement `push`). Route publique :
 /// signature HMAC SHA-256 du corps brut dans `X-Hub-Signature-256`, identifiant

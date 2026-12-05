@@ -1,13 +1,14 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Fragment, useEffect, useState, type CSSProperties } from "react";
 
-import { composeFilesQueryKey, composeServicesQueryKey, fetchComposeFiles, fetchComposeServices, fetchGithubBranches, fetchGithubRepos, GITHUB_REPOS_QUERY_KEY, githubBranchesQueryKey, type GithubRepo } from "@/features/connectors/api";
+import { composeAnalysisQueryKey, composeFilesQueryKey, composeServicesQueryKey, fetchComposeAnalysis, fetchComposeFiles, fetchComposeServices, fetchGithubBranches, fetchGithubRepos, GITHUB_REPOS_QUERY_KEY, githubBranchesQueryKey, type GithubRepo } from "@/features/connectors/api";
 import { Badge, Button, Icon, Modal, RadioCard, Select, StatusDot, Switch, TextField, type IconName } from "@/design-system";
 
 import { createDeployment, DEPLOYMENTS_QUERY_KEY, deploymentQueryKey, fetchDeployment, isActive, POLL_MS, type Deployment } from "@/features/deployments/api";
 import { gridCols } from "@/lib/responsive";
 
 import { createProject, type Build, type NewProject, type Project } from "./api";
+import { AdaptBox, missingRequired, VariableFields, variablesToSend, type VarInput } from "./ComposePlan";
 import { updateServiceSecurity } from "./overview/api";
 import { DeployProgress } from "./DeployProgress";
 import { ScanField, type ScanStatus } from "./ScanField";
@@ -29,6 +30,10 @@ import { timeAgo } from "./format";
 // (`/api/git/providers/github/branches|compose-files|compose-services`), le
 // service recommande par le serveur preselectionne ; « Autre… » et les etats
 // chargement / vide / erreur basculent sur la saisie libre.
+// Analyse du fichier (`compose-analysis`) : ce que Ciphera va adapter, variables
+// a renseigner (obligatoires d'abord ; creation bloquee tant qu'il en manque),
+// port interne prerempli et domaine suggere. Le projet est cree avec ses
+// variables (environnement production) et son port.
 
 /** Utilisateur proposé par « Exécuter sans root ». */
 const NON_ROOT = "1000:1000";
@@ -172,6 +177,22 @@ export function NewProjectModal({ onClose, onOpen, onCreated, onOpenDeployment }
   const effService = services?.length && servicesQuery.data && !serviceManual && !services.some((s) => s.name === composeService) ? (servicesQuery.data.recommended ?? "") : composeService;
   const serviceStatus = scanStatus(servicesOn, servicesQuery, "Lecture des services…", services?.length === 0, "Aucun service dans ce fichier : saisissez son nom.");
 
+  // Analyse du fichier choisi : variables, adaptations, port et domaine.
+  const analysisQuery = useQuery({ queryKey: composeAnalysisQueryKey(repoName, scanBranch, effPath), queryFn: () => fetchComposeAnalysis(repoName, scanBranch, effPath), enabled: servicesOn, retry: false, staleTime: 60_000 });
+  const analysis = servicesOn && kind === "compose" ? (analysisQuery.data ?? null) : null;
+  const [varInputs, setVarInputs] = useState<Record<string, VarInput>>({});
+  const missing = missingRequired(analysis, varInputs);
+  const candidate = analysis?.candidates.find((c) => c.service === effService.trim() && c.kind === "web");
+  const [portInput, setPortInput] = useState<string | null>(null);
+  const suggestedPort = candidate?.port ?? (analysis && effService.trim() === analysis.recommended ? analysis.recommended_port : null);
+  const portText = kind === "compose" ? (portInput ?? (suggestedPort ? String(suggestedPort) : "")) : "";
+  const port = portText.trim() === "" ? null : /^\d{1,5}$/.test(portText.trim()) && +portText >= 1 && +portText <= 65535 ? +portText : NaN;
+  const portInvalid = Number.isNaN(port);
+  const domain = candidate?.domain ?? (effService.trim() === analysis?.recommended ? analysis?.suggested_domain : null) ?? null;
+
+  // Creation (et donc premier deploiement) bloquee tant qu'une variable obligatoire manque.
+  const blocked = !isImage && kind === "compose" && (missing.length > 0 || portInvalid);
+
   const resetScan = () => {
     setBranchManual(false);
     setPathManual(false);
@@ -197,6 +218,11 @@ export function NewProjectModal({ onClose, onOpen, onCreated, onOpenDeployment }
   const submit = async () => {
     const build: Build = kind === "railpack" ? { kind } : kind === "dockerfile" ? { kind, path: dockerfilePath.trim() } : { kind, path: effPath.trim(), service: effService.trim() };
     const body: NewProject = isImage ? { name: name.trim(), source: { type: "image", image: source.trim() } } : { name: name.trim(), source: { type: "git", repository: source.trim(), branch: effBranch.trim() }, build };
+    if (!isImage && kind === "compose") {
+      if (typeof port === "number" && !Number.isNaN(port)) body.internal_port = port;
+      const variables = variablesToSend(analysis, varInputs);
+      if (variables.length) body.variables = variables;
+    }
     setPending(true);
     setError(null);
     const result = await createProject(body);
@@ -228,7 +254,7 @@ export function NewProjectModal({ onClose, onOpen, onCreated, onOpenDeployment }
         <Button onClick={() => setStep(0)} icon="ArrowLeft">
           Retour
         </Button>
-        <Button variant="inverse" icon="Rocket" disabled={pending || !name.trim()} onClick={() => void submit()}>
+        <Button variant="inverse" icon="Rocket" disabled={pending || !name.trim() || blocked} onClick={() => void submit()}>
           Créer le projet
         </Button>
       </>
@@ -379,6 +405,27 @@ export function NewProjectModal({ onClose, onOpen, onCreated, onOpenDeployment }
                       hint={filesOn ? "Nom du service qui reçoit le trafic HTTP." : undefined}
                       style={{ flex: "1 1 220px" }}
                     />
+                  </div>
+                )}
+                {kind === "compose" && (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 16, alignItems: "flex-start" }}>
+                    <TextField label="Port interne" mono value={portText} onChange={setPortInput} placeholder="3000" hint={portInvalid ? "Port entre 1 et 65535." : "Port écouté par le service exposé sur le réseau du projet."} style={{ flex: "0 1 160px", minWidth: 0 }} />
+                    {domain && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 8, flex: "1 1 200px", minWidth: 0 }}>
+                        <span style={{ font: "400 12px/1 var(--font-sans)", color: "var(--text-muted)" }}>Domaine suggéré</span>
+                        <span style={{ font: "400 13px/36px var(--font-mono)", color: "var(--text-strong)", overflowWrap: "anywhere" }}>{domain}</span>
+                        <span style={{ font: "400 11px/1.4 var(--font-sans)", color: "var(--text-faint)" }}>Lu dans le fichier ; à ajouter dans Domaines après la création.</span>
+                      </div>
+                    )}
+                  </div>
+                )}
+                {kind === "compose" && servicesOn && analysisQuery.isError && <span style={lbl}>{`Analyse indisponible : ${analysisQuery.error.message}`}</span>}
+                {kind === "compose" && servicesOn && analysisQuery.isPending && <span style={lbl}>Analyse du fichier…</span>}
+                {analysis && <AdaptBox analysis={analysis} />}
+                {analysis && <VariableFields analysis={analysis} inputs={varInputs} onChange={(k, next) => setVarInputs((all) => ({ ...all, [k]: next }))} />}
+                {kind === "compose" && missing.length > 0 && (
+                  <div role="status" style={{ padding: "10px 14px", borderRadius: "var(--radius-lg)", border: hair, font: "400 12px/1.4 var(--font-sans)", color: "var(--text-body)" }}>
+                    {`Variables obligatoires à renseigner : ${missing.join(", ")}. Le projet sera créé et déployé une fois ces valeurs saisies.`}
                   </div>
                 )}
               </>

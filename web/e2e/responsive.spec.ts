@@ -162,6 +162,22 @@ const SCENARIOS: Scenario[] = [
       await expect(dialog.getByText("Méthode de build")).toBeVisible();
     },
   },
+  {
+    // Analyse Compose (C2) : encadré des adaptations, variables, port et domaine.
+    name: "nouveau-projet-compose",
+    path: "/projects",
+    ready: text("ciphera-web"),
+    storage: { "ciphera.msw.github": "all" },
+    act: async (page) => {
+      await page.getByRole("button", { name: "Importer un dépôt" }).click();
+      const dialog = page.getByRole("dialog", { name: "Nouveau projet" });
+      await dialog.getByRole("button", { name: "Importer acme/web" }).click();
+      await dialog.getByRole("button", { name: /Compose/ }).click();
+      await expect(dialog.getByRole("region", { name: "Variables à renseigner" })).toBeVisible();
+      await dialog.getByText("Gardé tel quel (1)").click();
+      await dialog.getByText("Avec une valeur par défaut (1)").click();
+    },
+  },
   { name: "projet", path: `/projects/${P1}`, ready: text("Activité récente") },
   { name: "projet-services", path: `/projects/${P1}/services`, ready: heading("ciphera-web") },
   { name: "projet-deploiements", path: `/projects/${P1}/deployments`, ready: heading("ciphera-web") },

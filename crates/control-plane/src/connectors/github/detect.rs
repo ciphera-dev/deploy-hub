@@ -420,7 +420,7 @@ pub enum Role {
 
 impl Role {
     /// Infrastructure : jamais le service expose d'une application.
-    fn is_infra(self) -> bool {
+    pub(crate) fn is_infra(self) -> bool {
         matches!(
             self,
             Role::Database
