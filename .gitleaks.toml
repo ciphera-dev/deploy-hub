@@ -47,6 +47,20 @@ condition = "AND"
 paths = ['''(?:^|/)(?:install/(?:tests/)?[^/]+\.pub|crates/cli/tests/updater\.rs|\.github/workflows/release\.yml)$''']
 regexes = ['''^RW[A-Za-z0-9+/]{54}$''']
 
+# Cles Stripe de TEST factices des tests Rust du masquage des variables
+# (crates/agent/tests/deploy.rs, crates/proto/tests/codec.rs,
+# crates/control-plane/tests/variables.rs) : volontairement realistes, pour
+# verifier qu'une valeur au format d'une vraie cle n'est ni stockee, ni
+# renvoyee, ni ecrite sur disque. Regle stripe-access-token seulement, et
+# seulement un sk_test_ dans un fichier .rs d'un dossier tests/ de crate :
+# un sk_live_ (partout) ou un sk_test_ hors des tests restent detectes.
+[[allowlists]]
+description = "Cles Stripe de test factices des tests Rust"
+targetRules = ["stripe-access-token"]
+condition = "AND"
+paths = ['''(?:^|/)crates/[^/]+/tests/(?:[^/]+/)*[^/]+\.rs$''']
+regexes = ['''^sk_test_[A-Za-z0-9]+$''']
+
 # Empreintes SHA-256 (64 caracteres hexadecimaux) du verrou du kit de
 # securite : valeurs publiques, verifiees par `design-to-dev security-kit
 # verify`. Exception limitee a ce fichier.
