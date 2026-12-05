@@ -357,6 +357,12 @@ jobs:
         run: npm test
       - if: hashFiles('web/package.json') != ''
         run: npm run lint
+      # Panneau embarque dans le binaire : aucune carte de sources (D2), comme
+      # le controle bloquant du job web de release.yml.
+      - if: hashFiles('web/package.json') != ''
+        run: npm run build
+      - if: hashFiles('web/package.json') != ''
+        run: sh ../.github/tools/check-no-sourcemaps.sh dist
       - if: hashFiles('web/package.json') != ''
         run: npx playwright install --with-deps chromium
       - if: hashFiles('web/package.json') != ''

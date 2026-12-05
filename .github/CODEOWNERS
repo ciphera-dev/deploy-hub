@@ -1,6 +1,9 @@
 # Fichiers sensibles : toute modification demande la relecture du proprietaire du depot.
 /.agents/hooks/ @ciphera-dev/maintainers
 /.claude/settings.json @ciphera-dev/maintainers
+/.claude/skills/ @ciphera-dev/maintainers
+/.gitleaks.toml @ciphera-dev/maintainers
+/.gitleaksignore @ciphera-dev/maintainers
 /.codex/hooks.json @ciphera-dev/maintainers
 /.github/ @ciphera-dev/maintainers
 /install/ @ciphera-dev/maintainers
