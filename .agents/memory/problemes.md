@@ -276,3 +276,9 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 
 ## 2026-12-05 — Test instable du proxy : content_length_with_transfer_encoding_is_not_smuggled
 - Échec isolé sur main (run 47523575051, après T05 qui ne touche pas le proxy), vert à la relance : statut 200 mais corps de l'écho amont vide (assertion forward.rs:489). Course probable dans le serveur d'écho du test avec Connection: close. À corriger dans le test (lire le corps jusqu'à la fin), pas dans le proxy. Statut : ouvert.
+
+## 2026-12-05 — Suivis de Compose C2 (aperçu de l'assistant), non bloquants
+- Le test de dérive (`DRIFT_SAMPLE`) ne couvre pas les branches que l'aperçu code lui-même : type de montage refusé ou absent, `build.context` non textuel, définition de réseau non table, `scale`, options `tmpfs`.
+- L'aperçu ne signale pas un montage long `type: volume` dont la source est un chemin (l'agent le refuse) ; sur un montage court invalide, la raison affichée peut différer de celle de l'agent.
+- Le quota GitHub est débité même quand l'analyse vient du cache ; `${X:?}` dans un `x-` de premier niveau qu'aucun service ne reprend n'est pas détecté.
+- Le comportement de l'agent n'est pas concerné (relecture C2 tour 3 : règles identiques).

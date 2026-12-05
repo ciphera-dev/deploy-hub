@@ -1485,3 +1485,10 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 - Le fichier d'état n'est retenu que si son `requested_at` est exactement celui de la demande journalisée : un ancien état ne peut pas passer pour le résultat de la demande en cours.
 - Un retour arrière qui échoue lui-même est noté `failed` (jamais `rolled_back`).
 - Mise à niveau : une installation existante ne voit la pastille qu'après être passée par une version contenant U1 (mise à jour suivante en ligne de commande).
+
+## 2026-12-05 — Version intermédiaire 0.1.4 (décision utilisateur)
+- Publier une v0.1.4 dès que Compose C2 est intégrée, sans attendre la fin de la tranche 1 : elle apporte U1 (mise à jour depuis le panneau, que les installations existantes ne voient qu'après être passées par une version qui la contient), C1, C2 et R71.
+- T07 n'est pas attendue : intégrée avant le commit de version, elle part dans la 0.1.4, sinon dans la suivante. Le reste de la tranche 1 déjà sur main (T01-T06, T08) n'a aucune interface dans le panneau ; les jetons de jonction ne sont accessibles que par l'API, au propriétaire.
+
+## 2026-12-05 — v0.2 T07 : plafond global de l'enrôlement
+- Le plafond de l'instance (60 par minute) ne compte que les tentatives échouées (jeton inconnu, expiré ou déjà utilisé, CSR invalide) ; une fois ce budget épuisé, une requête dont le jeton correspond à un jeton de jonction utilisable est toujours traitée. Sinon, quelques adresses suffisaient à bloquer tout enrôlement légitime pendant toute la vie du jeton (relecture T07 tour 2, I2). Le plafond de 10 par minute et par IP reste vérifié avant la lecture du corps ; un `warn` au plus par minute quand le budget global est épuisé.

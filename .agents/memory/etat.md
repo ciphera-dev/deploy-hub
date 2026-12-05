@@ -4,12 +4,13 @@
 Exécuter la v0.2 tranche par tranche (spec : docs/superpowers/specs/2026-11-21-ciphera-v0.2-design.md) par sous-agents (subagent-driven-development) ; tranche 1 : docs/superpowers/plans/2026-12-03-ciphera-v0.2-tranche-1-serveurs.md (17 tâches)
 
 ## Tâche en cours
-v0.2 tranche 1 (serveurs distants) — statut : EN COURS (intégrées : T01 à T06, T08, plus C1 Compose, U1 mise à jour depuis le panneau, R71 durcissement release ; T07 et C2 en fin de revue ; essai post-quantique PQ0 concluant)
+v0.2 tranche 1 (serveurs distants) — statut : EN COURS (intégrées : T01 à T06, T08, plus C1 Compose, U1 mise à jour depuis le panneau, R71 durcissement release ; C2 Compose ; T07 en fin de revue ; v0.1.4 en préparation ; essai post-quantique PQ0 concluant)
 
 ## Tâche précédente
 Task 35b : Domaine get.ciphera.ch, clé de production, tri CodeQL, SECURITY.md et CONTRIBUTING.md — statut : TERMINÉ (relectures propres ; CI à confirmer sur le dernier commit)
 
 ## Fait récemment
+- Compose C2 : analyse du fichier Compose avant le premier déploiement (2026-12-05)
 - U1 : mise à jour de Ciphera depuis le panneau (2026-12-05)
 - Version 0.1.3 publiée (2026-12-03)
 - Landing en langage clair
