@@ -3827,6 +3827,11 @@ export interface components {
             detail?: string | null;
             /** @description Version de depart (`vX.Y.Z`). */
             from: string;
+            /**
+             * Format: int64
+             * @description Date de la demande (secondes Unix).
+             */
+            requested_at: number;
             state: components["schemas"]["UpdateStep"];
             /** @description Version visee (`vX.Y.Z`). */
             version: string;
@@ -3870,7 +3875,7 @@ export interface components {
          * @description Etape d'une mise a jour demandee depuis le panneau.
          * @enum {string}
          */
-        UpdateStep: "requested" | "downloading" | "verifying" | "backing_up" | "installing" | "restarting" | "stabilizing" | "done" | "rolled_back" | "refused";
+        UpdateStep: "requested" | "downloading" | "verifying" | "backing_up" | "installing" | "restarting" | "stabilizing" | "done" | "rolled_back" | "refused" | "failed";
         /** @description Corps de `PATCH /api/workspace` (champs absents : inchanges). */
         UpdateWorkspace: {
             /**

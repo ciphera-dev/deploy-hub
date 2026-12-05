@@ -107,6 +107,7 @@ Quand une version plus récente est publiée, une pastille « Mise à jour » ap
 - Le panneau dépose une demande signée (`/var/lib/ciphera/update-request.json`). `ciphera-updater.service` (root) la vérifie, télécharge et vérifie la release (minisign, SHA-256), sauvegarde la base, installe, redémarre les services et contrôle leur stabilité.
 - Pendant ce temps, un écran d'attente couvre le panneau et affiche l'étape en cours : Téléchargement, Vérification, Sauvegarde, Installation, Redémarrage, Vérification de stabilité. L'updater les écrit dans `/var/lib/ciphera/update-status.json` (`root:ciphera 0640`). Recharger la page ou ouvrir un second onglet reprend l'attente.
 - Succès : la page se recharge sur la nouvelle version. Échec : l'updater revient à la version et à la base d'avant, et l'écran en donne la cause. Le détail est dans `sudo journalctl -u ciphera-updater.service`.
+- Retour arrière lui-même en échec (restauration impossible) : l'écran le dit (« intervention nécessaire ») et montre la version qui répond, sans prétendre que la version précédente est revenue. Le journal de l'updater est gardé : lire `sudo journalctl -u ciphera-updater.service`, corriger la cause avant toute nouvelle mise à jour ; au prochain démarrage, `ciphera-updater-recover.service` retente le retour arrière.
 - Sans réponse du serveur pendant 5 minutes, l'écran l'indique et propose de réessayer. État des services : `sudo systemctl status ciphera ciphera-updater`.
 
 ### En ligne de commande

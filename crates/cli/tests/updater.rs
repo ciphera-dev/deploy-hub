@@ -2423,6 +2423,7 @@ fn panel_update_reports_each_step_then_done() {
         UpdateStatus {
             version: "v0.2.0".into(),
             from: "v0.1.0".into(),
+            requested_at: NOW,
             state: UpdateState::Done,
             at: NOW,
             detail: String::new(),
@@ -2571,4 +2572,84 @@ fn status_file_is_readable_by_the_service_group_only() {
     assert_eq!(meta.mode() & 0o7777, 0o640);
     assert_eq!(meta.gid(), gid);
     assert_eq!(meta.nlink(), 1);
+}
+
+/// Retour arriere lui-meme en echec (sauvegarde abimee, arret des services
+/// impossible, fichier impossible a remettre) : `failed`, jamais
+/// `rolled_back` (la nouvelle version peut encore tourner).
+#[test]
+fn failed_rollback_reports_failed_never_rolled_back() {
+    type Case = (&'static str, fn(&Env) -> Mock);
+    let cases: [Case; 3] = [
+        ("sauvegarde abimee", |env| Mock {
+            damage: Some(Damage::Truncated),
+            unsettled: Some("ciphera-proxy.service redemarre en boucle".into()),
+            ..Mock::new(env, true)
+        }),
+        ("arret impossible", |env| Mock {
+            fail_stop: true,
+            ..Mock::new(env, false)
+        }),
+        ("fichier bloque", |env| Mock {
+            block_restore_of: Some(env.paths.bin_dir.join("ciphera-proxy")),
+            ..Mock::new(env, false)
+        }),
+    ];
+    for (case, mock) in cases {
+        let env = env();
+        env.write_request(&UpdateRequest::sign(v("v0.2.0"), NOW, &env.key));
+        let sys = mock(&env);
+        let r = updater::run(Mode::Request, &sys, &env.paths, &env.sources);
+        assert!(matches!(r, Err(UpdateError::Io(_))), "{case} : {r:?}");
+        assert!(env.journal().exists(), "{case} : journal garde");
+        let s = final_status(&env);
+        assert_eq!(s.state, UpdateState::Failed, "{case} : {s:?}");
+        assert!(s.detail.contains("intervention"), "{case} : {}", s.detail);
+        assert!(!s.detail.contains('/'), "{case} : {}", s.detail);
+    }
+}
+
+/// Reprise d'une mise a jour interrompue dont le retour arriere echoue
+/// (sauvegarde abimee entre-temps) : l'avancement passe a `failed`.
+#[test]
+fn recovery_that_cannot_roll_back_marks_failed() {
+    let env = env();
+    env.write_request(&UpdateRequest::sign(v("v0.2.0"), NOW, &env.key));
+    let sys = Mock {
+        crash_on_restart: true,
+        ..Mock::new(&env, true)
+    };
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        updater::run(Mode::Request, &sys, &env.paths, &env.sources)
+    }));
+    assert!(crashed.is_err());
+    for dump in env.backups() {
+        std::fs::write(dump, b"pas du zstd").unwrap();
+    }
+    let r = updater::run(Mode::Recover, &sys, &env.paths, &env.sources);
+    assert!(matches!(r, Err(UpdateError::Io(_))), "{r:?}");
+    assert_eq!(final_status(&env).state, UpdateState::Failed);
+}
+
+/// Arret brutal juste apres le retrait du journal (nouvelle version en
+/// place et stable) : la reprise constate la version installee, `done`,
+/// et non un faux `refused`.
+#[test]
+fn recovery_sees_a_finished_update_as_done() {
+    let env = env();
+    let status = UpdateStatus::new(
+        v("v0.2.0"),
+        v("v0.1.0"),
+        NOW,
+        UpdateState::Stabilizing,
+        NOW,
+        "",
+    );
+    shared::update::status::write_status(&env.paths.status, &status, None).unwrap();
+    std::fs::write(env.paths.share_dir.join("VERSION"), "v0.2.0").unwrap();
+    let sys = Mock::new(&env, true);
+    let r = updater::run(Mode::Recover, &sys, &env.paths, &env.sources);
+    assert_eq!(r.unwrap(), Outcome::NoRequest);
+    let s = final_status(&env);
+    assert_eq!((s.state, s.requested_at), (UpdateState::Done, NOW));
 }

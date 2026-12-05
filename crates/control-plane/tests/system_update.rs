@@ -602,6 +602,10 @@ async fn update_request_is_owner_only_reauthenticated_and_signed() {
     .unwrap();
     assert_eq!(detail["to"], "v99.0.0");
     assert!(!detail.to_string().contains(PASSWORD));
+    // Date signee dans la demande, journalisee telle quelle (rapprochement
+    // de l'avancement par egalite).
+    let req = UpdateRequest::from_json(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(detail["requested_at"], req.requested_at);
 }
 
 /// Le plan de controle et `ciphera-updater.path` partagent le dossier de la
@@ -717,24 +721,34 @@ async fn update_request_without_hmac_key_is_unavailable() {
     assert!(req.verify(&key[..], req.requested_at).is_ok());
 }
 
-/// Demande journalisee (`system.update.request`) vers `to`, `ago` secondes
-/// avant maintenant.
-async fn requested(state: &AppState, to: &str, ago: u64) {
+/// Demande journalisee (`system.update.request`) vers `to`, signee a
+/// `requested_at` (`None` : ligne d'avant `requested_at`).
+async fn requested(state: &AppState, to: &str, requested_at: Option<u64>) {
+    let mut detail = json!({ "ip": "127.0.0.1", "from": "v0.1.0", "to": to });
+    if let Some(at) = requested_at {
+        detail["requested_at"] = json!(at);
+    }
     sqlx::query(
-        "INSERT INTO audit_events (id, at, action, detail) \
-         VALUES ($1, now() - make_interval(secs => $2), 'system.update.request', $3)",
+        "INSERT INTO audit_events (id, action, detail) VALUES ($1, 'system.update.request', $2)",
     )
     .bind(Uuid::new_v4())
-    .bind(ago as f64)
-    .bind(json!({ "ip": "127.0.0.1", "from": "v0.1.0", "to": to }))
+    .bind(detail)
     .execute(&state.db)
     .await
     .unwrap();
 }
 
+async fn forget_requests(state: &AppState) {
+    sqlx::query("DELETE FROM audit_events WHERE action = 'system.update.request'")
+        .execute(&state.db)
+        .await
+        .unwrap();
+}
+
 /// Avancement ecrit par l'updater : donnee non fiable, rapprochee de la
-/// derniere demande. Fichier corrompu, trop long, perime, d'une autre
-/// version ou anterieur a la demande : ignore.
+/// derniere demande par sa version et sa date signee (egalite). Fichier
+/// corrompu, trop long, perime, d'une autre version ou d'une autre demande :
+/// ignore.
 #[tokio::test]
 async fn update_status_is_read_only_when_it_matches_the_last_request() {
     use shared::update::status::{STATUS_FILE, UpdateState, UpdateStatus, write_status};
@@ -745,9 +759,11 @@ async fn update_status_is_read_only_when_it_matches_the_last_request() {
     with_check(&mut state, false, "https://releases.invalid");
     let admin = login(&state, "admin").await;
     let file = tmp.0.join(STATUS_FILE);
+    let req = now() - 60;
     let status = |state: UpdateState, at: u64, detail: &str| UpdateStatus {
         version: "v0.2.0".into(),
         from: "v0.1.0".into(),
+        requested_at: req,
         state,
         at,
         detail: detail.into(),
@@ -772,19 +788,29 @@ async fn update_status_is_read_only_when_it_matches_the_last_request() {
     write_status(&file, &status(UpdateState::Installing, now(), ""), None).unwrap();
     assert_eq!(seen(&state).await, json!({}));
 
-    requested(&state, "v0.2.0", 60).await;
+    requested(&state, "v0.2.0", Some(req)).await;
     let at = now();
     write_status(&file, &status(UpdateState::Installing, at, ""), None).unwrap();
     assert_eq!(
         seen(&state).await,
         json!({ "update_status": {
-            "version": "v0.2.0", "from": "v0.1.0", "state": "installing", "at": at
+            "version": "v0.2.0", "from": "v0.1.0", "requested_at": req,
+            "state": "installing", "at": at
         }})
     );
 
+    // Retour arriere en echec : etat final propre, rendu tel quel.
+    write_status(
+        &file,
+        &status(UpdateState::Failed, now(), "Intervention nécessaire."),
+        None,
+    )
+    .unwrap();
+    assert_eq!(seen(&state).await["update_status"]["state"], "failed");
+
     // Echec : cause nettoyee (controle, invisibles) rendue en texte.
     let raw = format!(
-        r#"{{"version":"v0.2.0","from":"v0.1.0","state":"rolled_back","at":{},"detail":"panneau muet\u0007 apres\u202e le redemarrage"}}"#,
+        r#"{{"version":"v0.2.0","from":"v0.1.0","requested_at":{req},"state":"rolled_back","at":{},"detail":"panneau muet\u0007 apres\u202e le redemarrage"}}"#,
         now()
     );
     std::fs::write(&file, raw).unwrap();
@@ -799,12 +825,11 @@ async fn update_status_is_read_only_when_it_matches_the_last_request() {
     for bad in [
         "{pas du json".to_string(),
         format!(
-            "{{\"version\":\"v0.2.0\",\"from\":\"v0.1.0\",\"state\":\"done\",\"at\":{},\"x\":1}}",
+            r#"{{"version":"v0.2.0","from":"v0.1.0","requested_at":{req},"state":"done","at":{},"x":1}}"#,
             now()
         ),
         format!(
-            "{{\"version\":\"v0.2.0\",\"from\":\"v0.1.0\",\"state\":\"done\",\"at\":{},\
-             \"detail\":\"{}\"}}",
+            r#"{{"version":"v0.2.0","from":"v0.1.0","requested_at":{req},"state":"done","at":{},"detail":"{}"}}"#,
             now(),
             "a".repeat(4096)
         ),
@@ -821,16 +846,24 @@ async fn update_status_is_read_only_when_it_matches_the_last_request() {
     write_status(&file, &other, None).unwrap();
     assert_eq!(seen(&state).await, json!({}));
 
-    // Anterieur a la demande (reste d'une mise a jour precedente) : ignore.
-    write_status(&file, &status(UpdateState::Done, now() - 3600, ""), None).unwrap();
+    // Issue d'une demande precedente (quelques secondes plus tot) : ignoree,
+    // une nouvelle demande ne reprend jamais l'issue de l'ancienne.
+    let previous = UpdateStatus {
+        requested_at: req - 30,
+        ..status(UpdateState::Refused, now(), "")
+    };
+    write_status(&file, &previous, None).unwrap();
+    assert_eq!(seen(&state).await, json!({}));
+
+    // Demande journalisee sans date signee (avant ce changement) : ignore.
+    forget_requests(&state).await;
+    requested(&state, "v0.2.0", None).await;
+    write_status(&file, &status(UpdateState::Done, now(), ""), None).unwrap();
     assert_eq!(seen(&state).await, json!({}));
 
     // Etape perimee : plus rien depuis plus de 35 min.
-    sqlx::query("DELETE FROM audit_events WHERE action = 'system.update.request'")
-        .execute(&state.db)
-        .await
-        .unwrap();
-    requested(&state, "v0.2.0", 40 * 60).await;
+    forget_requests(&state).await;
+    requested(&state, "v0.2.0", Some(req)).await;
     write_status(
         &file,
         &status(UpdateState::BackingUp, now() - 36 * 60, ""),

@@ -8,7 +8,7 @@ const down: Probe = { kind: "down" };
 /** Version servie, sans avancement (repli : updater anterieur). */
 const at = (version: string): Probe => ({ kind: "version", version, progress: null });
 /** Version servie et etape ecrite par l'updater. */
-const st = (version: string, state: Step, detail?: string, target = TO): Probe => ({ kind: "version", version, progress: { version: target, from: FROM, state, at: 0, detail } });
+const st = (version: string, state: Step, detail?: string, target = TO): Probe => ({ kind: "version", version, progress: { version: target, from: FROM, requested_at: 0, state, at: 0, detail } });
 const n = (ms: number) => Math.ceil(ms / POLL_MS) + 1;
 
 /** Applique `probes` a raison d'une sonde toutes les POLL_MS. */
@@ -84,4 +84,21 @@ it("aucune reponse pendant UNREACHABLE_AFTER_MS : serveur injoignable, puis nouv
   // Termine : plus aucune sonde ne change l'etat.
   expect(step(s, st(TO, "done"), UNREACHABLE_AFTER_MS + POLL_MS, FROM, TO).phase).toEqual({ kind: "unreachable" });
   expect(resume(s, UNREACHABLE_AFTER_MS + POLL_MS).phase).toEqual({ kind: "waiting", step: "restarting" });
+});
+
+it("avancement failed : intervention necessaire, avec la version qui repond (ni retour arriere ni rien de modifie)", () => {
+  const s = run([st(FROM, "restarting"), down, down, st(TO, "failed", "Retour arrière incomplet : intervention nécessaire.")]);
+  expect(s.phase).toEqual({ kind: "intervention", serving: TO, detail: "Retour arrière incomplet : intervention nécessaire." });
+  // Termine : plus aucune sonde ne change l'etat.
+  expect(step(s, st(TO, "done"), 60 * POLL_MS, FROM, TO).phase.kind).toBe("intervention");
+  expect(initialWatch(0, "failed").phase).toEqual({ kind: "waiting", step: null });
+});
+
+it("attente reprise : le delai de repli part de la demande, pas du rechargement", () => {
+  // Page rechargee 30 min apres la demande : plus que 5 min avant de conclure.
+  const resumed = initialWatch(30 * 60_000, null, 0);
+  expect(step(resumed, at(FROM), 34 * 60_000, FROM, TO).phase).toEqual({ kind: "waiting", step: null });
+  expect(step(resumed, at(FROM), NO_CHANGE_DEADLINE_MS, FROM, TO).phase).toEqual({ kind: "failed", current: FROM, rolledBack: false, detail: null });
+  // Sans reponse : le delai « ne répond pas » part, lui, du rechargement.
+  expect(step(resumed, down, 31 * 60_000, FROM, TO).phase.kind).not.toBe("unreachable");
 });

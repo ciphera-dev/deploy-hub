@@ -26,9 +26,12 @@ export function UpdateHost() {
   useEffect(() => listenOtherTabs(), []);
   useEffect(() => {
     if (progress && !isFinalStep(progress.state) && !runningUpdate.get()) {
-      runningUpdate.start({ from: progress.from, to: progress.version, notice: RESUMED_NOTICE, step: progress.state }, { broadcast: false });
+      // Delai de repli compte depuis la demande, pas depuis le rechargement.
+      runningUpdate.start({ from: progress.from, to: progress.version, notice: RESUMED_NOTICE, step: progress.state, startedAt: progress.requested_at * 1000 }, { broadcast: false });
     }
   }, [progress]);
+  // Shell demonte (deconnexion, changement d'arbre) : l'attente s'arrete avec lui.
+  useEffect(() => () => runningUpdate.stop(), []);
 
   if (!running) return null;
   return (
@@ -38,11 +41,13 @@ export function UpdateHost() {
       to={running.to}
       notice={running.notice}
       step={running.step}
+      startedAt={running.startedAt}
       onClose={() => {
         runningUpdate.stop();
         void client.invalidateQueries({ queryKey: SYSTEM_VERSION_PREFIX });
-        // Focus rendu a l'action de mise a jour, de nouveau visible (sinon au contenu principal).
-        setTimeout(() => (document.querySelector<HTMLElement>("[data-update-action]") ?? document.querySelector<HTMLElement>("main"))?.focus(), 0);
+        // Focus rendu a l'action de mise a jour si elle est visible et active (sinon au contenu
+        // principal) : jamais sur un bouton desactive, qui le perdrait.
+        setTimeout(() => (document.querySelector<HTMLElement>("[data-update-action]:not([disabled])") ?? document.querySelector<HTMLElement>("main"))?.focus(), 0);
       }}
     />
   );

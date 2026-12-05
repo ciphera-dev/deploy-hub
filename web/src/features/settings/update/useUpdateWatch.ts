@@ -6,13 +6,17 @@ import { initialWatch, isSettled, POLL_MS, RELOAD_DELAY_MS, REQUEST_TIMEOUT_MS, 
 
 /**
  * Interroge `GET /api/health` et `GET /api/system/update-status` toutes les [`POLL_MS`] apres une
- * demande acceptee (ou reprise : `initialStep`), jusqu'a une phase terminale ; `done` :
+ * demande acceptee (ou reprise : `initialStep`, `startedAt` = heure de la demande en ms), jusqu'a une phase terminale ; `done` :
  * rechargement de la page apres [`RELOAD_DELAY_MS`]. `retry` relance l'attente apres « le serveur
  * ne répond pas encore ». Demonte : plus aucune sonde.
  */
-export function useUpdateWatch(from: string, to: string, initialStep: Step | null = null): { phase: Phase; retry: () => void } {
-  // Debut de l'attente : rendu du premier affichage (initialisation paresseuse, une seule fois).
-  const [start] = useState(() => initialWatch(Date.now(), initialStep));
+export function useUpdateWatch(from: string, to: string, initialStep: Step | null = null, startedAt?: number): { phase: Phase; retry: () => void } {
+  // Debut de l'attente : la demande si elle est connue (reprise), sinon le premier affichage
+  // (initialisation paresseuse, une seule fois).
+  const [start] = useState(() => {
+    const now = Date.now();
+    return initialWatch(now, initialStep, startedAt ?? now);
+  });
   const state = useRef<WatchState>(start);
   const [phase, setPhase] = useState<Phase>(start.phase);
   const [round, setRound] = useState(0);

@@ -14,7 +14,8 @@ afterEach(() => {
 
 it("message d'un autre onglet verifie avant usage", () => {
   expect(parseRunning({ from: "v0.1.0", to: "v0.2.0", notice: "En cours." })).toEqual({ from: "v0.1.0", to: "v0.2.0", notice: "En cours." });
-  for (const bad of [null, "v0.2.0", { from: "v0.1.0", to: "<b>", notice: "" }, { from: "v0.1.0", to: "v0.2.0" }, { from: "v0.1.0", to: "v0.2.0", notice: "x".repeat(1_001) }]) {
+  expect(parseRunning({ from: "v0.1.0", to: "v0.2.0", notice: "", startedAt: 1_000 })).toEqual({ from: "v0.1.0", to: "v0.2.0", notice: "", startedAt: 1_000 });
+  for (const bad of [null, "v0.2.0", { from: "v0.1.0", to: "<b>", notice: "" }, { from: "v0.1.0", to: "v0.2.0" }, { from: "v0.1.0", to: "v0.2.0", notice: "x".repeat(1_001) }, { from: "v0.1.0", to: "v0.2.0", notice: "", startedAt: "1" }, { from: "v0.1.0", to: "v0.2.0", notice: "", startedAt: Number.NaN }, { from: "v0.1.0", to: "v0.2.0", notice: "", startedAt: -1 }]) {
     expect(parseRunning(bad)).toBeNull();
   }
 });

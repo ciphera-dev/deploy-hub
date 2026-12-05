@@ -40,7 +40,9 @@
 //! `/var/lib/ciphera/update-status.json` (`root:ciphera 0640`, ecriture
 //! atomique), puis l'issue (`done`, `rolled_back` ou `refused`, avec une
 //! cause courte) ; une execution interrompue est notee a la reprise
-//! suivante. Le panneau suit ce fichier pendant la mise a jour.
+//! suivante. Un retour arriere qui n'aboutit pas (restauration en echec,
+//! journal garde) est note `failed` : intervention necessaire, jamais
+//! `rolled_back`. Le panneau suit ce fichier pendant la mise a jour.
 //!
 //! Retour a une version anterieure : `--version vX.Y.Z --allow-downgrade
 //! --restore-db <sauvegarde>`, en root ; la base est remise a la sauvegarde
@@ -616,8 +618,25 @@ struct Progress<'a> {
     on: bool,
     /// Version visee et version de depart.
     target: Cell<Option<(Version, Version)>>,
+    /// Date de la demande (`requested_at` signe), recopiee dans
+    /// l'avancement pour le rapprochement par le plan de controle.
+    requested_at: Cell<u64>,
     /// Derniere etape ecrite.
     reached: Cell<Option<UpdateState>>,
+    /// Un retour arriere a echoue (voir [`rollback`]) : l'issue est
+    /// `failed`, quelle que soit l'erreur rendue.
+    rollback_failed: Cell<bool>,
+}
+
+/// Issue de la reprise d'une execution interrompue.
+#[derive(Clone, Copy)]
+enum Recovery {
+    /// Aucun journal : rien n'avait ete modifie.
+    Nothing,
+    /// Journal rejoue : version precedente remise en place.
+    RolledBack,
+    /// Journal present, restauration en echec : intervention necessaire.
+    Failed,
 }
 
 impl<'a> Progress<'a> {
@@ -627,7 +646,9 @@ impl<'a> Progress<'a> {
             paths,
             on,
             target: Cell::new(None),
+            requested_at: Cell::new(0),
             reached: Cell::new(None),
+            rollback_failed: Cell::new(false),
         }
     }
 
@@ -647,7 +668,14 @@ impl<'a> Progress<'a> {
         let Some((to, from)) = self.target.get() else {
             return;
         };
-        self.publish(&UpdateStatus::new(to, from, state, self.sys.now(), detail));
+        self.publish(&UpdateStatus::new(
+            to,
+            from,
+            self.requested_at.get(),
+            state,
+            self.sys.now(),
+            detail,
+        ));
     }
 
     fn publish(&self, status: &UpdateStatus) {
@@ -658,9 +686,11 @@ impl<'a> Progress<'a> {
     }
 
     /// Avancement laisse non final par une execution interrompue (arret
-    /// brutal) : `rolled_back` si un journal a ete rejoue, sinon `refused`
-    /// (rien n'avait ete modifie). Quel que soit le mode.
-    fn interrupted(&self, recovered: bool) {
+    /// brutal) : `rolled_back` si un journal a ete rejoue, `failed` si sa
+    /// restauration a echoue ; sans journal, `done` si la version visee est
+    /// installee (arret apres le retrait du journal, avant l'issue), sinon
+    /// `refused` (rien n'avait ete modifie). Quel que soit le mode.
+    fn interrupted(&self, recovery: Recovery) {
         let Some(old) = read_status(&self.paths.status) else {
             return;
         };
@@ -670,18 +700,26 @@ impl<'a> Progress<'a> {
         let (Ok(to), Ok(from)) = (old.version.parse(), old.from.parse()) else {
             return;
         };
-        let (state, detail) = if recovered {
-            (
+        let (state, detail) = match recovery {
+            Recovery::RolledBack => (
                 UpdateState::RolledBack,
                 "Mise à jour interrompue (arrêt brutal) : version précédente remise en place.",
-            )
-        } else {
-            (
+            ),
+            Recovery::Failed => (UpdateState::Failed, ROLLBACK_FAILED),
+            Recovery::Nothing if installed(self.paths) == to => (UpdateState::Done, ""),
+            Recovery::Nothing => (
                 UpdateState::Refused,
                 "Mise à jour interrompue avant toute modification.",
-            )
+            ),
         };
-        self.publish(&UpdateStatus::new(to, from, state, self.sys.now(), detail));
+        self.publish(&UpdateStatus::new(
+            to,
+            from,
+            old.requested_at,
+            state,
+            self.sys.now(),
+            detail,
+        ));
     }
 
     fn finish(&self, result: &Result<Outcome, UpdateError>) {
@@ -694,6 +732,9 @@ impl<'a> Progress<'a> {
     }
 
     fn failure(&self, e: &UpdateError) -> (UpdateState, &'static str) {
+        if self.rollback_failed.get() {
+            return (UpdateState::Failed, ROLLBACK_FAILED);
+        }
         let reached = self.reached.get();
         let modified = matches!(
             reached,
@@ -750,6 +791,20 @@ impl<'a> Progress<'a> {
             ),
         }
     }
+}
+
+/// Cause ecrite quand le retour arriere n'a pas abouti.
+const ROLLBACK_FAILED: &str = "Retour arrière incomplet : intervention nécessaire (voir journalctl -u ciphera-updater.service).";
+
+/// Retour a la version precedente ([`restore`]) ; en echec, l'issue de la
+/// demande devient `failed` (intervention necessaire).
+fn rollback(
+    sys: &dyn System,
+    paths: &Paths,
+    live: bool,
+    progress: &Progress,
+) -> Result<(), UpdateError> {
+    restore(sys, paths, live).inspect_err(|_| progress.rollback_failed.set(true))
 }
 
 /// Applique une mise a jour (voir la documentation du module). Une demande
@@ -839,10 +894,17 @@ fn run_with(
     let mut recovered = false;
     if paths.state_dir.join(JOURNAL).exists() {
         eprintln!("mise a jour interrompue detectee : retour a la version precedente");
-        restore(sys, paths, live)?;
+        if let Err(e) = rollback(sys, paths, live, progress) {
+            progress.interrupted(Recovery::Failed);
+            return Err(e);
+        }
         recovered = true;
     }
-    progress.interrupted(recovered);
+    progress.interrupted(if recovered {
+        Recovery::RolledBack
+    } else {
+        Recovery::Nothing
+    });
     let Some(to) = target else {
         return Ok(if recovered {
             Outcome::Recovered
@@ -1216,7 +1278,7 @@ fn install(
     progress.step(UpdateState::Installing);
     if let Err(e) = replace(paths, &plan, from, to, &dump, &units) {
         if paths.state_dir.join(JOURNAL).exists()
-            && let Err(r) = restore(sys, paths, true)
+            && let Err(r) = rollback(sys, paths, true, progress)
         {
             eprintln!("retour arriere en echec : {r}");
         }
@@ -1233,7 +1295,7 @@ fn install(
             .map_err(|e| format!("post-installation de {to} : {e}"))
     });
     if let Err(e) = prepared {
-        restore(sys, paths, true)?;
+        rollback(sys, paths, true, progress)?;
         return Err(UpdateError::RolledBack(format!(
             "{e} ; {from} remise en place"
         )));
@@ -1249,7 +1311,7 @@ fn install(
                 .map_err(|e| UpdateError::Io(format!("restauration de {} : {e}", g.path.display())))
         });
         if let Err(e) = restored {
-            restore(sys, paths, true)?;
+            rollback(sys, paths, true, progress)?;
             return Err(UpdateError::RolledBack(format!(
                 "{e} ; {from} remise en place"
             )));
@@ -1270,7 +1332,7 @@ fn install(
         Err(e) => Err(format!("redemarrage des services en echec : {e}")),
     };
     if let Err(why) = verdict {
-        restore(sys, paths, true)?;
+        rollback(sys, paths, true, progress)?;
         if !sys.wait_healthy(HEALTH_TIMEOUT) {
             eprintln!("attention : le panneau ne repond pas non plus apres le retour arriere");
         }
@@ -1521,6 +1583,7 @@ fn read_request(
             // Version annoncee, non verifiee : sert seulement a rapprocher un
             // refus de la demande du panneau.
             if let Ok(to) = req.version.parse() {
+                progress.requested_at.set(req.requested_at);
                 progress.begin(to, installed(paths));
             }
         })

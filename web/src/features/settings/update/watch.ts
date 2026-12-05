@@ -7,6 +7,8 @@
  * - `done` : termine (seul cas de succes) ;
  * - `rolled_back` (meme apres une nouvelle version servie un moment) ou `refused` : echec, avec la
  *   cause donnee par l'updater ;
+ * - `failed` : le retour arriere n'a pas abouti, intervention necessaire ; le panneau montre la
+ *   version qui repond et ce qu'il faut verifier, sans pretendre a un retour arriere ;
  * - autre etape : attente, etape affichee.
  *
  * Sans avancement (updater anterieur, fichier absent ou ignore), repli sur la version que sert
@@ -16,7 +18,8 @@
  * - coupure constatee (au moins [`OUTAGE_MIN_POLLS`] sondes en echec d'affilee), puis ancienne
  *   version stable pendant [`ROLLBACK_CONFIRM_MS`] : retour arriere ;
  * - ancienne version sans coupure apres [`NO_CHANGE_DEADLINE_MS`] (duree maximale de l'updater,
- *   plus une marge) : la mise a jour n'a pas eu lieu ; jamais avant.
+ *   plus une marge), compte depuis la demande (meme apres un rechargement de la page) : la mise a
+ *   jour n'a pas eu lieu ; jamais avant.
  *
  * Dans tous les cas, aucune reponse pendant [`UNREACHABLE_AFTER_MS`] : message neutre, l'interrogation
  * s'arrete (jamais de boucle infinie silencieuse) ; l'utilisateur peut relancer l'attente.
@@ -50,12 +53,14 @@ export const UNREACHABLE_AFTER_MS = 5 * 60_000;
 export const RELOAD_DELAY_MS = 2_500;
 
 /** Etape ecrite par l'updater (`UpdateStep` de l'API). */
-export type Step = "requested" | "downloading" | "verifying" | "backing_up" | "installing" | "restarting" | "stabilizing" | "done" | "rolled_back" | "refused";
+export type Step = "requested" | "downloading" | "verifying" | "backing_up" | "installing" | "restarting" | "stabilizing" | "done" | "rolled_back" | "refused" | "failed";
 
 /** Avancement rendu par l'API (`UpdateProgress`). */
 export interface Progress {
   version: string;
   from: string;
+  /** Heure de la demande (secondes Unix), qui rapproche l'avancement de la demande. */
+  requested_at: number;
   state: Step;
   at: number;
   detail?: string | null;
@@ -63,7 +68,7 @@ export interface Progress {
 
 /** Etape finale : l'updater a fini. */
 export function isFinalStep(step: Step): boolean {
-  return step === "done" || step === "rolled_back" || step === "refused";
+  return step === "done" || step === "rolled_back" || step === "refused" || step === "failed";
 }
 
 /**
@@ -80,6 +85,8 @@ export type Phase =
   | { kind: "done" }
   /** `rolledBack` : version precedente remise ; sinon rien n'a ete modifie. `detail` : cause de l'updater. */
   | { kind: "failed"; current: string; rolledBack: boolean; detail: string | null }
+  /** Retour arriere incomplet : intervention necessaire. `serving` : version qui repond. */
+  | { kind: "intervention"; serving: string; detail: string | null }
   | { kind: "unreachable" };
 
 export interface WatchState {
@@ -89,6 +96,7 @@ export interface WatchState {
   /** Sondes en echec d'affilee. */
   downPolls: number;
   outageSeen: boolean;
+  /** Debut de l'attente : la demande (ms), meme quand l'attente est reprise apres un rechargement. */
   startedAt: number;
   /** Derniere reponse du serveur (ou debut de l'attente). */
   lastAnswerAt: number;
@@ -98,14 +106,15 @@ export interface WatchState {
   newSince: number | null;
 }
 
-export function initialWatch(now: number, step: Step | null = null): WatchState {
+/** `startedAt` : heure de la demande (ms) ; par defaut `now` (attente lancee depuis cette page). */
+export function initialWatch(now: number, step: Step | null = null, startedAt: number = now): WatchState {
   const known = step && !isFinalStep(step) ? step : null;
-  return { phase: { kind: "waiting", step: known }, step: known, downPolls: 0, outageSeen: false, startedAt: now, lastAnswerAt: now, oldSince: null, newSince: null };
+  return { phase: { kind: "waiting", step: known }, step: known, downPolls: 0, outageSeen: false, startedAt: Math.min(startedAt, now), lastAnswerAt: now, oldSince: null, newSince: null };
 }
 
 /** Phase terminale : plus aucune sonde. */
 export function isSettled(phase: Phase): boolean {
-  return phase.kind === "done" || phase.kind === "failed" || phase.kind === "unreachable";
+  return phase.kind === "done" || phase.kind === "failed" || phase.kind === "intervention" || phase.kind === "unreachable";
 }
 
 /** Attente sans conclusion : etape connue, sinon redemarrage (coupure vue) ou attente simple. */
@@ -134,6 +143,7 @@ export function step(s: WatchState, probe: Probe, now: number, from: string, to:
     const detail = p.detail?.trim() ? p.detail : null;
     if (p.state === "done") return { ...answered, phase: { kind: "done" } };
     if (p.state === "rolled_back") return { ...answered, phase: { kind: "failed", current: p.from, rolledBack: true, detail } };
+    if (p.state === "failed") return { ...answered, phase: { kind: "intervention", serving: probe.version, detail } };
     if (p.state === "refused") return { ...answered, phase: { kind: "failed", current: p.from, rolledBack: false, detail } };
     return { ...answered, step: p.state, oldSince: null, newSince: null, phase: { kind: "waiting", step: p.state } };
   }

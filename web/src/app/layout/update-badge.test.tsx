@@ -112,7 +112,7 @@ it("mobile, deja a jour : pas de pastille sur « Plus »", async () => {
 });
 
 it("rechargement pendant une mise a jour : l'attente reprend au-dessus du shell inerte", async () => {
-  version = { current: "v0.1.0", latest: "v0.2.0", update_status: { version: "v0.2.0", from: "v0.1.0", state: "backing_up", at: 1 } };
+  version = { current: "v0.1.0", latest: "v0.2.0", update_status: { version: "v0.2.0", from: "v0.1.0", requested_at: 1, state: "backing_up", at: 1 } };
   mount();
   const overlay = await screen.findByRole("dialog", { name: "Mise à jour vers v0.2.0" });
   expect(within(overlay).getByRole("status")).toHaveTextContent("Sauvegarde de la base…");
@@ -122,7 +122,7 @@ it("rechargement pendant une mise a jour : l'attente reprend au-dessus du shell 
 });
 
 it("avancement final au chargement : pas d'attente", async () => {
-  version = { current: "v0.2.0", latest: "v0.2.0", update_status: { version: "v0.2.0", from: "v0.1.0", state: "done", at: 1 } };
+  version = { current: "v0.2.0", latest: "v0.2.0", update_status: { version: "v0.2.0", from: "v0.1.0", requested_at: 1, state: "done", at: 1 } };
   mount();
   await navigation();
   await vi.waitFor(() => expect(versionCalls).toBeGreaterThan(0));

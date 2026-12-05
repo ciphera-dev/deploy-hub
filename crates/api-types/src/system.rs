@@ -56,6 +56,9 @@ pub enum UpdateStep {
     RolledBack,
     /// Refusee avant toute modification (version, HMAC, signature).
     Refused,
+    /// Echec dont le retour arriere n'a pas abouti : intervention
+    /// necessaire (`journalctl -u ciphera-updater.service`).
+    Failed,
 }
 
 /// Avancement ecrit par l'updater, rapproche de la derniere demande.
@@ -65,6 +68,8 @@ pub struct UpdateProgress {
     pub version: String,
     /// Version de depart (`vX.Y.Z`).
     pub from: String,
+    /// Date de la demande (secondes Unix).
+    pub requested_at: u64,
     pub state: UpdateStep,
     /// Date de l'etape (secondes Unix).
     pub at: u64,

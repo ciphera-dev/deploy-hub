@@ -12,6 +12,8 @@ export interface RunningUpdate {
   notice: string;
   /** Etape deja connue (reprise apres un rechargement). */
   step?: Step | null;
+  /** Heure de la demande (ms), connue a la reprise : le delai de repli en part. */
+  startedAt?: number;
 }
 
 /** Version au format `vX.Y.Z` (donnee recue d'un autre onglet : verifiee avant usage). */
@@ -64,10 +66,11 @@ export const runningUpdate = {
 /** Message d'un autre onglet, verifie : versions `vX.Y.Z`, avertissement borne. */
 export function parseRunning(data: unknown): RunningUpdate | null {
   if (typeof data !== "object" || data === null) return null;
-  const { from, to, notice } = data as Record<string, unknown>;
+  const { from, to, notice, startedAt } = data as Record<string, unknown>;
   if (typeof from !== "string" || typeof to !== "string" || typeof notice !== "string") return null;
   if (!VERSION.test(from) || !VERSION.test(to) || notice.length > MAX_NOTICE) return null;
-  return { from, to, notice };
+  if (startedAt !== undefined && (typeof startedAt !== "number" || !Number.isFinite(startedAt) || startedAt < 0)) return null;
+  return startedAt === undefined ? { from, to, notice } : { from, to, notice, startedAt };
 }
 
 /** Suit les mises a jour lancees dans un autre onglet du meme panneau ; renvoie l'arret de l'ecoute. */

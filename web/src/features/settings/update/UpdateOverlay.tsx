@@ -16,6 +16,8 @@ interface UpdateOverlayProps {
   notice: string;
   /** Etape deja connue (reprise apres un rechargement). */
   step?: Step | null;
+  /** Heure de la demande (ms), connue a la reprise. */
+  startedAt?: number;
   onClose: () => void;
 }
 
@@ -52,6 +54,8 @@ function announce(phase: Phase, to: string): string {
       return `Ciphera est à jour : ${to}. Rechargement de la page…`;
     case "failed":
       return phase.rolledBack ? `La mise à jour a échoué, Ciphera est revenu à ${phase.current}.` : `La mise à jour a échoué, Ciphera est toujours en ${phase.current}.`;
+    case "intervention":
+      return "La mise à jour a échoué et le retour arrière n'a pas abouti : intervention nécessaire.";
     case "unreachable":
       return "Le serveur ne répond pas encore.";
     case "restarting":
@@ -92,8 +96,8 @@ function Steps({ current }: { current: Step }) {
  * temps ; le focus reste dans la carte (Tab boucle sur ses boutons, un focus parti ailleurs y
  * revient). Une seule region `role="status"`, dont le texte change a chaque etape.
  */
-export function UpdateOverlay({ from, to, notice, step, onClose }: UpdateOverlayProps) {
-  const { phase, retry } = useUpdateWatch(from, to, step ?? null);
+export function UpdateOverlay({ from, to, notice, step, startedAt, onClose }: UpdateOverlayProps) {
+  const { phase, retry } = useUpdateWatch(from, to, step ?? null, startedAt);
   const titleId = useId();
   const liveId = useId();
   const card = useRef<HTMLDivElement>(null);
@@ -171,6 +175,26 @@ export function UpdateOverlay({ from, to, notice, step, onClose }: UpdateOverlay
         </div>
       </>
     );
+  } else if (phase.kind === "intervention") {
+    mark = (
+      <span className="upd-warn">
+        <Icon name="TriangleExclamationPoint" size={24} />
+      </span>
+    );
+    details = (
+      <>
+        <p className="upd-small">Version qui répond : {phase.serving}</p>
+        {phase.detail && <p className="upd-small upd-cause">Cause : {phase.detail}</p>}
+        <p className="upd-small">
+          L'updater n'a pas pu remettre en place la version précédente et la sauvegarde de la base : vérifiez l'état du serveur avant toute autre opération. Le détail est dans <span className="upd-code">sudo journalctl -u ciphera-updater.service</span>, l'état des services dans <span className="upd-code">sudo systemctl status ciphera ciphera-updater</span>. Ne relancez pas de mise à jour avant d'avoir corrigé la cause.
+        </p>
+        <div className="upd-actions">
+          <Button variant="inverse" onClick={onClose}>
+            Fermer
+          </Button>
+        </div>
+      </>
+    );
   } else if (phase.kind === "unreachable") {
     mark = (
       <span className="upd-wait">
@@ -208,7 +232,7 @@ export function UpdateOverlay({ from, to, notice, step, onClose }: UpdateOverlay
         <h2 id={titleId} className="upd-title">
           Mise à jour vers {to}
         </h2>
-        <p id={liveId} role="status" aria-live="polite" aria-atomic="true" className="upd-text" data-tone={phase.kind === "failed" ? "strong" : undefined}>
+        <p id={liveId} role="status" aria-live="polite" aria-atomic="true" className="upd-text" data-tone={phase.kind === "failed" || phase.kind === "intervention" ? "strong" : undefined}>
           {announce(phase, to)}
         </p>
         {details}

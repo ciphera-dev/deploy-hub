@@ -56,7 +56,7 @@ async function route(request: Request): Promise<Response> {
   }
   if (pathname === "/api/system/update-status") {
     const p = next(progress);
-    return json(p ? { update_status: { version: TO, from: FROM, state: p.state, at: 1, ...(p.detail ? { detail: p.detail } : {}) } } : {});
+    return json(p ? { update_status: { version: TO, from: FROM, requested_at: 1, state: p.state, at: 1, ...(p.detail ? { detail: p.detail } : {}) } } : {});
   }
   if (pathname === "/api/health") {
     healthCalls++;
@@ -93,7 +93,9 @@ function Shell() {
   return (
     <>
       <div data-testid="shell" inert={running ? true : undefined}>
-        <UpdateStatus />
+        <main tabIndex={-1}>
+          <UpdateStatus />
+        </main>
       </div>
       <UpdateHost />
     </>
@@ -285,8 +287,50 @@ it("demontage pendant l'attente : plus aucune sonde", async () => {
   expect(healthCalls).toBe(calls);
 });
 
+it("retour arriere en echec : ecran d'intervention, version qui repond, ni retour ni « rien de modifie »", async () => {
+  const reload = vi.spyOn(page, "reload").mockImplementation(() => undefined);
+  mount();
+  polls([FROM, at("restarting")], ["network"], ["network"], [TO, at("failed", "Retour arrière incomplet : intervention nécessaire.")]);
+  await start();
+  for (let i = 0; i < 4; i++) await tick(POLL_MS);
+  expect(live()).toHaveTextContent("La mise à jour a échoué et le retour arrière n'a pas abouti : intervention nécessaire.");
+  expect(overlay()).toHaveTextContent(`Version qui répond : ${TO}`);
+  expect(overlay()).toHaveTextContent("Cause : Retour arrière incomplet");
+  expect(overlay()).toHaveTextContent(/journalctl -u ciphera-updater\.service/);
+  expect(overlay()).not.toHaveTextContent(/revenu à|Rien n'a été modifié|base sauvegardée/);
+  const calls = healthCalls;
+  await tick(10 * POLL_MS);
+  expect(healthCalls).toBe(calls);
+  expect(reload).not.toHaveBeenCalled();
+});
+
+it("attente reprise puis fermee : focus sur un element visible et actif", async () => {
+  version = { current: FROM, latest: TO, update_status: { version: TO, from: FROM, requested_at: 1, state: "installing", at: 1 } };
+  mount();
+  await screen.findByRole("dialog", { name: `Mise à jour vers ${TO}` });
+  // Le bouton de la page reste desactive (avancement non final en cache).
+  expect(await screen.findByRole("button", { name: "Mise à jour en cours…", hidden: true })).toBeDisabled();
+  polls([FROM, at("refused", "Version refusée.")]);
+  version = { current: FROM, latest: TO, update_status: { version: TO, from: FROM, requested_at: 1, state: "refused", at: 2 } };
+  fireEvent.click(await within(overlay()).findByRole("button", { name: "Fermer" }, { timeout: POLL_MS + 2_000 }));
+  // Le bouton de la page, encore desactive a la fermeture, ne recoit pas le focus.
+  await vi.waitFor(() => expect(document.activeElement).not.toBe(document.body));
+  const focused = document.activeElement as HTMLElement;
+  expect(focused).not.toHaveAttribute("disabled");
+  expect(focused.tagName === "MAIN" || focused.hasAttribute("data-update-action")).toBe(true);
+});
+
+it("shell demonte pendant l'attente : l'attente s'arrete", async () => {
+  const view = mount();
+  polls([FROM, at("downloading")]);
+  await start();
+  expect(runningUpdate.get()).not.toBeNull();
+  view.unmount();
+  expect(runningUpdate.get()).toBeNull();
+});
+
 it("rechargement pendant l'attente : ecran repris a l'etape lue, bouton desactive", async () => {
-  version = { current: FROM, latest: TO, update_status: { version: TO, from: FROM, state: "installing", at: 1 } };
+  version = { current: FROM, latest: TO, update_status: { version: TO, from: FROM, requested_at: 1, state: "installing", at: 1 } };
   mount();
   const card = await screen.findByRole("dialog", { name: `Mise à jour vers ${TO}` });
   expect(within(card).getByRole("status")).toHaveTextContent("Installation de la nouvelle version…");

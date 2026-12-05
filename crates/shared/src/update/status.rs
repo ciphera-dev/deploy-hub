@@ -49,12 +49,19 @@ pub enum UpdateState {
     RolledBack,
     /// Refusee avant toute modification (version, HMAC, signature…).
     Refused,
+    /// Echec dont le retour arriere n'a pas abouti : intervention
+    /// necessaire (`journalctl -u ciphera-updater.service`). Ni retour a la
+    /// version precedente ni « rien n'a change » ne peut etre affirme.
+    Failed,
 }
 
 impl UpdateState {
     /// Etat final : l'updater a fini.
     pub fn is_final(self) -> bool {
-        matches!(self, Self::Done | Self::RolledBack | Self::Refused)
+        matches!(
+            self,
+            Self::Done | Self::RolledBack | Self::Refused | Self::Failed
+        )
     }
 }
 
@@ -66,6 +73,10 @@ pub struct UpdateStatus {
     pub version: String,
     /// Version installee au depart (`vX.Y.Z`).
     pub from: String,
+    /// Date de la demande (secondes Unix, celle signee dans la demande) :
+    /// le plan de controle rapproche l'avancement de la demande par
+    /// egalite.
+    pub requested_at: u64,
     pub state: UpdateState,
     /// Date de l'etape (secondes Unix).
     pub at: u64,
@@ -107,10 +118,18 @@ pub fn clean_detail(text: &str) -> String {
 }
 
 impl UpdateStatus {
-    pub fn new(version: Version, from: Version, state: UpdateState, at: u64, detail: &str) -> Self {
+    pub fn new(
+        version: Version,
+        from: Version,
+        requested_at: u64,
+        state: UpdateState,
+        at: u64,
+        detail: &str,
+    ) -> Self {
         UpdateStatus {
             version: version.to_string(),
             from: from.to_string(),
+            requested_at,
             state,
             at,
             detail: clean_detail(detail),
@@ -234,13 +253,14 @@ mod tests {
         let s = UpdateStatus::new(
             v("v0.2.0"),
             v("v0.1.0"),
+            1_799_999_990,
             UpdateState::BackingUp,
             1_800_000_000,
             "",
         );
         assert_eq!(
             s.to_json(),
-            r#"{"version":"v0.2.0","from":"v0.1.0","state":"backing_up","at":1800000000,"detail":""}"#
+            r#"{"version":"v0.2.0","from":"v0.1.0","requested_at":1799999990,"state":"backing_up","at":1800000000,"detail":""}"#
         );
         let finals: Vec<_> = [
             UpdateState::Requested,
@@ -253,6 +273,7 @@ mod tests {
             UpdateState::Done,
             UpdateState::RolledBack,
             UpdateState::Refused,
+            UpdateState::Failed,
         ]
         .into_iter()
         .filter(|s| s.is_final())
@@ -262,25 +283,28 @@ mod tests {
             [
                 UpdateState::Done,
                 UpdateState::RolledBack,
-                UpdateState::Refused
+                UpdateState::Refused,
+                UpdateState::Failed
             ]
         );
     }
 
     #[test]
     fn parse_is_strict_and_bounded() {
-        let good = br#"{"version":"v0.2.0","from":"v0.1.0","state":"done","at":5,"detail":"ok"}"#;
+        let good = br#"{"version":"v0.2.0","from":"v0.1.0","requested_at":4,"state":"done","at":5,"detail":"ok"}"#;
         let s = UpdateStatus::parse(good).unwrap();
         assert_eq!(s.state, UpdateState::Done);
         assert_eq!(s.detail, "ok");
         // Champ inconnu, etat inconnu, version invalide, JSON coupe : rejetes.
         for bad in [
-            &br#"{"version":"v0.2.0","from":"v0.1.0","state":"done","at":5,"x":1}"#[..],
-            br#"{"version":"v0.2.0","from":"v0.1.0","state":"fini","at":5}"#,
-            br#"{"version":"0.2","from":"v0.1.0","state":"done","at":5}"#,
+            &br#"{"version":"v0.2.0","from":"v0.1.0","requested_at":4,"state":"done","at":5,"x":1}"#[..],
+            br#"{"version":"v0.2.0","from":"v0.1.0","requested_at":4,"state":"fini","at":5}"#,
+            br#"{"version":"0.2","from":"v0.1.0","requested_at":4,"state":"done","at":5}"#,
             br#"{"version":"v0.2.0","from":"<b>","state":"done","at":5}"#,
-            br#"{"version":"v0.2.0","from":"v0.1.0","state":"done","at":-1}"#,
+            br#"{"version":"v0.2.0","from":"v0.1.0","requested_at":4,"state":"done","at":-1}"#,
             br#"{"version":"v0.2.0","from":"v0.1.0","sta"#,
+            // Sans la date de la demande.
+            br#"{"version":"v0.2.0","from":"v0.1.0","state":"done","at":5}"#,
             b"\xff\xfe",
         ] {
             assert_eq!(
@@ -292,7 +316,9 @@ mod tests {
         }
         // Trop long, meme valide.
         let pad = " ".repeat(MAX_STATUS_BYTES as usize);
-        let long = format!(r#"{{"version":"v0.2.0","from":"v0.1.0","state":"done","at":5{pad}}}"#);
+        let long = format!(
+            r#"{{"version":"v0.2.0","from":"v0.1.0","requested_at":4,"state":"done","at":5{pad}}}"#
+        );
         assert_eq!(UpdateStatus::parse(long.as_bytes()), None);
     }
 
@@ -307,7 +333,7 @@ mod tests {
             MAX_DETAIL_CHARS
         );
         let raw = format!(
-            r#"{{"version":"v0.2.0","from":"v0.1.0","state":"rolled_back","at":5,"detail":"a\u0000b\u2066c{}"}}"#,
+            r#"{{"version":"v0.2.0","from":"v0.1.0","requested_at":4,"state":"rolled_back","at":5,"detail":"a\u0000b\u2066c{}"}}"#,
             "x".repeat(400)
         );
         let s = UpdateStatus::parse(raw.as_bytes()).unwrap();
@@ -319,12 +345,12 @@ mod tests {
     fn write_replaces_atomically_and_reads_back() {
         let tmp = Tmp::new("write");
         let path = tmp.0.join(STATUS_FILE);
-        let first = UpdateStatus::new(v("v0.2.0"), v("v0.1.0"), UpdateState::Downloading, 1, "");
+        let first = UpdateStatus::new(v("v0.2.0"), v("v0.1.0"), 7, UpdateState::Downloading, 1, "");
         write_status(&path, &first, None).unwrap();
         assert_eq!(read_status(&path), Some(first));
         // Ancien temporaire (arret brutal) retire, puis remplace d'un coup.
         fs::write(tmp.0.join(format!(".{STATUS_FILE}.tmp")), b"{partiel").unwrap();
-        let done = UpdateStatus::new(v("v0.2.0"), v("v0.1.0"), UpdateState::Done, 2, "");
+        let done = UpdateStatus::new(v("v0.2.0"), v("v0.1.0"), 7, UpdateState::Done, 2, "");
         write_status(&path, &done, None).unwrap();
         assert_eq!(read_status(&path), Some(done));
         let left: Vec<_> = fs::read_dir(&tmp.0)
@@ -351,7 +377,7 @@ mod tests {
         let tmp = Tmp::new("mode");
         let path = tmp.0.join(STATUS_FILE);
         let gid = fs::metadata(&tmp.0).unwrap().gid();
-        let s = UpdateStatus::new(v("v0.2.0"), v("v0.1.0"), UpdateState::Installing, 1, "");
+        let s = UpdateStatus::new(v("v0.2.0"), v("v0.1.0"), 7, UpdateState::Installing, 1, "");
         // Lien pose a la place du temporaire : retire, jamais suivi.
         let target = tmp.0.join("cible");
         fs::write(&target, b"intact").unwrap();

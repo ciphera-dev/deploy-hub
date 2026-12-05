@@ -38,9 +38,11 @@
 //!   (root, `root:ciphera 0640`) a chaque etape. Le dossier appartient au
 //!   compte `ciphera` : le fichier est une donnee non fiable (taille bornee,
 //!   lecture stricte, `detail` nettoye), rapprochee de la derniere demande
-//!   journalisee (`system.update.request`) : autre version, date anterieure
-//!   a la demande ou trop eloignee, ou plus de mise a jour depuis 35 min,
-//!   ignore.
+//!   journalisee (`system.update.request`, qui garde la version et la date
+//!   signee `requested_at`) : autre version, autre date de demande (egalite
+//!   exigee), etape dans le futur ou plus de mise a jour depuis 35 min :
+//!   ignore. `failed` : le retour arriere n'a pas abouti, intervention
+//!   necessaire.
 
 use std::io::Write;
 use std::path::Path;
@@ -263,14 +265,11 @@ async fn version(State(state): State<AppState>, _auth: Admin) -> Result<Response
 /// Delai au-dela duquel une etape non finale est perimee : l'updater tourne
 /// 30 min au plus (`TimeoutStartSec=30min`), plus une marge.
 const STATUS_STALE_SECS: u64 = 35 * 60;
-/// Ecart maximal entre la demande et une etape : demande acceptee 15 min
-/// (`MAX_AGE_SECS`), updater 30 min au plus, plus une marge.
-const STATUS_WINDOW_SECS: u64 = 50 * 60;
 
-/// `status` retenu s'il correspond a la derniere demande (`version` et date
-/// `requested_at`) : meme version, date dans
-/// `[requested_at - MAX_SKEW_SECS, requested_at + STATUS_WINDOW_SECS]`, pas
-/// dans le futur, et etape de moins de [`STATUS_STALE_SECS`].
+/// `status` retenu s'il correspond a la derniere demande : meme version,
+/// meme date de demande (`requested_at` signe, recopie par l'updater ; une
+/// nouvelle demande ne reprend jamais l'issue de la precedente), etape pas
+/// dans le futur et de moins de [`STATUS_STALE_SECS`].
 fn relevant(
     status: UpdateStatus,
     version: &str,
@@ -278,8 +277,7 @@ fn relevant(
     now: u64,
 ) -> Option<UpdateStatus> {
     let fits = status.version == version
-        && status.at.saturating_add(MAX_SKEW_SECS) >= requested_at
-        && status.at <= requested_at.saturating_add(STATUS_WINDOW_SECS)
+        && status.requested_at == requested_at
         && status.at <= now.saturating_add(MAX_SKEW_SECS)
         && now.saturating_sub(status.at) <= STATUS_STALE_SECS;
     fits.then_some(status)
@@ -297,19 +295,24 @@ fn step(state: UpdateState) -> UpdateStep {
         UpdateState::Done => UpdateStep::Done,
         UpdateState::RolledBack => UpdateStep::RolledBack,
         UpdateState::Refused => UpdateStep::Refused,
+        UpdateState::Failed => UpdateStep::Failed,
     }
 }
 
 /// Avancement de la derniere demande du panneau (voir [`relevant`]).
 async fn progress(state: &AppState, now: u64) -> Result<Option<UpdateProgress>, ApiError> {
-    let last: Option<(Option<String>, i64)> = sqlx::query_as(
-        "SELECT detail->>'to', extract(epoch FROM at)::bigint FROM audit_events \
+    // Demandes journalisees avant `requested_at` : jamais rapprochees.
+    let last: Option<(Option<String>, Option<i64>)> = sqlx::query_as(
+        "SELECT detail->>'to', \
+                CASE WHEN detail->>'requested_at' ~ '^[0-9]{1,15}$' \
+                     THEN (detail->>'requested_at')::bigint END \
+         FROM audit_events \
          WHERE action = 'system.update.request' ORDER BY at DESC, id DESC LIMIT 1",
     )
     .fetch_optional(&state.db)
     .await
     .map_err(|e| internal("derniere demande de mise a jour", e))?;
-    let Some((Some(version), requested_at)) = last else {
+    let Some((Some(version), Some(requested_at))) = last else {
         return Ok(None);
     };
     let path = state.update_request_dir.join(STATUS_FILE);
@@ -322,6 +325,7 @@ async fn progress(state: &AppState, now: u64) -> Result<Option<UpdateProgress>, 
         .map(|s| UpdateProgress {
             version: s.version,
             from: s.from,
+            requested_at: s.requested_at,
             state: step(s.state),
             at: s.at,
             detail: Some(s.detail).filter(|d| !d.is_empty()),
@@ -423,6 +427,9 @@ async fn request_update(
         Reauth::Limited(response) => return Ok(response),
     };
 
+    // Date signee dans la demande, journalisee avec elle : l'avancement de
+    // l'updater la recopie, le rapprochement se fait par egalite.
+    let requested_at = state.clock.unix_secs() as u64;
     let mut tx = state
         .db
         .begin()
@@ -435,10 +442,15 @@ async fn request_update(
         &mut tx,
         Some(actor),
         "system.update.request",
-        json!({ "ip": ip, "from": current.to_string(), "to": version.to_string() }),
+        json!({
+            "ip": ip,
+            "from": current.to_string(),
+            "to": version.to_string(),
+            "requested_at": requested_at,
+        }),
     )
     .await?;
-    let request = UpdateRequest::sign(version, state.clock.unix_secs() as u64, &key[..]);
+    let request = UpdateRequest::sign(version, requested_at, &key[..]);
     drop(key);
     let dir = state.cfg.data_dir.clone();
     tokio::task::spawn_blocking(move || write_request(&dir, &request))
@@ -503,14 +515,15 @@ mod tests {
         UpdateStatus {
             version: version.into(),
             from: "v0.1.0".into(),
+            requested_at: 1_800_000_000,
             state,
             at,
             detail: String::new(),
         }
     }
 
-    /// Rapprochement avec la derniere demande : meme version, date dans la
-    /// fenetre de la demande, pas dans le futur, pas perimee.
+    /// Rapprochement avec la derniere demande : meme version, meme date de
+    /// demande (egalite), pas dans le futur, pas perimee.
     #[test]
     fn status_must_match_the_last_request() {
         let req = 1_800_000_000;
@@ -519,9 +532,9 @@ mod tests {
         assert!(relevant(ok.clone(), "v0.2.0", req, now).is_some());
         // Autre version que la demande.
         assert!(relevant(ok.clone(), "v0.3.0", req, now).is_none());
-        // Ecrit avant la demande (reste d'une mise a jour precedente).
-        let old = status("v0.2.0", UpdateState::Done, req - MAX_SKEW_SECS - 1);
-        assert!(relevant(old, "v0.2.0", req, now).is_none());
+        // Issue d'une demande precedente, meme de quelques secondes : ignoree.
+        assert!(relevant(ok.clone(), "v0.2.0", req + 1, now).is_none());
+        assert!(relevant(ok, "v0.2.0", req - 1, now).is_none());
         // Dans le futur.
         let future = status("v0.2.0", UpdateState::Done, now + MAX_SKEW_SECS + 1);
         assert!(relevant(future, "v0.2.0", req, now).is_none());
@@ -529,13 +542,8 @@ mod tests {
         let stalled = status("v0.2.0", UpdateState::BackingUp, req + 10);
         assert!(relevant(stalled.clone(), "v0.2.0", req, req + 10 + STATUS_STALE_SECS).is_some());
         assert!(relevant(stalled, "v0.2.0", req, req + 11 + STATUS_STALE_SECS).is_none());
-        // Trop loin apres la demande.
-        let late = status("v0.2.0", UpdateState::Done, req + STATUS_WINDOW_SECS + 1);
-        assert!(relevant(late, "v0.2.0", req, req + STATUS_WINDOW_SECS + 2).is_none());
     }
 
-    /// Un serveur qui envoie un corps `chunked` sans fin : la lecture
-    /// s'arrete a la limite au lieu de tout garder en memoire.
     #[tokio::test]
     async fn endless_chunked_body_is_cut_at_the_limit() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
