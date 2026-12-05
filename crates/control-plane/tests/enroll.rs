@@ -776,7 +776,7 @@ async fn certificate_is_served_only_with_its_server_row() {
         .await
         .unwrap();
     let release = async {
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        wait_for_lock_waiter(&inst.state.db).await;
         failing.commit().await.unwrap();
     };
     let (r, ()) = tokio::join!(inst.post(&t.token, &csr), release);
@@ -784,8 +784,9 @@ async fn certificate_is_served_only_with_its_server_row() {
     assert_eq!(inst.servers_with_id(t.server).await, 0);
 }
 
-/// Au-dela de `ENROLL_GLOBAL` appels par minute pour l'instance, toutes
-/// adresses confondues : 429, avant meme la lecture du corps.
+/// Au-dela de `ENROLL_GLOBAL` echecs par minute pour l'instance, toutes
+/// adresses confondues : 429 pour tout jeton qui ne peut pas aboutir, et
+/// pour un corps illisible (aucun jeton a verifier).
 #[tokio::test]
 async fn rate_limited_globally_across_addresses() {
     use control_plane::http::public_limit::ENROLL_GLOBAL;
@@ -799,7 +800,7 @@ async fn rate_limited_globally_across_addresses() {
     let r = inst.post_from("192.0.2.200:1000", "cj_x", &csr).await;
     assert_eq!(r.status, 429, "{}", r.raw);
     assert!(r.retry_after.is_some());
-    // Corps illisible : 429 aussi, le corps n'est pas lu.
+    // Corps illisible : 429 aussi (pas de jeton a verifier).
     let r = call(
         &inst.state,
         "POST",
@@ -842,6 +843,179 @@ async fn collected_enrollment_response_is_removed_by_the_signer() {
     );
     assert!(!response(first.server).exists());
     assert!(response(second.server).exists(), "pas encore relevee");
+}
+
+// --- Tour de revue 2 ---
+
+/// Attend qu'une session de la base de test soit bloquee sur un verrou
+/// (`pg_stat_activity`), sans delai arbitraire.
+async fn wait_for_lock_waiter(db: &sqlx::PgPool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(db)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "aucune session en attente de verrou"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Transaction qui tient le verrou du jeton `t` (emis) et cree sa ligne
+/// `servers`, comme la releve ou un sondage concurrent ; non validee.
+async fn holder_creating_the_server(
+    inst: &Inst,
+    t: &Token,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let cert_pem: String = sqlx::query_scalar("SELECT cert_pem FROM join_tokens WHERE id = $1")
+        .bind(t.id)
+        .fetch_one(&inst.state.db)
+        .await
+        .unwrap();
+    let fingerprint = pki::fingerprint_sha256(&pki::der_from_pem(&cert_pem).unwrap());
+    let mut holder = inst.state.db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM join_tokens WHERE id = $1 FOR UPDATE")
+        .bind(t.id)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO servers (id, name, kind, role, cert_fingerprint) \
+         VALUES ($1, 'web-1', 'remote', 'node', $2)",
+    )
+    .bind(t.server.0)
+    .bind(fingerprint)
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+    holder
+}
+
+/// Sondage bloque par la releve qui cree la ligne `servers` : apres le
+/// verrou, il voit la ligne (pas de doublon, pas de 500) et rend 200.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn poll_waiting_for_the_collector_sees_the_new_server_row() {
+    let inst = instance().await;
+    let t = inst.token("web-1").await;
+    let (_, csr) = csr();
+    assert_eq!(inst.post(&t.token, &csr).await.status, 202);
+    assert_eq!(inst.sign().await.signed.len(), 1);
+    let holder = holder_creating_the_server(&inst, &t).await;
+    let release = async {
+        wait_for_lock_waiter(&inst.state.db).await;
+        holder.commit().await.unwrap();
+    };
+    let (r, ()) = tokio::join!(inst.post(&t.token, &csr), release);
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(inst.servers_with_id(t.server).await, 1);
+    assert!(inst.audits("server.enroll.failure").await.is_empty());
+}
+
+/// Releve bloquee par le sondage qui cree la ligne `servers` : apres le
+/// verrou, elle la voit (rien a faire), sans erreur ni echec marque.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn collector_waiting_for_the_poll_sees_the_new_server_row() {
+    let inst = instance().await;
+    let t = inst.token("web-1").await;
+    let (_, csr) = csr();
+    assert_eq!(inst.post(&t.token, &csr).await.status, 202);
+    assert_eq!(inst.sign().await.signed.len(), 1);
+    let holder = holder_creating_the_server(&inst, &t).await;
+    let release = async {
+        wait_for_lock_waiter(&inst.state.db).await;
+        holder.commit().await.unwrap();
+    };
+    let (collected, ()) = tokio::join!(enroll::collect_enrollments(&inst.state), release);
+    assert_eq!(collected.unwrap(), 0);
+    assert_eq!(inst.servers_with_id(t.server).await, 1);
+    assert!(inst.audits("server.enroll.failure").await.is_empty());
+    let r = inst.post(&t.token, &csr).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+}
+
+/// Budget d'echecs de l'instance epuise par des jetons bidons venus de
+/// nombreuses adresses : les jetons bidons restent refuses (429), un jeton
+/// valide s'enrole quand meme.
+#[tokio::test]
+async fn valid_token_still_enrolls_when_the_failure_budget_is_exhausted() {
+    use control_plane::http::public_limit::ENROLL_GLOBAL;
+    let inst = instance().await;
+    let t = inst.token("web-1").await;
+    let (_, csr) = csr();
+    for i in 0..ENROLL_GLOBAL {
+        let peer = format!("198.51.100.{}:1000", 1 + i);
+        let r = inst.post_from(&peer, "cj_x", &csr).await;
+        assert_eq!(r.status, 403, "{}", r.raw);
+    }
+    let r = inst.post_from("192.0.2.200:1000", "cj_x", &csr).await;
+    assert_eq!(r.status, 429, "{}", r.raw);
+    let r = inst.post_from("192.0.2.50:1000", &t.token, &csr).await;
+    assert_eq!(r.status, 202, "jeton valide : {}", r.raw);
+    assert_eq!(inst.sign().await.signed.len(), 1);
+    let r = inst.post_from("192.0.2.50:1000", &t.token, &csr).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let r = inst.post_from("192.0.2.201:1000", "cj_y", &csr).await;
+    assert_eq!(r.status, 429, "jetons bidons toujours refuses : {}", r.raw);
+}
+
+/// Le signataire ne retire que `<uuid a tirets>.crt` portant le certificat
+/// courant du serveur : nom non UUID, forme sans tirets, renouvellement en
+/// attente (empreinte en base differente) et lien symbolique restent.
+#[tokio::test]
+async fn signer_keeps_responses_it_must_not_prune() {
+    let inst = instance().await;
+    let first = inst.token("web-1").await;
+    let (_, csr) = csr();
+    let _ = enrolled(&inst, &first, &csr).await;
+    let dir = inst.data.0.join(signer::RESPONSES_DIR);
+    let own = dir.join(format!("{}.crt", first.server));
+    let current = std::fs::read(&own).unwrap();
+    let not_uuid = dir.join("pas-un-uuid.crt");
+    let simple = dir.join(format!("{}.crt", first.server.0.simple()));
+    std::fs::write(&not_uuid, &current).unwrap();
+    std::fs::write(&simple, &current).unwrap();
+    // Renouvellement en attente : le serveur a encore un autre certificat.
+    let pending = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO servers (id, name, kind, role, cert_fingerprint) \
+         VALUES ($1, 'web-x', 'remote', 'node', 'AA:BB')",
+    )
+    .bind(pending)
+    .execute(&inst.state.db)
+    .await
+    .unwrap();
+    let pending_file = dir.join(format!("{pending}.crt"));
+    std::fs::write(&pending_file, &current).unwrap();
+    #[cfg(unix)]
+    {
+        std::fs::rename(&own, dir.join("held.pem")).unwrap();
+        std::os::unix::fs::symlink("held.pem", &own).unwrap();
+    }
+
+    let second = inst.token("web-2").await;
+    let (_, other) = crate::csr();
+    assert_eq!(inst.post(&second.token, &other).await.status, 202);
+    let report = inst.sign().await;
+    assert_eq!(report.signed, vec![second.server.to_string()], "{report:?}");
+    assert!(not_uuid.exists(), "nom non UUID");
+    assert!(simple.exists(), "UUID sans tirets");
+    assert!(pending_file.exists(), "renouvellement en attente");
+    #[cfg(unix)]
+    {
+        assert!(own.symlink_metadata().is_ok(), "lien symbolique");
+        assert!(report.collected.is_empty(), "{report:?}");
+    }
+    #[cfg(not(unix))]
+    assert_eq!(report.collected, vec![first.server.to_string()]);
 }
 
 // --- Ecoute reduite du port 8443 ---

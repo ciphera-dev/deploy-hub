@@ -950,7 +950,17 @@ pub async fn sign_requests(
 /// panneau, et tout ce qui est illisible restent. Seul le signataire (root)
 /// peut les supprimer : le dossier des reponses est a root (0750), le
 /// service n'y a que la lecture. Fait a chaque passage avec des demandes,
-/// avant d'ecrire les nouvelles reponses.
+/// avant d'ecrire les nouvelles reponses. Seule la forme a tirets
+/// (`<8-4-4-4-12>.crt`) est retenue : `{…}`, `urn:uuid:…` ou 32 chiffres
+/// sans tirets ne sont jamais des noms ecrits par le signataire.
+///
+/// Limite connue (non corrigee) : deux signataires simultanes (l'unite
+/// `.path` et un `ciphera admin sign-requests` lance a la main en meme
+/// temps) peuvent se croiser ; si l'un lit l'ancienne reponse `<id>.crt`
+/// (deja relevee) pendant que l'autre la remplace par la reponse d'un
+/// renouvellement, le premier supprime la nouvelle. Le renouvellement est
+/// alors seulement retarde jusqu'au redepot de la demande par le service.
+/// Cela demande root et un lancement manuel concurrent.
 async fn prune_collected(db: &PgPool, responses: &fsio::Dir, report: &mut SignReport) {
     let Ok(entries) = responses.entries() else {
         return;
@@ -959,10 +969,11 @@ async fn prune_collected(db: &PgPool, responses: &fsio::Dir, report: &mut SignRe
         let Some(name) = entry.to_str() else {
             continue;
         };
-        let Some(id) = name
-            .strip_suffix(".crt")
-            .and_then(|stem| stem.parse::<Uuid>().ok())
-        else {
+        let Some(id) = name.strip_suffix(".crt").and_then(|stem| {
+            stem.parse::<Uuid>()
+                .ok()
+                .filter(|id| id.hyphenated().to_string() == stem)
+        }) else {
             continue;
         };
         let Ok(bytes) = responses.read_file(name, MAX_FILE_BYTES) else {
