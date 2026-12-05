@@ -273,3 +273,6 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - Cibles tactiles de 44 px non mesurées bouton par bouton (M9 de la revue) ; WebKit réel et zoom 200 % non testés.
 - Un écran du test responsive journalise « <div> cannot be a descendant of <p> » (source non trouvée, sans lien avec le responsive).
 - Projet › aperçu à 820 px : cartes de services empilées, peu denses (choix de design à revoir).
+
+## 2026-12-05 — Test instable du proxy : content_length_with_transfer_encoding_is_not_smuggled
+- Échec isolé sur main (run 47523575051, après T05 qui ne touche pas le proxy), vert à la relance : statut 200 mais corps de l'écho amont vide (assertion forward.rs:489). Course probable dans le serveur d'écho du test avec Connection: close. À corriger dans le test (lire le corps jusqu'à la fin), pas dans le proxy. Statut : ouvert.

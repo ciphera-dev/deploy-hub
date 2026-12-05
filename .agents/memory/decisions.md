@@ -1464,3 +1464,8 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 - Tout enrôlement refusé tant que la ligne local n'est pas inscrite ; elle vient de ciphera init (root) ou de /etc/ciphera-agent/agent.crt, jamais de agents/local.crt (fichier du service).
 - Un service compromis peut encore obtenir un certificat pour un identifiant NEUF seulement : remède = révocation + rotation de la CA.
 - Code Unix-only (fichiers root) : toujours le faire passer par une pull request pour que la CI Linux l'exécute avant intégration.
+
+## 2026-12-05 — Post-quantique : décisions D2 à D4 (utilisateur)
+- D2 : signature ML-DSA des releases via aws-lc-rs (option instable surveillée), en plus de minisign ; d'abord facultative, obligatoire plus tard.
+- D3 : option « PQ strict » par domaine, décochée par défaut, avec avertissement (casse vieux navigateurs, robots, sondes).
+- D4 : CA interne des nouvelles installations à 5 ans (au lieu de 10) ; installations existantes inchangées.
