@@ -9946,7 +9946,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Plus de 10 appels par minute depuis cette adresse, ou plus de 60 pour toute l'instance (en-tete Retry-After) */
+            /** @description Plus de 10 appels par minute depuis cette adresse, ou budget d'echecs de l'instance epuise (60 par minute) pour un jeton qui ne peut pas aboutir (en-tete Retry-After) */
             429: {
                 headers: {
                     [name: string]: unknown;

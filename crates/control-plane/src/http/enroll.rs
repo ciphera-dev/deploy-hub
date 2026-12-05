@@ -4,12 +4,17 @@
 //! Route (hors `/api/` : ni session ni CSRF ; exemptee de la liste d'IP,
 //! l'agent appelant depuis un serveur que la liste ne connait pas), dans cet
 //! ordre :
-//! 0. limites en memoire, par IP (`public_limit::ENROLL_PER_IP` appels par
-//!    minute) puis pour l'instance (`public_limit::ENROLL_GLOBAL`), reussis
-//!    ou non, avant toute lecture du corps, de la CSR ou de la base : 429 ;
-//! 1. corps JSON `{ token, csr_pem }` d'au plus 8 Kio, champ inconnu refuse
+//! 0. limite en memoire par IP (`public_limit::ENROLL_PER_IP` appels par
+//!    minute, reussis ou non), avant toute lecture du corps : 429 ;
+//! 1. corps JSON `{ token, csr_pem }` d'au plus 8 Kio (`DefaultBodyLimit`,
+//!    applique pendant la lecture, avant l'analyse), champ inconnu refuse
 //!    (400 ; 413 au-dela) ;
-//! 2. le reste dans `agents::enroll::enroll` : CSR (400 `invalid_csr`), lien
+//! 2. budget d'echecs de l'instance (`public_limit::ENROLL_GLOBAL` echecs par
+//!    minute, toutes adresses confondues) : une fois epuise, seul un appel
+//!    dont le jeton peut encore aboutir est traite (une lecture par index,
+//!    avant la CSR), les autres recoivent 429 ; l'epuisement est journalise
+//!    en `warn` une fois par minute au plus (nombre d'echecs seulement) ;
+//! 3. le reste dans `agents::enroll::enroll` : CSR (400 `invalid_csr`), lien
 //!    agent joignable (503 `enroll_unavailable`), jeton consomme ou relu
 //!    (403 `enroll_refused`, la meme reponse pour un jeton inconnu, expire,
 //!    lie a une autre cle ou inutilisable), puis 202 (demande deposee au
@@ -46,6 +51,7 @@ use tokio::sync::watch;
 use super::client_ip::ClientIp;
 use super::listener::{self, ConnLimits, Hardening};
 use super::mfa::rate_limited;
+use super::public_limit::Exhausted;
 use crate::agents::enroll::{self, EnrollError, Enrolled, MAX_ENROLL_BODY};
 use crate::auth::internal;
 use crate::state::AppState;
@@ -69,27 +75,53 @@ async fn enroll_agent(
     ClientIp(ip): ClientIp,
     request: Request,
 ) -> Response {
-    // Limites en memoire d'abord (adresse, puis instance) : une rafale ne
-    // fait lire ni le corps, ni la CSR, ni la base. Journal en debug : une
+    // Limite par adresse d'abord : une rafale d'une adresse ne fait lire ni
+    // le corps, ni la CSR, ni la base. Refus par requete en debug : une
     // rafale ne remplit pas les journaux.
     if let Err(retry_after) = state.public_limits.enroll_ip(ip) {
         tracing::debug!(%ip, "enrolement refuse : trop d'appels");
         return rate_limited(retry_after);
     }
+    let limits = &state.public_limits;
+    let budget = limits.enroll_budget();
+    if let Err(exhausted) = budget
+        && let Some(failures) = exhausted.warn
+    {
+        tracing::warn!(
+            "enrolement : {failures} echecs dans la minute (budget de l'instance epuise) ; \
+             seuls les jetons de jonction valides sont traites"
+        );
+    }
     let body: Result<Json<EnrollRequest>, JsonRejection> =
         Json::from_request(request, &state).await;
     let input = match body {
         Ok(Json(input)) => input,
+        Err(_) if budget.is_err() => return budget_refused(budget),
         Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            limits.enroll_failed();
             return ApiError::new(413, "payload_too_large", "Corps de la requête trop long.")
                 .into_response();
         }
         Err(_) => {
+            limits.enroll_failed();
             return ApiError::new(400, "invalid_body", "Corps attendu : { token, csr_pem }.")
                 .into_response();
         }
     };
-    match enroll::enroll(&state, &input.token, &input.csr_pem).await {
+    // Budget epuise : seul un jeton qui peut encore aboutir passe, avant
+    // toute verification de CSR (lecture par l'index du hache).
+    if budget.is_err() {
+        match enroll::token_may_enroll(&state.db, &input.token).await {
+            Ok(true) => {}
+            Ok(false) => return budget_refused(budget),
+            Err(e) => return internal("enrolement d'un agent", e).into_response(),
+        }
+    }
+    let outcome = enroll::enroll(&state, &input.token, &input.csr_pem).await;
+    if matches!(outcome, Err(EnrollError::Refused | EnrollError::InvalidCsr)) {
+        limits.enroll_failed();
+    }
+    match outcome {
         Ok(Enrolled::Issued(cert)) => {
             tracing::info!(%ip, server_id = %cert.server_id, "enrolement : certificat rendu");
             let mut res = Json(EnrolledAgent {
@@ -140,6 +172,12 @@ async fn enroll_agent(
         }
         Err(EnrollError::Internal(e)) => internal("enrolement d'un agent", e).into_response(),
     }
+}
+
+/// 429 du budget d'echecs de l'instance epuise (refus par requete en debug).
+fn budget_refused(budget: Result<(), Exhausted>) -> Response {
+    tracing::debug!("enrolement refuse : budget d'echecs de l'instance epuise");
+    rate_limited(budget.err().map_or(1, |e| e.retry_after))
 }
 
 async fn not_found() -> Response {

@@ -44,12 +44,16 @@ pub const GITHUB_SCAN_PER_USER: u32 = 20;
 /// le quota de l'App (5 000 requetes par heure et par installation).
 pub const GITHUB_SCAN_GLOBAL: u32 = 120;
 /// Appels de la route d'enrolement d'un agent par IP et par fenetre
-/// (reussis ou non), avant tout hachage de jeton ou lecture de la CSR.
+/// (reussis ou non), avant toute lecture du corps.
 pub const ENROLL_PER_IP: u32 = 10;
-/// Les memes appels pour toute l'instance, toutes adresses confondues :
-/// borne le travail (verification de CSR, base) d'une rafale venue de
-/// nombreuses adresses. Un enrolement legitime ne fait que quelques appels ;
-/// au pire, une rafale retarde l'ajout d'un serveur d'une minute.
+/// Budget d'**echecs** d'enrolement de l'instance par fenetre, toutes
+/// adresses confondues (jeton inconnu, expire ou lie a une autre cle, CSR
+/// ou corps invalide). Au-dela, jusqu'a la fin de la fenetre, seul un
+/// appel dont le jeton peut encore aboutir est traite (lecture par index,
+/// avant toute verification de CSR) ; les autres recoivent 429. Une rafale
+/// soutenue venue de nombreuses adresses borne donc son propre cout sans
+/// jamais bloquer un enrolement legitime : les appels reussis ne comptent
+/// pas, et un jeton valide passe toujours.
 pub const ENROLL_GLOBAL: u32 = 60;
 /// Cles suivies au plus, par categorie.
 pub const MAX_KEYS: usize = 10_000;
@@ -99,8 +103,62 @@ struct Tables {
     /// Une seule cle : jamais evincee par les comptes.
     github_scan_global: Windows,
     enroll_ip: Windows,
-    /// Une seule cle : jamais evincee par les adresses.
-    enroll_global: Windows,
+    enroll_failures: FailureBudget,
+}
+
+/// Budget d'echecs d'une fenetre fixe ([`ENROLL_GLOBAL`]).
+#[derive(Default)]
+struct FailureBudget {
+    /// Debut de la fenetre en cours.
+    start: Option<Instant>,
+    failures: u32,
+    /// Epuisement deja signale dans cette fenetre.
+    warned: bool,
+}
+
+/// Budget d'echecs epuise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Exhausted {
+    /// Secondes jusqu'a la fin de la fenetre (`Retry-After`).
+    pub retry_after: u64,
+    /// `Some(echecs)` pour le premier constat de la fenetre seulement : a
+    /// journaliser (une ligne par minute au plus).
+    pub warn: Option<u32>,
+}
+
+impl FailureBudget {
+    fn roll(&mut self, now: Instant) {
+        if self
+            .start
+            .is_none_or(|start| now.duration_since(start) >= WINDOW)
+        {
+            *self = FailureBudget {
+                start: Some(now),
+                failures: 0,
+                warned: false,
+            };
+        }
+    }
+
+    fn record(&mut self, now: Instant) {
+        self.roll(now);
+        self.failures = self.failures.saturating_add(1);
+    }
+
+    fn check(&mut self, max: u32, now: Instant) -> Result<(), Exhausted> {
+        self.roll(now);
+        if self.failures < max {
+            return Ok(());
+        }
+        let start = self.start.unwrap_or(now);
+        let left = WINDOW.saturating_sub(now.duration_since(start));
+        let warn = (!self.warned).then_some(self.failures);
+        self.warned = true;
+        Err(Exhausted {
+            retry_after: left.as_secs().max(1),
+            warn,
+        })
+    }
 }
 
 /// Compteurs par categorie, partages par l'application.
@@ -140,16 +198,25 @@ impl PublicLimits {
             .admit(IpKey::login(ip).as_str(), WEBHOOK_PER_IP, Instant::now())
     }
 
-    /// Appel de la route d'enrolement d'un agent depuis `ip` : plafond de
-    /// l'adresse, puis plafond de l'instance (un appel refuse par l'adresse
-    /// n'entame pas celui de l'instance).
+    /// Appel de la route d'enrolement d'un agent depuis `ip` (plafond de
+    /// l'adresse, reussi ou non).
     pub fn enroll_ip(&self, ip: IpAddr) -> Result<(), u64> {
-        let now = Instant::now();
-        let mut tables = self.tables();
-        tables
+        self.tables()
             .enroll_ip
-            .admit(IpKey::login(ip).as_str(), ENROLL_PER_IP, now)?;
-        tables.enroll_global.admit("instance", ENROLL_GLOBAL, now)
+            .admit(IpKey::login(ip).as_str(), ENROLL_PER_IP, Instant::now())
+    }
+
+    /// Budget d'echecs d'enrolement de l'instance ([`ENROLL_GLOBAL`]) :
+    /// `Err` s'il est epuise dans la fenetre en cours.
+    pub fn enroll_budget(&self) -> Result<(), Exhausted> {
+        self.tables()
+            .enroll_failures
+            .check(ENROLL_GLOBAL, Instant::now())
+    }
+
+    /// Echec d'enrolement, compte dans le budget de l'instance.
+    pub fn enroll_failed(&self) {
+        self.tables().enroll_failures.record(Instant::now());
     }
 
     /// Appel d'une route de detection GitHub par le compte `user` : plafond
@@ -217,27 +284,53 @@ mod tests {
         assert!((1..=60).contains(&retry), "plafond global : {retry}");
     }
 
+    /// Plafond par adresse seulement : de nombreuses adresses passent toutes
+    /// (le budget de l'instance ne compte que les echecs).
     #[test]
-    fn enroll_has_address_and_instance_caps() {
+    fn enroll_ip_caps_each_address_only() {
         let limits = PublicLimits::default();
         let first: IpAddr = "198.51.100.1".parse().unwrap();
         for _ in 0..ENROLL_PER_IP {
             assert_eq!(limits.enroll_ip(first), Ok(()));
         }
         assert!(limits.enroll_ip(first).is_err(), "plafond de l'adresse");
-        // Les refus de l'adresse n'entament pas le plafond de l'instance.
-        for _ in 0..50 {
-            let _ = limits.enroll_ip(first);
-        }
-        let mut admitted = ENROLL_PER_IP;
-        let mut i = 0usize;
-        while admitted < ENROLL_GLOBAL {
+        for i in 0..(ENROLL_GLOBAL as usize * 3) {
             assert_eq!(limits.enroll_ip(v6(i)), Ok(()));
-            admitted += 1;
-            i += 1;
         }
-        let retry = limits.enroll_ip(v6(MAX_KEYS)).unwrap_err();
-        assert!((1..=60).contains(&retry), "plafond de l'instance : {retry}");
+        assert_eq!(limits.enroll_budget(), Ok(()), "aucun echec compte");
+    }
+
+    /// Budget d'echecs : epuise apres `ENROLL_GLOBAL` echecs, signale une
+    /// seule fois par fenetre, rouvert a la fenetre suivante.
+    #[test]
+    fn enroll_failure_budget_warns_once_per_window() {
+        let mut budget = FailureBudget::default();
+        let now = Instant::now();
+        for _ in 0..ENROLL_GLOBAL {
+            assert_eq!(budget.check(ENROLL_GLOBAL, now), Ok(()));
+            budget.record(now);
+        }
+        let first = budget.check(ENROLL_GLOBAL, now).unwrap_err();
+        assert_eq!(first.warn, Some(ENROLL_GLOBAL));
+        assert!((1..=60).contains(&first.retry_after));
+        for _ in 0..10 {
+            budget.record(now);
+            assert_eq!(budget.check(ENROLL_GLOBAL, now).unwrap_err().warn, None);
+        }
+        let later = now + WINDOW;
+        assert_eq!(
+            budget.check(ENROLL_GLOBAL, later),
+            Ok(()),
+            "fenetre suivante"
+        );
+        for _ in 0..ENROLL_GLOBAL {
+            budget.record(later);
+        }
+        assert_eq!(
+            budget.check(ENROLL_GLOBAL, later).unwrap_err().warn,
+            Some(ENROLL_GLOBAL),
+            "de nouveau signale"
+        );
     }
 
     /// IPv6 /64 numero `i` (un /48 en contient 65 536).

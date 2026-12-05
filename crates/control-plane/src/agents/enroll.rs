@@ -596,8 +596,9 @@ impl From<sqlx::Error> for EnrollError {
 
 /// Nom du lien annonce a l'agent : [`LINK_SERVER_NAME`], s'il figure dans
 /// les SAN de `tls/link.crt`.
-fn link_server_name(config_dir: &Path) -> Result<String, EnrollError> {
-    let pem = std::fs::read_to_string(config_dir.join(LINK_CRT))
+async fn link_server_name(config_dir: &Path) -> Result<String, EnrollError> {
+    let pem = tokio::fs::read_to_string(config_dir.join(LINK_CRT))
+        .await
         .map_err(|e| EnrollError::Unavailable(format!("{LINK_CRT} illisible : {e}")))?;
     let found = pki::server_identity(&pem)
         .and_then(|id| {
@@ -635,36 +636,91 @@ struct Claimed {
     first_use: bool,
     issued: bool,
     cert_pem: Option<String>,
+}
+
+/// Condition d'un jeton qui peut encore etre consomme ou relu : non utilise
+/// et non expire ; ou deja utilise par la cle `$2` (toute cle si `$2` est
+/// NULL) et dans `expires_at + ENROLL_GRACE` (`$3`).
+const CLAIMABLE: &str = "t.token_hash = $1 \
+     AND ((t.used_at IS NULL AND t.expires_at > now()) \
+          OR (t.used_at IS NOT NULL AND ($2::text IS NULL OR t.spki_sha256 = $2) \
+              AND t.expires_at > now() - make_interval(secs => $3)))";
+
+/// Vrai si `hash` est celui d'un jeton qui peut encore aboutir pour la cle
+/// `key` (`None` : quelle que soit la cle). Lecture seule, par l'index unique
+/// de `token_hash`, sans verrou : sert de controle bon marche avant tout
+/// travail couteux (lecture de fichiers, verrou de la ligne, budget d'echecs
+/// de l'instance). Le `claim` reste seul juge.
+async fn claimable(db: &PgPool, hash: &[u8], key: Option<&str>) -> sqlx::Result<bool> {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT 1 FROM join_tokens t WHERE {CLAIMABLE})"
+    )))
+    .bind(hash)
+    .bind(key)
+    .bind(ENROLL_GRACE.as_secs_f64())
+    .fetch_one(db)
+    .await
+}
+
+/// Vrai si `token` peut encore aboutir (quelle que soit la cle) : seul un
+/// tel jeton passe quand le budget d'echecs de l'instance est epuise
+/// (`http::enroll`).
+pub async fn token_may_enroll(db: &PgPool, token: &str) -> sqlx::Result<bool> {
+    claimable(db, &hash_token(token), None).await
+}
+
+/// Consomme le jeton de hache `hash` pour la cle `key`, ou le relit s'il
+/// est deja lie a cette cle : une seule instruction, qui pose le verrou de
+/// la ligne jusqu'a la fin de la transaction ([`CLAIMABLE`]). Rien d'autre
+/// (jeton inconnu, expire, lie a une autre cle : aucune ligne, meme
+/// travail).
+async fn claim(conn: &mut PgConnection, hash: &[u8], key: &str) -> sqlx::Result<Option<Claimed>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "UPDATE join_tokens t SET used_at = COALESCE(t.used_at, now()), spki_sha256 = $2 \
+         WHERE {CLAIMABLE} \
+         RETURNING t.id, t.server_id, t.server_name, t.used_at = now() AS first_use, \
+                   t.issued_at IS NOT NULL AS issued, t.cert_pem"
+    )))
+    .bind(hash)
+    .bind(key)
+    .bind(ENROLL_GRACE.as_secs_f64())
+    .fetch_optional(conn)
+    .await
+}
+
+/// Etat autour d'un jeton verrouille : serveur deja enregistre, revoque,
+/// cle deja certifiee par un autre jeton.
+#[derive(sqlx::FromRow)]
+struct Around {
     registered: bool,
     revoked: bool,
     key_reused: bool,
 }
 
-/// Consomme le jeton de hache `hash` pour la cle `key`, ou le relit s'il
-/// est deja lie a cette cle : une seule instruction, sous le verrou de la
-/// ligne. Accepte : jeton non utilise et non expire ; ou deja utilise par
-/// cette cle et dans `expires_at + ENROLL_GRACE`. Rien d'autre (jeton
-/// inconnu, expire, lie a une autre cle : aucune ligne, meme travail).
-async fn claim(conn: &mut PgConnection, hash: &[u8], key: &str) -> sqlx::Result<Option<Claimed>> {
+/// Relit [`Around`] **dans une instruction a part**, apres le verrou du
+/// jeton. En READ COMMITTED, une instruction qui a attendu le verrou d'une
+/// ligne relit cette ligne a jour, mais ses sous-requetes sur d'autres
+/// tables gardent l'instantane pris a son debut : une ligne `servers` creee
+/// pendant l'attente (releve ou sondage concurrent) y serait invisible.
+/// Une nouvelle instruction prend un nouvel instantane et la voit.
+async fn around(
+    conn: &mut PgConnection,
+    token: Uuid,
+    server: ServerId,
+    key: &str,
+) -> sqlx::Result<Around> {
     sqlx::query_as(
-        "UPDATE join_tokens t SET used_at = COALESCE(t.used_at, now()), spki_sha256 = $2 \
-         WHERE t.token_hash = $1 \
-           AND ((t.used_at IS NULL AND t.expires_at > now()) \
-                OR (t.used_at IS NOT NULL AND t.spki_sha256 = $2 \
-                    AND t.expires_at > now() - make_interval(secs => $3))) \
-         RETURNING t.id, t.server_id, t.server_name, t.used_at = now() AS first_use, \
-                   t.issued_at IS NOT NULL AS issued, t.cert_pem, \
-                   EXISTS (SELECT 1 FROM servers s WHERE s.id = t.server_id) AS registered, \
-                   EXISTS (SELECT 1 FROM servers s \
-                           WHERE s.id = t.server_id AND s.revoked_at IS NOT NULL) AS revoked, \
-                   EXISTS (SELECT 1 FROM join_tokens o \
-                           WHERE o.spki_sha256 = $2 AND o.id <> t.id \
-                             AND o.issued_at IS NOT NULL) AS key_reused",
+        "SELECT EXISTS (SELECT 1 FROM servers s WHERE s.id = $1) AS registered, \
+                EXISTS (SELECT 1 FROM servers s \
+                        WHERE s.id = $1 AND s.revoked_at IS NOT NULL) AS revoked, \
+                EXISTS (SELECT 1 FROM join_tokens o \
+                        WHERE o.spki_sha256 = $2 AND o.id <> $3 \
+                          AND o.issued_at IS NOT NULL) AS key_reused",
     )
-    .bind(hash)
+    .bind(server)
     .bind(key)
-    .bind(ENROLL_GRACE.as_secs_f64())
-    .fetch_optional(conn)
+    .bind(token)
+    .fetch_one(conn)
     .await
 }
 
@@ -690,13 +746,15 @@ async fn audit(
 /// refus lie au jeton est toujours [`EnrollError::Refused`]. Le jeton et la
 /// CSR ne sont jamais journalises ni audites.
 ///
-/// Un jeton refuse ne coute qu'une verification de CSR et un `UPDATE` sans
-/// ligne : les fichiers (`tls/link.crt`, CA) ne sont lus qu'apres un
-/// `claim` reussi. Tout se passe dans la transaction du `claim`, sous le
-/// verrou de la ligne du jeton : la ligne `servers` d'un certificat emis y
-/// est creee avant qu'il soit servi (jamais de 200 sans ligne `servers`), et
-/// une erreur avant la validation (lien, CA) annule la consommation du
-/// jeton.
+/// Un jeton refuse ne coute qu'une verification de CSR et une lecture par
+/// index ([`claimable`]), sans verrou : les fichiers (`tls/link.crt`, CA) ne
+/// sont lus qu'ensuite, de facon asynchrone et **avant** de prendre le
+/// verrou du jeton, pour que la fenetre du verrou ne contienne que des
+/// requetes SQL. Puis tout se passe dans la transaction du `claim`, sous ce
+/// verrou : l'etat du serveur est relu apres le verrou ([`around`]), la
+/// ligne `servers` d'un certificat emis y est creee avant qu'il soit servi
+/// (jamais de 200 sans ligne `servers`), et une erreur avant la validation
+/// annule la consommation du jeton.
 pub async fn enroll(state: &AppState, token: &str, csr_pem: &str) -> Result<Enrolled, EnrollError> {
     let hash = hash_token(token);
     let spki = pki::csr_public_key(csr_pem).map_err(|_| EnrollError::InvalidCsr)?;
@@ -704,14 +762,24 @@ pub async fn enroll(state: &AppState, token: &str, csr_pem: &str) -> Result<Enro
     let cfg = &state.cfg;
     let ip =
         check_link(cfg).map_err(|why| EnrollError::Unavailable(format!("lien agent : {why:?}")))?;
+    if !claimable(&state.db, &hash, Some(&key)).await? {
+        return Err(EnrollError::Refused);
+    }
+    let config_dir = cfg.config_dir.clone();
+    let (link_server_name, cas) = tokio::join!(
+        link_server_name(&cfg.config_dir),
+        tokio::task::spawn_blocking(move || TrustedCas::load(&config_dir)),
+    );
+    let link_server_name = link_server_name?;
+    let cas = cas
+        .map_err(|e| EnrollError::Internal(format!("lecture des CA interrompue : {e}")))?
+        .map_err(|e| EnrollError::Internal(format!("CA de l'instance illisibles : {e}")))?;
 
     let mut tx = state.db.begin().await?;
     let Some(claimed) = claim(&mut tx, &hash, &key).await? else {
         return Err(EnrollError::Refused);
     };
-    let link_server_name = link_server_name(&cfg.config_dir)?;
-    let cas = TrustedCas::load(&cfg.config_dir)
-        .map_err(|e| EnrollError::Internal(format!("CA de l'instance illisibles : {e}")))?;
+    let around = around(&mut tx, claimed.id, claimed.server_id, &key).await?;
     if claimed.first_use {
         audit(
             &mut tx,
@@ -724,7 +792,7 @@ pub async fn enroll(state: &AppState, token: &str, csr_pem: &str) -> Result<Enro
         )
         .await?;
     }
-    if claimed.revoked {
+    if around.revoked {
         tx.commit().await?;
         return Err(EnrollError::Refused);
     }
@@ -734,7 +802,7 @@ pub async fn enroll(state: &AppState, token: &str, csr_pem: &str) -> Result<Enro
             tx.commit().await?;
             return Err(EnrollError::Refused);
         };
-        let registration = if claimed.registered {
+        let registration = if around.registered {
             Registration::Already
         } else {
             create_server(
@@ -768,7 +836,7 @@ pub async fn enroll(state: &AppState, token: &str, csr_pem: &str) -> Result<Enro
     tx.commit().await?;
     // Jamais de demande pour un serveur deja enregistre, ni pour une cle
     // deja certifiee par un autre jeton (refus definitifs du signataire).
-    if claimed.registered || claimed.key_reused {
+    if around.registered || around.key_reused {
         return Err(EnrollError::Refused);
     }
     if state.enrollments.due(claimed.server_id) {
@@ -887,27 +955,32 @@ async fn create_server(
     }
 }
 
-/// Jeton emis : serveur, nom, certificat, empreinte de la cle, serveur deja
-/// enregistre.
-type IssuedRow = (ServerId, String, Option<String>, Option<String>, bool);
+/// Jeton emis : serveur, nom, certificat, empreinte de la cle.
+type IssuedRow = (ServerId, String, Option<String>, Option<String>);
 
 /// Releve d'un jeton emis par le signataire (le signataire pose lui-meme
 /// `issued_at` et `cert_pem`) : ligne `servers` creee ([`create_server`])
 /// sous le verrou du jeton (`FOR UPDATE`), le meme que celui du sondage de
-/// l'agent : les deux ne se croisent pas.
+/// l'agent : les deux ne se croisent pas. L'existence de la ligne `servers`
+/// est relue **apres** le verrou, par une instruction a part (voir
+/// [`around`]) : celle que le sondage a creee pendant l'attente est vue.
 async fn register(db: &PgPool, cas: &TrustedCas, token: Uuid) -> sqlx::Result<Registration> {
     let mut tx = db.begin().await?;
     let row: Option<IssuedRow> = sqlx::query_as(
-        "SELECT t.server_id, t.server_name, t.cert_pem, t.spki_sha256, \
-                EXISTS (SELECT 1 FROM servers s WHERE s.id = t.server_id) \
+        "SELECT t.server_id, t.server_name, t.cert_pem, t.spki_sha256 \
          FROM join_tokens t WHERE t.id = $1 AND t.issued_at IS NOT NULL FOR UPDATE",
     )
     .bind(token)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((server, name, cert_pem, key, registered)) = row else {
+    let Some((server, name, cert_pem, key)) = row else {
         return Ok(Registration::Skipped);
     };
+    let registered: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM servers WHERE id = $1)")
+            .bind(server)
+            .fetch_one(&mut *tx)
+            .await?;
     if registered {
         return Ok(Registration::Already);
     }
@@ -937,17 +1010,26 @@ pub async fn collect_enrollments(state: &AppState) -> Result<usize, sqlx::Error>
     if tokens.is_empty() {
         return Ok(0);
     }
-    let cas = match TrustedCas::load(&state.cfg.config_dir) {
-        Ok(cas) => cas,
-        Err(e) => {
+    let config_dir = state.cfg.config_dir.clone();
+    let cas = match tokio::task::spawn_blocking(move || TrustedCas::load(&config_dir)).await {
+        Ok(Ok(cas)) => cas,
+        Ok(Err(e)) => {
             tracing::error!("releve des enrolements : CA de l'instance illisibles : {e}");
             return Ok(0);
         }
+        Err(e) => {
+            tracing::error!("releve des enrolements : lecture des CA interrompue : {e}");
+            return Ok(0);
+        }
     };
+    // Un jeton en erreur (base) n'arrete pas le passage : les autres sont
+    // releves, lui le sera au passage suivant.
     let mut registered = 0;
     for token in tokens {
-        if register(&state.db, &cas, token).await? == Registration::Registered {
-            registered += 1;
+        match register(&state.db, &cas, token).await {
+            Ok(Registration::Registered) => registered += 1,
+            Ok(_) => {}
+            Err(e) => tracing::warn!(token_id = %token, "releve d'un enrolement : {e}"),
         }
     }
     Ok(registered)
