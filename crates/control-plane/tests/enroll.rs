@@ -682,6 +682,168 @@ async fn allowed_despite_ip_allowlist() {
     assert_eq!(r.code(), "ip_not_allowed");
 }
 
+// --- Tour de revue 1 ---
+
+/// Deux appels simultanes, meme jeton, deux cles : un seul gagnant (202),
+/// l'autre recoit le refus unique ; le jeton reste lie a la cle gagnante.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_claims_with_two_keys_leave_one_winner() {
+    let inst = instance().await;
+    let t = inst.token("web-1").await;
+    let (key_a, csr_a) = csr();
+    let (key_b, csr_b) = csr();
+    let (a, b) = tokio::join!(
+        inst.post_from("198.51.100.40:1000", &t.token, &csr_a),
+        inst.post_from("198.51.100.41:1000", &t.token, &csr_b),
+    );
+    let mut statuses = [a.status, b.status];
+    statuses.sort();
+    assert_eq!(statuses, [202, 403], "{} / {}", a.raw, b.raw);
+    let winner = if a.status == 202 { &key_a } else { &key_b };
+    let spki: Option<String> =
+        sqlx::query_scalar("SELECT spki_sha256 FROM join_tokens WHERE id = $1")
+            .bind(t.id)
+            .fetch_one(&inst.state.db)
+            .await
+            .unwrap();
+    assert_eq!(spki, Some(pki::fingerprint_sha256(winner.public_key_der())));
+    let loser = if a.status == 403 { &a } else { &b };
+    assert_eq!(loser.code(), "enroll_refused");
+}
+
+/// Serveur revoque apres son enrolement : le sondage, meme avec la bonne
+/// cle et dans le delai de grace, ne rend plus le certificat.
+#[tokio::test]
+async fn revoked_server_is_refused() {
+    let inst = instance().await;
+    let t = inst.token("web-1").await;
+    let (_, csr) = csr();
+    let _ = enrolled(&inst, &t, &csr).await;
+    sqlx::query("UPDATE servers SET revoked_at = now() WHERE id = $1")
+        .bind(t.server.0)
+        .execute(&inst.state.db)
+        .await
+        .unwrap();
+    let r = inst.post(&t.token, &csr).await;
+    assert_eq!(r.status, 403, "{}", r.raw);
+    assert_eq!(r.code(), "enroll_refused");
+}
+
+/// Cle deja certifiee par un autre jeton : refus, et aucune demande deposee
+/// (le signataire la refuserait de toute facon).
+#[tokio::test]
+async fn key_already_certified_is_refused() {
+    let inst = instance().await;
+    let first = inst.token("web-1").await;
+    let (_, csr) = csr();
+    let _ = enrolled(&inst, &first, &csr).await;
+    let second = inst.token("web-2").await;
+    let r = inst.post(&second.token, &csr).await;
+    assert_eq!(r.status, 403, "{}", r.raw);
+    assert_eq!(r.code(), "enroll_refused");
+    assert!(inst.deposited(second.server).is_none());
+}
+
+/// Certificat servi seulement avec sa ligne `servers` : le sondage qui
+/// trouve le certificat emis cree la ligne dans sa transaction (sans
+/// attendre la releve) ; la releve qui marque l'echec en meme temps (ligne
+/// du jeton verrouillee) fait refuser le sondage, sans ligne `servers`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn certificate_is_served_only_with_its_server_row() {
+    let inst = instance().await;
+    let t = inst.token("web-1").await;
+    let (_, csr) = csr();
+    assert_eq!(inst.post(&t.token, &csr).await.status, 202);
+    assert_eq!(inst.sign().await.signed.len(), 1);
+    let r = inst.post(&t.token, &csr).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(inst.servers_with_id(t.server).await, 1);
+
+    let t = inst.token("web-2").await;
+    let (_, csr) = crate::csr();
+    assert_eq!(inst.post(&t.token, &csr).await.status, 202);
+    assert_eq!(inst.sign().await.signed.len(), 1);
+    // Releve concurrente qui marque l'echec, sous le verrou du jeton.
+    let mut failing = inst.state.db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM join_tokens WHERE id = $1 FOR UPDATE")
+        .bind(t.id)
+        .execute(&mut *failing)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE join_tokens SET cert_pem = NULL WHERE id = $1")
+        .bind(t.id)
+        .execute(&mut *failing)
+        .await
+        .unwrap();
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        failing.commit().await.unwrap();
+    };
+    let (r, ()) = tokio::join!(inst.post(&t.token, &csr), release);
+    assert_eq!(r.status, 403, "{}", r.raw);
+    assert_eq!(inst.servers_with_id(t.server).await, 0);
+}
+
+/// Au-dela de `ENROLL_GLOBAL` appels par minute pour l'instance, toutes
+/// adresses confondues : 429, avant meme la lecture du corps.
+#[tokio::test]
+async fn rate_limited_globally_across_addresses() {
+    use control_plane::http::public_limit::ENROLL_GLOBAL;
+    let inst = instance().await;
+    let (_, csr) = csr();
+    for i in 0..ENROLL_GLOBAL {
+        let peer = format!("198.51.{}.{}:1000", 100 + i / 200, 1 + i % 200);
+        let r = inst.post_from(&peer, "cj_x", &csr).await;
+        assert_eq!(r.status, 403, "{}", r.raw);
+    }
+    let r = inst.post_from("192.0.2.200:1000", "cj_x", &csr).await;
+    assert_eq!(r.status, 429, "{}", r.raw);
+    assert!(r.retry_after.is_some());
+    // Corps illisible : 429 aussi, le corps n'est pas lu.
+    let r = call(
+        &inst.state,
+        "POST",
+        URL,
+        Req {
+            peer: Some("192.0.2.201:1000"),
+            body: Some(json!({ "inconnu": true })),
+            ..Req::default()
+        },
+    )
+    .await;
+    assert_eq!(r.status, 429, "{}", r.raw);
+}
+
+/// La reponse fichier d'un enrolement deja enregistre est retiree par le
+/// signataire a son passage suivant ; celle qui n'est pas encore relevee
+/// reste.
+#[tokio::test]
+async fn collected_enrollment_response_is_removed_by_the_signer() {
+    let inst = instance().await;
+    let response = |server: ServerId| {
+        inst.data
+            .0
+            .join(signer::RESPONSES_DIR)
+            .join(format!("{server}.crt"))
+    };
+    let first = inst.token("web-1").await;
+    let (_, csr) = csr();
+    let _ = enrolled(&inst, &first, &csr).await;
+    assert!(response(first.server).exists());
+    let second = inst.token("web-2").await;
+    let (_, csr) = crate::csr();
+    assert_eq!(inst.post(&second.token, &csr).await.status, 202);
+    let report = inst.sign().await;
+    assert_eq!(report.signed, vec![second.server.to_string()], "{report:?}");
+    assert_eq!(
+        report.collected,
+        vec![first.server.to_string()],
+        "{report:?}"
+    );
+    assert!(!response(first.server).exists());
+    assert!(response(second.server).exists(), "pas encore relevee");
+}
+
 // --- Ecoute reduite du port 8443 ---
 
 fn free_port() -> SocketAddr {

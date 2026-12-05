@@ -4,8 +4,9 @@
 //! Route (hors `/api/` : ni session ni CSRF ; exemptee de la liste d'IP,
 //! l'agent appelant depuis un serveur que la liste ne connait pas), dans cet
 //! ordre :
-//! 0. limite en memoire par IP (`public_limit::ENROLL_PER_IP` appels par
-//!    minute, reussis ou non), avant toute lecture de la base : 429 ;
+//! 0. limites en memoire, par IP (`public_limit::ENROLL_PER_IP` appels par
+//!    minute) puis pour l'instance (`public_limit::ENROLL_GLOBAL`), reussis
+//!    ou non, avant toute lecture du corps, de la CSR ou de la base : 429 ;
 //! 1. corps JSON `{ token, csr_pem }` d'au plus 8 Kio, champ inconnu refuse
 //!    (400 ; 413 au-dela) ;
 //! 2. le reste dans `agents::enroll::enroll` : CSR (400 `invalid_csr`), lien
@@ -32,7 +33,7 @@ use std::time::Duration;
 
 use api_types::servers::{EnrollAccepted, EnrollRequest, EnrolledAgent};
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -66,13 +67,17 @@ fn refused() -> Response {
 async fn enroll_agent(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
-    body: Result<Json<EnrollRequest>, JsonRejection>,
+    request: Request,
 ) -> Response {
-    // Limite en memoire d'abord : une rafale ne touche pas la base.
+    // Limites en memoire d'abord (adresse, puis instance) : une rafale ne
+    // fait lire ni le corps, ni la CSR, ni la base. Journal en debug : une
+    // rafale ne remplit pas les journaux.
     if let Err(retry_after) = state.public_limits.enroll_ip(ip) {
-        tracing::warn!(%ip, "enrolement refuse : trop d'appels");
+        tracing::debug!(%ip, "enrolement refuse : trop d'appels");
         return rate_limited(retry_after);
     }
+    let body: Result<Json<EnrollRequest>, JsonRejection> =
+        Json::from_request(request, &state).await;
     let input = match body {
         Ok(Json(input)) => input,
         Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
@@ -114,7 +119,8 @@ async fn enroll_agent(
             res
         }
         Err(EnrollError::Refused) => {
-            tracing::warn!(%ip, "enrolement refuse");
+            // Jeton inconnu compris : debug, une rafale ne remplit pas les journaux.
+            tracing::debug!(%ip, "enrolement refuse");
             refused()
         }
         Err(EnrollError::InvalidCsr) => ApiError::new(

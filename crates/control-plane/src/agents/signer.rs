@@ -74,6 +74,9 @@
 //!    est supprimee, signee ou non (jamais de boucle du `.path`) ; ce qui ne
 //!    peut pas l'etre (nom non UTF-8, dossier non vide) est deplace dans
 //!    `<data_dir>/cert-rejected/` (root 0700).
+//!    Les reponses d'agent deja relevees (certificat deja celui du serveur en
+//!    base) sont retirees par le signataire a chaque passage
+//!    ([`prune_collected`]) : le service ne peut pas les supprimer.
 //! 5. Le plan de controle n'accepte que la reponse a sa propre demande
 //!    (identifiant), la verifie (CA, meme cle) puis l'envoie a l'agent
 //!    (`RenewedCertificate`) ou installe le certificat du lien ou du panneau
@@ -793,6 +796,9 @@ pub struct SignReport {
     /// fichier n'a pas pu etre ecrite : nom et raison. Le service le sert
     /// depuis la base.
     pub issued_unwritten: Vec<(String, String)>,
+    /// Reponses d'agent deja relevees, retirees du dossier des reponses
+    /// (noms) : voir [`prune_collected`].
+    pub collected: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -915,6 +921,8 @@ pub async fn sign_requests(
             return Err(fatal_after(&report, "dossier des reponses", e));
         }
     };
+    // Avant les nouvelles reponses : seules les anciennes, deja relevees.
+    prune_collected(db, &responses, &mut report).await;
     for name in names {
         let file = format!("{name}.json");
         let dirs = Dirs {
@@ -933,6 +941,52 @@ pub async fn sign_requests(
     Ok(report)
 }
 
+/// Retire les reponses d'agent deja relevees : `<id>.crt` dont le
+/// certificat est celui que le serveur `<id>` a deja en base
+/// (`servers.cert_fingerprint`). C'est le cas d'un enrolement enregistre
+/// (le service sert ce certificat depuis `join_tokens.cert_pem` et ne lit
+/// jamais la reponse) et d'un renouvellement que l'agent a installe. Une
+/// reponse pas encore relevee (autre empreinte), celles du lien et du
+/// panneau, et tout ce qui est illisible restent. Seul le signataire (root)
+/// peut les supprimer : le dossier des reponses est a root (0750), le
+/// service n'y a que la lecture. Fait a chaque passage avec des demandes,
+/// avant d'ecrire les nouvelles reponses.
+async fn prune_collected(db: &PgPool, responses: &fsio::Dir, report: &mut SignReport) {
+    let Ok(entries) = responses.entries() else {
+        return;
+    };
+    for entry in entries {
+        let Some(name) = entry.to_str() else {
+            continue;
+        };
+        let Some(id) = name
+            .strip_suffix(".crt")
+            .and_then(|stem| stem.parse::<Uuid>().ok())
+        else {
+            continue;
+        };
+        let Ok(bytes) = responses.read_file(name, MAX_FILE_BYTES) else {
+            continue;
+        };
+        let Some(der) = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(parse_response)
+            .and_then(|(_, pem)| pki::der_from_pem(&pem))
+        else {
+            continue;
+        };
+        let current: Result<bool, sqlx::Error> = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM servers WHERE id = $1 AND cert_fingerprint = $2)",
+        )
+        .bind(id)
+        .bind(pki::fingerprint_sha256(&der))
+        .fetch_one(db)
+        .await;
+        if matches!(current, Ok(true)) && responses.remove(name).is_ok() {
+            report.collected.push(id.to_string());
+        }
+    }
+}
 fn fatal(what: &str, e: impl fmt::Display) -> SignError {
     SignError(format!("{what} : {e}"))
 }
