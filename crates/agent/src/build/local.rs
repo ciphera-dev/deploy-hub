@@ -292,9 +292,11 @@ fn plain_line(text: &str) -> String {
 }
 
 /// `text` borne a `MAX_CAUSE_BYTES` octets : coupe sur une frontiere de
-/// caractere, puis recul au dernier blanc (un mot coupe, peut-etre une
-/// valeur secrete que le plan de controle ne reconnaitrait plus, est retire
-/// entier), `...` a la fin.
+/// caractere, puis le mot coupe (peut-etre le debut d'une valeur secrete que
+/// le plan de controle ne reconnaitrait plus) est retire entier : recul au
+/// dernier blanc, ou au debut de la ligne s'il n'y en a pas (la cause n'est
+/// plus que `...`). Seuls les blancs comptent comme limite : une valeur
+/// secrete peut contenir `;`, `=`, `:`, `/`, `&`, `,` ou `"`.
 fn bound_cause(text: &str) -> String {
     if text.len() <= MAX_CAUSE_BYTES {
         return text.to_string();
@@ -303,10 +305,13 @@ fn bound_cause(text: &str) -> String {
     while !text.is_char_boundary(cut) {
         cut -= 1;
     }
-    let mut head = &text[..cut];
-    if let Some(i) = head.rfind(char::is_whitespace) {
-        head = &head[..i];
-    }
+    let head = &text[..cut];
+    // La coupe tombe sur un blanc : aucun mot coupe.
+    let head = if text[cut..].starts_with(char::is_whitespace) {
+        head
+    } else {
+        head.rfind(char::is_whitespace).map_or("", |i| &head[..i])
+    };
     format!("{}...", head.trim_end())
 }
 
@@ -1228,6 +1233,37 @@ mod tests {
         assert!(cause.len() <= MAX_CAUSE_BYTES);
         assert!(!cause.contains("Xy"), "{}", &cause[cause.len() - 20..]);
         assert!(cause.ends_with("..."));
+    }
+
+    /// Ligne sans blanc avant la coupe (JSON, URL) : le mot coupe, peut-etre
+    /// le debut d'une valeur secrete, est retire entier. Les separateurs
+    /// (`;`, `=`, `:`, `/`...) ne comptent pas comme limite : une valeur
+    /// secrete peut en contenir.
+    #[test]
+    fn cause_without_whitespace_before_the_cut_keeps_no_fragment() {
+        const SECRET: &str = "Xy;9-k2mq-77fa";
+        // 3000 octets sans blanc, secret a cheval sur l'octet 2045.
+        let line = format!("{}{SECRET}", "a".repeat(2040));
+        let line = format!("{line}{}", "b".repeat(3000 - line.len()));
+        assert_eq!(line.len(), 3000);
+        assert_eq!(failure_cause(&line, &[]), "...");
+        // Ligne JSON : separateurs avant la coupe, secret avec `;` a cheval.
+        let head = format!("{{\"k\":\"{}\",\"pw\":\"", "a".repeat(2030));
+        let line = format!("{head}{SECRET}\",\"z\":\"{}\"}}", "c".repeat(900));
+        assert!(head.len() < 2045 && head.len() + SECRET.len() > 2045);
+        let cause = failure_cause(&line, &[]);
+        for n in 2..=SECRET.len() {
+            assert!(!cause.contains(&SECRET[..n]), "{n} : {cause}");
+        }
+        assert_eq!(cause, "...");
+        // Le message garde l'etape seule, sans morceau.
+        let e = failure(
+            "docker compose config".into(),
+            "exit status: 1",
+            Some(&line),
+            &[],
+        );
+        assert!(!e.to_string().contains("Xy"));
     }
 
     /// M1 : valeurs qui se chevauchent ou dont l'une prefixe l'autre :
