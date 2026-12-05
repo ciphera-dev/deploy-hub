@@ -6539,6 +6539,63 @@
         ]
       }
     },
+    "/v1/agents/enroll": {
+      "post": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Enrolement d'un agent distant par jeton de jonction et CSR (publique :\nappelee par l'agent du nouveau serveur, sans session).",
+        "operationId": "enroll_agent",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnrollRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Certificat emis",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnrolledAgent"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Demande deposee au signataire, reessayer (en-tete Retry-After)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnrollAccepted"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`invalid_body` (corps illisible ou champ inconnu) ou `invalid_csr`"
+          },
+          "403": {
+            "description": "`enroll_refused` : jeton inconnu, expire, lie a une autre cle ou inutilisable (reponse identique)"
+          },
+          "413": {
+            "description": "Corps de plus de 8 Kio"
+          },
+          "429": {
+            "description": "Plus de 10 appels par minute depuis cette adresse, ou budget d'echecs de l'instance epuise (60 par minute) pour un jeton qui ne peut pas aboutir (en-tete Retry-After)"
+          },
+          "503": {
+            "description": "`enroll_unavailable` : lien agent injoignable sur cette instance"
+          }
+        },
+        "security": []
+      }
+    },
     "/v1/hooks/deploy/{hookId}": {
       "post": {
         "tags": [
@@ -7739,6 +7796,74 @@
           "purpose": {
             "type": "string",
             "description": "`change` (nouvelle adresse d'un compte existant) ou `signup`\n(inscription ouverte)."
+          }
+        }
+      },
+      "EnrollAccepted": {
+        "type": "object",
+        "description": "Reponse 202 : demande deposee au signataire, sonder a nouveau.",
+        "required": [
+          "retry_after_secs"
+        ],
+        "properties": {
+          "retry_after_secs": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Delai conseille avant le prochain appel (secondes).",
+            "minimum": 0
+          }
+        }
+      },
+      "EnrollRequest": {
+        "type": "object",
+        "description": "Corps de `POST /v1/agents/enroll` (agent distant, sans session).",
+        "required": [
+          "token",
+          "csr_pem"
+        ],
+        "properties": {
+          "csr_pem": {
+            "type": "string",
+            "description": "Demande de signature PEM (`CERTIFICATE REQUEST`, cle ECDSA P-256,\nau plus 4 Kio). Seule sa cle est reprise : l'identite du serveur\nvient du jeton."
+          },
+          "token": {
+            "type": "string",
+            "format": "password",
+            "description": "Jeton de jonction `cj_…` lu dans la chaine de jonction."
+          }
+        },
+        "additionalProperties": false
+      },
+      "EnrolledAgent": {
+        "type": "object",
+        "description": "Reponse 200 : identite de l'agent enrole.",
+        "required": [
+          "server_id",
+          "cert_pem",
+          "ca_pem",
+          "link_addr",
+          "link_server_name"
+        ],
+        "properties": {
+          "ca_pem": {
+            "type": "string",
+            "description": "CA de confiance (PEM) : courante, puis suivante pendant une rotation."
+          },
+          "cert_pem": {
+            "type": "string",
+            "description": "Certificat client de l'agent (PEM), cle de la CSR."
+          },
+          "link_addr": {
+            "type": "string",
+            "description": "Adresse du lien agent (QUIC + mTLS) : `ipv4:port`."
+          },
+          "link_server_name": {
+            "type": "string",
+            "description": "Nom a verifier dans le certificat du lien."
+          },
+          "server_id": {
+            "type": "string",
+            "description": "Identifiant du serveur (celui du jeton)."
           }
         }
       },

@@ -74,6 +74,9 @@
 //!    est supprimee, signee ou non (jamais de boucle du `.path`) ; ce qui ne
 //!    peut pas l'etre (nom non UTF-8, dossier non vide) est deplace dans
 //!    `<data_dir>/cert-rejected/` (root 0700).
+//!    Les reponses d'agent deja relevees (certificat deja celui du serveur en
+//!    base) sont retirees par le signataire a chaque passage
+//!    ([`prune_collected`]) : le service ne peut pas les supprimer.
 //! 5. Le plan de controle n'accepte que la reponse a sa propre demande
 //!    (identifiant), la verifie (CA, meme cle) puis l'envoie a l'agent
 //!    (`RenewedCertificate`) ou installe le certificat du lien ou du panneau
@@ -99,6 +102,9 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::certs::CA_KEY;
+// Delai pendant lequel un jeton echu reste signable (signature en retard sur
+// la route d'enrolement) : une seule constante, celle de l'enrolement.
+use super::enroll::ENROLL_GRACE;
 use super::transport::{CA_CRT, CA_NEXT_CRT, LINK_CRT};
 
 /// Cle privee de la CA suivante, pendant une rotation (root 0600).
@@ -127,10 +133,6 @@ pub const ENROLLED_REGISTRY: &str = "ca/enrolled";
 pub const AGENT_CERT: &str = "agent.crt";
 /// Taille maximale du registre (environ 30 000 enrolements).
 pub const MAX_REGISTRY_BYTES: u64 = 4 * 1024 * 1024;
-/// Delai pendant lequel un jeton echu reste signable (signature en retard
-/// sur la route d'enrolement). Meme valeur que `agents::enroll::ENROLL_GRACE`
-/// (tache 6) : une seule des deux constantes sera gardee a l'integration.
-pub const ENROLL_GRACE: std::time::Duration = std::time::Duration::from_secs(600);
 /// Taille maximale d'une demande ou d'une reponse. Une demande
 /// d'enrolement porte une CSR d'au plus [`pki::MAX_CSR_PEM_BYTES`] (4 Kio) :
 /// meme echappee en JSON (fins de ligne), elle reste sous 8 Kio.
@@ -794,6 +796,9 @@ pub struct SignReport {
     /// fichier n'a pas pu etre ecrite : nom et raison. Le service le sert
     /// depuis la base.
     pub issued_unwritten: Vec<(String, String)>,
+    /// Reponses d'agent deja relevees, retirees du dossier des reponses
+    /// (noms) : voir [`prune_collected`].
+    pub collected: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -916,6 +921,8 @@ pub async fn sign_requests(
             return Err(fatal_after(&report, "dossier des reponses", e));
         }
     };
+    // Avant les nouvelles reponses : seules les anciennes, deja relevees.
+    prune_collected(db, &responses, &mut report).await;
     for name in names {
         let file = format!("{name}.json");
         let dirs = Dirs {
@@ -934,6 +941,63 @@ pub async fn sign_requests(
     Ok(report)
 }
 
+/// Retire les reponses d'agent deja relevees : `<id>.crt` dont le
+/// certificat est celui que le serveur `<id>` a deja en base
+/// (`servers.cert_fingerprint`). C'est le cas d'un enrolement enregistre
+/// (le service sert ce certificat depuis `join_tokens.cert_pem` et ne lit
+/// jamais la reponse) et d'un renouvellement que l'agent a installe. Une
+/// reponse pas encore relevee (autre empreinte), celles du lien et du
+/// panneau, et tout ce qui est illisible restent. Seul le signataire (root)
+/// peut les supprimer : le dossier des reponses est a root (0750), le
+/// service n'y a que la lecture. Fait a chaque passage avec des demandes,
+/// avant d'ecrire les nouvelles reponses. Seule la forme a tirets
+/// (`<8-4-4-4-12>.crt`) est retenue : `{…}`, `urn:uuid:…` ou 32 chiffres
+/// sans tirets ne sont jamais des noms ecrits par le signataire.
+///
+/// Limite connue (non corrigee) : deux signataires simultanes (l'unite
+/// `.path` et un `ciphera admin sign-requests` lance a la main en meme
+/// temps) peuvent se croiser ; si l'un lit l'ancienne reponse `<id>.crt`
+/// (deja relevee) pendant que l'autre la remplace par la reponse d'un
+/// renouvellement, le premier supprime la nouvelle. Le renouvellement est
+/// alors seulement retarde jusqu'au redepot de la demande par le service.
+/// Cela demande root et un lancement manuel concurrent.
+async fn prune_collected(db: &PgPool, responses: &fsio::Dir, report: &mut SignReport) {
+    let Ok(entries) = responses.entries() else {
+        return;
+    };
+    for entry in entries {
+        let Some(name) = entry.to_str() else {
+            continue;
+        };
+        let Some(id) = name.strip_suffix(".crt").and_then(|stem| {
+            stem.parse::<Uuid>()
+                .ok()
+                .filter(|id| id.hyphenated().to_string() == stem)
+        }) else {
+            continue;
+        };
+        let Ok(bytes) = responses.read_file(name, MAX_FILE_BYTES) else {
+            continue;
+        };
+        let Some(der) = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(parse_response)
+            .and_then(|(_, pem)| pki::der_from_pem(&pem))
+        else {
+            continue;
+        };
+        let current: Result<bool, sqlx::Error> = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM servers WHERE id = $1 AND cert_fingerprint = $2)",
+        )
+        .bind(id)
+        .bind(pki::fingerprint_sha256(&der))
+        .fetch_one(db)
+        .await;
+        if matches!(current, Ok(true)) && responses.remove(name).is_ok() {
+            report.collected.push(id.to_string());
+        }
+    }
+}
 fn fatal(what: &str, e: impl fmt::Display) -> SignError {
     SignError(format!("{what} : {e}"))
 }

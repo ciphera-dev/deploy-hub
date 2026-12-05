@@ -1893,6 +1893,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/agents/enroll": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Enrolement d'un agent distant par jeton de jonction et CSR (publique :
+         *     appelee par l'agent du nouveau serveur, sans session).
+         */
+        post: operations["enroll_agent"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/hooks/deploy/{hookId}": {
         parameters: {
             query?: never;
@@ -2408,6 +2428,41 @@ export interface components {
              *     (inscription ouverte).
              */
             purpose: string;
+        };
+        /** @description Reponse 202 : demande deposee au signataire, sonder a nouveau. */
+        EnrollAccepted: {
+            /**
+             * Format: int32
+             * @description Delai conseille avant le prochain appel (secondes).
+             */
+            retry_after_secs: number;
+        };
+        /** @description Corps de `POST /v1/agents/enroll` (agent distant, sans session). */
+        EnrollRequest: {
+            /**
+             * @description Demande de signature PEM (`CERTIFICATE REQUEST`, cle ECDSA P-256,
+             *     au plus 4 Kio). Seule sa cle est reprise : l'identite du serveur
+             *     vient du jeton.
+             */
+            csr_pem: string;
+            /**
+             * Format: password
+             * @description Jeton de jonction `cj_…` lu dans la chaine de jonction.
+             */
+            token: string;
+        };
+        /** @description Reponse 200 : identite de l'agent enrole. */
+        EnrolledAgent: {
+            /** @description CA de confiance (PEM) : courante, puis suivante pendant une rotation. */
+            ca_pem: string;
+            /** @description Certificat client de l'agent (PEM), cle de la CSR. */
+            cert_pem: string;
+            /** @description Adresse du lien agent (QUIC + mTLS) : `ipv4:port`. */
+            link_addr: string;
+            /** @description Nom a verifier dans le certificat du lien. */
+            link_server_name: string;
+            /** @description Identifiant du serveur (celui du jeton). */
+            server_id: string;
         };
         Environment: {
             id: string;
@@ -9831,6 +9886,74 @@ export interface operations {
                 content?: never;
             };
             /** @description Trop de flux ouverts sur l'instance */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    enroll_agent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EnrollRequest"];
+            };
+        };
+        responses: {
+            /** @description Certificat emis */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnrolledAgent"];
+                };
+            };
+            /** @description Demande deposee au signataire, reessayer (en-tete Retry-After) */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnrollAccepted"];
+                };
+            };
+            /** @description `invalid_body` (corps illisible ou champ inconnu) ou `invalid_csr` */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `enroll_refused` : jeton inconnu, expire, lie a une autre cle ou inutilisable (reponse identique) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Corps de plus de 8 Kio */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Plus de 10 appels par minute depuis cette adresse, ou budget d'echecs de l'instance epuise (60 par minute) pour un jeton qui ne peut pas aboutir (en-tete Retry-After) */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `enroll_unavailable` : lien agent injoignable sur cette instance */
             503: {
                 headers: {
                     [name: string]: unknown;

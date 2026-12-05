@@ -47,7 +47,10 @@ enum Rule {
 ///   compte connecte, lui, reste protege ;
 /// - `/v1/webhooks/*`, `/v1/hooks/*` : appels de machines, signes (HMAC) ou
 ///   portant un secret d'URL. Hors de `/api/`, ils ne sont de toute facon pas
-///   controles ; listes ici pour qu'aucune extension future ne les oublie.
+///   controles ; listes ici pour qu'aucune extension future ne les oublie ;
+/// - `/v1/agents/enroll` : enrolement d'un agent distant, appel d'une machine
+///   sans session ni cookie, qui porte sa preuve (jeton de jonction a usage
+///   unique, compare par hache et lie a la cle de la CSR).
 const EXEMPT: &[Rule] = &[
     Rule::Prefix("/api/setup/"),
     Rule::Exact("/api/auth/login"),
@@ -62,6 +65,7 @@ const EXEMPT: &[Rule] = &[
     Rule::Exact("/api/auth/webauthn/assert/verify"),
     Rule::Prefix("/v1/webhooks/"),
     Rule::Prefix("/v1/hooks/"),
+    Rule::Exact("/v1/agents/enroll"),
 ];
 
 /// Jeton CSRF de la session dont le jeton (valeur du cookie) est donne.
@@ -165,8 +169,10 @@ mod tests {
             "/api/auth/webauthn/assert/verify",
             "/v1/webhooks/github",
             "/v1/hooks/abc",
+            "/v1/agents/enroll",
         ] {
             assert!(!is_protected(&Method::POST, path), "{path}");
+            assert!(is_exempt(path), "{path}");
         }
         for method in [Method::GET, Method::HEAD, Method::OPTIONS] {
             assert!(!is_protected(&method, "/api/me"));

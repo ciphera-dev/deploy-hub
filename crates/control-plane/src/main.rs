@@ -526,6 +526,12 @@ async fn run_sign_requests(agent_dir: &std::path::Path) -> i32 {
             for (name, why) in &report.refused {
                 eprintln!("demande {name} refusee : {why}");
             }
+            if !report.collected.is_empty() {
+                eprintln!(
+                    "{} reponse(s) deja relevee(s) retiree(s)",
+                    report.collected.len()
+                );
+            }
             0
         }
         Err(e) => {
@@ -808,6 +814,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         public_limits: Default::default(),
         login_flights: Default::default(),
         metrics: Default::default(),
+        enrollments: Default::default(),
     };
     let direct_open = state.panel.subscribe();
     let panel = state.panel.clone();
@@ -868,6 +875,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         state.clone(),
         stop_rx.clone(),
     ));
+    // Enrolement des agents distants : certificats emis inscrits (serveur
+    // cree), puis ouverture de l'ecoute reduite tant qu'un jeton peut
+    // aboutir (port de l'acces direct ferme, voir http::enroll).
+    let (enroll_tx, enroll_rx) = tokio::sync::watch::channel(false);
+    let enrollments = tokio::spawn(agents::enroll::run(
+        state.clone(),
+        enroll_tx,
+        agents::certs::RESPONSE_POLL,
+        stop_rx.clone(),
+    ));
+    let enroll_router = control_plane::http::enroll::listener_router(state.clone());
     // Lecture du corps bornee dans le temps (http::listener), sur les deux ecoutes.
     let router =
         listener::with_body_deadline(app::build_router(state), Hardening::PUBLIC.body_read);
@@ -893,7 +911,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Ecouteurs bornes (delais, plafonds de connexions) : voir http::listener.
     // Acces direct : 421 pour un nom non declare (http::panel_host).
     let direct_router = panel_host::direct(router.clone(), cfg.clone(), direct_hosts);
-    let https = serve_direct(https_addr, tls_config, direct_router, direct_open, stop_rx);
+    // Hors acces direct : ecoute reduite a l'enrolement, ou rien.
+    let https = control_plane::http::enroll::serve_panel_port(
+        https_addr,
+        tls_config,
+        direct_router,
+        enroll_router,
+        direct_open,
+        enroll_rx,
+        stop_rx,
+    );
     let local_limits = ConnLimits::new(
         Hardening::LOCAL.max_connections,
         Hardening::LOCAL.max_per_ip,
@@ -940,68 +967,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let _ = metrics_rollup.await;
     let _ = audit_purge.await;
     let _ = panel_expiry.await;
+    let _ = enrollments.await;
     served?;
     Ok(())
-}
-
-/// Acces HTTPS direct au panneau (8443, certificat auto-signe) : ouvert tant
-/// qu'aucun domaine du panneau n'est confirme (`open`), ferme proprement a la
-/// confirmation, rouvert si le domaine est retire ; jusqu'a l'arret (`stop`).
-async fn serve_direct(
-    addr: SocketAddr,
-    tls: axum_server::tls_rustls::RustlsConfig,
-    router: axum::Router,
-    mut open: tokio::sync::watch::Receiver<bool>,
-    mut stop: tokio::sync::watch::Receiver<bool>,
-) -> std::io::Result<()> {
-    const GRACE: Duration = Duration::from_secs(10);
-    // Plafonds communs aux reouvertures successives de l'acces direct.
-    let limits = ConnLimits::new(
-        Hardening::PUBLIC.max_connections,
-        Hardening::PUBLIC.max_per_ip,
-    );
-    loop {
-        if *stop.borrow() {
-            return Ok(());
-        }
-        if !*open.borrow_and_update() {
-            tracing::info!("acces direct {addr} ferme : panneau servi par son domaine");
-            tokio::select! {
-                changed = open.changed() => {
-                    if changed.is_err() {
-                        return Ok(());
-                    }
-                    continue;
-                }
-                _ = stop.wait_for(|s| *s) => return Ok(()),
-            }
-        }
-        let handle = Handle::new();
-        let server = listener::tls(addr, tls.clone(), Hardening::PUBLIC, limits.clone())
-            .handle(handle.clone())
-            // Adresse du pair TCP : IP cliente (limitation de debit, audit).
-            .serve(
-                listener::with_idle_tracking(router.clone())
-                    .into_make_service_with_connect_info::<SocketAddr>(),
-            );
-        tokio::pin!(server);
-        loop {
-            tokio::select! {
-                served = &mut server => return served,
-                _ = stop.wait_for(|s| *s) => {
-                    handle.graceful_shutdown(Some(GRACE));
-                    return (&mut server).await;
-                }
-                changed = open.changed() => {
-                    if changed.is_err() || !*open.borrow() {
-                        handle.graceful_shutdown(Some(GRACE));
-                        (&mut server).await?;
-                        break;
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// Toutes les 12 h : certificats du lien et du panneau demandes au

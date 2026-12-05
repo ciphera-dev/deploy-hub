@@ -6,8 +6,11 @@
 //! noeud, sur son ecoute locale). Liste vide : aucune restriction.
 //!
 //! Exemptes, car appelees par des machines et non par l'equipe : les deploy
-//! hooks (`/v1/hooks/deploy/{id}`), le webhook GitHub, les defis ACME et
-//! `/api/health`. Les bloquer casserait les deploiements et HTTPS.
+//! hooks (`/v1/hooks/deploy/{id}`), le webhook GitHub, les defis ACME,
+//! `/api/health` et l'enrolement d'un agent (`/v1/agents/enroll`, appele
+//! depuis un nouveau serveur que la liste ne connait pas ; jeton de jonction
+//! a usage unique et limite par IP). Les bloquer casserait les deploiements,
+//! HTTPS et l'ajout de serveurs.
 //!
 //! La liste est gardee en memoire et relue en base toutes les
 //! [`REFRESH_SECS`] secondes : `ciphera admin clear-ip-allowlist` (autre
@@ -178,6 +181,7 @@ fn one_segment(rest: Option<&str>) -> bool {
 fn exempt(path: &str) -> bool {
     path == "/api/health"
         || path == "/v1/webhooks/github"
+        || path == "/v1/agents/enroll"
         || one_segment(path.strip_prefix("/v1/hooks/deploy/"))
         || one_segment(path.strip_prefix("/.well-known/acme-challenge/"))
 }
@@ -283,6 +287,7 @@ mod tests {
             "/api/health",
             "/v1/webhooks/github",
             "/v1/hooks/deploy/abc",
+            "/v1/agents/enroll",
             "/.well-known/acme-challenge/tok",
         ] {
             assert!(exempt(path), "{path}");
@@ -295,6 +300,8 @@ mod tests {
             "/v1/hooks/deploy/a/b",
             "/.well-known/acme-challenge/..",
             "/v1/webhooks/github/x",
+            "/v1/agents/enroll/x",
+            "/v1/agents/",
             "/api/health/x",
         ] {
             assert!(!exempt(path), "{path}");

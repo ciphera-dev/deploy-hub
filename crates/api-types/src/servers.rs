@@ -126,6 +126,70 @@ pub fn create_join_token() {}
 #[allow(dead_code)]
 pub fn get_join_token() {}
 
+/// Corps de `POST /v1/agents/enroll` (agent distant, sans session).
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollRequest {
+    /// Jeton de jonction `cj_…` lu dans la chaine de jonction.
+    #[schema(value_type = String, format = Password)]
+    pub token: Zeroizing<String>,
+    /// Demande de signature PEM (`CERTIFICATE REQUEST`, cle ECDSA P-256,
+    /// au plus 4 Kio). Seule sa cle est reprise : l'identite du serveur
+    /// vient du jeton.
+    pub csr_pem: String,
+}
+
+impl fmt::Debug for EnrollRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnrollRequest")
+            .field("token", &"<masque>")
+            .field("csr_pem", &"<masque>")
+            .finish()
+    }
+}
+
+/// Reponse 202 : demande deposee au signataire, sonder a nouveau.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct EnrollAccepted {
+    /// Delai conseille avant le prochain appel (secondes).
+    pub retry_after_secs: u32,
+}
+
+/// Reponse 200 : identite de l'agent enrole.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct EnrolledAgent {
+    /// Identifiant du serveur (celui du jeton).
+    pub server_id: String,
+    /// Certificat client de l'agent (PEM), cle de la CSR.
+    pub cert_pem: String,
+    /// CA de confiance (PEM) : courante, puis suivante pendant une rotation.
+    pub ca_pem: String,
+    /// Adresse du lien agent (QUIC + mTLS) : `ipv4:port`.
+    pub link_addr: String,
+    /// Nom a verifier dans le certificat du lien.
+    pub link_server_name: String,
+}
+
+/// Enrolement d'un agent distant par jeton de jonction et CSR (publique :
+/// appelee par l'agent du nouveau serveur, sans session).
+#[utoipa::path(
+    post,
+    path = "/v1/agents/enroll",
+    tag = "servers",
+    request_body = EnrollRequest,
+    responses(
+        (status = 200, description = "Certificat emis", body = EnrolledAgent),
+        (status = 202, description = "Demande deposee au signataire, reessayer (en-tete Retry-After)", body = EnrollAccepted),
+        (status = 400, description = "`invalid_body` (corps illisible ou champ inconnu) ou `invalid_csr`"),
+        (status = 403, description = "`enroll_refused` : jeton inconnu, expire, lie a une autre cle ou inutilisable (reponse identique)"),
+        (status = 413, description = "Corps de plus de 8 Kio"),
+        (status = 429, description = "Plus de 10 appels par minute depuis cette adresse, ou budget d'echecs de l'instance epuise (60 par minute) pour un jeton qui ne peut pas aboutir (en-tete Retry-After)"),
+        (status = 503, description = "`enroll_unavailable` : lien agent injoignable sur cette instance"),
+    )
+)]
+#[allow(dead_code)]
+pub fn enroll_agent() {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,6 +212,21 @@ mod tests {
             expires_at: "t".into(),
         };
         assert!(!format!("{created:?}").contains("SECRET"));
+    }
+
+    #[test]
+    fn enroll_request_hides_token_and_csr_and_refuses_unknown_fields() {
+        let body: EnrollRequest = serde_json::from_str(
+            r#"{"token":"cj_SECRETTOKEN","csr_pem":"-----BEGIN CERTIFICATE REQUEST-----"}"#,
+        )
+        .unwrap();
+        let dbg = format!("{body:?}");
+        assert!(!dbg.contains("SECRETTOKEN") && !dbg.contains("CERTIFICATE REQUEST"));
+        assert!(
+            serde_json::from_str::<EnrollRequest>(r#"{"token":"t","csr_pem":"c","server_id":"x"}"#)
+                .is_err(),
+            "l'identite ne se choisit pas dans le corps"
+        );
     }
 
     #[test]
