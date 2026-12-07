@@ -282,3 +282,7 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - L'aperçu ne signale pas un montage long `type: volume` dont la source est un chemin (l'agent le refuse) ; sur un montage court invalide, la raison affichée peut différer de celle de l'agent.
 - Le quota GitHub est débité même quand l'analyse vient du cache ; `${X:?}` dans un `x-` de premier niveau qu'aucun service ne reprend n'est pas détecté.
 - Le comportement de l'agent n'est pas concerné (relecture C2 tour 3 : règles identiques).
+
+## 2026-12-07 — Disque C plein par les compilations des worktrees — Résolu
+- 25 dossiers `target` (un par worktree, plus des `target-R*`) occupaient environ 145 Go dans `Documents\Projets\ciphera-wt` : disque C à 0 Go libre, fichier d'échange bloqué, mémoire virtuelle libre sous 2,5 Go, compilations impossibles.
+- Correction : caches des tâches terminées supprimés (135 Go libres) ; désormais un seul `CARGO_TARGET_DIR` partagé (`ciphera-wt\_target`) et suppression des worktrees intégrés. Restent : `ciphera-deploy\target` (36 Go) et le disque de la machine Podman (78 Go, images de test).

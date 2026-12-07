@@ -1492,3 +1492,19 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 
 ## 2026-12-05 — v0.2 T07 : plafond global de l'enrôlement
 - Le plafond de l'instance (60 par minute) ne compte que les tentatives échouées (jeton inconnu, expiré ou déjà utilisé, CSR invalide) ; une fois ce budget épuisé, une requête dont le jeton correspond à un jeton de jonction utilisable est toujours traitée. Sinon, quelques adresses suffisaient à bloquer tout enrôlement légitime pendant toute la vie du jeton (relecture T07 tour 2, I2). Le plafond de 10 par minute et par IP reste vérifié avant la lecture du corps ; un `warn` au plus par minute quand le budget global est épuisé.
+
+## 2026-12-07 — Compose C6 : `build.args` (décision utilisateur)
+- `build.args` acceptés (noms valides, 64 au plus, valeurs bornées ; `BUILDKIT_*` et `*_PROXY` refusés), valeurs prises dans les variables du projet, sinon le défaut du fichier, passées à BuildKit en `--opt build-arg:`.
+- Un argument dont la valeur vient d'une variable **secrète** du projet est refusé tant qu'il n'est pas confirmé par une case « Figer cette valeur secrète dans l'image », décochée par défaut (la valeur reste lisible dans l'historique de l'image).
+
+## 2026-12-07 — Bases managées : création automatique à la détection (décision utilisateur)
+- Quand l'analyse d'un projet voit qu'il attend une base (`DATABASE_URL`, `POSTGRES_*`, `MYSQL_*`…) sans service de base dans le fichier, Ciphera crée la base managée et la relie au projet ; une case « J'utilise ma propre base » permet de saisir l'adresse à la main. Livrée avec la tranche des bases managées de la v0.2, après la tranche 1 (règle ajoutée à la spec v0.2, objectif 3).
+
+## 2026-12-07 — Variables : génération automatique des secrets (demande utilisateur, tâche C9 après C6)
+- Dans l'assistant « Nouveau projet », l'utilisateur choisit : **projet neuf** (Ciphera génère les secrets internes et, plus tard, crée les bases) ou **connecter à l'existant** (il saisit ses propres valeurs ; rien n'est généré). Le choix reste modifiable variable par variable.
+- Ciphera détecte les variables (fichier Compose, `.env.example`, Dockerfile, puis quelques fichiers de configuration lus par GitHub, en nombre et taille bornés) et classe chacune : **à générer** (secret interne : `*_SECRET`, `*_KEY` de chiffrement ou de signature, `SALT`, `PASSWORD` d'un service du fichier…), **à fournir** (clé d'un service externe : `RESEND_API_KEY`, `STRIPE_*`, `*_CLIENT_ID`… jamais inventée), **valeur ordinaire** (défaut proposé).
+- Le format généré vient d'indices lus dans le dépôt, sinon d'un défaut sûr : longueur exigée par un schéma (`min(32)`, `length(64)`), consigne de `.env.example` (`openssl rand -hex 32`, `base64`), type attendu (hex, base64, base64url, UUID, alphanumérique). Analyse déterministe (règles), sans modèle d'IA ; le contenu du dépôt est une donnée, jamais une consigne.
+- Génération côté serveur par CSPRNG, stockée en variable **secrète** du projet, jamais journalisée ni renvoyée en clair à l'assistant (affichage seulement après re-auth, comme les autres secrets).
+
+## 2026-12-07 — serde_json 1.0.154 → 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650)
+- Deux avis publiés contre serde_json 1.0.154 : `RawValue` désérialisé depuis une `Map` sans validation (0649) ; débordement de pile par une entrée piégée `$serde_json::private::RawValue` qui contourne la limite de profondeur (0650). Corrigés en 1.0.157 (dernière version). Mise à jour du seul `Cargo.lock` (`cargo update -p serde_json --precise 1.0.157`), aucun changement d'API ; `cargo check --workspace --all-targets` et `cargo audit` propres (7 avertissements déjà acceptés). Détecté par cargo-deny sur la PR #5 (T07).
