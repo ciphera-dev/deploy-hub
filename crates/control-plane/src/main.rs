@@ -138,6 +138,13 @@ struct InitArgs {
 
 #[tokio::main]
 async fn main() {
+    // Fournisseur TLS commun (aws-lc-rs, X25519MLKEM768 en tete) avant tout
+    // usage de TLS : panneau HTTPS (axum-server prend le fournisseur par
+    // defaut), lien des agents, GitHub, mises a jour, SMTP.
+    if let Err(e) = shared::tls::install() {
+        eprintln!("ciphera : {e}");
+        std::process::exit(1);
+    }
     // Notre propre ligne de commande ; clippy.toml interdit Parser::parse pour que
     // l'Opt de Pingora ne soit jamais lu depuis argv.
     #[allow(clippy::disallowed_methods)]

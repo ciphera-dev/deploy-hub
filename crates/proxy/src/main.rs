@@ -27,11 +27,21 @@
 
 #[cfg(unix)]
 fn main() {
+    // Fournisseur TLS commun (aws-lc-rs, X25519MLKEM768 en tete) avant tout
+    // usage de TLS : sinon Pingora installerait ring.
+    if let Err(e) = shared::tls::install() {
+        eprintln!("ciphera-proxy : {e}");
+        std::process::exit(1);
+    }
     unix::main();
 }
 
 #[cfg(not(unix))]
 fn main() {
+    if let Err(e) = shared::tls::install() {
+        eprintln!("ciphera-proxy : {e}");
+        std::process::exit(1);
+    }
     eprintln!("ciphera-proxy ne fonctionne que sous Linux.");
     std::process::exit(1);
 }

@@ -162,12 +162,10 @@ fn raw_client(ca: &Ca, client_cert: Option<(&str, &str)>) -> quinn::ClientConfig
     roots
         .add(CertificateDer::from_pem_slice(ca.cert_pem().as_bytes()).unwrap())
         .unwrap();
-    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_root_certificates(roots);
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(shared::tls::provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots);
     let mut tls = match client_cert {
         None => builder.with_no_client_auth(),
         Some((cert, key)) => builder
@@ -1834,7 +1832,7 @@ impl rustls::client::danger::ServerCertVerifier for StallingVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        shared::tls::provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -1868,17 +1866,16 @@ async fn stalled_handshake(
             .build()
             .unwrap();
         rt.block_on(async move {
-            let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(StallingVerifier {
-                entered: entered_tx,
-                delay,
-            }))
-            .with_no_client_auth();
+            let mut tls =
+                rustls::ClientConfig::builder_with_provider(Arc::new(shared::tls::provider()))
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .unwrap()
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(StallingVerifier {
+                        entered: entered_tx,
+                        delay,
+                    }))
+                    .with_no_client_auth();
             tls.alpn_protocols = vec![ALPN.to_vec()];
             let client =
                 quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));

@@ -48,6 +48,10 @@ mod server {
         issuer: Option<Arc<AcmeIssuer>>,
         access: ControlAccess,
     ) -> Result<Server, String> {
+        // Avant `TlsSettings` : Pingora installe ring (sans groupe
+        // post-quantique) si aucun fournisseur par defaut n'est pose. Deja
+        // fait par `main` ; ici pour tout autre appelant (tests).
+        shared::tls::install().map_err(|e| e.to_string())?;
         let mut conf = ServerConf {
             threads: cfg.threads.max(1),
             grace_period_seconds: Some(0),

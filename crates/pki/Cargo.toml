@@ -10,15 +10,17 @@ publish.workspace = true
 name = "pki"
 
 [dependencies]
-rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "x509-parser"] }
+# Cles et signatures des certificats par aws-lc-rs (meme bibliotheque que
+# le fournisseur TLS commun, decision D1) ; ring n'est plus tire par la PKI.
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 rand = { version = "0.10.4", default-features = false, features = ["sys_rng"] }
 sha2 = "0.11.1"
 shared = { path = "../shared" }
 zeroize = "1.9.2"
 time = { version = "0.3", default-features = false, features = ["std"] }
-# `verify` : signature d'un certificat verifiee par la cle de la CA (ring,
-# deja present par rcgen).
-x509-parser = { version = "0.18.1", features = ["verify"] }
+# `verify-aws` : signature d'un certificat verifiee par la cle de la CA
+# (aws-lc-rs, deja present par rcgen).
+x509-parser = { version = "0.18.1", features = ["verify-aws"] }
 
 [dev-dependencies]
 x509-parser = "0.18.1"

@@ -364,7 +364,7 @@ fn tls_listener_without_certificates_fails_handshake_cleanly() {
         .build()
         .unwrap();
     rt.block_on(async {
-        pingora::tls::install_default_crypto_provider();
+        shared::tls::install().unwrap();
         let config = ClientConfig::builder()
             .with_root_certificates(RootCertStore::empty())
             .with_no_client_auth();
@@ -625,7 +625,7 @@ fn tls_request_at(addr: SocketAddr, sni: &str, host: &str, root: &[u8]) -> Resul
         .build()
         .unwrap();
     rt.block_on(async {
-        pingora::tls::install_default_crypto_provider();
+        shared::tls::install().unwrap();
         let mut roots = RootCertStore::empty();
         roots
             .add(CertificateDer::from_pem_slice(root).unwrap())
@@ -908,7 +908,7 @@ fn handshake_at(
         .build()
         .unwrap();
     rt.block_on(async {
-        pingora::tls::install_default_crypto_provider();
+        shared::tls::install().unwrap();
         let mut roots = RootCertStore::empty();
         roots
             .add(CertificateDer::from_pem_slice(root).unwrap())

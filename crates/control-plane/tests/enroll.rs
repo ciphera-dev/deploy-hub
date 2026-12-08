@@ -1170,6 +1170,8 @@ impl Drop for Port {
 async fn port(inst: &Inst) -> Port {
     let addr = free_port();
     let cert = common::self_signed();
+    // Comme `main` : fournisseur TLS commun avant l'ecoute HTTPS.
+    shared::tls::install().expect("fournisseur TLS commun");
     let tls = axum_server::tls_rustls::RustlsConfig::from_pem(
         cert.cert_pem.clone().into_bytes(),
         cert.key_pem.clone().into_bytes(),

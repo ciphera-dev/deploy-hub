@@ -27,8 +27,15 @@ latest = ["update", "dep:minisign-verify"]
 # Regles Compose sur les valeurs (journaux, limites, deploy, montages) :
 # agent (politique) et plan de controle (apercu).
 compose = ["dep:serde_json"]
+# Fournisseur cryptographique rustls commun (aws-lc-rs, X25519MLKEM768 en
+# tete) et son installation par defaut au debut de chaque `main` : plan de
+# controle, agent et proxy.
+tls = ["dep:rustls"]
 
 [dependencies]
+# aws-lc-rs (decision D1) : seul fournisseur rustls qui offre l'echange de
+# cles hybride post-quantique X25519MLKEM768.
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std"], optional = true }
 age = { version = "0.11", optional = true }
 zeroize = { version = "1.9.2", optional = true }
 hmac = { version = "0.13.0", optional = true }

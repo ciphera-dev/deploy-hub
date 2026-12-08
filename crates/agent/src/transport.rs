@@ -120,9 +120,10 @@ impl fmt::Display for LinkError {
 impl std::error::Error for LinkError {}
 
 /// Configuration client : CA de l'instance seules, certificat de l'agent,
-/// TLS 1.3, ALPN `ciphera/1`.
+/// TLS 1.3, ALPN `ciphera/1`. Fournisseur commun (aws-lc-rs,
+/// X25519MLKEM768 en tete).
 pub fn client_config(identity: &Identity) -> Result<quinn::ClientConfig, LinkError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(shared::tls::provider());
     let mut roots = RootCertStore::empty();
     for ca in &identity.ca {
         roots

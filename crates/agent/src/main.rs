@@ -35,8 +35,15 @@ type Proxy = ciphera_agent::routes::NoProxy;
 type AgentDeployer = Deployer<BollardDocker, TcpProbe, CliCompose<LocalBackend>, Proxy>;
 
 fn main() {
+    // Fournisseur TLS commun (aws-lc-rs, X25519MLKEM768 en tete) avant tout
+    // usage de TLS. En memoire seulement (ni fichier, ni reseau) : sans effet
+    // sur les modes ci-dessous.
+    if let Err(e) = shared::tls::install() {
+        eprintln!("ciphera-agent : {e}");
+        std::process::exit(1);
+    }
     // Mode GIT_ASKPASS (lance par `git` pendant un clone) : repond et sort,
-    // avant toute initialisation.
+    // avant toute autre initialisation.
     if let Some(code) = build::clone::askpass_main() {
         std::process::exit(code);
     }

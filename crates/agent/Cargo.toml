@@ -22,9 +22,10 @@ bytes = "1.12.2"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 pki = { path = "../pki" }
 proto = { path = "../proto" }
-# QUIC avec rustls + ring (ni aws-lc, ni OpenSSL, ni verificateur du systeme).
-quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# QUIC avec rustls + aws-lc-rs (decision D1, fournisseur commun
+# `shared::tls`) ; ni ring, ni OpenSSL, ni verificateur du systeme.
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 # Etat local : SQLite compile avec la crate (builds musl et Windows sans libsqlite3).
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
 # Fichiers Compose : lecture du YAML du depot (fork maintenu de serde_yaml)
@@ -33,7 +34,7 @@ serde_json = { workspace = true }
 serde_norway = "0.9.42"
 # Empreinte des specs de conteneurs (meme version que pki et control-plane).
 sha2 = "0.11.1"
-shared = { path = "../shared", features = ["compose"] }
+shared = { path = "../shared", features = ["compose", "tls"] }
 # Plan de `railpack prepare` lu par l'API d'archive de Docker (meme version
 # que le cli ; sans xattr, jamais `unpack`).
 tar = { version = "0.4.46", default-features = false }

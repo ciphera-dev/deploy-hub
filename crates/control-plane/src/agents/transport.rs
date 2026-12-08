@@ -203,9 +203,10 @@ impl TrustedCas {
 
 /// Configuration serveur : TLS 1.3, ALPN `ciphera/1`, certificat client
 /// obligatoire et verifie contre les seules CA de l'instance
-/// (`tls.ca_cert_pem`).
+/// (`tls.ca_cert_pem`). Fournisseur commun (aws-lc-rs, X25519MLKEM768 en
+/// tete).
 pub fn server_config(tls: &LinkTls) -> Result<quinn::ServerConfig, TlsError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(shared::tls::provider());
     let cas = CertificateDer::pem_slice_iter(tls.ca_cert_pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| TlsError("certificat de la CA illisible"))?;

@@ -10,6 +10,8 @@ pub mod latest;
 #[cfg(feature = "age")]
 pub mod secretbox;
 pub mod text;
+#[cfg(feature = "tls")]
+pub mod tls;
 #[cfg(feature = "update")]
 pub mod update;
 pub mod validate;

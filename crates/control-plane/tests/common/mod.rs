@@ -245,6 +245,8 @@ pub fn self_signed() -> Cert {
 
 /// Lance le routeur derriere un vrai TLS sur un port libre.
 pub async fn serve_https(state: AppState, cert: &Cert) -> (SocketAddr, Handle<SocketAddr>) {
+    // Comme `main` : fournisseur TLS commun avant le panneau HTTPS.
+    shared::tls::install().expect("fournisseur TLS commun");
     let config = RustlsConfig::from_pem(
         cert.cert_pem.clone().into_bytes(),
         cert.key_pem.clone().into_bytes(),
@@ -336,6 +338,7 @@ pub async fn tls_get(addr: SocketAddr, cert: &Cert, path: &str) -> Resp {
 
 /// Requete HTTPS reelle, avec la methode donnee.
 pub async fn tls_request(addr: SocketAddr, cert: &Cert, method: &str, path: &str) -> Resp {
+    shared::tls::install().expect("fournisseur TLS commun");
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.cert_der.clone()).unwrap();
     let client = rustls::ClientConfig::builder()
@@ -366,6 +369,7 @@ pub async fn try_tls_request(
     method: &str,
     path: &str,
 ) -> Option<Resp> {
+    shared::tls::install().ok()?;
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.cert_der.clone()).ok()?;
     let client = rustls::ClientConfig::builder()

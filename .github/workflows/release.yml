@@ -34,6 +34,11 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # aws-lc-sys (fournisseur TLS aws-lc-rs, decision D1) : AWS-LC compilee
+  # depuis la crate par zig cc, jamais une AWS-LC du systeme (binaires
+  # reproductibles). Chemins des sources C retires par aws-lc-sys lui-meme
+  # en release (-ffile-prefix-map) : controle « chemin de build » plus bas.
+  AWS_LC_SYS_USE_SYSTEM: "0"
   # minisign des jobs de signature et du site : binaire officiel epingle,
   # archive verifiee par SHA-256. Source : release 0.12 de jedisct1/minisign
   # (https://github.com/jedisct1/minisign/releases/tag/0.12), archive
@@ -109,7 +114,9 @@ jobs:
       - run: rustup show
       - run: rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
       # zig sert aussi de compilateur C croise (cc et cmake) pour zlib-ng et
-      # zstd, dependances C de Pingora ; cmake vient de l'image du runner (ubuntu-24.04).
+      # zstd, dependances C de Pingora, et pour AWS-LC (aws-lc-sys, par cc :
+      # ni cmake, ni NASM, ni bindgen ; liaisons pre-generees pour les deux
+      # cibles musl, essai PQ0) ; cmake vient de l'image du runner (ubuntu-24.04).
       - name: zig et cargo-zigbuild (versions epinglees)
         run: |
           cmake --version

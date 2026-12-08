@@ -1,6 +1,6 @@
 //! Client de l'API GitHub, JWT de l'App et jetons d'installation.
 //!
-//! - Le JWT (RS256, 10 minutes au plus) est signe par `ring` avec la cle
+//! - Le JWT (RS256, 10 minutes au plus) est signe par aws-lc-rs avec la cle
 //!   privee ouverte depuis `SecretBox` ; cle et JWT restent en `Zeroizing`.
 //! - Les jetons d'installation ne sont gardes qu'en memoire (jamais en base,
 //!   jamais journalises) et redemandes 5 minutes avant leur echeance.
@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use api_types::github::GithubRepo;
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -21,8 +23,6 @@ use axum::{Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use reqwest::{Method, RequestBuilder};
-use ring::rand::SystemRandom;
-use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use serde::Deserialize;
 use serde_json::json;
 use shared::error::ApiError;
@@ -180,7 +180,7 @@ impl std::fmt::Debug for GithubClient {
 }
 
 /// Cle privee PEM (PKCS#1 `RSA PRIVATE KEY` ou PKCS#8 `PRIVATE KEY`) ouverte
-/// en paire de cles `ring`.
+/// en paire de cles aws-lc-rs.
 fn key_pair(pem: &[u8]) -> Result<RsaKeyPair, GithubError> {
     let text = std::str::from_utf8(pem).map_err(|_| GithubError::Key)?;
     let mut body = Zeroizing::new(String::with_capacity(text.len()));
@@ -216,7 +216,7 @@ pub fn app_jwt(app_id: i64, pem: &[u8], now: i64) -> Result<Zeroizing<String>, G
     let claims = json!({ "iat": now - 60, "exp": now + 540, "iss": app_id.to_string() });
     let claims = URL_SAFE_NO_PAD.encode(claims.to_string().as_bytes());
     let signing_input = format!("{header}.{claims}");
-    let mut signature = vec![0u8; key.public().modulus_len()];
+    let mut signature = vec![0u8; key.public_modulus_len()];
     key.sign(
         &RSA_PKCS1_SHA256,
         &SystemRandom::new(),
@@ -344,17 +344,16 @@ struct RepoJson {
 }
 
 impl GithubClient {
-    /// TLS rustls + ring, racines webpki-roots ; pas de redirection suivie.
+    /// TLS rustls (fournisseur commun `shared::tls::provider`), racines
+    /// webpki-roots ; pas de redirection suivie.
     pub fn new() -> Result<Self, String> {
         let roots =
             rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("TLS du client GitHub : {e}"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(shared::tls::provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("TLS du client GitHub : {e}"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         let http = reqwest::Client::builder()
             .tls_backend_preconfigured(tls)
             .redirect(reqwest::redirect::Policy::none())

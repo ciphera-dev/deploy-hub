@@ -471,7 +471,7 @@ fn parse_bundle(pem: &[u8], host: &str) -> Result<Installed, AcmeError> {
         .collect();
     let key =
         PrivateKeyDer::from_pem_slice(pem).map_err(|_| AcmeError("cle privee illisible".into()))?;
-    let signing = rustls::crypto::ring::sign::any_supported_type(&key)
+    let signing = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
         .map_err(|_| AcmeError("type de cle non pris en charge".into()))?;
     let certified = CertifiedKey::new(chain, signing);
     certified
@@ -585,6 +585,10 @@ impl AcmeIssuer {
     }
 
     fn builder(&self) -> Result<instant_acme::AccountBuilder, AcmeError> {
+        // instant-acme construit son client par `ClientConfig::builder()`
+        // (fournisseur par defaut du processus) : deja pose par `main` et
+        // `build_server` ; ici pour tout autre appelant.
+        shared::tls::install().map_err(|e| err("client ACME", e))?;
         match &self.cfg.ca_file {
             Some(path) => Account::builder_with_root(path),
             None => Account::builder(),

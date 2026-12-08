@@ -21,13 +21,18 @@ path = "src/main.rs"
 [dependencies]
 # Table de routes echangee atomiquement (lecteurs sans verrou).
 arc-swap = "1.9.5"
-# Client ACME (HTTP-01) : rustls + ring, CSR par rcgen ; ni aws-lc, ni OpenSSL.
-instant-acme = { version = "0.8.5", default-features = false, features = ["hyper-rustls", "ring", "rcgen"] }
+# Client ACME (HTTP-01) : rustls + aws-lc-rs (cle du compte, CSR par rcgen),
+# fournisseur TLS par defaut du processus (`shared::tls::install`) ; ni ring,
+# ni OpenSSL.
+instant-acme = { version = "0.8.5", default-features = false, features = ["hyper-rustls", "aws-lc-rs", "rcgen"] }
 proto = { path = "../proto" }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# aws-lc-rs (D1). pingora-rustls active aussi la feature `ring` de rustls
+# (dependance en dur de pingora 0.9.1) : `shared::tls::install` en tete de
+# `main` et de `build_server` choisit le fournisseur commun.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde_json = { workspace = true }
 # Coffre age partage avec le plan de controle : certificats chiffres au repos.
-shared = { path = "../shared", features = ["age"] }
+shared = { path = "../shared", features = ["age", "tls"] }
 tokio = { workspace = true, features = ["sync", "time"] }
 tracing = "0.1.44"
 # Fin de validite et emetteur des certificats emis.
@@ -53,7 +58,7 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 [dev-dependencies]
 # Active `test-util` pour les tests d'integration.
 ciphera-proxy = { path = ".", features = ["test-util"] }
-rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 tempfile = "3.27.0"

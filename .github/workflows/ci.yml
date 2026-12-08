@@ -18,6 +18,10 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  # aws-lc-sys (fournisseur TLS aws-lc-rs, decision D1) : AWS-LC compilee
+  # depuis la crate par le compilateur C de la cible (gcc, musl-gcc), jamais
+  # une AWS-LC du systeme. Ni cmake, ni NASM, ni bindgen (essai PQ0).
+  AWS_LC_SYS_USE_SYSTEM: "0"
 
 jobs:
   fmt:
