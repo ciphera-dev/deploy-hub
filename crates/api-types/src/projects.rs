@@ -119,13 +119,17 @@ pub struct NewProjectVariable {
     /// `^[A-Z_][A-Z0-9_]{0,127}$`.
     pub key: String,
     /// 32 Kio au plus ; obligatoire pour un secret saisi. Vide (ou absente)
-    /// pour `generate` : le client n'envoie jamais de valeur generee.
+    /// pour `generate` : le client n'envoie jamais de valeur generee. Vide
+    /// avec `provide` (non secrete) : variable creee vide ; avec `default` :
+    /// rien n'est cree.
     #[serde(default)]
     #[schema(value_type = String, format = Password)]
     pub value: zeroize::Zeroizing<String>,
     /// Toujours vrai pour `generate`.
     pub secret: bool,
-    /// Origine de la valeur ; `provide` par defaut.
+    /// Origine de la valeur ; `provide` par defaut. `generate` est refuse
+    /// seulement pour une cle reconnue d'un service externe (le serveur ne
+    /// voit pas le fichier Compose).
     #[serde(default)]
     pub mode: VariableMode,
     /// Format de la valeur a generer : obligatoire pour `generate`, interdit
@@ -151,9 +155,12 @@ impl std::fmt::Debug for NewProjectVariable {
 #[serde(rename_all = "lowercase")]
 pub enum VariableMode {
     /// Generee par le serveur (CSPRNG) selon `generate`, enregistree comme
-    /// secret ; refusee pour une cle d'un service externe.
+    /// secret. Refusee seulement pour une cle reconnue d'un service externe
+    /// (le serveur ne voit pas le fichier Compose : toute autre variable,
+    /// meme classee ordinaire par l'analyse, peut etre generee a la demande).
     Generate,
-    /// Saisie par l'utilisateur. Vide : rien n'est enregistre (ni genere).
+    /// Saisie par l'utilisateur. Jamais generee. Vide : variable creee vide
+    /// (refusee pour un secret).
     #[default]
     Provide,
     /// Valeur par defaut proposee par l'assistant (eventuellement modifiee).

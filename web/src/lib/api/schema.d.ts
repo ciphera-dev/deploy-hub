@@ -3308,14 +3308,20 @@ export interface components {
             generate?: components["schemas"]["GenerateSpec"] | null;
             /** @description `^[A-Z_][A-Z0-9_]{0,127}$`. */
             key: string;
-            /** @description Origine de la valeur ; `provide` par defaut. */
+            /**
+             * @description Origine de la valeur ; `provide` par defaut. `generate` est refuse
+             *     seulement pour une cle reconnue d'un service externe (le serveur ne
+             *     voit pas le fichier Compose).
+             */
             mode?: components["schemas"]["VariableMode"];
             /** @description Toujours vrai pour `generate`. */
             secret: boolean;
             /**
              * Format: password
              * @description 32 Kio au plus ; obligatoire pour un secret saisi. Vide (ou absente)
-             *     pour `generate` : le client n'envoie jamais de valeur generee.
+             *     pour `generate` : le client n'envoie jamais de valeur generee. Vide
+             *     avec `provide` (non secrete) : variable creee vide ; avec `default` :
+             *     rien n'est cree.
              */
             value?: string;
         };

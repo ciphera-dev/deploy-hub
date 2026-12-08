@@ -395,13 +395,16 @@ async fn compose_analysis(
     auth: Require<res::Projects, lvl::Write>,
     query: Result<Query<ScanQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
-    if let Some(res) = refused(&state, auth.user.id, public_limit::GITHUB_ANALYSIS_COST) {
-        return Ok(res);
-    }
+    // Requete validee avant le quota : un refus (`path=.env`…) n'appelle
+    // jamais GitHub et ne coute rien. Le cout est encore preleve avant la
+    // lecture du cache (sa cle demande la tete de branche).
     let Query(q) = query.map_err(|_| invalid("Paramètres invalides."))?;
     let repository = repo_of(&q)?;
     let branch = branch_of(&q)?;
     let path = compose_path_of(&q)?;
+    if let Some(res) = refused(&state, auth.user.id, public_limit::GITHUB_ANALYSIS_COST) {
+        return Ok(res);
+    }
     let token = repo_token(&state, &repository).await?;
     let sha = head(&state, &repository, &branch, &token).await?;
     let key = (repository.to_ascii_lowercase(), sha.clone(), path.clone());
@@ -545,6 +548,9 @@ async fn analysis_of(
         };
         ctx.dockerfiles.insert(dockerfile, text);
     }
+    // Textes des fichiers d'indices (C9), analyses plus bas hors de la
+    // boucle asynchrone.
+    let mut hint_texts: Vec<(String, String)> = Vec::new();
     let example = compose_analysis::env_example_path(path);
     if tree.contains(&example)
         && let Some(text) = optional_text(
@@ -558,12 +564,9 @@ async fn analysis_of(
         .await?
     {
         // Noms et indices de format seulement : le contenu (valeurs
-        // d'exemple) est oublie ici.
+        // d'exemple) est oublie apres l'analyse des indices.
         ctx.env_example = compose_analysis::env_example_names(&text);
-        ctx.hints.push(env_hints::FileHints {
-            facts: env_hints::env_example_facts(&text),
-            path: example,
-        });
+        hint_texts.push((example, text));
     }
     // Indices de format des secrets (C9) : quelques fichiers choisis par nom
     // dans l'arbre, bornes en nombre et en taille ; faits seulement.
@@ -577,23 +580,28 @@ async fn analysis_of(
             continue;
         };
         budget = budget.saturating_sub(text.len() as u64);
-        let facts = if env_hints::is_env_template(&hint) {
-            env_hints::env_example_facts(&text)
-        } else {
-            env_hints::schema_facts(&text)
-        };
-        drop(text);
-        if !facts.is_empty() {
-            ctx.hints.push(env_hints::FileHints { path: hint, facts });
-        }
+        hint_texts.push((hint, text));
     }
     ctx.tree = Some(tree);
     let compose_path = path.to_string();
-    // Analyse bornee mais couteuse en CPU : hors de la boucle asynchrone.
-    let analyzed =
-        tokio::task::spawn_blocking(move || compose_analysis::analyze(&doc, &compose_path, &ctx))
-            .await
-            .map_err(|e| internal("analyse du fichier Compose", e))?;
+    // Analyse (indices compris) bornee mais couteuse en CPU : hors de la
+    // boucle asynchrone. Les textes sont oublies une fois les faits tires.
+    let analyzed = tokio::task::spawn_blocking(move || {
+        for (hint, text) in hint_texts {
+            let facts = if env_hints::is_env_template(&hint) {
+                env_hints::env_example_facts(&text)
+            } else {
+                env_hints::schema_facts(&text)
+            };
+            drop(text);
+            if !facts.is_empty() {
+                ctx.hints.push(env_hints::FileHints { path: hint, facts });
+            }
+        }
+        compose_analysis::analyze(&doc, &compose_path, &ctx)
+    })
+    .await
+    .map_err(|e| internal("analyse du fichier Compose", e))?;
     Ok(match analyzed {
         // Filet : listes deja bornees, mais la reponse et l'entree du cache
         // ne depassent jamais MAX_ANALYSIS_BYTES.

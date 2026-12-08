@@ -932,6 +932,9 @@ fn collect_vars(doc: &Value, infra: &HashSet<&str>, vars: &mut BTreeMap<String, 
 struct ClassCtx<'a> {
     /// Le fichier definit un service qui garde des donnees.
     infra_in_file: bool,
+    /// Le fichier lit l'adresse d'une base (`${DATABASE_URL}`, `${REDIS_URL}`…)
+    /// : elle sera saisie, avec le mot de passe dedans.
+    address_to_provide: bool,
     hints: &'a [FileHints],
     /// Port propose pour le service expose (valeur proposee de `PORT`).
     port: Option<u16>,
@@ -952,6 +955,7 @@ fn classified(name: &str, used_by_infra: bool, ctx: &ClassCtx<'_>) -> Classified
     let facts = Facts {
         used_by_infra,
         infra_in_file: ctx.infra_in_file,
+        address_to_provide: ctx.address_to_provide,
     };
     let mut out = Classified {
         class: ComposeVarClass::Ordinary,
@@ -2474,6 +2478,21 @@ pub fn analyze(
     collect_vars(doc, &data, &mut vars);
     let class_ctx = ClassCtx {
         infra_in_file: !data.is_empty(),
+        // Variables lues par le fichier seulement (pas `.env.example`), sans
+        // defaut : une adresse ecrite dans le fichier avec
+        // `${POSTGRES_PASSWORD}` dedans n'est pas une variable et n'empeche
+        // pas la generation.
+        address_to_provide: vars.iter().any(|(n, acc)| {
+            secret_gen::data_address(n)
+                && acc.forms.iter().any(|f| {
+                    matches!(
+                        f,
+                        ComposeVarForm::RequiredNonEmpty
+                            | ComposeVarForm::Required
+                            | ComposeVarForm::Bare
+                    )
+                })
+        }),
         hints: &ctx.hints,
         port: recommended.and_then(|c| c.port),
     };
@@ -3352,5 +3371,103 @@ mod tests {
         assert!(var(&a, "DATABASE_URL").database);
         // Mot de passe d'une base hors du fichier : a fournir.
         assert_eq!(var(&a, "POSTGRES_PASSWORD").class, ComposeVarClass::Provide);
+    }
+
+    /// C9 : un mot de passe de base n'est genere que si la base le lit, et
+    /// jamais quand l'adresse de la base (qui le contient) est a saisir.
+    #[test]
+    fn database_passwords_are_generated_only_when_safe() {
+        // La base a un mot de passe litteral ; l'application lit le sien.
+        let text = "services:
+  app:
+    image: example.com/app_a:1
+    environment:
+      DB_PASSWORD: ${DB_PASSWORD}
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: xxxxxxxx
+  redis:
+    image: redis:7
+";
+        let a = analyze_text(text, "compose.yaml", &Context::default()).unwrap();
+        for name in ["DB_PASSWORD", "REDIS_PASSWORD"] {
+            let v = var(&a, name);
+            assert_eq!(v.class, ComposeVarClass::Provide, "{name}");
+            assert_eq!(v.generate, None, "{name}");
+            assert!(
+                v.purpose
+                    .as_deref()
+                    .is_some_and(|p| p.contains("identique")),
+                "{name}"
+            );
+        }
+
+        // Base du fichier, adresse a saisir : le mot de passe n'est pas genere.
+        let text = "services:
+  app:
+    image: example.com/app_a:1
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?}
+      JWT_SECRET: ${JWT_SECRET:?}
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+";
+        let a = analyze_text(text, "compose.yaml", &Context::default()).unwrap();
+        let pw = var(&a, "POSTGRES_PASSWORD");
+        assert_eq!(pw.class, ComposeVarClass::Provide);
+        assert!(
+            pw.purpose
+                .as_deref()
+                .is_some_and(|p| p.contains("adresse de la base"))
+        );
+        assert_eq!(var(&a, "DATABASE_URL").class, ComposeVarClass::Provide);
+        // Les autres secrets restent generes.
+        assert_eq!(var(&a, "JWT_SECRET").class, ComposeVarClass::Generate);
+
+        // Adresse avec un defaut (dans le fichier) : rien a saisir, mot de
+        // passe genere.
+        let text = text.replace("${DATABASE_URL:?}", "${DATABASE_URL:-postgres://db/app_a}");
+        let a = analyze_text(&text, "compose.yaml", &Context::default()).unwrap();
+        assert_eq!(
+            var(&a, "POSTGRES_PASSWORD").class,
+            ComposeVarClass::Generate
+        );
+    }
+
+    /// C9 : les reglages `JWT_*`, `CSRF_*`, `SESSION_*` ne sont pas generes.
+    #[test]
+    fn secret_settings_are_ordinary() {
+        let text = "services:
+  app:
+    image: example.com/app_a:1
+    environment:
+      JWT_EXPIRATION_TIME: ${JWT_EXPIRATION_TIME:-3600}
+      CSRF_TRUSTED_ORIGINS: ${CSRF_TRUSTED_ORIGINS}
+      SESSION_ENGINE: ${SESSION_ENGINE}
+      APP_KEY: ${APP_KEY:?}
+      SMTP_HOST: ${SMTP_HOST}
+";
+        let a = analyze_text(text, "compose.yaml", &Context::default()).unwrap();
+        for name in [
+            "JWT_EXPIRATION_TIME",
+            "CSRF_TRUSTED_ORIGINS",
+            "SESSION_ENGINE",
+            "SMTP_HOST",
+        ] {
+            assert_eq!(var(&a, name).class, ComposeVarClass::Ordinary, "{name}");
+            assert_eq!(var(&a, name).generate, None, "{name}");
+        }
+        // Laravel : 32 caracteres bruts.
+        assert_eq!(
+            var(&a, "APP_KEY").generate,
+            Some(api_types::projects::GenerateSpec {
+                kind: api_types::projects::SecretFormat::Alnum,
+                length: 32
+            })
+        );
     }
 }

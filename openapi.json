@@ -9902,7 +9902,7 @@
           },
           "mode": {
             "$ref": "#/components/schemas/VariableMode",
-            "description": "Origine de la valeur ; `provide` par defaut."
+            "description": "Origine de la valeur ; `provide` par defaut. `generate` est refuse\nseulement pour une cle reconnue d'un service externe (le serveur ne\nvoit pas le fichier Compose)."
           },
           "secret": {
             "type": "boolean",
@@ -9911,7 +9911,7 @@
           "value": {
             "type": "string",
             "format": "password",
-            "description": "32 Kio au plus ; obligatoire pour un secret saisi. Vide (ou absente)\npour `generate` : le client n'envoie jamais de valeur generee."
+            "description": "32 Kio au plus ; obligatoire pour un secret saisi. Vide (ou absente)\npour `generate` : le client n'envoie jamais de valeur generee. Vide\navec `provide` (non secrete) : variable creee vide ; avec `default` :\nrien n'est cree."
           }
         },
         "additionalProperties": false

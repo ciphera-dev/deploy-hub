@@ -61,6 +61,10 @@ pub struct Facts {
     pub used_by_infra: bool,
     /// Le fichier definit au moins un service d'infrastructure.
     pub infra_in_file: bool,
+    /// Le fichier lit l'adresse d'une base ou d'un service de donnees
+    /// (`DATABASE_URL`, `REDIS_URL`…) depuis une variable a saisir : elle
+    /// doit contenir le mot de passe, qu'il faut donc connaitre.
+    pub address_to_provide: bool,
 }
 
 /// Prefixes des variables publiques d'un frontal (lues par le navigateur).
@@ -132,6 +136,59 @@ const PROVIDERS: &[(&str, &str)] = &[
     ("RECAPTCHA", "reCAPTCHA"),
     ("HCAPTCHA", "hCaptcha"),
     ("TURNSTILE", "Cloudflare Turnstile"),
+    ("RAZORPAY", "Paiements (Razorpay)"),
+    ("PAYSTACK", "Paiements (Paystack)"),
+    ("FLUTTERWAVE", "Paiements (Flutterwave)"),
+    ("MOLLIE", "Paiements (Mollie)"),
+    ("SQUARE", "Paiements (Square)"),
+    ("BRAINTREE", "Paiements (Braintree)"),
+    ("ADYEN", "Paiements (Adyen)"),
+    ("PLAID", "Banque (Plaid)"),
+    ("SHOPIFY", "Shopify"),
+    ("TWITCH", "Twitch"),
+    ("SPOTIFY", "Spotify"),
+    ("DROPBOX", "Dropbox"),
+    ("NOTION", "Notion"),
+    ("CONTENTFUL", "Contentful"),
+    ("SANITY", "Sanity"),
+    ("CLOUDINARY", "Images (Cloudinary)"),
+    ("MUX", "Vidéo (Mux)"),
+    ("PINECONE", "Pinecone"),
+    ("MAILCHIMP", "Mailchimp"),
+    ("MAILJET", "Envoi d'e-mails (Mailjet)"),
+    ("VONAGE", "SMS et appels (Vonage)"),
+    ("DATADOG", "Supervision (Datadog)"),
+    ("DD", "Supervision (Datadog)"),
+    ("ROLLBAR", "Suivi des erreurs (Rollbar)"),
+    ("INTERCOM", "Intercom"),
+    ("HUBSPOT", "HubSpot"),
+    ("AIRTABLE", "Airtable"),
+    ("UPLOADTHING", "Envoi de fichiers (UploadThing)"),
+];
+
+/// Noms precis que Ciphera ne doit pas inventer : la valeur existe deja
+/// ailleurs (fichier chiffre du depot…).
+const NAMED_PROVIDED: &[(&str, &str)] = &[(
+    "RAILS_MASTER_KEY",
+    "Clé de config/credentials.yml.enc du dépôt : une nouvelle valeur le rendrait illisible",
+)];
+
+/// Dernier mot d'un reglage d'un service externe (adresse, port,
+/// expediteur…) : valeur ordinaire, pas un identifiant (`SMTP_HOST`,
+/// `MAIL_FROM_ADDRESS`).
+const PROVIDER_SETTING_WORDS: &[&str] = &[
+    "HOST",
+    "PORT",
+    "FROM",
+    "ADDRESS",
+    "NAME",
+    "SECURE",
+    "TLS",
+    "SSL",
+    "ENCRYPTION",
+    "MAILER",
+    "DRIVER",
+    "SCHEME",
 ];
 
 const OAUTH: &str = "Identifiants OAuth du fournisseur de connexion";
@@ -141,6 +198,9 @@ const DSN: &str = "Adresse donnée par un service externe";
 const KEY_PAIR: &str = "Clé d'une paire publique/privée : une valeur aléatoire ne convient pas";
 const DATABASE_URL: &str = "Adresse de la base de données";
 const EXISTING_PASSWORD: &str = "Mot de passe d'un service existant";
+const SAME_AS_DATABASE: &str =
+    "Doit être identique au mot de passe du service de données du fichier";
+const PASSWORD_IN_ADDRESS: &str = "Mot de passe à reprendre dans l'adresse de la base, elle aussi à saisir : saisissez les deux (une valeur générée ne serait jamais réaffichée)";
 
 /// Dernier mot d'un reglage autour d'un secret (duree, nom, algorithme…),
 /// pas du secret lui-meme.
@@ -309,11 +369,20 @@ fn keyish(words: &[&str]) -> bool {
 /// client OAuth, cle d'API, jeton d'acces, webhook, DSN, paire de cles,
 /// adresse d'une base.
 fn external(upper: &str, w: &[&str]) -> Option<Option<&'static str>> {
-    if let Some(usage) = provider(upper, w) {
+    if let Some((_, usage)) = NAMED_PROVIDED.iter().find(|(n, _)| *n == upper) {
         return Some(Some(usage));
     }
     let last = w.last().copied().unwrap_or("");
-    if w.contains(&"CLIENT") && matches!(last, "ID" | "SECRET") {
+    if let Some(usage) = provider(upper, w) {
+        // Reglage d'un service externe (`SMTP_HOST`) : valeur ordinaire.
+        if PROVIDER_SETTING_WORDS.contains(&last) {
+            return None;
+        }
+        return Some(Some(usage));
+    }
+    // OAuth 2 (`CLIENT_ID`, `CLIENT_SECRET`) et OAuth 1 (`CONSUMER_KEY`).
+    if (w.contains(&"CLIENT") || w.contains(&"CONSUMER")) && matches!(last, "ID" | "KEY" | "SECRET")
+    {
         return Some(Some(OAUTH));
     }
     if has(w, &["API", "APIKEY"]) && keyish(w) {
@@ -339,6 +408,25 @@ fn external(upper: &str, w: &[&str]) -> Option<Option<&'static str>> {
     None
 }
 
+/// Service de donnees : base (`DATABASE_*`, `POSTGRES_*`…) ou cache, file,
+/// stockage, recherche (`REDIS_*`…).
+fn data_family(upper: &str) -> bool {
+    database_family(upper) || DATA_PREFIXES.iter().any(|p| upper.starts_with(p))
+}
+
+/// Adresse d'une base ou d'un service de donnees (`DATABASE_URL`,
+/// `REDIS_URL`, `MONGODB_URI`…) : elle contient le mot de passe.
+pub fn data_address(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    let last = upper.rsplit('_').next().unwrap_or("");
+    data_family(&upper) && matches!(last, "URL" | "URI" | "DSN")
+}
+
+/// Dernier mot d'un secret, pour les prefixes `JWT_`, `SESSION_`…
+const SECRET_LAST_WORDS: &[&str] = &[
+    "SECRET", "SECRETS", "KEY", "KEYS", "SALT", "PEPPER", "TOKEN",
+];
+
 /// Classe la variable `name`.
 pub fn classify(name: &str, facts: Facts) -> Class {
     let upper = name.to_ascii_uppercase();
@@ -361,23 +449,36 @@ pub fn classify(name: &str, facts: Facts) -> Class {
     if SETTING_WORDS.contains(&last) {
         return Class::Ordinary(proposal(&upper));
     }
+    // `JWT_*`, `SESSION_*`… : seulement le secret lui-meme (`JWT_SECRET`,
+    // `SESSION_KEY`), jamais un reglage (`JWT_EXPIRATION_TIME`,
+    // `CSRF_TRUSTED_ORIGINS`, `SESSION_ENGINE`).
+    let prefixed_secret = matches!(first, "JWT" | "SESSION" | "COOKIE" | "CSRF" | "XSRF")
+        && SECRET_LAST_WORDS.contains(&last);
     if has(&w, &["SECRET", "SECRETS", "SALT", "PEPPER"])
-        || matches!(first, "JWT" | "SESSION" | "COOKIE" | "CSRF" | "XSRF")
+        || prefixed_secret
         || (matches!(last, "KEY" | "KEYS") && has(&w, INTERNAL_KEY_WORDS))
     {
         return Class::Generate;
     }
     if has(&w, PASSWORD_WORDS) {
-        // Mot de passe d'un service du fichier (base, cache…) : interne.
-        let data_family =
-            database_family(&upper) || DATA_PREFIXES.iter().any(|p| upper.starts_with(p));
-        return if facts.used_by_infra
-            || (facts.infra_in_file && (data_family || upper == "PASSWORD"))
-        {
-            Class::Generate
-        } else {
-            Class::Provide(Some(EXISTING_PASSWORD))
-        };
+        let data = data_family(&upper) || upper == "PASSWORD";
+        // Genere seulement quand un service de donnees du fichier le lit : il
+        // fixe alors le mot de passe, et l'application lit la meme variable.
+        // Lu par l'application seule, il doit egaler celui du service
+        // (litteral du fichier ou autre variable) : jamais un tirage a part.
+        if !facts.used_by_infra {
+            return Class::Provide(Some(if facts.infra_in_file && data {
+                SAME_AS_DATABASE
+            } else {
+                EXISTING_PASSWORD
+            }));
+        }
+        // L'adresse de la base est a saisir : elle contient ce mot de passe,
+        // que l'utilisateur doit donc connaitre.
+        if facts.address_to_provide && data {
+            return Class::Provide(Some(PASSWORD_IN_ADDRESS));
+        }
+        return Class::Generate;
     }
     // Cle, jeton ou identifiants inconnus : sans doute d'un service externe.
     if keyish(&w) {
@@ -398,6 +499,7 @@ pub fn third_party(name: &str) -> Option<Option<&'static str>> {
     let any_file = Facts {
         used_by_infra: true,
         infra_in_file: true,
+        address_to_provide: false,
     };
     match classify(name, any_file) {
         Class::Provide(usage) => Some(usage),
@@ -432,10 +534,12 @@ pub fn database_family(name: &str) -> bool {
 }
 
 /// Format par defaut : 32 octets en base64url, ou 32 caracteres
-/// alphanumeriques pour un mot de passe (souvent place dans une URL).
+/// alphanumeriques pour un mot de passe (souvent place dans une URL) et pour
+/// `APP_KEY` (Laravel lit 32 caracteres bruts comme une cle de 32 octets et
+/// refuse 43 caracteres base64url ; AdonisJS en veut 32 au moins).
 pub fn default_spec(name: &str) -> GenerateSpec {
     let upper = name.to_ascii_uppercase();
-    let kind = if has(&words(&upper), PASSWORD_WORDS) {
+    let kind = if has(&words(&upper), PASSWORD_WORDS) || upper == "APP_KEY" {
         SecretFormat::Alnum
     } else {
         SecretFormat::Base64url
@@ -533,10 +637,12 @@ mod tests {
     const NONE: Facts = Facts {
         used_by_infra: false,
         infra_in_file: false,
+        address_to_provide: false,
     };
     const DB: Facts = Facts {
         used_by_infra: true,
         infra_in_file: true,
+        address_to_provide: false,
     };
 
     #[test]
@@ -594,6 +700,14 @@ mod tests {
             "GITHUB_TOKEN",
             "S3_SECRET_KEY",
             "DATABASE_URL",
+            "PAYSTACK_SECRET_KEY",
+            "FLUTTERWAVE_SECRET_KEY",
+            "RAZORPAY_KEY_SECRET",
+            "MOLLIE_SECRET",
+            "SHOPIFY_API_SECRET",
+            "CONSUMER_SECRET",
+            "TWITTER_CONSUMER_KEY",
+            "DD_API_KEY",
         ] {
             assert!(
                 matches!(classify(name, NONE), Class::Provide(_)),
@@ -644,9 +758,48 @@ mod tests {
             "SESSION_COOKIE_NAME",
             "SESSION_DRIVER",
             "SECRET_KEY_FILE",
+            "CSRF_TRUSTED_ORIGINS",
+            "JWT_EXPIRATION_TIME",
+            "JWT_EXP",
+            "JWT_EXPIRATION_DELTA",
+            "JWT_ACCESS_EXPIRATION",
+            "JWT_REFRESH_EXPIRATION",
+            "SESSION_ENGINE",
+            "SESSION_BACKEND",
+            "SESSION_ENCRYPT",
+            "COOKIE_SAME_SITE",
+            "CSRF_COOKIE_SECURE",
+        ] {
+            assert!(matches!(classify(name, NONE), Class::Ordinary(_)), "{name}");
+            assert!(matches!(classify(name, DB), Class::Ordinary(_)), "{name}");
+        }
+        // Reglages d'un service externe : ordinaires ; ses identifiants
+        // restent a fournir.
+        for name in [
+            "SMTP_HOST",
+            "SMTP_PORT",
+            "MAIL_HOST",
+            "MAIL_PORT",
+            "MAIL_FROM_ADDRESS",
+            "MAIL_MAILER",
+            "EMAIL_SERVER_HOST",
         ] {
             assert!(matches!(classify(name, NONE), Class::Ordinary(_)), "{name}");
         }
+        for name in [
+            "SMTP_PASSWORD",
+            "SMTP_USER",
+            "MAIL_PASSWORD",
+            "MAIL_USERNAME",
+        ] {
+            assert!(matches!(classify(name, NONE), Class::Provide(_)), "{name}");
+        }
+        // Rails : la cle dechiffre un fichier du depot.
+        assert!(matches!(
+            classify("RAILS_MASTER_KEY", DB),
+            Class::Provide(Some(_))
+        ));
+        assert!(third_party("RAILS_MASTER_KEY").is_some());
     }
 
     #[test]
@@ -661,12 +814,36 @@ mod tests {
             // Base externe : mot de passe a fournir.
             assert!(matches!(classify(name, NONE), Class::Provide(_)), "{name}");
         }
-        // Mot de passe d'une base du fichier, lu seulement par l'application.
+        // Mot de passe lu seulement par l'application : il doit egaler celui
+        // du service (litteral ou autre variable), jamais un tirage a part.
         let app_side = Facts {
             used_by_infra: false,
             infra_in_file: true,
+            address_to_provide: false,
         };
-        assert_eq!(classify("DB_PASSWORD", app_side), Class::Generate);
+        for name in ["DB_PASSWORD", "DATABASE_PASSWORD", "REDIS_PASSWORD"] {
+            assert_eq!(
+                classify(name, app_side),
+                Class::Provide(Some(SAME_AS_DATABASE)),
+                "{name}"
+            );
+        }
+        // Adresse de la base a saisir : elle contient le mot de passe, qui
+        // n'est donc pas genere (il ne serait jamais reaffiche).
+        let with_address = Facts {
+            address_to_provide: true,
+            ..DB
+        };
+        assert_eq!(
+            classify("POSTGRES_PASSWORD", with_address),
+            Class::Provide(Some(PASSWORD_IN_ADDRESS))
+        );
+        assert_eq!(classify("JWT_SECRET", with_address), Class::Generate);
+        assert!(data_address("DATABASE_URL"));
+        assert!(data_address("REDIS_URL"));
+        assert!(data_address("MONGODB_URI"));
+        assert!(!data_address("APP_URL"));
+        assert!(!data_address("POSTGRES_PASSWORD"));
         // Mot de passe d'autre chose : a fournir.
         assert!(matches!(
             classify("ADMIN_PASSWORD", app_side),
@@ -718,6 +895,8 @@ mod tests {
             default_spec("POSTGRES_PASSWORD"),
             spec(SecretFormat::Alnum, 32)
         );
+        // Laravel lit 32 caracteres bruts comme une cle de 32 octets.
+        assert_eq!(default_spec("APP_KEY"), spec(SecretFormat::Alnum, 32));
         assert_eq!(chars(spec(SecretFormat::Hex, 32)), 64);
         assert_eq!(chars(spec(SecretFormat::Base64, 32)), 44);
         assert_eq!(chars(spec(SecretFormat::Base64url, 32)), 43);

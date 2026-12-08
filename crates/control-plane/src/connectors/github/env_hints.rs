@@ -508,7 +508,8 @@ pub fn resolve(
     if facts.is_empty() {
         return (default, None);
     }
-    match spec_of(&facts, default) {
+    // Dernier garde-fou : jamais un format que la creation refuserait.
+    match spec_of(&facts, default).filter(|s| crate::domain::secret_gen::check(*s).is_ok()) {
         Some(spec) => (spec, from.map(str::to_string)),
         None => (default, None),
     }
@@ -573,9 +574,12 @@ fn spec_of(facts: &[Fact], default: GenerateSpec) -> Option<GenerateSpec> {
     }
     if let Some(e) = exact {
         if bytes.is_some() {
-            // Octets et longueur exacte : il faut qu'ils concordent.
-            let n = bytes?.max(min_len);
-            return (chars(kind, n) == e).then(|| spec(kind, n)).flatten();
+            // Octets et longueur exacte : il faut qu'ils concordent, dans les
+            // bornes de generation (sinon la creation serait refusee).
+            let n = bytes?;
+            return ((min_len..=max_len).contains(&n) && chars(kind, n) == e)
+                .then(|| spec(kind, n))
+                .flatten();
         }
         // Le plus d'octets possible pour cette longueur.
         return (min_len..=max_len)
@@ -856,6 +860,15 @@ assert len(os.environ["SESSION_SECRET"]) >= 40
             vec![Fact::Kind(SecretFormat::Uuid), Fact::ExactChars(64)],
             // Au-dela de 256 octets (500 caracteres base64 : 375 octets).
             vec![Fact::MinChars(500), Fact::Kind(SecretFormat::Base64)],
+            // Octets et longueur exacte qui concordent, mais hors bornes
+            // (`openssl rand -base64 300`, 400 caracteres ; 300 octets).
+            vec![
+                Fact::Kind(SecretFormat::Base64),
+                Fact::Bytes(300),
+                Fact::ExactChars(400),
+            ],
+            vec![Fact::Bytes(300), Fact::ExactChars(300)],
+            vec![Fact::Bytes(8), Fact::ExactChars(8)],
         ] {
             assert_eq!(
                 resolve("S", &f(facts.clone()), B64URL),

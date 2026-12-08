@@ -265,8 +265,8 @@ async fn resolved(state: &AppState, project: &str) -> Vec<(String, String)> {
 
 /// C9 : « Projet neuf ». Les secrets demandes en `generate` sont generes par
 /// le serveur au format demande, enregistres en secret, jamais renvoyes ni
-/// audites en clair ; une variable `provide` laissee vide n'est ni generee
-/// ni enregistree.
+/// audites en clair ; une variable `provide` laissee vide n'est jamais
+/// generee (creee vide, comme avant C9) ; `default` vide n'est pas creee.
 #[tokio::test]
 async fn create_project_generates_secret_variables() {
     let (state, _pg) = common::state().await;
@@ -282,7 +282,10 @@ async fn create_project_generates_secret_variables() {
         { "key": "SESSION_SECRET", "secret": true, "mode": "generate",
           "generate": { "kind": "base64url", "length": 32 } },
         { "key": "NODE_ENV", "value": "production", "secret": false, "mode": "default" },
-        { "key": "RESEND_API_KEY", "value": "", "secret": false, "mode": "provide" }
+        { "key": "RESEND_API_KEY", "value": "", "secret": false, "mode": "provide" },
+        { "key": "LOG_LEVEL", "value": "", "secret": false, "mode": "default" },
+        // Sans `mode` (client d'avant C9) : `provide`, comme avant.
+        { "key": "SMTP_HOST", "value": "", "secret": false }
     ]);
     // Secret genere utilise par un argument de build : confirmation encore
     // demandee (et acceptee).
@@ -312,8 +315,12 @@ async fn create_project_generates_secret_variables() {
     let session = get("SESSION_SECRET");
     assert_eq!(session.len(), 43);
     assert_eq!(get("NODE_ENV"), "production");
-    // `provide` laissee vide : ni generee ni enregistree.
-    assert!(vars.iter().all(|(k, _)| k != "RESEND_API_KEY"), "{vars:?}");
+    // `provide` vide (non secrete) : jamais generee, creee vide comme avant
+    // C9 (Compose distingue « vide » de « non definie »).
+    assert_eq!(get("RESEND_API_KEY"), "");
+    assert_eq!(get("SMTP_HOST"), "");
+    // `default` sans valeur : rien n'est cree.
+    assert!(vars.iter().all(|(k, _)| k != "LOG_LEVEL"), "{vars:?}");
 
     let generated = [&jwt, &pw, &instance, &session];
     // Jamais dans la reponse de creation…

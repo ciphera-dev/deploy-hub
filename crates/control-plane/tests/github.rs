@@ -1715,8 +1715,18 @@ async fn compose_analysis_reads_dockerfiles_and_env_example_names_only() {
         json!({ "kind": "hex", "length": 32 })
     );
     assert_eq!(var("JWT_REFRESH_SECRET")["format_from"], ".env.example");
-    assert_eq!(var("POSTGRES_PASSWORD")["class"], "generate");
-    assert_eq!(var("POSTGRES_PASSWORD")["database"], true);
+    // Mot de passe lu par la base, mais `DATABASE_URL: ${DATABASE_URL}` est a
+    // saisir et doit le contenir : pas genere (il ne serait jamais reaffiche).
+    let pw = var("POSTGRES_PASSWORD");
+    assert_eq!(pw["class"], "provide");
+    assert_eq!(pw["generate"], Value::Null);
+    assert!(
+        pw["purpose"]
+            .as_str()
+            .is_some_and(|p| p.contains("adresse de la base"))
+    );
+    assert_eq!(pw["database"], true);
+    assert_eq!(var("DATABASE_URL")["class"], "provide");
     assert_eq!(var("NODE_ENV")["class"], "ordinary");
     assert_eq!(var("JWT_ACCESS_TTL")["class"], "ordinary");
     assert_eq!(a["expects_database"], false);
@@ -1799,10 +1809,9 @@ async fn compose_analysis_refuses_hostile_files_cleanly() {
     )
     .await;
     assert_eq!(r.status, 403, "{}", r.raw);
-    // Fichier de reference : analyse complete, sans valeur de variable. Autre
-    // compte : les quatre refus ont deja pris 4 x 17 appels sur les 80 du
-    // premier (cout d'une analyse, indices du depot compris).
-    let dev = login(&state, "developer").await;
+    // Fichier de reference : analyse complete, sans valeur de variable. Meme
+    // compte : les requetes invalides (`.env`, `../`) ne coutent rien, les
+    // deux fichiers lus 2 x 17 appels sur 80.
     let r = send(
         &state,
         &dev,

@@ -284,7 +284,8 @@ fn var_error(e: VarError) -> ApiError {
 /// Ecrit les variables de l'environnement `production` du projet cree, dans
 /// la transaction de la creation (plafonds verifies, audit sans valeur).
 /// `generate` : valeur tiree ici (CSPRNG), enregistree en secret, jamais
-/// renvoyee ni journalisee ; `provide`/`default` vides : rien n'est ecrit.
+/// renvoyee ni journalisee ; `default` vide : rien n'est ecrit ; `provide`
+/// vide : variable creee vide (comportement d'avant C9).
 async fn write_variables(
     state: &AppState,
     tx: &mut PgConnection,
@@ -313,7 +314,10 @@ async fn write_variables(
             }
             // Deja refuse par `valid_extras`.
             (VariableMode::Generate, None) => return Err(invalid("Format à générer manquant.")),
-            _ if v.value.is_empty() => continue,
+            // `default` sans valeur : rien a ecrire. Une `provide` vide (non
+            // secrete, voir `valid_extras`) est creee vide, comme avant C9 :
+            // Compose distingue « vide » de « non definie » (`${X?}`).
+            (VariableMode::Default, _) if v.value.is_empty() => continue,
             _ => v.value.as_str(),
         };
         vars::put(
