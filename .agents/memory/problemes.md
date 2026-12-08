@@ -292,3 +292,12 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - Message de refus d'un secret vide non confirmé : il invite à « figer » une valeur vide (formulation à revoir).
 - Masquage ligne par ligne : une ligne courte et banale d'un secret multi-ligne (ex. `true`) est masquée partout.
 - `security-kit verify` : ❌ préexistant, `.agents/hooks.lock.json` absent alors que le hook mémoire est déclaré (à régénérer avec design-to-dev, accord utilisateur demandé).
+
+## 2026-12-08 — Suivis de PQ1, non bloquants (avant v0.2)
+- Aucun test ne prouve la négociation de X25519MLKEM768 par le vrai Pingora ni sur le lien QUIC (vérifier `negotiated_key_exchange_group`) — à faire en PQ2/PQ3.
+- Aucun test ne relit une clé réellement générée par ring (CA, compte ACME) : ajouter des fixtures figées.
+- Garde-fou de la CLI (`cli/tests/tls_provider.rs`) par sous-chaînes du manifeste : faux positifs possibles, pile TLS transitive non vue ; passer par `cargo metadata`/`Cargo.lock`.
+- `tls_foreign_default.rs` casserait si rustls activait `prefer-post-quantum` (comparaison par noms de groupes) : installer un fournisseur X25519 seul dans ce test.
+- `check_main_source` vérifie la présence de l'appel, pas l'arrêt en cas d'échec : helper `install_or_exit`. aws-lc-rs accepte des exposants RSA faibles que ring refusait (`app.rs:202`).
+- Notices de licence d'AWS-LC et des crates tierces absentes des archives (`install/package.sh`), manque préexistant : avant v0.2.
+- Lien des agents : ClientHello PQ sur deux datagrammes dès PQ1 (double Retry vu en PQ0) ; effet bénin, test de comptage des Retry en tête de PQ2.

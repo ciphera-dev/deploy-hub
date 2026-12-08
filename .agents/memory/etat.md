@@ -4,12 +4,13 @@
 Exécuter la v0.2 tranche par tranche (spec : docs/superpowers/specs/2026-11-21-ciphera-v0.2-design.md) par sous-agents (subagent-driven-development) ; tranche 1 : docs/superpowers/plans/2026-12-03-ciphera-v0.2-tranche-1-serveurs.md (17 tâches)
 
 ## Tâche en cours
-v0.2 tranche 1 (serveurs distants) — statut : EN COURS (intégrées : T01 à T08, plus C1 Compose, U1 mise à jour depuis le panneau, R71 durcissement release ; C2 Compose ; v0.1.4 publiée le 2026-12-06 ; T07 intégrée ; Compose C6 build.args intégrée ; essai post-quantique PQ0 concluant)
+v0.2 tranche 1 (serveurs distants) — statut : EN COURS (intégrées : T01 à T08, plus C1 Compose, U1 mise à jour depuis le panneau, R71 durcissement release ; C2 Compose ; v0.1.4 publiée le 2026-12-06 ; T07 intégrée ; Compose C6 build.args intégrée ; essai post-quantique PQ0 concluant ; PQ1 fournisseur TLS aws-lc-rs intégrée)
 
 ## Tâche précédente
 Task 35b : Domaine get.ciphera.ch, clé de production, tri CodeQL, SECURITY.md et CONTRIBUTING.md — statut : TERMINÉ (relectures propres ; CI à confirmer sur le dernier commit)
 
 ## Fait récemment
+- PQ1 : fournisseur TLS commun aws-lc-rs, X25519MLKEM768 en tête (2026-12-08)
 - Compose C6 : build.args (2026-12-08)
 - v0.2 T07 : enrôlement d'un agent distant (2026-12-08)
 - Version 0.1.4 publiée (2026-12-06)
@@ -31,7 +32,7 @@ Task 35b : Domaine get.ciphera.ch, clé de production, tri CodeQL, SECURITY.md e
 - Task bump011 : Version 0.1.1
 
 ## Prochaine étape exacte
-Lancer PQ1 (fournisseur TLS aws-lc-rs partagé) puis T09–T17 ; puis Compose C9 (secrets générés) et C8 (cause d'échec de build). Registre : .superpowers/sdd/v0.2/progress.md (non versionné)
+Compose C9 (secrets générés) en tour de correction 2 (PR #9) ; lancer T09 (fournisseur PQ1, Retry-After ≥ 6 s, recul plafonné à 60 s) puis T10–T17 ; puis C8 (cause d'échec de build). Registre : .superpowers/sdd/v0.2/progress.md (non versionné)
 
 ## Action en cours au moment de l'arrêt (si applicable)
 - Commande / modification : aucune

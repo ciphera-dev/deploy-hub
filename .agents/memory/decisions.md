@@ -1519,3 +1519,10 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 - Confirmation d'un argument secret = couple (environnement, argument, variable source), table `build_arg_confirmations` (migration 0048) ; le plan de contrôle ne déchiffre et n'envoie que les secrets confirmés ; l'agent refuse un couple non confirmé (un argument repointé vers une autre variable est refusé).
 - Un secret non transmis compte comme renseigné : `${S}`, `${S:-d}`, `${S-d}`, `${S:?}`, `${S?}` refusés là où ils seraient recopiés (évaluation paresseuse), `${S:+x}` donne `x`. Effet de bord accepté : un secret vide non confirmé est refusé là où Compose prendrait le défaut.
 - Valeurs masquées ligne par ligne dans le journal ; plafond de 64 arguments après `extends`.
+
+## 2026-12-08 — PQ1 : fournisseur TLS commun aws-lc-rs
+- aws-lc-rs 1.19.0 / aws-lc-sys 0.47.0 (dernières publiées, cargo audit propre, licences ISC/Apache-2.0/MIT/BSD-3-Clause, `deny.toml` inchangé). Nouvelles crates : aws-lc-rs, aws-lc-sys, dunce, fs_extra, `untrusted` 0.7.1 en double.
+- Ordre des groupes : X25519MLKEM768, X25519, secp256r1, secp384r1 ; versions TLS et suites inchangées. `pq_only_provider()` prêt pour PQ2 (lien des agents en PQ seul).
+- `install()` idempotent, refuse un autre fournisseur déjà installé ; le binaire s'arrête (code 1) plutôt que de tourner sans PQ. Pingora prend le fournisseur par défaut du processus.
+- `ciphera-cli` sans fournisseur (aucune pile TLS ; l'updater passe par curl).
+- sqlx garde son propre fournisseur aws-lc-rs (ordre par défaut) pour PostgreSQL.
