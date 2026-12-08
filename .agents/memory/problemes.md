@@ -324,3 +324,9 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 ## 2026-12-08 — Suivis de v0.2 T11, non bloquants
 - T15/T16 : champs déclarés par l'agent dans `<bdi>` avec « déclaré par l'agent », « local » pour une adresse de boucle locale, révocation et drainage masqués pour le serveur local.
 - Révocation par la CLI : déconnexion par `watch_revocations` (5 s au plus), la CLI n'a pas le registre.
+
+## 2026-12-08 — Suivis de Compose C8, non bloquants
+- Ligne de plus de 64 Kio coupée au milieu d'un secret puis `\r` : un début de secret peut rester dans la cause (préexistant, très improbable).
+- Secret à espaces connu seulement du plan de contrôle : avec les bornes courtes (200/90 octets), ses premiers mots peuvent rester (risque accepté).
+- `ProgressSink::scrub` masque le journal valeur par valeur : deux secrets qui se chevauchent peuvent laisser une partie lisible (réutiliser `local::scrub` en une passe).
+- Préfixe `#N` lu avant le retrait ANSI : s'il était coloré, repli sur l'ancien message (sans fuite).
