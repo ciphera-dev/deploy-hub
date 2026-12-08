@@ -1508,3 +1508,8 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 
 ## 2026-12-07 — serde_json 1.0.154 → 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650)
 - Deux avis publiés contre serde_json 1.0.154 : `RawValue` désérialisé depuis une `Map` sans validation (0649) ; débordement de pile par une entrée piégée `$serde_json::private::RawValue` qui contourne la limite de profondeur (0650). Corrigés en 1.0.157 (dernière version). Mise à jour du seul `Cargo.lock` (`cargo update -p serde_json --precise 1.0.157`), aucun changement d'API ; `cargo check --workspace --all-targets` et `cargo audit` propres (7 avertissements déjà acceptés). Détecté par cargo-deny sur la PR #5 (T07).
+
+## 2026-12-08 — v0.2 T07 : enrôlement d'un agent distant
+- Ordre de traitement de `POST` d'enrôlement : plafond par IP (10/min) et budget d'échecs de l'instance (60/min, échecs et 503 seulement) avant la lecture du corps (8 Kio au plus) ; CSR ; contrôle préalable par index du jeton (`claimable`, sans verrou) avant le contrôle du lien agent (le 503 est réservé à un jeton qui peut aboutir) ; lecture de `link.crt` et des CA hors verrou ; puis `claim` sous verrou de la ligne du jeton, état du serveur relu par une instruction séparée après le verrou (READ COMMITTED), ligne `servers` créée dans la même transaction, 200 seulement si elle existe.
+- Journaux : refus par requête en `debug` ; épuisement du budget en `warn` et 503 en `error`, chacun au plus une fois par minute, avec un compte et sans jeton ni adresse.
+- Le signataire root (`prune_collected`) supprime les `cert-responses/<uuid>.crt` dont le certificat est déjà celui du serveur en base (nom à tirets exact, accès par descripteur sans suivre les liens).
