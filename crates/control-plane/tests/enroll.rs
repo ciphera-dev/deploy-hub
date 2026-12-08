@@ -596,11 +596,15 @@ async fn ca_pem_includes_the_next_ca_during_a_rotation() {
     let inst = instance().await;
     let next = Ca::generate("suivante").unwrap();
     std::fs::write(inst.config.0.join("ca/ca-next.crt"), next.cert_pem()).unwrap();
-    std::fs::write(
-        inst.config.0.join(signer::CA_NEXT_KEY),
-        next.key_pem().as_bytes(),
-    )
-    .unwrap();
+    let next_key = inst.config.0.join(signer::CA_NEXT_KEY);
+    std::fs::write(&next_key, next.key_pem().as_bytes()).unwrap();
+    // Cle secrete lue par le signataire : proprietaire du processus et 0600
+    // exiges (comme `ca.key` dans `instance`).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&next_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let t = inst.token("web-1").await;
     let (_, csr) = csr();
     let r = enrolled(&inst, &t, &csr).await;
@@ -1198,6 +1202,14 @@ async fn port(inst: &Inst) -> Port {
     }
 }
 
+/// Statut de `GET /api/health` sur le port, `None` si la tentative echoue
+/// (port ferme un instant pendant le remplacement de l'ecoute).
+async fn health_status(p: &Port) -> Option<u16> {
+    common::try_tls_request(p.addr, &p.cert, "GET", "/api/health")
+        .await
+        .map(|r| r.status)
+}
+
 /// Acces direct ferme : l'ecoute s'ouvre tant qu'un jeton est utilisable
 /// (en attente, ou utilise et dans le delai de grace), et se ferme ensuite.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1256,16 +1268,13 @@ async fn enroll_listener_serves_only_the_enroll_route() {
     let r = common::tls_request(p.addr, &p.cert, "POST", URL).await;
     assert_eq!(r.status, 400, "route d'enrolement servie (corps vide)");
 
-    // Acces direct rouvert : le panneau complet sur le meme port.
+    // Acces direct rouvert : le panneau complet sur le meme port. Pendant le
+    // remplacement, le port est ferme un instant (une seule ecoute a la
+    // fois) : une tentative refusee ou coupee est reprise jusqu'au delai.
     p.direct.send(true).unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        if listening(p.addr).await
-            && common::tls_request(p.addr, &p.cert, "GET", "/api/health")
-                .await
-                .status
-                == 200
-        {
+        if health_status(&p).await == Some(200) {
             break;
         }
         assert!(
@@ -1278,12 +1287,7 @@ async fn enroll_listener_serves_only_the_enroll_route() {
     p.direct.send(false).unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        if listening(p.addr).await
-            && common::tls_request(p.addr, &p.cert, "GET", "/api/health")
-                .await
-                .status
-                == 404
-        {
+        if health_status(&p).await == Some(404) {
             break;
         }
         assert!(

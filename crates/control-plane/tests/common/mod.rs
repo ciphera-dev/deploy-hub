@@ -356,6 +356,37 @@ pub async fn tls_request(addr: SocketAddr, cert: &Cert, method: &str, path: &str
     parse(&raw)
 }
 
+/// Comme [`tls_request`], sans paniquer : `None` si la connexion est
+/// refusee, si la poignee de main echoue ou si aucune reponse complete
+/// n'arrive (ecoute en cours de remplacement sur le port).
+#[allow(dead_code)]
+pub async fn try_tls_request(
+    addr: SocketAddr,
+    cert: &Cert,
+    method: &str,
+    path: &str,
+) -> Option<Resp> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.cert_der.clone()).ok()?;
+    let client = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+    let tcp = TcpStream::connect(addr).await.ok()?;
+    let mut tls = connector
+        .connect(ServerName::try_from("localhost").ok()?, tcp)
+        .await
+        .ok()?;
+    tls.write_all(request_with(method, path, "localhost").as_bytes())
+        .await
+        .ok()?;
+    let mut raw = Vec::new();
+    let _ = tls.read_to_end(&mut raw).await;
+    raw.windows(4)
+        .any(|w| w == b"\r\n\r\n")
+        .then(|| parse(&raw))
+}
+
 /// Resolveur des tests : aucun appel reseau, tout nom pointe vers une
 /// adresse publique de documentation.
 pub struct PublicDns;
