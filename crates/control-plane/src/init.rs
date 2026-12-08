@@ -45,6 +45,10 @@ use rand::TryRng;
 use rand::rngs::SysRng;
 use zeroize::Zeroizing;
 
+use shared::owner::chown_all;
+#[cfg(unix)]
+use shared::owner::open_nofollow;
+
 use crate::setup_token;
 
 /// Fichiers geres par l'init, relatifs a `config_dir`.
@@ -487,65 +491,12 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), InitError> {
     }
 }
 
-#[cfg(unix)]
-fn chown_all(paths: &[PathBuf], owner: &str) -> Option<String> {
-    if !running_as_root() {
-        return Some(format!(
-            "pas root : proprietaire des fichiers non change (attendu : {owner})"
-        ));
-    }
-    let Some((uid, gid)) = lookup_user(owner) else {
-        return Some(format!(
-            "utilisateur {owner} introuvable : proprietaire des fichiers non change"
-        ));
-    };
-    for p in paths {
-        if chown_nofollow(p, Some(uid), Some(gid)).is_err() {
-            return Some(format!(
-                "changement de proprietaire impossible pour {}",
-                p.display()
-            ));
-        }
-    }
-    None
-}
-
-/// Ouvre `path` sans jamais suivre de lien symbolique (le dernier element ne
-/// doit pas en etre un) : fichier ordinaire ou dossier seulement.
-#[cfg(unix)]
-fn open_nofollow(path: &Path) -> std::io::Result<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(flags.bits() as i32)
-        .open(path)?;
-    let kind = file.metadata()?.file_type();
-    if !kind.is_file() && !kind.is_dir() {
-        return Err(std::io::Error::other("ni fichier ni dossier"));
-    }
-    Ok(file)
-}
-
-/// Change le proprietaire de `path` par son descripteur (`fchown`), ouvert
-/// sans suivre de lien : un lien pose a la place d'un fichier est refuse au
-/// lieu de faire changer le proprietaire de sa cible.
-#[cfg(unix)]
-pub(crate) fn chown_nofollow(
-    path: &Path,
-    uid: Option<u32>,
-    gid: Option<u32>,
-) -> std::io::Result<()> {
-    let file = open_nofollow(path)?;
-    std::os::unix::fs::fchown(&file, uid, gid)
-}
-
 /// Groupe du compte `owner` et droits `mode` sur chaque chemin, proprietaire
 /// inchange (root). Par descripteur, sans suivre de lien.
 #[cfg(unix)]
 fn share_with_group(paths: &[(PathBuf, u32)], owner: &str) -> Option<String> {
     use std::os::unix::fs::PermissionsExt;
-    let (_, gid) = lookup_user(owner)?;
+    let (_, gid) = account_ids(owner)?;
     for (p, mode) in paths {
         let done = open_nofollow(p).and_then(|file| {
             std::os::unix::fs::fchown(&file, None, Some(gid))?;
@@ -560,54 +511,11 @@ fn share_with_group(paths: &[(PathBuf, u32)], owner: &str) -> Option<String> {
 
 /// `(uid, gid)` du compte systeme `name` ; `None` s'il est introuvable ou
 /// hors Unix.
-pub fn account_ids(name: &str) -> Option<(u32, u32)> {
-    #[cfg(unix)]
-    {
-        lookup_user(name)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = name;
-        None
-    }
-}
+pub use shared::owner::account_ids;
 
 #[cfg(not(unix))]
 fn share_with_group(_paths: &[(PathBuf, u32)], _owner: &str) -> Option<String> {
     None
-}
-
-#[cfg(not(unix))]
-fn chown_all(_paths: &[PathBuf], owner: &str) -> Option<String> {
-    Some(format!(
-        "proprietaire {owner} non applique : plateforme sans comptes Unix"
-    ))
-}
-
-/// UID effectif lu dans `/proc` (Linux) ; en cas de doute, pas root.
-#[cfg(unix)]
-fn running_as_root() -> bool {
-    fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find_map(|l| l.strip_prefix("Uid:"))
-                .and_then(|l| l.split_whitespace().nth(1).map(|euid| euid == "0"))
-        })
-        .unwrap_or(false)
-}
-
-/// `(uid, gid)` d'un compte, lu dans `/etc/passwd`.
-#[cfg(unix)]
-fn lookup_user(name: &str) -> Option<(u32, u32)> {
-    let passwd = fs::read_to_string("/etc/passwd").ok()?;
-    passwd.lines().find_map(|line| {
-        let mut f = line.split(':');
-        (f.next()? == name).then_some(())?;
-        let uid = f.nth(1)?.parse().ok()?;
-        let gid = f.next()?.parse().ok()?;
-        Some((uid, gid))
-    })
 }
 
 #[cfg(test)]
@@ -652,6 +560,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn chown_does_not_follow_symlink() {
+        use shared::owner::chown_nofollow;
         use std::os::unix::fs::MetadataExt;
         let dir = std::env::temp_dir().join(format!("ciphera-chown-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(dir.join("sub")).unwrap();
@@ -668,7 +577,7 @@ mod tests {
         }
         let links = [(dir.join("lien"), 0o640)];
         assert!(
-            share_with_group(&links, "root").is_some() || lookup_user("root").is_none(),
+            share_with_group(&links, "root").is_some() || account_ids("root").is_none(),
             "lien refuse aussi pour le groupe"
         );
         assert_eq!(

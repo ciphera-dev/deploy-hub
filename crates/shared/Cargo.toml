@@ -34,6 +34,10 @@ tls = ["dep:rustls"]
 # Chaine de jonction des serveurs distants (`cj1_…`) et durees de vie du
 # jeton : plan de controle (production) et agent (`ciphera-agent join`).
 join = ["dep:base64", "dep:zeroize"]
+# Proprietaire des fichiers ecrits par root pour un compte de service, sans
+# suivre de lien : plan de controle (`ciphera init`) et agent
+# (`ciphera-agent join`).
+owner = ["dep:rustix"]
 
 [dependencies]
 # aws-lc-rs (decision D1) : seul fournisseur rustls qui offre l'echange de

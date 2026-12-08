@@ -9,6 +9,8 @@ pub mod images;
 pub mod join;
 #[cfg(feature = "latest")]
 pub mod latest;
+#[cfg(feature = "owner")]
+pub mod owner;
 #[cfg(feature = "age")]
 pub mod secretbox;
 pub mod text;

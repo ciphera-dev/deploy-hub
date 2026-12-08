@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ciphera_agent::config::{CA_FILE, CERT_FILE, ENV_FILE, Identity, KEY_FILE};
-use ciphera_agent::join::{self, Clock, GIVE_UP_AFTER, JoinError, MAX_POLL_WAIT, MIN_POLL_WAIT};
+use ciphera_agent::join::{
+    self, Clock, GIVE_UP_AFTER, JoinError, MAX_POLL_WAIT, MIN_POLL_WAIT, TOKEN_MARKER_FILE,
+};
 use rustls::NamedGroup;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -19,6 +21,8 @@ use shared::join::join_string;
 
 /// Jeton de test (forme valide, 32 octets en base64 URL).
 const TOKEN: &str = "cj_U0VDUkVULVRPS0VOLWRvLW5vdC1wcmludC0wMTIzNDU";
+/// Second jeton (nouveau jeton cree apres un essai abandonne).
+const TOKEN_B: &str = "cj_QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE";
 
 // --- Serveur HTTPS de test ---------------------------------------------------
 
@@ -49,6 +53,12 @@ impl Answer {
     fn retry_after(mut self, secs: u64) -> Self {
         self.headers.push(("Retry-After", secs.to_string()));
         self
+    }
+
+    /// Connexion fermee apres la requete, sans reponse (panneau qui
+    /// redemarre) : erreur reseau cote agent.
+    fn hang_up() -> Self {
+        Self::new(0, "")
     }
 
     fn pending(secs: u64) -> Self {
@@ -83,13 +93,28 @@ impl Panel {
         Self::start_with(&cert, handler)
     }
 
-    fn start_with(cert: &pki::CertBundle, mut handler: Handler) -> Self {
+    fn start_with(cert: &pki::CertBundle, handler: Handler) -> Self {
+        Self::start_versions(cert, handler, rustls::DEFAULT_VERSIONS)
+    }
+
+    /// Panneau limite a TLS 1.2 (refuse par l'agent, TLS 1.3 seul).
+    fn start_tls12(handler: Handler) -> Self {
+        let ca = pki::Ca::generate("Ciphera CA").unwrap();
+        let cert = ca.issue_server_cert(&["localhost".into()]).unwrap();
+        Self::start_versions(&cert, handler, &[&rustls::version::TLS12])
+    }
+
+    fn start_versions(
+        cert: &pki::CertBundle,
+        mut handler: Handler,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> Self {
         let der = CertificateDer::from_pem_slice(cert.cert_pem.as_bytes()).unwrap();
         let key = PrivateKeyDer::from_pem_slice(cert.key_pem.as_ref().unwrap().as_bytes()).unwrap();
         let pin = pin_of(&der);
         let config = Arc::new(
             rustls::ServerConfig::builder_with_provider(Arc::new(shared::tls::provider()))
-                .with_safe_default_protocol_versions()
+                .with_protocol_versions(versions)
                 .unwrap()
                 .with_no_client_auth()
                 .with_single_cert(vec![der], key)
@@ -115,6 +140,9 @@ impl Panel {
                     let mut s = shared_seen.lock().unwrap();
                     s.requests.push(request);
                     s.groups.push(group);
+                }
+                if answer.status == 0 {
+                    continue;
                 }
                 let mut out = format!(
                     "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
@@ -145,6 +173,10 @@ impl Panel {
 
     fn join(&self) -> String {
         self.join_with_pin(&self.pin)
+    }
+
+    fn join_token(&self, token: &str) -> String {
+        join_string(&self.url(), &self.pin, token)
     }
 
     fn requests(&self) -> Vec<Request> {
@@ -414,18 +446,23 @@ async fn join_gives_up_after_the_token_lifetime_and_grace() {
     assert!(clock.now <= GIVE_UP_AFTER, "{:?}", clock.now);
     assert!(clock.now + MAX_POLL_WAIT > GIVE_UP_AFTER, "{:?}", clock.now);
     assert_eq!(panel.requests().len(), clock.waits.len() + 1);
-    // Cle gardee (la demande est liee a elle), pas de certificat.
-    assert_eq!(dir.files(), [KEY_FILE]);
+    // Cle gardee (la demande est liee a elle) avec l'empreinte du jeton,
+    // pas de certificat.
+    assert_eq!(dir.files(), [TOKEN_MARKER_FILE, KEY_FILE]);
     assert!(
         result.unwrap_err().to_string().contains("70 min"),
         "message clair"
     );
 
-    // Un Retry-After au-dela de l'echeance : abandon sans attendre.
+    // Un Retry-After au-dela de l'echeance : abandon sans attendre, avec la
+    // vraie raison (pas « aucun certificat apres 70 min »).
     let panel = Panel::start(Box::new(|_| Answer::pending(100_000)));
     let dir = Dir::new("give-up-far");
     let (result, clock) = run(&dir.0, &panel.join()).await;
-    assert!(matches!(result, Err(JoinError::GaveUp)), "{result:?}");
+    let err = result.unwrap_err();
+    assert!(matches!(err, JoinError::RetryBeyondDeadline), "{err:?}");
+    assert!(err.to_string().contains("au-delà"), "{err}");
+    assert!(!err.to_string().contains("70 min"), "{err}");
     assert!(clock.waits.is_empty());
     assert_eq!(panel.requests().len(), 1);
 }
@@ -444,28 +481,207 @@ async fn join_refuses_when_already_enrolled() {
     assert_eq!(dir.files(), [CERT_FILE]);
 }
 
-/// Relance apres une reponse perdue : la cle deja gardee (`agent.key` sans
-/// `agent.crt`) est reprise, le panneau rend le meme certificat.
+/// Essai interrompu apres un 202 : la cle reste gardee avec l'empreinte du
+/// jeton (jamais le jeton).
+async fn keep_a_key_for(dir: &Path, token: &str) -> Vec<u8> {
+    let panel = Panel::start(Box::new(|_| Answer::pending(100_000)));
+    let (result, _) = run(dir, &panel.join_token(token)).await;
+    assert!(
+        matches!(result, Err(JoinError::RetryBeyondDeadline)),
+        "{result:?}"
+    );
+    let marker = std::fs::read_to_string(dir.join(TOKEN_MARKER_FILE)).unwrap();
+    assert!(!marker.contains(&token[3..]), "jamais le jeton en clair");
+    let pem = std::fs::read_to_string(dir.join(KEY_FILE)).unwrap();
+    pki::AgentKey::from_pem(&pem)
+        .unwrap()
+        .public_key_der()
+        .to_vec()
+}
+
+fn csr_key(request: &Request) -> Vec<u8> {
+    let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+    pki::csr_public_key(body["csr_pem"].as_str().unwrap()).unwrap()
+}
+
+/// Relance avec le meme jeton apres une reponse perdue : la cle gardee est
+/// reprise, le panneau rend le meme certificat ; l'empreinte du jeton est
+/// retiree une fois enrole.
 #[tokio::test]
 async fn join_resumes_with_the_kept_key() {
+    let dir = Dir::new("resume");
+    let kept = keep_a_key_for(&dir.0, TOKEN).await;
     let signer = Signer::new();
     let panel = Panel::start(Box::new(move |r| signer.issue(r)));
-    let dir = Dir::new("resume");
-    let key = pki::AgentKey::generate().unwrap();
-    std::fs::write(dir.0.join(KEY_FILE), key.key_pem()).unwrap();
+    let (result, _) = run(&dir.0, &panel.join()).await;
+    result.unwrap();
+    assert_eq!(csr_key(&panel.requests()[0]), kept);
+    assert_eq!(dir.files(), [CERT_FILE, ENV_FILE, KEY_FILE, CA_FILE]);
+}
+
+/// Nouveau jeton apres une cle gardee pour un autre (deja certifiee par le
+/// panneau, qui la refuse desormais) : une nouvelle cle est generee et
+/// l'enrolement aboutit, au lieu d'un 403 sans fin.
+#[tokio::test]
+async fn join_with_a_new_token_does_not_reuse_a_key_kept_for_another() {
+    let dir = Dir::new("new-token");
+    let stale = keep_a_key_for(&dir.0, TOKEN).await;
+    let signer = Signer::new();
+    let id = signer.id;
+    let refused_key = stale.clone();
+    let panel = Panel::start(Box::new(move |r| {
+        if csr_key(r) == refused_key {
+            Answer::new(403, r#"{"error":"enroll_refused"}"#)
+        } else {
+            signer.issue(r)
+        }
+    }));
+    let (result, _) = run(&dir.0, &panel.join_token(TOKEN_B)).await;
+    assert_eq!(result.unwrap(), id);
+    assert_ne!(csr_key(&panel.requests()[0]), stale);
+    assert_eq!(Identity::load(&dir.0).unwrap().agent_id, id);
+    assert_eq!(dir.files(), [CERT_FILE, ENV_FILE, KEY_FILE, CA_FILE]);
+}
+
+/// Apres un premier 202, une coupure du panneau (redemarrage) ne fait pas
+/// abandonner : l'attente continue jusqu'a l'echeance du jeton.
+#[tokio::test]
+async fn join_keeps_waiting_through_network_errors_after_a_202() {
+    let signer = Signer::new();
+    let id = signer.id;
+    let mut script = std::iter::once(Answer::pending(2))
+        .chain(std::iter::repeat_with(Answer::hang_up).take(6))
+        .collect::<Vec<_>>()
+        .into_iter();
+    let panel = Panel::start(Box::new(move |r| {
+        script.next().unwrap_or_else(|| signer.issue(r))
+    }));
+    let dir = Dir::new("restart");
+    let (result, clock) = run(&dir.0, &panel.join()).await;
+    assert_eq!(result.unwrap(), id);
+    let s = Duration::from_secs;
+    assert_eq!(
+        clock.waits,
+        [s(6), s(12), s(24), s(48), s(60), s(60), s(60)]
+    );
+    assert_eq!(panel.requests().len(), 8);
+}
+
+/// Dossier de l'agent absent : cree (0700 sous Unix).
+#[tokio::test]
+async fn join_creates_a_missing_directory() {
+    let signer = Signer::new();
+    let panel = Panel::start(Box::new(move |r| signer.issue(r)));
+    let root = Dir::new("absent");
+    let dir = root.0.join("etc").join("ciphera-agent");
+    let (result, _) = run(&dir, &panel.join()).await;
+    result.unwrap();
+    assert!(Identity::load(&dir).is_ok());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir.0.join(KEY_FILE), std::fs::Permissions::from_mode(0o600))
-            .unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
     }
+}
+
+/// Panneau limite a TLS 1.2 : refuse (TLS 1.3 seul), aucune requete.
+#[tokio::test]
+async fn join_refuses_a_tls12_only_panel() {
+    let panel = Panel::start_tls12(Box::new(|_| Answer::new(500, "{}")));
+    let dir = Dir::new("tls12");
     let (result, _) = run(&dir.0, &panel.join()).await;
-    result.unwrap();
-    let body: serde_json::Value = serde_json::from_str(&panel.requests()[0].body).unwrap();
-    assert_eq!(
-        pki::csr_public_key(body["csr_pem"].as_str().unwrap()).unwrap(),
-        key.public_key_der()
+    assert!(
+        matches!(result, Err(JoinError::Unreachable(_))),
+        "{result:?}"
     );
+    assert!(panel.requests().is_empty());
+    assert!(dir.files().is_empty());
+}
+
+/// Reponse 200 demesuree (plus de 64 Kio) : refusee, rien d'autre que la
+/// cle gardee.
+#[tokio::test]
+async fn join_refuses_an_oversized_answer() {
+    let panel = Panel::start(Box::new(|_| Answer::new(200, &"x".repeat(70_000))));
+    let dir = Dir::new("oversized");
+    let (result, _) = run(&dir.0, &panel.join()).await;
+    assert!(matches!(result, Err(JoinError::BadAnswer(_))), "{result:?}");
+    assert_eq!(dir.files(), [TOKEN_MARKER_FILE, KEY_FILE]);
+}
+
+/// Autre refus 4xx : arret immediat avec le code du panneau, sans attente.
+#[tokio::test]
+async fn join_stops_on_other_client_errors() {
+    let panel = Panel::start(Box::new(|_| {
+        Answer::new(400, r#"{"error":"invalid_csr","message":"x"}"#)
+    }));
+    let dir = Dir::new("400");
+    let (result, clock) = run(&dir.0, &panel.join()).await;
+    match result {
+        Err(JoinError::Rejected { status, code }) => {
+            assert_eq!(status, 400);
+            assert_eq!(code, "invalid_csr");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(clock.waits.is_empty());
+    assert_eq!(panel.requests().len(), 1);
+    assert!(dir.files().is_empty());
+}
+
+/// Cle gardee, puis un serveur d'une autre cle : refus avant toute requete,
+/// la cle gardee et son empreinte ne changent pas.
+#[tokio::test]
+async fn join_with_another_pin_leaves_the_kept_key() {
+    let dir = Dir::new("pin-after-key");
+    keep_a_key_for(&dir.0, TOKEN).await;
+    let before = std::fs::read(dir.0.join(KEY_FILE)).unwrap();
+    let marker = std::fs::read(dir.0.join(TOKEN_MARKER_FILE)).unwrap();
+    let panel = Panel::start(Box::new(|_| Answer::new(500, "{}")));
+    let other = Panel::start(Box::new(|_| Answer::new(500, "{}")));
+    let (result, _) = run(&dir.0, &panel.join_with_pin(&other.pin)).await;
+    assert!(matches!(result, Err(JoinError::PinMismatch)), "{result:?}");
+    assert!(panel.requests().is_empty());
+    assert_eq!(std::fs::read(dir.0.join(KEY_FILE)).unwrap(), before);
+    assert_eq!(
+        std::fs::read(dir.0.join(TOKEN_MARKER_FILE)).unwrap(),
+        marker
+    );
+    assert_eq!(dir.files(), [TOKEN_MARKER_FILE, KEY_FILE]);
+}
+
+/// `agent.crt` en lien symbolique (meme pendant) : deja enrole, rien suivi.
+#[cfg(unix)]
+#[tokio::test]
+async fn join_refuses_a_symlinked_agent_crt() {
+    let panel = Panel::start(Box::new(|_| Answer::new(500, "{}")));
+    let dir = Dir::new("crt-link");
+    std::os::unix::fs::symlink(dir.0.join("absent"), dir.0.join(CERT_FILE)).unwrap();
+    let (result, _) = run(&dir.0, &panel.join()).await;
+    assert!(
+        matches!(result, Err(JoinError::AlreadyEnrolled)),
+        "{result:?}"
+    );
+    assert_eq!(panel.seen.lock().unwrap().connections, 0);
+}
+
+/// `agent.key` gardee remplacee par un lien symbolique (vers une autre cle) :
+/// refusee sans suivre le lien, la cible n'est pas adoptee.
+#[cfg(unix)]
+#[tokio::test]
+async fn join_does_not_follow_a_symlinked_agent_key() {
+    let dir = Dir::new("key-link");
+    keep_a_key_for(&dir.0, TOKEN).await;
+    let other = Dir::new("key-link-target");
+    let foreign = pki::AgentKey::generate().unwrap();
+    std::fs::write(other.0.join("k.pem"), foreign.key_pem()).unwrap();
+    std::fs::remove_file(dir.0.join(KEY_FILE)).unwrap();
+    std::os::unix::fs::symlink(other.0.join("k.pem"), dir.0.join(KEY_FILE)).unwrap();
+    let panel = Panel::start(Box::new(|_| Answer::new(500, "{}")));
+    let (result, _) = run(&dir.0, &panel.join()).await;
+    assert!(matches!(result, Err(JoinError::Key(_))), "{result:?}");
+    assert!(panel.requests().is_empty());
 }
 
 /// Reponse 200 incoherente (certificat d'une autre cle, d'un autre
@@ -520,7 +736,7 @@ async fn join_refuses_an_inconsistent_answer() {
             matches!(result, Err(JoinError::BadAnswer(_))),
             "{name} : {result:?}"
         );
-        assert_eq!(dir.files(), [KEY_FILE], "{name}");
+        assert_eq!(dir.files(), [TOKEN_MARKER_FILE, KEY_FILE], "{name}");
     }
 }
 
@@ -604,6 +820,12 @@ async fn join_string_is_never_printed() {
     let mut child = std::process::Command::new(bin)
         .args(["join", "--join-stdin"])
         .env("CIPHERA_AGENT_DIR", &agent_dir.0)
+        // Proxy de l'environnement ignore (`no_proxy`) : sinon l'appel
+        // partirait vers ce port ferme.
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("https_proxy", "http://127.0.0.1:1")
+        .env("ALL_PROXY", "http://127.0.0.1:1")
+        .env("HTTP_PROXY", "http://127.0.0.1:1")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

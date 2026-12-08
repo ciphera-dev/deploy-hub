@@ -73,7 +73,7 @@ jiff = { version = "1.0.2", default-features = false, features = ["std", "tzdb-b
 # certificats du systeme), sans native-tls ni OpenSSL.
 lettre = { version = "0.11.24", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls", "aws-lc-rs", "rustls-native-certs"] }
 sha2 = "0.11.1"
-shared = { path = "../shared", features = ["axum", "sqlx", "age", "update", "latest", "compose", "tls", "join"] }
+shared = { path = "../shared", features = ["axum", "sqlx", "age", "update", "latest", "compose", "tls", "join", "owner"] }
 # TLS de PostgreSQL : aws-lc-rs (sqlx passe son propre fournisseur, ordre
 # par defaut d'aws-lc-rs), racines webpki-roots.
 sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "migrate", "macros"] }

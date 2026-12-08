@@ -5,7 +5,10 @@
 //! L'agent :
 //! 1. refuse s'il est deja enrole (`agent.crt` present) ;
 //! 2. genere sa cle (`agent.key`, ECDSA P-256), ou reprend celle d'un essai
-//!    interrompu : le panneau rend alors le meme certificat ;
+//!    interrompu avec le meme jeton (empreinte SHA-256 du jeton gardee a
+//!    cote, [`TOKEN_MARKER_FILE`] ; jamais le jeton) : le panneau rend alors
+//!    le meme certificat. Une cle gardee pour un autre jeton n'est jamais
+//!    reprise (le panneau la refuserait) ;
 //! 3. envoie `{ token, csr_pem }` a `POST /v1/agents/enroll` par un client
 //!    HTTPS qui n'accepte que le certificat dont la SPKI a le SHA-256 epingle
 //!    ([`pinned_client`]) : une autre cle fait echouer la poignee de main,
@@ -14,11 +17,22 @@
 //!    attend la signature : `Retry-After` suivi, au moins [`MIN_POLL_WAIT`],
 //!    recul double jusqu'a [`MAX_POLL_WAIT`] ; 429 et 503 font attendre de la
 //!    meme facon (la route admet 10 appels par minute et par adresse) ;
-//!    abandon apres [`GIVE_UP_AFTER`] (duree de vie du jeton + delai de
-//!    grace, les constantes du panneau) ;
+//!    apres un premier contact, une coupure reseau fait aussi attendre (le
+//!    panneau redemarre) ; abandon apres [`GIVE_UP_AFTER`] (duree de vie du
+//!    jeton + delai de grace, les constantes du panneau) ;
 //! 5. verifie la reponse (certificat de sa cle, emis par la CA rendue, pour
 //!    le serveur annonce ; adresse et nom du lien), puis ecrit `ca.crt`,
-//!    `agent.env` et enfin `agent.crt` (sa presence vaut « enrole »).
+//!    `agent.env` et enfin `agent.crt` (sa presence vaut « enrole ») ;
+//! 6. en root ([`cli_main`]), donne ces fichiers et leur dossier au compte
+//!    [`AGENT_ACCOUNT`], par descripteur et sans suivre de lien
+//!    ([`shared::owner`], comme `ciphera init`).
+//!
+//! Le corps de la requete (qui porte le jeton) est construit une fois dans
+//! un tampon efface a la liberation, partage par compteur de references
+//! ([`bytes::Bytes::from_owner`]) : aucune copie gardee par l'agent. hyper
+//! et rustls recopient le corps le temps de l'envoyer (tampon d'ecriture
+//! HTTP, enregistrement TLS chiffre en place) ; ces tampons transitoires
+//! sont liberes sans effacement, hors de portee de l'agent.
 //!
 //! Le jeton ne passe jamais en argument (`--join-file` ou `--join-stdin`) et
 //! n'apparait dans aucune sortie, aucune erreur, aucun `Debug`. Le fichier
@@ -27,8 +41,8 @@
 use std::fmt;
 use std::future::Future;
 use std::io::{self, Read};
-use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -64,8 +78,11 @@ const MAX_ANSWER_BYTES: usize = 64 * 1024;
 /// Taille maximale lue de `--join-file` ou de l'entree standard (la chaine
 /// et ses blancs de bord).
 const MAX_JOIN_INPUT: u64 = MAX_JOIN_STRING_LEN as u64 + 256;
-/// Longueur maximale d'un nom DNS.
-const MAX_DNS_NAME: usize = 253;
+/// Empreinte (SHA-256 hexadecimal) du jeton pour lequel `agent.key` est
+/// gardee, jamais le jeton ; retiree une fois enrole.
+pub const TOKEN_MARKER_FILE: &str = ".join-token.sha256";
+/// Compte systeme de l'agent, proprietaire de son identite.
+pub const AGENT_ACCOUNT: &str = "ciphera-agent";
 
 const USAGE: &str = "usage : ciphera-agent join --join-file <chemin> | --join-stdin";
 
@@ -129,6 +146,9 @@ pub enum JoinError {
     Unreachable(String),
     /// Pas de certificat avant [`GIVE_UP_AFTER`].
     GaveUp,
+    /// Le panneau demande (`Retry-After`) une attente qui depasse
+    /// [`GIVE_UP_AFTER`].
+    RetryBeyondDeadline,
     /// Reponse 200 incoherente ou illisible.
     BadAnswer(&'static str),
     /// Cle de l'agent (generation, CSR, relecture).
@@ -173,6 +193,11 @@ impl fmt::Display for JoinError {
                 "aucun certificat après {} min (durée de vie du jeton et délai de grâce) : \
                  vérifier le signataire du panneau, puis créer un nouveau jeton",
                 GIVE_UP_AFTER.as_secs() / 60
+            ),
+            Self::RetryBeyondDeadline => write!(
+                f,
+                "le panneau demande d'attendre au-delà de la validité du jeton : réessayer \
+                 plus tard avec un nouveau jeton créé dans le panneau"
             ),
             Self::BadAnswer(why) => write!(f, "réponse du panneau refusée : {why}"),
             Self::Key(e) => write!(f, "clé de l'agent : {e}"),
@@ -332,22 +357,22 @@ pub async fn join_with<C: Clock>(
         return Err(JoinError::AlreadyEnrolled);
     }
     let (client, mismatch) = build_client(&join.pin)?;
-    let (key, mut key_kept) = load_or_generate_key(dir)?;
+    let marker = token_marker(&join.token);
+    let (key, mut key_kept) = load_or_generate_key(dir, &marker)?;
     let csr = key.csr_pem().map_err(|e| JoinError::Key(e.to_string()))?;
     let csr_json = serde_json::to_string(&csr).map_err(|e| JoinError::Key(e.to_string()))?;
-    // Jeton deja valide (`cj_` + base64 URL) : rien a echapper en JSON.
-    let body = Zeroizing::new(format!(
-        r#"{{"token":"{}","csr_pem":{csr_json}}}"#,
-        join.token.as_str()
-    ));
+    let body = request_body(&join.token, &csr_json);
     let url = format!("{}{ENROLL_PATH}", join.panel_url);
     let mut backoff = MIN_POLL_WAIT;
     let mut network_failures = 0;
+    // Vrai des la premiere reponse HTTP : le panneau existe, une coupure
+    // ensuite (redemarrage) fait attendre jusqu'a l'echeance.
+    let mut contacted = false;
     loop {
         let sent = client
             .post(&url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body.as_bytes().to_vec())
+            .body(body.clone())
             .send()
             .await;
         let answer = match sent {
@@ -359,26 +384,32 @@ pub async fn join_with<C: Clock>(
                 if mismatch.load(Ordering::Relaxed) {
                     return Err(JoinError::PinMismatch);
                 }
-                network_failures += 1;
-                if network_failures >= MAX_NETWORK_FAILURES {
-                    return Err(JoinError::Unreachable(describe(&e)));
+                if !contacted {
+                    network_failures += 1;
+                    if network_failures >= MAX_NETWORK_FAILURES {
+                        return Err(JoinError::Unreachable(describe(&e)));
+                    }
                 }
                 None
             }
             Ok((status, retry_after, bytes)) => {
-                network_failures = 0;
+                contacted = true;
                 match status {
                     200 => {
                         if !key_kept {
-                            keep_key(dir, &key)?;
+                            keep_key(dir, &key, &marker)?;
                         }
-                        return finish(dir, &key, &bytes);
+                        let id = finish(dir, &key, &bytes)?;
+                        // Enrole : l'empreinte ne sert plus.
+                        let _ = std::fs::remove_file(dir.join(TOKEN_MARKER_FILE));
+                        return Ok(id);
                     }
                     // Demande deposee : la cle est liee au jeton, a garder
-                    // pour reprendre apres une interruption.
+                    // (avec l'empreinte du jeton) pour reprendre apres une
+                    // interruption.
                     202 => {
                         if !key_kept {
-                            keep_key(dir, &key)?;
+                            keep_key(dir, &key, &marker)?;
                             key_kept = true;
                         }
                         retry_after
@@ -396,13 +427,59 @@ pub async fn join_with<C: Clock>(
                 }
             }
         };
-        let pause = backoff.max(advised.unwrap_or_default());
-        if clock.elapsed().saturating_add(pause) > GIVE_UP_AFTER {
+        let elapsed = clock.elapsed();
+        let advised = advised.unwrap_or_default();
+        let pause = backoff.max(advised);
+        if elapsed.saturating_add(pause) > GIVE_UP_AFTER {
+            // Le recul seul tenait dans le delai : c'est la demande du
+            // panneau qui le depasse.
+            if advised > backoff && elapsed.saturating_add(backoff) <= GIVE_UP_AFTER {
+                return Err(JoinError::RetryBeyondDeadline);
+            }
             return Err(JoinError::GaveUp);
         }
         clock.sleep(pause).await;
         backoff = backoff.saturating_mul(2).min(MAX_POLL_WAIT);
     }
+}
+
+/// Corps JSON `{"token":…,"csr_pem":…}` construit une fois, a la taille
+/// exacte (aucune reallocation qui laisserait une copie du jeton), dans un
+/// tampon efface a la liberation, partage sans copie entre les appels.
+fn request_body(token: &str, csr_json: &str) -> bytes::Bytes {
+    // Jeton deja valide (`cj_` + base64 URL) : rien a echapper en JSON.
+    let parts: [&[u8]; 5] = [
+        br#"{"token":""#,
+        token.as_bytes(),
+        br#"","csr_pem":"#,
+        csr_json.as_bytes(),
+        b"}",
+    ];
+    let mut body = Zeroizing::new(Vec::with_capacity(parts.iter().map(|p| p.len()).sum()));
+    for part in parts {
+        body.extend_from_slice(part);
+    }
+    bytes::Bytes::from_owner(body)
+}
+
+/// SHA-256 hexadecimal du jeton : marque la cle gardee pour ce jeton sans
+/// rien en reveler d'utilisable (32 octets aleatoires).
+pub fn token_marker(token: &str) -> String {
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Fichiers de l'identite et leur dossier, a donner au compte de l'agent
+/// apres `join` (le dossier aussi, comme `ciphera init`).
+pub fn ownership_targets(dir: &Path) -> Vec<PathBuf> {
+    let mut targets: Vec<PathBuf> = [KEY_FILE, CA_FILE, ENV_FILE, CERT_FILE]
+        .iter()
+        .map(|f| dir.join(f))
+        .collect();
+    targets.push(dir.to_path_buf());
+    targets
 }
 
 /// Statut, `Retry-After` (secondes) et corps borne d'une reponse.
@@ -451,13 +528,19 @@ fn describe(e: &dyn std::error::Error) -> String {
     out
 }
 
-/// Cle d'un essai precedent (`agent.key` sans `agent.crt`, mode 0600
-/// verifie sous Unix), ou nouvelle cle ; vrai si elle est deja sur disque.
-fn load_or_generate_key(dir: &Path) -> Result<(pki::AgentKey, bool), JoinError> {
+/// Cle d'un essai precedent avec le meme jeton (`agent.key` sans
+/// `agent.crt`, empreinte [`TOKEN_MARKER_FILE`] egale a `marker`), ou
+/// nouvelle cle ; vrai si elle est deja sur disque. Sous Unix, la cle gardee
+/// est relue sans suivre de lien, en 0600, a l'agent ou au compte qui lance
+/// `join`. Une cle gardee pour un autre jeton (ou sans empreinte) n'est pas
+/// reprise : elle sera remplacee au premier 202 ou 200.
+fn load_or_generate_key(dir: &Path, marker: &str) -> Result<(pki::AgentKey, bool), JoinError> {
     let path = dir.join(KEY_FILE);
-    if std::fs::symlink_metadata(&path).is_ok() {
-        let pem =
-            Zeroizing::new(config::read_key(&path).map_err(|e| JoinError::Key(e.to_string()))?);
+    if kept_marker(dir).as_deref() == Some(marker) {
+        let pem = Zeroizing::new(
+            config::read_key_owned(&path, owner_may_keep_key)
+                .map_err(|e| JoinError::Key(e.to_string()))?,
+        );
         let text = std::str::from_utf8(&pem)
             .map_err(|_| JoinError::Key(format!("{KEY_FILE} illisible")))?;
         let key = pki::AgentKey::from_pem(text).map_err(|e| JoinError::Key(e.to_string()))?;
@@ -465,6 +548,32 @@ fn load_or_generate_key(dir: &Path) -> Result<(pki::AgentKey, bool), JoinError> 
     }
     let key = pki::AgentKey::generate().map_err(|e| JoinError::Key(e.to_string()))?;
     Ok((key, false))
+}
+
+/// Empreinte gardee (64 caracteres hexadecimaux), lue sans suivre de lien
+/// sous Unix ; `None` si absente ou d'une autre forme.
+fn kept_marker(dir: &Path) -> Option<String> {
+    let path = dir.join(TOKEN_MARKER_FILE);
+    #[cfg(unix)]
+    let file = shared::owner::open_nofollow(&path).ok()?;
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(&path).ok()?;
+    let mut text = String::new();
+    file.take(65).read_to_string(&mut text).ok()?;
+    shared::join::valid_pin(&text).then_some(text)
+}
+
+/// Proprietaire admis d'une cle gardee : le compte qui lance `join` (root)
+/// ou celui de l'agent.
+#[cfg(unix)]
+fn owner_may_keep_key(uid: u32) -> bool {
+    uid == rustix::process::geteuid().as_raw()
+        || shared::owner::account_ids(AGENT_ACCOUNT).is_some_and(|(agent, _)| agent == uid)
+}
+
+#[cfg(not(unix))]
+fn owner_may_keep_key(_uid: u32) -> bool {
+    true
 }
 
 /// Cree `dir` (0700 sous Unix) s'il manque.
@@ -481,29 +590,14 @@ fn ensure_dir(dir: &Path) -> Result<(), JoinError> {
         .map_err(|e| JoinError::Io("dossier de l'agent", e))
 }
 
-/// `agent.key` en 0600, ecrit d'un coup (fichier temporaire, renommage).
-fn keep_key(dir: &Path, key: &pki::AgentKey) -> Result<(), JoinError> {
+/// `agent.key` en 0600, ecrit d'un coup (fichier temporaire, renommage),
+/// puis l'empreinte du jeton auquel elle est liee.
+fn keep_key(dir: &Path, key: &pki::AgentKey, marker: &str) -> Result<(), JoinError> {
     ensure_dir(dir)?;
     config::replace_file(dir, KEY_FILE, key.key_pem().as_bytes())
-        .map_err(|e| JoinError::Io(KEY_FILE, e))
-}
-
-/// Nom du lien a verifier dans son certificat : nom DNS en minuscules
-/// (`[a-z0-9.-]`), jamais une adresse IP. Il est ecrit dans `agent.env` :
-/// aucun autre caractere (ni saut de ligne, ni `=`, ni espace).
-fn valid_link_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= MAX_DNS_NAME
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
-        && !name.starts_with(['.', '-'])
-        && !name.ends_with(['.', '-'])
-        && name.parse::<IpAddr>().is_err()
-        && matches!(
-            ServerName::try_from(name.to_string()),
-            Ok(ServerName::DnsName(_))
-        )
+        .map_err(|e| JoinError::Io(KEY_FILE, e))?;
+    config::replace_file(dir, TOKEN_MARKER_FILE, marker.as_bytes())
+        .map_err(|e| JoinError::Io(TOKEN_MARKER_FILE, e))
 }
 
 /// Adresse du lien : `ip:port` canonique, port non nul, IP specifiee.
@@ -529,7 +623,7 @@ fn finish(dir: &Path, key: &pki::AgentKey, body: &[u8]) -> Result<ServerId, Join
     let addr =
         link_addr(field("link_addr")?).ok_or(JoinError::BadAnswer("adresse du lien invalide"))?;
     let name = field("link_server_name")?;
-    if !valid_link_name(name) {
+    if !config::valid_link_name(name) {
         return Err(JoinError::BadAnswer("nom du lien invalide"));
     }
     let identity = Identity::from_pem(
@@ -590,7 +684,10 @@ pub fn cli_main(args: &[String]) -> Option<i32> {
         return None;
     }
     Some(match cli(&args[2..]) {
-        Ok(id) => {
+        Ok((id, warning)) => {
+            if let Some(w) = warning {
+                eprintln!("ciphera-agent join : attention : {w}");
+            }
             println!(
                 "ciphera-agent join : serveur {id} enrôlé ; démarrer l'agent \
                  (systemctl restart ciphera-agent)"
@@ -608,7 +705,9 @@ pub fn cli_main(args: &[String]) -> Option<i32> {
     })
 }
 
-fn cli(args: &[String]) -> Result<ServerId, CliError> {
+/// Identifiant enrole et, s'il y a lieu, l'avertissement du changement de
+/// proprietaire.
+fn cli(args: &[String]) -> Result<(ServerId, Option<String>), CliError> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let input = match args.as_slice() {
         ["--join-file", path] => {
@@ -635,9 +734,16 @@ fn cli(args: &[String]) -> Result<ServerId, CliError> {
         .enable_all()
         .build()
         .map_err(|e| CliError::Join(JoinError::Client(e.to_string())))?;
-    runtime
-        .block_on(join(Path::new(&dir), &input))
-        .map_err(CliError::Join)
+    let dir = Path::new(&dir);
+    let id = runtime
+        .block_on(join(dir, &input))
+        .map_err(CliError::Join)?;
+    // Lance en root : l'identite revient au compte de l'agent, qui doit la
+    // lire au demarrage.
+    Ok((
+        id,
+        shared::owner::chown_all(&ownership_targets(dir), AGENT_ACCOUNT),
+    ))
 }
 
 /// Lit la chaine (bornee), en memoire effacee apres usage.
@@ -659,7 +765,7 @@ mod tests {
     #[test]
     fn link_names_are_dns_names_only() {
         for good in ["localhost", "link.example.com", "a-1.b"] {
-            assert!(valid_link_name(good), "{good}");
+            assert!(config::valid_link_name(good), "{good}");
         }
         for bad in [
             "",
@@ -674,7 +780,7 @@ mod tests {
             "-a",
             &"a".repeat(254),
         ] {
-            assert!(!valid_link_name(bad), "{bad:?}");
+            assert!(!config::valid_link_name(bad), "{bad:?}");
         }
     }
 
@@ -701,6 +807,29 @@ mod tests {
         assert_eq!(bytes[1], 0xff);
         assert!(pin_bytes(&hex.to_uppercase()).is_none());
         assert!(pin_bytes("00ff").is_none());
+    }
+
+    /// Apres `join` en root : les fichiers de l'identite et leur dossier
+    /// passent au compte de l'agent (meme liste que `ciphera init`).
+    #[test]
+    fn enrolled_files_go_to_the_agent_account() {
+        let dir = Path::new("/etc/ciphera-agent");
+        let targets = ownership_targets(dir);
+        for file in [KEY_FILE, CERT_FILE, CA_FILE, ENV_FILE] {
+            assert!(targets.contains(&dir.join(file)), "{file}");
+        }
+        assert!(targets.contains(&dir.to_path_buf()));
+        assert_eq!(AGENT_ACCOUNT, "ciphera-agent");
+    }
+
+    /// Empreinte du jeton gardee a cote de la cle : SHA-256 hexadecimal,
+    /// jamais le jeton.
+    #[test]
+    fn token_marker_is_a_digest() {
+        let marker = token_marker("cj_secret");
+        assert_eq!(marker.len(), 64);
+        assert!(!marker.contains("secret"));
+        assert_ne!(marker, token_marker("cj_other"));
     }
 
     #[test]

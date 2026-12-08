@@ -4,12 +4,12 @@
 //! l'instance : une, ou deux pendant une rotation de la CA).
 
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use proto::{MAX_NODE_INFO_FIELD, NodeInfo, NodeRole};
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use shared::ids::ServerId;
 
 pub const KEY_FILE: &str = "agent.key";
@@ -99,12 +99,17 @@ impl AgentConfig {
         const ADDR: &str = "CIPHERA_AGENT_CONTROL_ADDR";
         const PANEL: &str = "CIPHERA_AGENT_PANEL_UPSTREAM";
         const ROLE: &str = "CIPHERA_AGENT_ROLE";
+        const NAME: &str = "CIPHERA_AGENT_SERVER_NAME";
+        let server_name = text(NAME, Self::DEFAULT_SERVER_NAME);
+        if !valid_link_name(&server_name) {
+            return Err(ConfigError(NAME));
+        }
         Ok(Self {
             dir: PathBuf::from(text("CIPHERA_AGENT_DIR", Self::DEFAULT_DIR)),
             control_addr: text(ADDR, Self::DEFAULT_CONTROL_ADDR)
                 .parse()
                 .map_err(|_| ConfigError(ADDR))?,
-            server_name: text("CIPHERA_AGENT_SERVER_NAME", Self::DEFAULT_SERVER_NAME),
+            server_name,
             state_db: PathBuf::from(text("CIPHERA_AGENT_STATE_DB", Self::DEFAULT_STATE_DB)),
             proxy_socket: PathBuf::from(text(
                 "CIPHERA_AGENT_PROXY_SOCKET",
@@ -123,6 +128,28 @@ impl AgentConfig {
             },
         })
     }
+}
+
+/// Longueur maximale d'un nom DNS.
+const MAX_DNS_NAME: usize = 253;
+
+/// Nom du plan de controle a verifier dans son certificat
+/// (`CIPHERA_AGENT_SERVER_NAME`, ecrit dans [`ENV_FILE`] par `join`) : nom
+/// DNS en minuscules (`[a-z0-9.-]`), jamais une adresse IP ; aucun autre
+/// caractere (ni saut de ligne, ni `=`, ni espace).
+pub fn valid_link_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_DNS_NAME
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+        && !name.starts_with(['.', '-'])
+        && !name.ends_with(['.', '-'])
+        && name.parse::<IpAddr>().is_err()
+        && matches!(
+            ServerName::try_from(name.to_string()),
+            Ok(ServerName::DnsName(_))
+        )
 }
 
 /// Lit [`ENV_FILE`] : absent, aucune variable ; illisible, trop long ou
@@ -219,24 +246,50 @@ pub fn key_mode_ok(mode: u32) -> bool {
     mode & 0o077 == 0
 }
 
-/// Lit `agent.key` ; sous Unix, refusee si son mode donne un acces au
-/// groupe ou aux autres (mode lu sur le fichier ouvert).
+/// Lit `agent.key` ; sous Unix, sans suivre de lien symbolique, et refusee
+/// si son mode donne un acces au groupe ou aux autres (mode lu sur le
+/// fichier ouvert).
 pub(crate) fn read_key(path: &Path) -> Result<Vec<u8>, IdentityError> {
+    read_key_owned(path, |_| true)
+}
+
+/// [`read_key`], et refusee si `owner_ok` rejette son proprietaire (UID lu
+/// sur le fichier ouvert ; ignore hors Unix).
+pub(crate) fn read_key_owned(
+    path: &Path,
+    owner_ok: impl Fn(u32) -> bool,
+) -> Result<Vec<u8>, IdentityError> {
     use std::io::Read;
+    #[cfg(unix)]
+    let mut file =
+        shared::owner::open_nofollow(path).map_err(|e| IdentityError::Read(KEY_FILE, e))?;
+    #[cfg(not(unix))]
     let mut file = std::fs::File::open(path).map_err(|e| IdentityError::Read(KEY_FILE, e))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = file
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = file
             .metadata()
-            .map_err(|e| IdentityError::Read(KEY_FILE, e))?
-            .permissions()
-            .mode()
-            & 0o7777;
+            .map_err(|e| IdentityError::Read(KEY_FILE, e))?;
+        if !meta.is_file() {
+            return Err(IdentityError::Read(
+                KEY_FILE,
+                std::io::Error::other("pas un fichier ordinaire"),
+            ));
+        }
+        let mode = meta.permissions().mode() & 0o7777;
         if !key_mode_ok(mode) {
             return Err(IdentityError::KeyMode(mode));
         }
+        if !owner_ok(meta.uid()) {
+            return Err(IdentityError::Read(
+                KEY_FILE,
+                std::io::Error::other("proprietaire inattendu"),
+            ));
+        }
     }
+    #[cfg(not(unix))]
+    let _ = owner_ok;
     let mut key = Vec::new();
     file.read_to_end(&mut key)
         .map_err(|e| IdentityError::Read(KEY_FILE, e))?;
@@ -651,6 +704,56 @@ mod tests {
         }
         let missing = std::env::temp_dir().join(format!("ciphera-no-env-{}", ServerId::new()));
         assert_eq!(read_env_file(&missing), Ok(Vec::new()));
+    }
+
+    /// `read_env_file` sur de vrais fichiers : lignes CRLF admises ; plus de
+    /// 4 Kio, UTF-8 invalide ou un dossier a la place du fichier : refus.
+    #[test]
+    fn env_file_is_read_from_disk_with_bounds() {
+        let dir = std::env::temp_dir().join(format!("ciphera-env-file-{}", ServerId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(ENV_FILE);
+        std::fs::write(
+            &path,
+            "CIPHERA_AGENT_ROLE=node\r\nCIPHERA_AGENT_SERVER_NAME=localhost\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_env_file(&path),
+            Ok(vec![
+                ("CIPHERA_AGENT_ROLE".into(), "node".into()),
+                ("CIPHERA_AGENT_SERVER_NAME".into(), "localhost".into()),
+            ])
+        );
+        let mut big = String::from("CIPHERA_AGENT_ROLE=node\n");
+        big.push_str(&"#".repeat(5000));
+        std::fs::write(&path, big).unwrap();
+        assert_eq!(read_env_file(&path), Err(ConfigError(ENV_FILE)));
+        std::fs::write(&path, b"CIPHERA_AGENT_ROLE=n\xffde\n").unwrap();
+        assert_eq!(read_env_file(&path), Err(ConfigError(ENV_FILE)));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(read_env_file(&path), Err(ConfigError(ENV_FILE)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `CIPHERA_AGENT_SERVER_NAME` (environnement ou `agent.env`) : nom DNS
+    /// valide des le demarrage, jamais une IP ni un texte arbitraire.
+    #[test]
+    fn server_name_is_validated_at_startup() {
+        const NAME: &str = "CIPHERA_AGENT_SERVER_NAME";
+        let long = "a".repeat(300);
+        for bad in ["203.0.113.7", "a b", "Localhost", "x\ny", long.as_str()] {
+            assert_eq!(
+                AgentConfig::from_lookup(lookup(&[(NAME, bad)])),
+                Err(ConfigError(NAME)),
+                "{bad:?}"
+            );
+        }
+        assert!(AgentConfig::from_lookup(lookup(&[(NAME, "link.example.com")])).is_ok());
+        for good in ["localhost", "a-1.b"] {
+            assert!(valid_link_name(good), "{good}");
+        }
     }
 
     #[test]
