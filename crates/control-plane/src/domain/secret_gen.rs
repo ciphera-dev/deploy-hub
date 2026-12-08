@@ -380,9 +380,13 @@ fn external(upper: &str, w: &[&str]) -> Option<Option<&'static str>> {
         }
         return Some(Some(usage));
     }
-    // OAuth 2 (`CLIENT_ID`, `CLIENT_SECRET`) et OAuth 1 (`CONSUMER_KEY`).
-    if (w.contains(&"CLIENT") || w.contains(&"CONSUMER")) && matches!(last, "ID" | "KEY" | "SECRET")
-    {
+    // OAuth 2 (`CLIENT_ID`, `CLIENT_SECRET`) et OAuth 1 (`CONSUMER_KEY`,
+    // `CONSUMER_SECRET`) ; pas un groupe de consommateurs Kafka ou RabbitMQ
+    // (`KAFKA_CONSUMER_GROUP_ID`, `CONSUMER_TAG_ID`).
+    let oauth2 = w.contains(&"CLIENT") && matches!(last, "ID" | "KEY" | "SECRET");
+    let oauth1 =
+        w.contains(&"CONSUMER") && !has(w, &["GROUP", "TAG"]) && matches!(last, "KEY" | "SECRET");
+    if oauth2 || oauth1 {
         return Some(Some(OAUTH));
     }
     if has(w, &["API", "APIKEY"]) && keyish(w) {
@@ -423,8 +427,10 @@ pub fn data_address(name: &str) -> bool {
 }
 
 /// Dernier mot d'un secret, pour les prefixes `JWT_`, `SESSION_`…
+/// (`SESSION_PASSWORD` d'iron-session : secret interne, pas le mot de passe
+/// d'un service).
 const SECRET_LAST_WORDS: &[&str] = &[
-    "SECRET", "SECRETS", "KEY", "KEYS", "SALT", "PEPPER", "TOKEN",
+    "SECRET", "SECRETS", "KEY", "KEYS", "SALT", "PEPPER", "TOKEN", "PASSWORD",
 ];
 
 /// Classe la variable `name`.
@@ -670,9 +676,18 @@ mod tests {
             "HASH_PEPPER",
             "APP_KEY",
             "MASTER_KEY",
+            // iron-session et semblables : secret interne, pas le mot de
+            // passe d'un service.
+            "SESSION_PASSWORD",
+            "COOKIE_PASSWORD",
         ] {
             assert_eq!(classify(name, NONE), Class::Generate, "{name}");
+            assert_eq!(classify(name, DB), Class::Generate, "{name}");
         }
+        assert_eq!(
+            default_spec("SESSION_PASSWORD"),
+            spec(SecretFormat::Alnum, 32)
+        );
     }
 
     #[test]
@@ -769,6 +784,11 @@ mod tests {
             "SESSION_ENCRYPT",
             "COOKIE_SAME_SITE",
             "CSRF_COOKIE_SECURE",
+            // Groupe de consommateurs (Kafka, RabbitMQ) : pas OAuth 1.
+            "KAFKA_CONSUMER_GROUP_ID",
+            "CONSUMER_GROUP_ID",
+            "RABBITMQ_CONSUMER_TAG_ID",
+            "CONSUMER_ID",
         ] {
             assert!(matches!(classify(name, NONE), Class::Ordinary(_)), "{name}");
             assert!(matches!(classify(name, DB), Class::Ordinary(_)), "{name}");

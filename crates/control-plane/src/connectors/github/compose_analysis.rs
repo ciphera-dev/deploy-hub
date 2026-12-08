@@ -928,6 +928,71 @@ fn collect_vars(doc: &Value, infra: &HashSet<&str>, vars: &mut BTreeMap<String, 
     }
 }
 
+/// Cles `environment` des services : fixees avec une valeur, ou passees sans
+/// valeur (`- CLE`, `CLE:` vide, `CLE=`), que l'environnement fournira.
+fn environment_keys(doc: &Value) -> (HashSet<String>, HashSet<String>) {
+    let (mut valued, mut bare) = (HashSet::new(), HashSet::new());
+    for (_, service) in services_of(doc) {
+        match service.get("environment") {
+            Some(Value::Object(env)) => {
+                for (k, v) in env {
+                    let empty = match v {
+                        Value::Null => true,
+                        Value::String(s) => s.is_empty(),
+                        _ => false,
+                    };
+                    (if empty { &mut bare } else { &mut valued }).insert(k.clone());
+                }
+            }
+            Some(Value::Array(list)) => {
+                for e in list.iter().filter_map(Value::as_str) {
+                    match e.split_once('=') {
+                        Some((k, v)) if !v.is_empty() => valued.insert(k.trim().to_string()),
+                        Some((k, _)) => bare.insert(k.trim().to_string()),
+                        None => bare.insert(e.trim().to_string()),
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+    (valued, bare)
+}
+
+/// L'adresse d'une base ou d'un service de donnees (`DATABASE_URL`,
+/// `REDIS_URL`…) sera saisie par l'utilisateur : elle contient alors le mot
+/// de passe, qu'il doit connaitre (une valeur generee n'est jamais
+/// reaffichee). C'est le cas quand le fichier la lit sans defaut
+/// (`${X}`, `${X:?}`, `${X:-}`), la passe sans valeur (`- X`, `X:` vide), ou
+/// quand `.env.example` la nomme (`env_file`), tant qu'aucun service ne la
+/// fixe avec une valeur : une adresse ecrite dans le fichier avec
+/// `${POSTGRES_PASSWORD}` dedans n'empeche pas la generation.
+fn address_to_provide(
+    doc: &Value,
+    vars: &BTreeMap<String, VarAcc>,
+    env_example: &[String],
+) -> bool {
+    let read = vars.iter().any(|(n, acc)| {
+        secret_gen::data_address(n)
+            && acc.forms.iter().any(|f| match f {
+                ComposeVarForm::RequiredNonEmpty
+                | ComposeVarForm::Required
+                | ComposeVarForm::Bare => true,
+                // Defaut vide (`${X:-}`) : rien ne remplace la saisie.
+                ComposeVarForm::Default => !acc.default_set,
+                ComposeVarForm::Alternative => false,
+            })
+    });
+    if read {
+        return true;
+    }
+    let (valued, bare) = environment_keys(doc);
+    env_example
+        .iter()
+        .chain(bare.iter())
+        .any(|n| secret_gen::data_address(n) && !valued.contains(n))
+}
+
 /// Ce que le fichier sait de toutes les variables (classement).
 struct ClassCtx<'a> {
     /// Le fichier definit un service qui garde des donnees.
@@ -2478,21 +2543,7 @@ pub fn analyze(
     collect_vars(doc, &data, &mut vars);
     let class_ctx = ClassCtx {
         infra_in_file: !data.is_empty(),
-        // Variables lues par le fichier seulement (pas `.env.example`), sans
-        // defaut : une adresse ecrite dans le fichier avec
-        // `${POSTGRES_PASSWORD}` dedans n'est pas une variable et n'empeche
-        // pas la generation.
-        address_to_provide: vars.iter().any(|(n, acc)| {
-            secret_gen::data_address(n)
-                && acc.forms.iter().any(|f| {
-                    matches!(
-                        f,
-                        ComposeVarForm::RequiredNonEmpty
-                            | ComposeVarForm::Required
-                            | ComposeVarForm::Bare
-                    )
-                })
-        }),
+        address_to_provide: address_to_provide(doc, &vars, &ctx.env_example),
         hints: &ctx.hints,
         port: recommended.and_then(|c| c.port),
     };
@@ -3436,6 +3487,88 @@ mod tests {
             var(&a, "POSTGRES_PASSWORD").class,
             ComposeVarClass::Generate
         );
+    }
+
+    /// C9 : adresse de la base donnee par `env_file` / `.env.example`
+    /// (aucun service ne la fixe) : a saisir, mot de passe pas genere.
+    #[test]
+    fn database_address_from_env_example_blocks_generation() {
+        let text = "services:
+  app:
+    image: example.com/app_a:1
+    env_file: .env
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+";
+        let ctx = Context {
+            env_example: vec!["DATABASE_URL".into(), "POSTGRES_PASSWORD".into()],
+            ..Context::default()
+        };
+        let a = analyze_text(text, "compose.yaml", &ctx).unwrap();
+        assert_eq!(var(&a, "POSTGRES_PASSWORD").class, ComposeVarClass::Provide);
+        assert_eq!(var(&a, "DATABASE_URL").class, ComposeVarClass::Provide);
+
+        // Adresse ecrite dans le fichier (mot de passe interpole) : le nom de
+        // `.env.example` ne compte pas, le mot de passe reste genere.
+        let text = "services:
+  app:
+    image: example.com/app_a:1
+    environment:
+      DATABASE_URL: postgres://app_a:${POSTGRES_PASSWORD}@db/app_a
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+";
+        let a = analyze_text(text, "compose.yaml", &ctx).unwrap();
+        assert_eq!(
+            var(&a, "POSTGRES_PASSWORD").class,
+            ComposeVarClass::Generate
+        );
+    }
+
+    /// C9 : adresse passee sans valeur (`environment: [DATABASE_URL]`,
+    /// `REDIS_URL:` vide) ou avec un defaut vide (`${DATABASE_URL:-}`) : a
+    /// saisir, mot de passe pas genere.
+    #[test]
+    fn database_address_without_value_blocks_generation() {
+        for app_env in [
+            "    environment:\n      - DATABASE_URL\n",
+            "    environment:\n      DATABASE_URL:\n",
+            "    environment:\n      DATABASE_URL: ${DATABASE_URL:-}\n",
+        ] {
+            let text = format!(
+                "services:
+  app:
+    image: example.com/app_a:1
+{app_env}  db:
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: ${{POSTGRES_PASSWORD:?}}
+"
+            );
+            let a = analyze_text(&text, "compose.yaml", &Context::default()).unwrap();
+            assert_eq!(
+                var(&a, "POSTGRES_PASSWORD").class,
+                ComposeVarClass::Provide,
+                "{app_env}"
+            );
+        }
+        // Redis : meme regle.
+        let text = "services:
+  app:
+    image: example.com/app_a:1
+    environment:
+      - REDIS_URL
+  redis:
+    image: redis:7
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?}
+";
+        let a = analyze_text(text, "compose.yaml", &Context::default()).unwrap();
+        assert_eq!(var(&a, "REDIS_PASSWORD").class, ComposeVarClass::Provide);
     }
 
     /// C9 : les reglages `JWT_*`, `CSRF_*`, `SESSION_*` ne sont pas generes.
