@@ -1076,11 +1076,13 @@ pub async fn server_of(conn: &mut PgConnection, environment: Uuid) -> sqlx::Resu
     local_server(conn).await
 }
 
-/// Serveur local (sinon le plus ancien serveur non revoque) : celui du
-/// panneau.
+/// Serveur local (sinon le plus ancien serveur ni revoque ni en drainage) :
+/// celui du panneau. Le serveur local ne se draine pas
+/// (`agents::servers::update`) : il reste toujours celui-ci.
 pub async fn local_server(conn: &mut PgConnection) -> sqlx::Result<Option<Uuid>> {
     sqlx::query_scalar(
-        "SELECT id FROM servers WHERE revoked_at IS NULL ORDER BY (kind = 'local') DESC, created_at LIMIT 1",
+        "SELECT id FROM servers WHERE revoked_at IS NULL AND draining_at IS NULL \
+         ORDER BY (kind = 'local') DESC, created_at LIMIT 1",
     )
     .fetch_optional(conn)
     .await

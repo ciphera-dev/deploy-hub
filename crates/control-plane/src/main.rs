@@ -92,8 +92,9 @@ enum AdminCommand {
     /// Liste les serveurs (une ligne par serveur, colonnes separees par des
     /// tabulations), en root.
     ListServers,
-    /// Revoque un serveur (definitif) : son agent est deconnecte par le
-    /// service en quelques secondes et ne peut plus se reconnecter.
+    /// Revoque un serveur distant (definitif ; le serveur local est
+    /// refuse) : son agent est deconnecte par le service en quelques
+    /// secondes et ne peut plus se reconnecter.
     RevokeAgent {
         /// Identifiant du serveur (UUID de son agent).
         id: String,

@@ -1,4 +1,26 @@
-//! Serveurs distants : jetons de jonction (proprietaire seulement).
+//! Serveurs : liste, detail, renommage, drainage, revocation, et jetons de
+//! jonction des serveurs distants (proprietaire seulement).
+//!
+//! - `GET /api/servers` (`Servers` lecture) : serveurs non revoques, le
+//!   local d'abord ; `?revoked=true` : seulement les revoques. `GET
+//!   /api/servers/{id}` : un serveur, revoque compris. Etat en ligne :
+//!   registre des agents (`is_connected`), jamais `last_seen_at`. Les champs
+//!   venus de `NodeInfo` (`hostname`, `os`, `kernel`, `arch`,
+//!   `agent_version`) sont des donnees de l'agent, nettoyees a l'ecriture
+//!   (`agents::servers::record_node_info`), rendues comme texte et jamais
+//!   utilisees ici pour une decision ; le role vient de `servers.role`.
+//! - `PATCH /api/servers/{id} { name?, draining? }` (`Servers` admin) :
+//!   `agents::servers::update` (memes regles de nom que les jetons, sous le
+//!   verrou des jetons). Le serveur local ne se renomme ni ne se draine
+//!   (409 `local_server`) : il porte le nom reserve `local`, et c'est lui
+//!   qui sert le panneau et, en tranche 1, le seul serveur qui recoit les
+//!   deploiements (le drainer les bloquerait tous).
+//! - `DELETE /api/servers/{id} { password, code? }` (proprietaire +
+//!   step-up) : `agents::servers::revoke` (commune avec `ciphera admin
+//!   revoke-agent`), connexion fermee tout de suite. Controles (404, 409
+//!   `local_server`, 409 `server_revoked`) avant le step-up : une demande
+//!   refusee ne coute aucun essai. Echec du step-up audite
+//!   `server.revoke.failure`.
 //!
 //! - `POST /api/servers/join-tokens { name, password, code? }` : cree un
 //!   jeton a usage unique valable 1 h (`agents::enroll`). Ordre : role
@@ -16,14 +38,19 @@
 //! - `GET /api/servers/join-tokens/{id}` : etat `pending`, `connecting`,
 //!   `ready` (avec `server_id`) ou `expired` ; jamais le jeton ni son hache.
 
-use api_types::servers::{CreatedJoinToken, JoinTokenState, JoinTokenStatus, NewJoinToken};
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, Path, State};
+use api_types::servers::{
+    CreatedJoinToken, JoinTokenState, JoinTokenStatus, NewJoinToken, RevokeServer, Server,
+    ServerKind, ServerRole, ServerStatus, UpdateServer,
+};
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use serde::Deserialize;
 use shared::error::ApiError;
+use shared::ids::ServerId;
 use sqlx::PgConnection;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -31,18 +58,319 @@ use zeroize::Zeroizing;
 use super::client_ip::ClientIp;
 use super::settings::{Admin, owner_only};
 use crate::agents::enroll::{self, LinkRefusal, NameError};
+use crate::agents::servers::{self, Changes, ManageError, Revocation};
 use crate::auth::internal;
 use crate::auth::step_up::{self, StepUp};
+use crate::authz::{Require, lvl, res};
 use crate::state::AppState;
 
 const MAX_BODY: usize = 4 * 1024;
+/// Serveurs rendus au plus par la liste.
+const MAX_SERVERS: i64 = 500;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route("/api/servers", get(list))
+        .route(
+            "/api/servers/{id}",
+            get(detail).patch(update).delete(revoke),
+        )
         .route("/api/servers/join-tokens", post(create))
         .route("/api/servers/join-tokens/{id}", get(status))
         .layer(DefaultBodyLimit::max(MAX_BODY))
 }
+
+// --- Serveurs -------------------------------------------------------------
+
+fn server_not_found() -> ApiError {
+    ApiError::new(404, "not_found", "Serveur introuvable.")
+}
+
+fn manage_error(e: ManageError) -> ApiError {
+    match e {
+        ManageError::NotFound => server_not_found(),
+        ManageError::LocalServer => ApiError::new(
+            409,
+            "local_server",
+            "Le serveur local fait tourner le panneau : il ne se révoque, ne se renomme ni ne se \
+             met en drainage.",
+        ),
+        ManageError::Revoked => ApiError::new(
+            409,
+            "server_revoked",
+            "Ce serveur est révoqué : il ne peut plus être modifié.",
+        ),
+        ManageError::NameTaken => ApiError::new(
+            409,
+            enroll::CreateRefusal::NameTaken.code(),
+            enroll::CreateRefusal::NameTaken.explanation(),
+        ),
+        ManageError::Db(e) => internal("serveurs", e),
+    }
+}
+
+/// Date en RFC 3339 (UTC, millisecondes).
+const TS: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'";
+
+/// Ligne `servers` rendue par l'API.
+#[derive(sqlx::FromRow)]
+struct Row {
+    id: Uuid,
+    name: String,
+    kind: String,
+    role: String,
+    address: Option<String>,
+    hostname: Option<String>,
+    os: Option<String>,
+    kernel: Option<String>,
+    arch: Option<String>,
+    agent_version: Option<String>,
+    proto_version: Option<i32>,
+    last_seen_at: Option<String>,
+    created_at: String,
+    draining: bool,
+    revoked_at: Option<String>,
+}
+
+/// Selection des serveurs.
+enum Which {
+    Active,
+    Revoked,
+    One(Uuid),
+}
+
+async fn rows(state: &AppState, which: Which) -> Result<Vec<Row>, ApiError> {
+    let filter = match which {
+        Which::Active => "revoked_at IS NULL",
+        Which::Revoked => "revoked_at IS NOT NULL",
+        Which::One(_) => "id = $2",
+    };
+    let sql = format!(
+        "SELECT id, name, kind, role, address, hostname, os, kernel, arch, agent_version, \
+                proto_version, \
+                to_char(last_seen_at AT TIME ZONE 'UTC', {TS}) AS last_seen_at, \
+                to_char(created_at AT TIME ZONE 'UTC', {TS}) AS created_at, \
+                draining_at IS NOT NULL AS draining, \
+                to_char(revoked_at AT TIME ZONE 'UTC', {TS}) AS revoked_at \
+         FROM servers WHERE {filter} \
+         ORDER BY (kind = 'local') DESC, created_at, name, id LIMIT $1"
+    );
+    let mut query = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(sql)).bind(MAX_SERVERS);
+    if let Which::One(id) = which {
+        query = query.bind(id);
+    }
+    query
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| internal("liste des serveurs", e))
+}
+
+fn rfc3339(unix: i64) -> Option<String> {
+    jiff::Timestamp::from_second(unix)
+        .ok()
+        .map(|t| t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
+}
+
+/// Serveur de l'API : etat en ligne, version de l'agent et certificat
+/// lus dans le registre des agents.
+fn to_server(state: &AppState, r: Row) -> Server {
+    let id = ServerId(r.id);
+    let online = state.agents.is_connected(id);
+    let revoked = r.revoked_at.is_some();
+    let status = if revoked {
+        ServerStatus::Revoked
+    } else if r.draining {
+        ServerStatus::Draining
+    } else if online {
+        ServerStatus::Online
+    } else {
+        ServerStatus::Offline
+    };
+    let proto_version = r.proto_version.and_then(|v| u16::try_from(v).ok());
+    Server {
+        id: r.id.to_string(),
+        name: r.name,
+        kind: if r.kind == "local" {
+            ServerKind::Local
+        } else {
+            ServerKind::Remote
+        },
+        role: if r.role == "control" {
+            ServerRole::Control
+        } else {
+            ServerRole::Node
+        },
+        status,
+        online,
+        address: r.address,
+        hostname: r.hostname,
+        os: r.os,
+        kernel: r.kernel,
+        arch: r.arch,
+        agent_version: r.agent_version,
+        proto_version,
+        last_seen_at: r.last_seen_at,
+        created_at: r.created_at,
+        draining: r.draining,
+        revoked_at: r.revoked_at,
+        cert_expires_at: state.agents.cert_not_after(id).and_then(rfc3339),
+        link_error: state.agents.link_error(id).filter(|_| !online),
+        outdated_agent: proto_version.is_some_and(|v| v < proto::PROTO_VERSION),
+    }
+}
+
+fn parse_id(raw: &str) -> Result<Uuid, ApiError> {
+    Uuid::parse_str(raw).map_err(|_| server_not_found())
+}
+
+async fn one(state: &AppState, id: Uuid) -> Result<Server, ApiError> {
+    rows(state, Which::One(id))
+        .await?
+        .into_iter()
+        .next()
+        .map(|r| to_server(state, r))
+        .ok_or_else(server_not_found)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListQuery {
+    #[serde(default)]
+    revoked: bool,
+}
+
+/// `GET /api/servers`
+async fn list(
+    State(state): State<AppState>,
+    _auth: Require<res::Servers, lvl::Read>,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let Query(q) = query
+        .map_err(|_| ApiError::new(422, "validation_failed", "Paramètre invalide (revoked)."))?;
+    let which = if q.revoked {
+        Which::Revoked
+    } else {
+        Which::Active
+    };
+    let list: Vec<Server> = rows(&state, which)
+        .await?
+        .into_iter()
+        .map(|r| to_server(&state, r))
+        .collect();
+    Ok(Json(list).into_response())
+}
+
+/// `GET /api/servers/{id}`
+async fn detail(
+    State(state): State<AppState>,
+    _auth: Require<res::Servers, lvl::Read>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let id = parse_id(&id)?;
+    Ok(Json(one(&state, id).await?).into_response())
+}
+
+/// `PATCH /api/servers/{id}`
+async fn update(
+    State(state): State<AppState>,
+    auth: Require<res::Servers, lvl::Admin>,
+    Path(id): Path<String>,
+    body: Result<Json<UpdateServer>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let invalid = || ApiError::new(422, "validation_failed", "Nom ou drainage attendu.");
+    let Json(input) = body.map_err(|_| invalid())?;
+    if input.name.is_none() && input.draining.is_none() {
+        return Err(invalid());
+    }
+    let name = input
+        .name
+        .as_deref()
+        .map(enroll::clean_server_name)
+        .transpose()
+        .map_err(|e: NameError| ApiError::new(422, "validation_failed", e.explanation()))?;
+    let id = parse_id(&id)?;
+    let changes = Changes {
+        name,
+        draining: input.draining,
+    };
+    servers::update(&state.db, ServerId(id), auth.user.id, &changes)
+        .await
+        .map_err(manage_error)?;
+    Ok(Json(one(&state, id).await?).into_response())
+}
+
+/// `DELETE /api/servers/{id}` : revocation.
+async fn revoke(
+    State(state): State<AppState>,
+    auth: Admin,
+    ClientIp(ip): ClientIp,
+    Path(id): Path<String>,
+    body: Result<Json<RevokeServer>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let actor = owner_only(&auth)?;
+    let Json(input) = body.map_err(|_| {
+        ApiError::new(
+            422,
+            "validation_failed",
+            "Mot de passe requis pour révoquer un serveur.",
+        )
+    })?;
+    let id = parse_id(&id)?;
+    // Controles avant le step-up (aucun essai consomme) ; refaits sous
+    // verrou par `servers::revoke`.
+    let found: Option<(bool, bool)> =
+        sqlx::query_as("SELECT kind = 'local', revoked_at IS NOT NULL FROM servers WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| internal("lecture du serveur", e))?;
+    match found {
+        None => return Err(server_not_found()),
+        Some((true, _)) => return Err(manage_error(ManageError::LocalServer)),
+        Some((_, true)) => return Err(manage_error(ManageError::Revoked)),
+        Some(_) => {}
+    }
+    let proof = match step_up::verify(
+        &state,
+        &auth.user,
+        ip,
+        input.password,
+        input.code,
+        "server.revoke.failure",
+    )
+    .await?
+    {
+        StepUp::Verified(proof) => proof,
+        StepUp::Limited(response) => return Ok(response),
+    };
+    // Code consomme et tentatives validees d'abord, dans leur transaction
+    // (un code rejoue est refuse ici, sans rien revoquer) ; la revocation a
+    // la sienne, qui deconnecte l'agent apres validation.
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| internal("transaction de revocation", e))?;
+    proof.commit(&mut tx).await?;
+    tx.commit()
+        .await
+        .map_err(|e| internal("transaction de revocation", e))?;
+    match servers::revoke(
+        &state.db,
+        Some(&state.agents),
+        ServerId(id),
+        Some(actor),
+        "server.revoke",
+    )
+    .await
+    {
+        Ok(Revocation::Revoked) => Ok(StatusCode::NO_CONTENT.into_response()),
+        Ok(Revocation::AlreadyRevoked) => Err(manage_error(ManageError::Revoked)),
+        Err(e) => Err(manage_error(e)),
+    }
+}
+
+// --- Jetons de jonction ---------------------------------------------------
 
 fn token_not_found() -> ApiError {
     ApiError::new(404, "not_found", "Jeton de jonction introuvable.")

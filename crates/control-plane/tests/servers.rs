@@ -1181,3 +1181,708 @@ fn cli_server_commands_require_root() {
         assert!(err.contains("se lance en root"), "{args:?} : {err}");
     }
 }
+
+// --- Liste, detail, renommage, drainage, revocation (tache 11) -------------
+
+const SERVERS: &str = "/api/servers";
+
+/// Serveur local insere directement (nom `local`, role `control`).
+async fn insert_local(state: &AppState) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO servers (id, name, kind, cert_fingerprint, address, proto_version) \
+         VALUES ($1, 'local', 'local', $2, '127.0.0.1', $3)",
+    )
+    .bind(id)
+    .bind(id.to_string())
+    .bind(i32::from(proto::PROTO_VERSION))
+    .execute(&state.db)
+    .await
+    .unwrap();
+    id
+}
+
+async fn server_column<T>(state: &AppState, id: Uuid, column: &str) -> T
+where
+    T: for<'r> sqlx::Decode<'r, sqlx::Postgres> + sqlx::Type<sqlx::Postgres> + Send + Unpin,
+{
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT {column} FROM servers WHERE id = $1"
+    )))
+    .bind(id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap()
+}
+
+fn server(list: &Value, id: Uuid) -> &Value {
+    list.as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == id.to_string())
+        .unwrap_or_else(|| panic!("serveur {id} absent : {list}"))
+}
+
+#[tokio::test]
+async fn list_shows_local_and_remote_with_status() {
+    let inst = instance().await;
+    let state = &inst.state;
+    let local = insert_local(state).await;
+    let online = insert_server(state, "noeud-1").await;
+    sqlx::query(
+        "UPDATE servers SET address = '198.51.100.20', proto_version = $2, hostname = 'h1', \
+         os = 'Debian 13', kernel = '6.12', arch = 'x86_64', agent_version = '0.2.0', \
+         last_seen_at = now(), created_at = now() + interval '1 second' WHERE id = $1",
+    )
+    .bind(online)
+    .bind(i32::from(proto::PROTO_VERSION))
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let _rx = state.agents.attach_channel(shared::ids::ServerId(online));
+    // Hors ligne malgre un `last_seen_at` recent : l'etat vient du registre.
+    let old = insert_server(state, "noeud-2").await;
+    sqlx::query(
+        "UPDATE servers SET proto_version = 6, last_seen_at = now(), \
+         created_at = now() + interval '2 seconds' WHERE id = $1",
+    )
+    .bind(old)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let draining = insert_server(state, "noeud-3").await;
+    sqlx::query(
+        "UPDATE servers SET draining_at = now(), created_at = now() + interval '3 seconds' WHERE id = $1",
+    )
+    .bind(draining)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let revoked = insert_server(state, "noeud-4").await;
+    sqlx::query("UPDATE servers SET revoked_at = now() WHERE id = $1")
+        .bind(revoked)
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+    let viewer = login(state, "viewer").await;
+    let r = send(state, &viewer, "GET", SERVERS, None).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let list = r.json();
+    let ids: Vec<&str> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            local.to_string(),
+            online.to_string(),
+            old.to_string(),
+            draining.to_string()
+        ],
+        "local d'abord, revoques a part"
+    );
+    let l = server(&list, local);
+    assert_eq!(l["name"], "local");
+    assert_eq!(l["kind"], "local");
+    assert_eq!(l["role"], "control");
+    assert_eq!(l["status"], "offline");
+    assert_eq!(l["online"], false);
+    assert_eq!(l["address"], "127.0.0.1");
+    assert_eq!(l["hostname"], Value::Null);
+    assert_eq!(l["outdated_agent"], false);
+    let o = server(&list, online);
+    assert_eq!(o["kind"], "remote");
+    assert_eq!(o["role"], "node");
+    assert_eq!(o["status"], "online");
+    assert_eq!(o["online"], true);
+    assert_eq!(o["hostname"], "h1");
+    assert_eq!(o["os"], "Debian 13");
+    assert_eq!(o["kernel"], "6.12");
+    assert_eq!(o["arch"], "x86_64");
+    assert_eq!(o["agent_version"], "0.2.0");
+    assert_eq!(o["proto_version"], proto::PROTO_VERSION);
+    assert_eq!(o["draining"], false);
+    assert_eq!(o["outdated_agent"], false);
+    assert!(o["last_seen_at"].is_string() && o["created_at"].is_string());
+    assert_eq!(o["revoked_at"], Value::Null);
+    let v6 = server(&list, old);
+    assert_eq!(v6["status"], "offline");
+    assert_eq!(v6["outdated_agent"], true);
+    let d = server(&list, draining);
+    assert_eq!(d["status"], "draining");
+    assert_eq!(d["draining"], true);
+    assert_eq!(d["proto_version"], Value::Null);
+    assert_eq!(
+        d["outdated_agent"], false,
+        "version inconnue : pas de verdict"
+    );
+
+    let r = send(
+        state,
+        &viewer,
+        "GET",
+        &format!("{SERVERS}?revoked=true"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let list = r.json();
+    assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+    let rv = server(&list, revoked);
+    assert_eq!(rv["status"], "revoked");
+    assert!(rv["revoked_at"].is_string());
+
+    let bad = send(state, &viewer, "GET", &format!("{SERVERS}?x=1"), None).await;
+    assert_eq!(bad.status, 422, "{}", bad.raw);
+
+    // Detail : tout serveur, revoque compris ; inconnu ou mal forme : 404.
+    let r = send(state, &viewer, "GET", &format!("{SERVERS}/{online}"), None).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(r.json()["name"], "noeud-1");
+    let r = send(state, &viewer, "GET", &format!("{SERVERS}/{revoked}"), None).await;
+    assert_eq!(r.json()["status"], "revoked");
+    for id in [Uuid::new_v4().to_string(), "pas-un-uuid".into()] {
+        let r = send(state, &viewer, "GET", &format!("{SERVERS}/{id}"), None).await;
+        assert_eq!(r.status, 404, "{}", r.raw);
+    }
+}
+
+#[tokio::test]
+async fn viewer_reads_but_cannot_rename() {
+    let inst = instance().await;
+    let state = &inst.state;
+    let id = insert_server(state, "noeud-1").await;
+    let viewer = login(state, "viewer").await;
+    let path = format!("{SERVERS}/{id}");
+    assert_eq!(send(state, &viewer, "GET", SERVERS, None).await.status, 200);
+    assert_eq!(send(state, &viewer, "GET", &path, None).await.status, 200);
+    for body in [json!({ "name": "autre" }), json!({ "draining": true })] {
+        let r = send(state, &viewer, "PATCH", &path, Some(body)).await;
+        assert_eq!(r.status, 403, "{}", r.raw);
+    }
+    let r = send(
+        state,
+        &viewer,
+        "DELETE",
+        &path,
+        Some(json!({ "password": PASSWORD })),
+    )
+    .await;
+    assert_eq!(r.status, 403, "{}", r.raw);
+    let name: String = server_column(state, id, "name").await;
+    assert_eq!(name, "noeud-1");
+    let drained: Option<String> = server_column(state, id, "draining_at::text").await;
+    assert!(drained.is_none());
+    let revoked: Option<String> = server_column(state, id, "revoked_at::text").await;
+    assert!(revoked.is_none());
+}
+
+#[tokio::test]
+async fn admin_renames_and_drains_but_cannot_revoke() {
+    let inst = instance().await;
+    let state = &inst.state;
+    let id = insert_server(state, "noeud-1").await;
+    let path = format!("{SERVERS}/{id}");
+    for role in ["admin", "ops"] {
+        let s = login(state, role).await;
+        let new_name = format!("noeud-{role}");
+        let r = send(state, &s, "PATCH", &path, Some(json!({ "name": new_name }))).await;
+        assert_eq!(r.status, 200, "{role} : {}", r.raw);
+        assert_eq!(r.json()["name"], new_name.as_str());
+        let r = send(state, &s, "PATCH", &path, Some(json!({ "draining": true }))).await;
+        assert_eq!(r.status, 200, "{role} : {}", r.raw);
+        assert_eq!(r.json()["draining"], true);
+        assert_eq!(r.json()["status"], "draining");
+        let r = send(
+            state,
+            &s,
+            "PATCH",
+            &path,
+            Some(json!({ "draining": false })),
+        )
+        .await;
+        assert_eq!(r.json()["draining"], false);
+        let r = send(
+            state,
+            &s,
+            "DELETE",
+            &path,
+            Some(json!({ "password": PASSWORD })),
+        )
+        .await;
+        assert_eq!(r.status, 403, "{role} : {}", r.raw);
+    }
+    let developer = login(state, "developer").await;
+    let r = send(
+        state,
+        &developer,
+        "PATCH",
+        &path,
+        Some(json!({ "draining": true })),
+    )
+    .await;
+    assert_eq!(r.status, 403, "{}", r.raw);
+    assert_eq!(
+        count(
+            state,
+            "SELECT count(*) FROM audit_events WHERE action = 'server.rename'"
+        )
+        .await,
+        2
+    );
+    assert_eq!(
+        count(
+            state,
+            "SELECT count(*) FROM audit_events WHERE action = 'server.drain'"
+        )
+        .await,
+        2
+    );
+    assert_eq!(
+        count(
+            state,
+            "SELECT count(*) FROM audit_events WHERE action = 'server.undrain'"
+        )
+        .await,
+        2
+    );
+    let revoked: Option<String> = server_column(state, id, "revoked_at::text").await;
+    assert!(revoked.is_none());
+    // Corps vide, champ inconnu, revocation par PATCH : 422.
+    let admin = login(state, "admin").await;
+    for body in [
+        json!({}),
+        json!({ "name": "x", "revoked": true }),
+        json!({ "draining": "oui" }),
+    ] {
+        let r = send(state, &admin, "PATCH", &path, Some(body.clone())).await;
+        assert_eq!(r.status, 422, "{body} : {}", r.raw);
+    }
+}
+
+#[tokio::test]
+async fn owner_needs_step_up_to_revoke() {
+    let inst = instance().await;
+    let state = &inst.state;
+    let id = insert_server(state, "noeud-1").await;
+    let path = format!("{SERVERS}/{id}");
+    let owner = login(state, "owner").await;
+    let r = send(state, &owner, "DELETE", &path, None).await;
+    assert_eq!(r.status, 422, "{}", r.raw);
+    let r = send(state, &owner, "DELETE", &path, Some(json!({}))).await;
+    assert_eq!(r.status, 422, "{}", r.raw);
+    let r = send(
+        state,
+        &owner,
+        "DELETE",
+        &path,
+        Some(json!({ "password": "mauvais mot de passe" })),
+    )
+    .await;
+    assert_eq!(r.status, 401, "{}", r.raw);
+    assert_eq!(r.code(), "invalid_credentials");
+    let revoked: Option<String> = server_column(state, id, "revoked_at::text").await;
+    assert!(revoked.is_none());
+    assert_eq!(
+        count(
+            state,
+            "SELECT count(*) FROM audit_events WHERE action = 'server.revoke.failure'"
+        )
+        .await,
+        1
+    );
+    let r = send(
+        state,
+        &owner,
+        "DELETE",
+        &path,
+        Some(json!({ "password": PASSWORD })),
+    )
+    .await;
+    assert_eq!(r.status, 204, "{}", r.raw);
+    let revoked: Option<String> = server_column(state, id, "revoked_at::text").await;
+    assert!(revoked.is_some());
+    // Deja revoque : 409, sans step-up ni nouvel audit.
+    let r = send(
+        state,
+        &owner,
+        "DELETE",
+        &path,
+        Some(json!({ "password": PASSWORD })),
+    )
+    .await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.code(), "server_revoked");
+    // Inconnu : 404.
+    let r = send(
+        state,
+        &owner,
+        "DELETE",
+        &format!("{SERVERS}/{}", Uuid::new_v4()),
+        Some(json!({ "password": PASSWORD })),
+    )
+    .await;
+    assert_eq!(r.status, 404, "{}", r.raw);
+}
+
+#[tokio::test]
+async fn revoke_disconnects_immediately_and_keeps_the_row() {
+    let inst = instance().await;
+    let state = &inst.state;
+    let id = insert_server(state, "noeud-1").await;
+    sqlx::query("UPDATE servers SET hostname = 'h1', address = '198.51.100.20' WHERE id = $1")
+        .bind(id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let sid = shared::ids::ServerId(id);
+    let mut rx = state.agents.attach_channel(sid);
+    assert!(state.agents.is_connected(sid));
+    let owner = login(state, "owner").await;
+    let r = send(
+        state,
+        &owner,
+        "DELETE",
+        &format!("{SERVERS}/{id}"),
+        Some(json!({ "password": PASSWORD })),
+    )
+    .await;
+    assert_eq!(r.status, 204, "{}", r.raw);
+    // Immediat : sans attendre la relecture periodique des revocations.
+    assert!(!state.agents.is_connected(sid));
+    assert!(rx.recv().await.is_none(), "file de l'agent fermee");
+    // Ligne gardee, avec son historique.
+    let (name, hostname, revoked): (String, Option<String>, bool) =
+        sqlx::query_as("SELECT name, hostname, revoked_at IS NOT NULL FROM servers WHERE id = $1")
+            .bind(id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        (name.as_str(), hostname.as_deref(), revoked),
+        ("noeud-1", Some("h1"), true)
+    );
+    let (actor, detail): (Option<Uuid>, Value) =
+        sqlx::query_as("SELECT actor_id, detail FROM audit_events WHERE action = 'server.revoke'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert!(actor.is_some());
+    assert_eq!(detail["server_id"], id.to_string());
+    assert_eq!(detail["name"], "noeud-1");
+    // Plus dans la liste, mais dans celle des revoques ; le nom est libere.
+    let list = send(state, &owner, "GET", SERVERS, None).await.json();
+    assert!(list.as_array().unwrap().is_empty(), "{list}");
+    let list = send(
+        state,
+        &owner,
+        "GET",
+        &format!("{SERVERS}?revoked=true"),
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(server(&list, id)["status"], "revoked");
+    let mut conn = state.db.acquire().await.unwrap();
+    assert!(!enroll::name_taken(&mut conn, "noeud-1").await.unwrap());
+    drop(conn);
+    // Un serveur revoque ne se renomme ni ne se draine.
+    let admin = login(state, "admin").await;
+    for body in [json!({ "name": "autre" }), json!({ "draining": true })] {
+        let r = send(
+            state,
+            &admin,
+            "PATCH",
+            &format!("{SERVERS}/{id}"),
+            Some(body),
+        )
+        .await;
+        assert_eq!(r.status, 409, "{}", r.raw);
+        assert_eq!(r.code(), "server_revoked");
+    }
+}
+
+#[tokio::test]
+async fn local_server_cannot_be_revoked() {
+    let inst = instance().await;
+    let state = &inst.state;
+    let local = insert_local(state).await;
+    let path = format!("{SERVERS}/{local}");
+    let owner = login(state, "owner").await;
+    let r = send(
+        state,
+        &owner,
+        "DELETE",
+        &path,
+        Some(json!({ "password": PASSWORD })),
+    )
+    .await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.code(), "local_server");
+    // Ni renomme ni draine : il porte le nom reserve et sert le panneau.
+    for body in [json!({ "name": "panneau" }), json!({ "draining": true })] {
+        let r = send(state, &owner, "PATCH", &path, Some(body)).await;
+        assert_eq!(r.status, 409, "{}", r.raw);
+        assert_eq!(r.code(), "local_server");
+    }
+    let (name, drained, revoked): (String, bool, bool) = sqlx::query_as(
+        "SELECT name, draining_at IS NOT NULL, revoked_at IS NOT NULL FROM servers WHERE id = $1",
+    )
+    .bind(local)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!((name.as_str(), drained, revoked), ("local", false, false));
+    // Ligne de commande : meme refus (fonction partagee).
+    let err = admin::revoke_agent(&state.db, shared::ids::ServerId(local))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("local"), "{err}");
+    assert_eq!(
+        count(
+            state,
+            "SELECT count(*) FROM audit_events WHERE action LIKE 'server.revoke%'"
+        )
+        .await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn draining_server_is_not_picked() {
+    use control_plane::domain::deployments::orchestrator::pick_server;
+    use control_plane::domain::domains::local_server;
+    let inst = instance().await;
+    let state = &inst.state;
+    // Sans serveur local : le plus ancien serveur non revoque et non draine.
+    let first = insert_server(state, "noeud-1").await;
+    let second = insert_server(state, "noeud-2").await;
+    sqlx::query("UPDATE servers SET created_at = now() + interval '1 second' WHERE id = $1")
+        .bind(second)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let mut conn = state.db.acquire().await.unwrap();
+    assert_eq!(pick_server(&mut conn).await.unwrap(), Some(first));
+    assert_eq!(local_server(&mut conn).await.unwrap(), Some(first));
+    drop(conn);
+    let admin = login(state, "admin").await;
+    let r = send(
+        state,
+        &admin,
+        "PATCH",
+        &format!("{SERVERS}/{first}"),
+        Some(json!({ "draining": true })),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let mut conn = state.db.acquire().await.unwrap();
+    assert_eq!(pick_server(&mut conn).await.unwrap(), Some(second));
+    assert_eq!(local_server(&mut conn).await.unwrap(), Some(second));
+    sqlx::query("UPDATE servers SET draining_at = now() WHERE id = $1")
+        .bind(second)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(pick_server(&mut conn).await.unwrap(), None);
+    // Le serveur local passe toujours en premier (il ne se draine pas).
+    drop(conn);
+    let local = insert_local(state).await;
+    let mut conn = state.db.acquire().await.unwrap();
+    assert_eq!(pick_server(&mut conn).await.unwrap(), Some(local));
+    assert_eq!(local_server(&mut conn).await.unwrap(), Some(local));
+}
+
+#[tokio::test]
+async fn rename_refuses_duplicate_name() {
+    let inst = instance().await;
+    let state = &inst.state;
+    let _a = insert_server(state, "noeud-1").await;
+    let b = insert_server(state, "noeud-2").await;
+    let gone = insert_server(state, "ancien").await;
+    sqlx::query("UPDATE servers SET revoked_at = now() WHERE id = $1")
+        .bind(gone)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    insert_token(state, "en-attente", "").await;
+    let admin = login(state, "admin").await;
+    let path = format!("{SERVERS}/{b}");
+    let rename = |name: &str| json!({ "name": name });
+    // Pris par un serveur actif (casse ignoree) ou un jeton en attente.
+    for taken in ["noeud-1", "NOEUD-1", "en-attente"] {
+        let r = send(state, &admin, "PATCH", &path, Some(rename(taken))).await;
+        assert_eq!(r.status, 409, "{taken} : {}", r.raw);
+        assert_eq!(r.code(), "name_taken");
+    }
+    // Invalide ou reserve : 422.
+    for bad in ["local", "Local", "", "a b", "-x", &"a".repeat(65)] {
+        let r = send(state, &admin, "PATCH", &path, Some(rename(bad))).await;
+        assert_eq!(r.status, 422, "{bad:?} : {}", r.raw);
+    }
+    let name: String = server_column(state, b, "name").await;
+    assert_eq!(name, "noeud-2");
+    // Nom d'un serveur revoque : libre. Sa propre casse : permis.
+    let r = send(state, &admin, "PATCH", &path, Some(rename(" ancien "))).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(r.json()["name"], "ancien");
+    let r = send(state, &admin, "PATCH", &path, Some(rename("Ancien"))).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let detail: Value = sqlx::query_scalar(
+        "SELECT detail FROM audit_events WHERE action = 'server.rename' ORDER BY at DESC LIMIT 1",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(detail["server_id"], b.to_string());
+    assert_eq!(detail["from"], "ancien");
+    assert_eq!(detail["to"], "Ancien");
+    // Un jeton ne peut plus prendre le nom.
+    let mut conn = state.db.acquire().await.unwrap();
+    assert!(enroll::name_taken(&mut conn, "ANCIEN").await.unwrap());
+}
+
+/// Agent distant connecte par le vrai lien QUIC + mTLS, revoque par le
+/// panneau : connexion fermee aussitot, puis toute reconnexion avec le meme
+/// certificat (toujours valide cryptographiquement) est refusee a
+/// l'authentification du lien (`UNAUTHORIZED`), avant tout `Hello`.
+#[tokio::test]
+async fn revoked_agent_cannot_reconnect() {
+    use control_plane::agents::transport;
+    use proto::{AgentToControl, ControlToAgent, PROTO_VERSION, codec, error_code};
+    use quinn::ConnectionError;
+    use shared::ids::ServerId;
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    let inst = instance().await;
+    let state = &inst.state;
+    let ca = pki::Ca::generate("instance").unwrap();
+    let mut server_cert = ca.issue_server_cert(&["localhost".into()]).unwrap();
+    let tls = transport::LinkTls {
+        ca_cert_pem: ca.cert_pem().to_string(),
+        cert_pem: server_cert.cert_pem.clone(),
+        key_pem: server_cert.key_pem.take().unwrap(),
+    };
+    let endpoint = transport::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        transport::server_config(&tls).unwrap(),
+    )
+    .unwrap();
+    let addr = endpoint.local_addr().unwrap();
+    tokio::spawn(transport::serve(
+        endpoint.clone(),
+        state.agents.clone(),
+        state.db.clone(),
+    ));
+
+    let id = ServerId::new();
+    let key = pki::AgentKey::generate().unwrap();
+    let cert = ca.issue_agent_cert(id, key.public_key_der()).unwrap();
+    let identity = ciphera_agent::config::Identity::from_pem(
+        cert.cert_pem.as_bytes(),
+        key.key_pem().as_bytes(),
+        ca.cert_pem().as_bytes(),
+    )
+    .unwrap();
+    let fingerprint = pki::fingerprint_sha256(&pki::der_from_pem(&cert.cert_pem).unwrap());
+    sqlx::query(
+        "INSERT INTO servers (id, name, kind, role, cert_fingerprint) \
+         VALUES ($1, 'noeud-1', 'remote', 'node', $2)",
+    )
+    .bind(id)
+    .bind(&fingerprint)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let client = ciphera_agent::transport::client_config(&identity).unwrap();
+    let hello = AgentToControl::Hello {
+        version: PROTO_VERSION,
+        agent_id: id,
+    };
+
+    // Connexion : Hello accepte, agent inscrit.
+    let agent = ciphera_agent::transport::client_endpoint(addr).unwrap();
+    let conn = tokio::time::timeout(
+        WAIT,
+        agent
+            .connect_with(client.clone(), addr, "localhost")
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (mut send_s, mut recv_s) = conn.open_bi().await.unwrap();
+    codec::write_frame(&mut send_s, &hello).await.unwrap();
+    let reply = tokio::time::timeout(WAIT, codec::read_frame::<_, ControlToAgent>(&mut recv_s))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(reply, Some(ControlToAgent::Hello { .. })),
+        "{reply:?}"
+    );
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !state.agents.is_connected(id) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "agent jamais inscrit"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // Revocation par le panneau : fermee tout de suite (sans relecture
+    // periodique des revocations).
+    let owner = login(state, "owner").await;
+    let r = send(
+        state,
+        &owner,
+        "DELETE",
+        &format!("{SERVERS}/{id}"),
+        Some(json!({ "password": PASSWORD })),
+    )
+    .await;
+    assert_eq!(r.status, 204, "{}", r.raw);
+    assert!(!state.agents.is_connected(id));
+    tokio::time::timeout(WAIT, conn.closed())
+        .await
+        .expect("connexion fermee par le plan de controle");
+
+    // Reconnexion avec le meme certificat : refusee.
+    let again = ciphera_agent::transport::client_endpoint(addr).unwrap();
+    let outcome = async {
+        let conn = again
+            .connect_with(client, addr, "localhost")
+            .ok()?
+            .await
+            .ok()?;
+        let attempt = async {
+            let (mut s, mut r) = conn.open_bi().await.ok()?;
+            codec::write_frame(&mut s, &hello).await.ok()?;
+            codec::read_frame::<_, ControlToAgent>(&mut r).await.ok()?
+        };
+        let reply = tokio::time::timeout(WAIT, attempt).await.ok().flatten();
+        Some((reply, tokio::time::timeout(WAIT, conn.closed()).await.ok()))
+    };
+    let (reply, closed) = tokio::time::timeout(WAIT * 3, outcome)
+        .await
+        .expect("delai depasse")
+        .expect("poignee de main TLS attendue (refus applicatif)");
+    assert!(
+        reply.is_none(),
+        "Hello repondu a un agent revoque : {reply:?}"
+    );
+    match closed {
+        Some(ConnectionError::ApplicationClosed(close)) => assert_eq!(
+            close.error_code,
+            quinn::VarInt::from_u32(error_code::UNAUTHORIZED),
+            "{close:?}"
+        ),
+        other => panic!("fermeture UNAUTHORIZED attendue : {other:?}"),
+    }
+    assert!(!state.agents.is_connected(id));
+    endpoint.close(0u32.into(), b"fin du test");
+}

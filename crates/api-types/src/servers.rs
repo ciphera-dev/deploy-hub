@@ -1,11 +1,216 @@
-//! Serveurs distants : jetons de jonction (`/api/servers/join-tokens…`,
-//! proprietaire seulement).
+//! Serveurs : liste, detail, renommage, drainage, revocation
+//! (`/api/servers…`) et jetons de jonction des serveurs distants
+//! (`/api/servers/join-tokens…`, proprietaire seulement).
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use zeroize::Zeroizing;
+
+/// Type de serveur.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ServerKind {
+    /// Machine du plan de controle (agent local, nom `local`).
+    Local,
+    /// Serveur ajoute par jeton de jonction.
+    Remote,
+}
+
+/// Role du serveur, fixe a l'enregistrement (jamais declare par l'agent).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ServerRole {
+    /// Machine du plan de controle.
+    Control,
+    /// Noeud ajoute.
+    Node,
+}
+
+/// Etat d'un serveur, dans cet ordre de priorite : revoque, en drainage,
+/// en ligne, hors ligne.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ServerStatus {
+    /// Agent connecte au lien en ce moment.
+    Online,
+    /// Agent non connecte.
+    Offline,
+    /// Plus choisi pour les nouveaux deploiements (voir `online` pour la
+    /// connexion).
+    Draining,
+    /// Revoque : connexion refusee, ligne gardee pour l'historique.
+    Revoked,
+}
+
+/// Serveur. `hostname`, `os`, `kernel`, `arch` et `agent_version` sont
+/// **declares par l'agent** (non fiables, a afficher comme du texte, jamais
+/// a utiliser pour une decision) et peuvent manquer (`null`) : agent jamais
+/// connecte, ou en version 6 du protocole.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Server {
+    pub id: String,
+    /// Nom donne dans le panneau (celui a afficher).
+    pub name: String,
+    pub kind: ServerKind,
+    pub role: ServerRole,
+    pub status: ServerStatus,
+    /// Agent connecte au lien en ce moment (memoire du service, pas
+    /// `last_seen_at`).
+    pub online: bool,
+    /// Adresse IP de la derniere connexion au lien, vue par le panneau
+    /// (adresse du NAT le cas echeant ; `127.0.0.1` ou `::1` : le serveur
+    /// local).
+    pub address: Option<String>,
+    /// Nom d'hote declare par l'agent.
+    pub hostname: Option<String>,
+    /// Systeme declare par l'agent.
+    pub os: Option<String>,
+    /// Noyau declare par l'agent.
+    pub kernel: Option<String>,
+    /// Architecture declaree par l'agent.
+    pub arch: Option<String>,
+    /// Version de l'agent declaree par l'agent.
+    pub agent_version: Option<String>,
+    /// Version du protocole negociee a la derniere connexion.
+    pub proto_version: Option<u16>,
+    /// Derniere connexion ou deconnexion observee (RFC 3339).
+    pub last_seen_at: Option<String>,
+    /// Enregistrement (RFC 3339).
+    pub created_at: String,
+    /// Exclu des nouveaux deploiements ; les deploiements en place restent.
+    pub draining: bool,
+    /// Revocation (RFC 3339), pour un serveur revoque.
+    pub revoked_at: Option<String>,
+    /// Fin de validite du certificat presente par l'agent sur sa connexion
+    /// en cours (RFC 3339) ; `null` hors ligne.
+    pub cert_expires_at: Option<String>,
+    /// Cause du dernier refus de la connexion (version du protocole
+    /// incompatible), tant que l'agent n'est pas en ligne.
+    pub link_error: Option<String>,
+    /// Agent en version du protocole plus ancienne que celle du plan de
+    /// controle : a mettre a jour.
+    pub outdated_agent: bool,
+}
+
+/// Corps de `PATCH /api/servers/{id}` : au moins un champ.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateServer {
+    /// Nouveau nom : memes regles que pour un jeton de jonction (1 a 64
+    /// caracteres parmi lettres ASCII, chiffres, `-`, `_` et `.` ; `local`
+    /// reserve ; unique, sans tenir compte de la casse, parmi les serveurs
+    /// distants non revoques et les jetons en attente).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// `true` : en drainage (plus choisi pour les nouveaux deploiements) ;
+    /// `false` : de nouveau disponible.
+    #[serde(default)]
+    pub draining: Option<bool>,
+}
+
+/// Corps de `DELETE /api/servers/{id}` (confirmation renforcee).
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeServer {
+    /// Mot de passe du compte (re-authentification).
+    #[schema(value_type = String, format = Password, max_length = 1024)]
+    pub password: Zeroizing<String>,
+    /// Code du second facteur : exige si le compte en a un.
+    #[serde(default)]
+    #[schema(value_type = Option<String>, format = Password, max_length = 64)]
+    pub code: Option<Zeroizing<String>>,
+}
+
+impl fmt::Debug for RevokeServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RevokeServer")
+            .field("password", &"<masque>")
+            .field("code", &self.code.as_ref().map(|_| "<masque>"))
+            .finish()
+    }
+}
+
+/// Serveurs non revoques (le local d'abord, puis par date d'ajout), ou
+/// seulement les revoques avec `?revoked=true`.
+#[utoipa::path(
+    get,
+    path = "/api/servers",
+    tag = "servers",
+    params(
+        ("revoked" = Option<bool>, Query, description = "`true` : seulement les serveurs revoques"),
+    ),
+    responses(
+        (status = 200, description = "Serveurs", body = Vec<Server>),
+        (status = 403, description = "Role insuffisant"),
+        (status = 422, description = "Parametre invalide"),
+    )
+)]
+#[allow(dead_code)]
+pub fn list_servers() {}
+
+/// Un serveur, revoque compris.
+#[utoipa::path(
+    get,
+    path = "/api/servers/{id}",
+    tag = "servers",
+    params(("id" = String, Path, description = "Identifiant du serveur")),
+    responses(
+        (status = 200, description = "Serveur", body = Server),
+        (status = 403, description = "Role insuffisant"),
+        (status = 404, description = "Serveur introuvable"),
+    )
+)]
+#[allow(dead_code)]
+pub fn get_server() {}
+
+/// Renomme un serveur distant et/ou le met en drainage (audite
+/// `server.rename`, `server.drain`, `server.undrain`).
+#[utoipa::path(
+    patch,
+    path = "/api/servers/{id}",
+    tag = "servers",
+    request_body = UpdateServer,
+    params(
+        ("id" = String, Path, description = "Identifiant du serveur"),
+        ("X-CSRF-Token" = Option<String>, Header, description = "Jeton CSRF de la session (obligatoire)"),
+    ),
+    responses(
+        (status = 200, description = "Serveur modifie", body = Server),
+        (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
+        (status = 404, description = "Serveur introuvable"),
+        (status = 409, description = "`local_server` (le serveur local ne se renomme ni ne se draine), `server_revoked`, `name_taken`"),
+        (status = 422, description = "Corps invalide ou vide, nom invalide ou reserve"),
+    )
+)]
+#[allow(dead_code)]
+pub fn update_server() {}
+
+/// Revoque un serveur distant (proprietaire, confirmation renforcee) :
+/// connexion de l'agent fermee tout de suite et refusee ensuite ; la ligne
+/// est gardee (historique). Audite `server.revoke`.
+#[utoipa::path(
+    delete,
+    path = "/api/servers/{id}",
+    tag = "servers",
+    request_body = RevokeServer,
+    params(
+        ("id" = String, Path, description = "Identifiant du serveur"),
+        ("X-CSRF-Token" = Option<String>, Header, description = "Jeton CSRF de la session (obligatoire)"),
+    ),
+    responses(
+        (status = 204, description = "Serveur revoque"),
+        (status = 401, description = "`invalid_credentials`, `second_factor_required` ou `invalid_code`"),
+        (status = 403, description = "Pas proprietaire, ou jeton CSRF absent ou invalide"),
+        (status = 404, description = "Serveur introuvable"),
+        (status = 409, description = "`local_server` (le serveur local ne se revoque pas), `server_revoked` (deja revoque), `second_factor_unavailable`"),
+        (status = 422, description = "Mot de passe absent ou corps invalide"),
+        (status = 429, description = "Trop de tentatives de mot de passe"),
+    )
+)]
+#[allow(dead_code)]
+pub fn revoke_server() {}
 
 /// Corps de `POST /api/servers/join-tokens`.
 #[derive(Deserialize, ToSchema)]
@@ -226,6 +431,26 @@ mod tests {
             serde_json::from_str::<EnrollRequest>(r#"{"token":"t","csr_pem":"c","server_id":"x"}"#)
                 .is_err(),
             "l'identite ne se choisit pas dans le corps"
+        );
+    }
+
+    #[test]
+    fn server_bodies_refuse_unknown_fields_and_hide_secrets() {
+        let body: RevokeServer =
+            serde_json::from_str(r#"{"password":"test-password-value","code":"123456"}"#).unwrap();
+        let dbg = format!("{body:?}");
+        assert!(!dbg.contains("test-password-value") && !dbg.contains("123456"));
+        assert!(serde_json::from_str::<RevokeServer>(r#"{"password":"p","force":true}"#).is_err());
+        assert!(serde_json::from_str::<RevokeServer>("{}").is_err());
+        let update: UpdateServer = serde_json::from_str(r#"{"draining":true}"#).unwrap();
+        assert_eq!((update.name, update.draining), (None, Some(true)));
+        assert!(
+            serde_json::from_str::<UpdateServer>(r#"{"name":"a","role":"control"}"#).is_err(),
+            "le role ne se change pas"
+        );
+        assert_eq!(
+            serde_json::to_string(&ServerStatus::Draining).unwrap(),
+            "\"draining\""
         );
     }
 

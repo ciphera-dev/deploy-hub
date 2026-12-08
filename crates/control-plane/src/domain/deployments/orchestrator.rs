@@ -744,10 +744,11 @@ async fn enqueue_cleanup(conn: &mut PgConnection, environment: Uuid) -> sqlx::Re
 }
 
 /// Serveur des nouveaux deploiements : l'agent local (v0.1, un seul
-/// serveur), sinon le plus ancien serveur non revoque.
-async fn pick_server(conn: &mut PgConnection) -> sqlx::Result<Option<Uuid>> {
+/// serveur), sinon le plus ancien serveur ni revoque ni en drainage. Un
+/// deploiement deja place garde son serveur, meme draine.
+pub async fn pick_server(conn: &mut PgConnection) -> sqlx::Result<Option<Uuid>> {
     sqlx::query_scalar(
-        "SELECT id FROM servers WHERE revoked_at IS NULL \
+        "SELECT id FROM servers WHERE revoked_at IS NULL AND draining_at IS NULL \
          ORDER BY (kind = 'local') DESC, created_at LIMIT 1",
     )
     .fetch_optional(conn)

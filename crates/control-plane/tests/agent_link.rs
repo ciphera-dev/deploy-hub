@@ -1259,7 +1259,7 @@ async fn revoked_agent_handshake_refused() {
     let link = start(&db, &ca);
     let id = ServerId::new();
     let (identity, cert_pem) = identity(&ca, &ca, id);
-    servers::register_local(&db, &cert_pem).await.unwrap();
+    register_remote(&db, id, &cert_pem).await;
     let client = client_config(&identity).unwrap();
     // Point de sortie garde vivant : la connexion reste ouverte.
     let endpoint = ciphera_agent::transport::client_endpoint(link.addr).unwrap();
@@ -1311,15 +1311,30 @@ async fn revoked_agent_handshake_refused() {
     db.close().await;
 }
 
+/// Serveur distant enregistre avec le certificat `cert_pem` (le serveur
+/// local, lui, ne se revoque pas).
+async fn register_remote(db: &PgPool, id: ServerId, cert_pem: &str) {
+    let fingerprint = pki::fingerprint_sha256(&pki::der_from_pem(cert_pem).unwrap());
+    sqlx::query(
+        "INSERT INTO servers (id, name, kind, role, cert_fingerprint)          VALUES ($1, $2, 'remote', 'node', $3)",
+    )
+    .bind(id)
+    .bind(format!("noeud-{}", id.0.simple()))
+    .bind(fingerprint)
+    .execute(db)
+    .await
+    .unwrap();
+}
+
 /// `ciphera admin revoke-agent <id>` : pose `revoked_at` une seule fois,
-/// audite, refuse un identifiant inconnu.
+/// audite, refuse un identifiant inconnu et le serveur local.
 #[tokio::test]
 async fn admin_revoke_agent_cli() {
     let (db, _guard) = common::database().await;
     let ca = Ca::generate("instance").unwrap();
     let id = ServerId::new();
     let (_, cert_pem) = identity(&ca, &ca, id);
-    servers::register_local(&db, &cert_pem).await.unwrap();
+    register_remote(&db, id, &cert_pem).await;
 
     assert_eq!(
         admin::revoke_agent(&db, id).await.unwrap(),
@@ -1358,6 +1373,18 @@ async fn admin_revoke_agent_cli() {
 
     let err = admin::revoke_agent(&db, ServerId::new()).await.unwrap_err();
     assert!(err.to_string().contains("aucun serveur"), "{err}");
+
+    let local = ServerId::new();
+    let (_, local_pem) = identity(&ca, &ca, local);
+    servers::register_local(&db, &local_pem).await.unwrap();
+    let err = admin::revoke_agent(&db, local).await.unwrap_err();
+    assert!(err.to_string().contains("serveur local"), "{err}");
+    let fingerprint = pki::fingerprint_sha256(&pki::der_from_pem(&local_pem).unwrap());
+    assert!(
+        servers::is_authorized(&db, local, &fingerprint)
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]

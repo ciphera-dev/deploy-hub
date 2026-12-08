@@ -31,8 +31,10 @@
 //! revoques) avec ce que la base sait de leur lien ; l'etat en ligne est
 //! dans la memoire du service, donc dans le panneau seulement.
 //!
-//! `ciphera admin revoke-agent <id>` : revoque un serveur (`revoked_at`,
-//! definitif). Le service ferme sa connexion en quelques secondes
+//! `ciphera admin revoke-agent <id>` : revoque un serveur distant
+//! (`revoked_at`, definitif ; meme fonction que le panneau,
+//! `agents::servers::revoke` ; le serveur local est refuse). Le service
+//! ferme sa connexion en quelques secondes
 //! (`agents::transport::watch_revocations`, qui appelle
 //! `AgentRegistry::disconnect`) et refuse ses poignees de main suivantes.
 
@@ -46,6 +48,7 @@ use sqlx::PgPool;
 use zeroize::Zeroizing;
 
 use crate::agents::enroll;
+use crate::agents::servers::{self, ManageError, Revocation};
 use crate::connectors::github::{self, app::GithubClient};
 use crate::domain::domains::panel::{self, PanelSwitch};
 use crate::http::password_reset::{self, Origin, audit};
@@ -358,38 +361,20 @@ pub enum AgentRevoke {
     AlreadyRevoked,
 }
 
-/// Revoque le serveur `id` (auditee) : `revoked_at` pose s'il ne l'etait
-/// pas. Le service en cours le deconnecte en quelques secondes et refuse
-/// ses reconnexions (`agents::transport`).
+/// Revoque le serveur `id` par la fonction commune au panneau
+/// (`agents::servers::revoke`, audit `server.revoke.cli` sans acteur) :
+/// `revoked_at` pose s'il ne l'etait pas, ligne gardee. Ce processus n'a pas
+/// le registre des agents : le service ferme la connexion en quelques
+/// secondes et refuse ses reconnexions (`agents::transport`). Le serveur
+/// local est refuse.
 pub async fn revoke_agent(db: &PgPool, id: ServerId) -> Result<AgentRevoke, AdminError> {
-    let mut tx = db.begin().await.map_err(database)?;
-    let revoked: Option<bool> =
-        sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM servers WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(database)?;
-    match revoked {
-        None => return Err(AdminError(format!("aucun serveur {id}"))),
-        Some(true) => return Ok(AgentRevoke::AlreadyRevoked),
-        Some(false) => {}
+    match servers::revoke(db, None, id, None, "server.revoke.cli").await {
+        Ok(Revocation::Revoked) => Ok(AgentRevoke::Revoked),
+        Ok(Revocation::AlreadyRevoked) => Ok(AgentRevoke::AlreadyRevoked),
+        Err(ManageError::NotFound) => Err(AdminError(format!("aucun serveur {id}"))),
+        Err(ManageError::Db(e)) => Err(database(e)),
+        Err(e) => Err(AdminError(e.to_string())),
     }
-    sqlx::query("UPDATE servers SET revoked_at = now() WHERE id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(database)?;
-    sqlx::query(
-        "INSERT INTO audit_events (id, actor_id, action, target, detail) \
-         VALUES ($1, NULL, 'server.revoke.cli', 'server', $2)",
-    )
-    .bind(uuid::Uuid::new_v4())
-    .bind(json!({ "server_id": id }))
-    .execute(&mut *tx)
-    .await
-    .map_err(database)?;
-    tx.commit().await.map_err(database)?;
-    Ok(AgentRevoke::Revoked)
 }
 
 /// Jeton de jonction cree par `create-join-token`. `Debug` ne montre pas

@@ -1361,6 +1361,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/servers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Serveurs non revoques (le local d'abord, puis par date d'ajout), ou
+         *     seulement les revoques avec `?revoked=true`.
+         */
+        get: operations["list_servers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/servers/join-tokens": {
         parameters: {
             query?: never;
@@ -1396,6 +1416,32 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/api/servers/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Un serveur, revoque compris. */
+        get: operations["get_server"];
+        put?: never;
+        post?: never;
+        /**
+         * Revoque un serveur distant (proprietaire, confirmation renforcee) :
+         *     connexion de l'agent fermee tout de suite et refusee ensuite ; la ligne
+         *     est gardee (historique). Audite `server.revoke`.
+         */
+        delete: operations["revoke_server"];
+        options?: never;
+        head?: never;
+        /**
+         * Renomme un serveur distant et/ou le met en drainage (audite
+         *     `server.rename`, `server.drain`, `server.undrain`).
+         */
+        patch: operations["update_server"];
         trace?: never;
     };
     "/api/settings/danger": {
@@ -3761,11 +3807,92 @@ export interface components {
             /** @description Deploiement servi dont les conteneurs redemarrent. */
             deployment_id: string;
         };
+        /** @description Corps de `DELETE /api/servers/{id}` (confirmation renforcee). */
+        RevokeServer: {
+            /**
+             * Format: password
+             * @description Code du second facteur : exige si le compte en a un.
+             */
+            code?: string | null;
+            /**
+             * Format: password
+             * @description Mot de passe du compte (re-authentification).
+             */
+            password: string;
+        };
         /**
          * @description Alphabet d'une valeur generee.
          * @enum {string}
          */
         SecretFormat: "hex" | "base64" | "base64url" | "uuid" | "alnum";
+        /**
+         * @description Serveur. `hostname`, `os`, `kernel`, `arch` et `agent_version` sont
+         *     **declares par l'agent** (non fiables, a afficher comme du texte, jamais
+         *     a utiliser pour une decision) et peuvent manquer (`null`) : agent jamais
+         *     connecte, ou en version 6 du protocole.
+         */
+        Server: {
+            /**
+             * @description Adresse IP de la derniere connexion au lien, vue par le panneau
+             *     (adresse du NAT le cas echeant ; `127.0.0.1` ou `::1` : le serveur
+             *     local).
+             */
+            address?: string | null;
+            /** @description Version de l'agent declaree par l'agent. */
+            agent_version?: string | null;
+            /** @description Architecture declaree par l'agent. */
+            arch?: string | null;
+            /**
+             * @description Fin de validite du certificat presente par l'agent sur sa connexion
+             *     en cours (RFC 3339) ; `null` hors ligne.
+             */
+            cert_expires_at?: string | null;
+            /** @description Enregistrement (RFC 3339). */
+            created_at: string;
+            /** @description Exclu des nouveaux deploiements ; les deploiements en place restent. */
+            draining: boolean;
+            /** @description Nom d'hote declare par l'agent. */
+            hostname?: string | null;
+            id: string;
+            /** @description Noyau declare par l'agent. */
+            kernel?: string | null;
+            kind: components["schemas"]["ServerKind"];
+            /** @description Derniere connexion ou deconnexion observee (RFC 3339). */
+            last_seen_at?: string | null;
+            /**
+             * @description Cause du dernier refus de la connexion (version du protocole
+             *     incompatible), tant que l'agent n'est pas en ligne.
+             */
+            link_error?: string | null;
+            /** @description Nom donne dans le panneau (celui a afficher). */
+            name: string;
+            /**
+             * @description Agent connecte au lien en ce moment (memoire du service, pas
+             *     `last_seen_at`).
+             */
+            online: boolean;
+            /** @description Systeme declare par l'agent. */
+            os?: string | null;
+            /**
+             * @description Agent en version du protocole plus ancienne que celle du plan de
+             *     controle : a mettre a jour.
+             */
+            outdated_agent: boolean;
+            /**
+             * Format: int32
+             * @description Version du protocole negociee a la derniere connexion.
+             */
+            proto_version?: number | null;
+            /** @description Revocation (RFC 3339), pour un serveur revoque. */
+            revoked_at?: string | null;
+            role: components["schemas"]["ServerRole"];
+            status: components["schemas"]["ServerStatus"];
+        };
+        /**
+         * @description Type de serveur.
+         * @enum {string}
+         */
+        ServerKind: "local" | "remote";
         /** @description Charge d'un serveur (derniere mesure de moins de 2 minutes). */
         ServerLoad: {
             /** Format: double */
@@ -3823,6 +3950,17 @@ export interface components {
              */
             step_secs: number;
         };
+        /**
+         * @description Role du serveur, fixe a l'enregistrement (jamais declare par l'agent).
+         * @enum {string}
+         */
+        ServerRole: "control" | "node";
+        /**
+         * @description Etat d'un serveur, dans cet ordre de priorite : revoque, en drainage,
+         *     en ligne, hors ligne.
+         * @enum {string}
+         */
+        ServerStatus: "online" | "offline" | "draining" | "revoked";
         Service: {
             /** @description Nom de l'environnement du service. */
             environment: string;
@@ -4258,6 +4396,21 @@ export interface components {
             notice: string;
             /** @description Version demandee. */
             version: string;
+        };
+        /** @description Corps de `PATCH /api/servers/{id}` : au moins un champ. */
+        UpdateServer: {
+            /**
+             * @description `true` : en drainage (plus choisi pour les nouveaux deploiements) ;
+             *     `false` : de nouveau disponible.
+             */
+            draining?: boolean | null;
+            /**
+             * @description Nouveau nom : memes regles que pour un jeton de jonction (1 a 64
+             *     caracteres parmi lettres ASCII, chiffres, `-`, `_` et `.` ; `local`
+             *     reserve ; unique, sans tenir compte de la casse, parmi les serveurs
+             *     distants non revoques et les jetons en attente).
+             */
+            name?: string | null;
         };
         /**
          * @description Corps de `PATCH /api/projects/{id}/services/{sid}` : reglages de securite
@@ -8536,6 +8689,43 @@ export interface operations {
             };
         };
     };
+    list_servers: {
+        parameters: {
+            query?: {
+                /** @description `true` : seulement les serveurs revoques */
+                revoked?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Serveurs */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Server"][];
+                };
+            };
+            /** @description Role insuffisant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Parametre invalide */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     create_join_token: {
         parameters: {
             query?: never;
@@ -8628,6 +8818,171 @@ export interface operations {
             };
             /** @description Jeton introuvable */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_server: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant du serveur */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Serveur */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Server"];
+                };
+            };
+            /** @description Role insuffisant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Serveur introuvable */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    revoke_server: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Jeton CSRF de la session (obligatoire) */
+                "X-CSRF-Token"?: string | null;
+            };
+            path: {
+                /** @description Identifiant du serveur */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RevokeServer"];
+            };
+        };
+        responses: {
+            /** @description Serveur revoque */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `invalid_credentials`, `second_factor_required` ou `invalid_code` */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Pas proprietaire, ou jeton CSRF absent ou invalide */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Serveur introuvable */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `local_server` (le serveur local ne se revoque pas), `server_revoked` (deja revoque), `second_factor_unavailable` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Mot de passe absent ou corps invalide */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Trop de tentatives de mot de passe */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    update_server: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Jeton CSRF de la session (obligatoire) */
+                "X-CSRF-Token"?: string | null;
+            };
+            path: {
+                /** @description Identifiant du serveur */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateServer"];
+            };
+        };
+        responses: {
+            /** @description Serveur modifie */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Server"];
+                };
+            };
+            /** @description Role insuffisant, ou jeton CSRF absent ou invalide */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Serveur introuvable */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `local_server` (le serveur local ne se renomme ni ne se draine), `server_revoked`, `name_taken` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Corps invalide ou vide, nom invalide ou reserve */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

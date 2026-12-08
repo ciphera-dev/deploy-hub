@@ -695,7 +695,8 @@ async fn handle(
         return;
     }
 
-    let (generation, mut outbox) = registry.attach(id, conn.clone(), negotiated);
+    let cert_not_after = pki::validity_unix(&leaf).map(|(_, not_after)| not_after);
+    let (generation, mut outbox) = registry.attach(id, conn.clone(), negotiated, cert_not_after);
     // Relecture apres l'inscription : ferme la course controle -> inscription
     // avec une revocation (UPDATE puis `disconnect`) arrivee entre les deux.
     match servers::is_authorized(db, id, &fingerprint).await {

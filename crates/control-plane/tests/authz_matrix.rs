@@ -135,6 +135,9 @@ const MATRIX: &[(&str, &str, Guard)] = &[
     ("GET", "/api/overview", R(Projects, Rd)),
     ("GET", "/api/metrics", R(Servers, Rd)),
     ("GET", "/api/ws/metrics", R(Servers, Rd)),
+    ("GET", "/api/servers", R(Servers, Rd)),
+    ("GET", "/api/servers/{id}", R(Servers, Rd)),
+    ("PATCH", "/api/servers/{id}", R(Servers, A)),
     ("GET", "/api/projects", R(Projects, Rd)),
     ("POST", "/api/projects", R(Projects, W)),
     ("GET", "/api/projects/{id}", R(Projects, Rd)),
@@ -267,6 +270,8 @@ const MATRIX: &[(&str, &str, Guard)] = &[
     ("POST", "/api/system/update", Owner),
     ("POST", "/api/servers/join-tokens", Owner),
     ("GET", "/api/servers/join-tokens/{id}", Owner),
+    // Revocation : proprietaire, confirmation renforcee.
+    ("DELETE", "/api/servers/{id}", Owner),
 ];
 
 /// Routes du routeur absentes de `openapi()` : aucune depuis que le flux de

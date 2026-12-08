@@ -54,6 +54,9 @@ struct Slot {
     outbox: mpsc::Sender<ControlToAgent>,
     /// `None` : agent dans le meme processus (`attach_channel`).
     conn: Option<Connection>,
+    /// Fin de validite (secondes Unix) du certificat presente sur cette
+    /// connexion.
+    cert_not_after: Option<i64>,
 }
 
 impl Slot {
@@ -158,6 +161,15 @@ impl AgentRegistry {
         self.agents().get(&server).map(|slot| slot.version)
     }
 
+    /// Fin de validite (secondes Unix) du certificat que l'agent connecte
+    /// de `server` a presente ; `None` hors ligne ou agent sans connexion
+    /// QUIC.
+    pub fn cert_not_after(&self, server: ServerId) -> Option<i64> {
+        self.agents()
+            .get(&server)
+            .and_then(|slot| slot.cert_not_after)
+    }
+
     /// Vrai si la connexion courante de `server` est bien `generation`
     /// (celle renvoyee par `attach`) : une connexion remplacee par une plus
     /// recente ne doit plus ecrire l'etat du serveur (adresse, version,
@@ -200,15 +212,17 @@ impl AgentRegistry {
     }
 
     /// Inscrit la connexion authentifiee de `server`, en version negociee
-    /// `version` ; une connexion precedente du meme serveur est fermee.
-    /// Renvoie la generation (pour `detach`) et la file des ordres a ecrire.
+    /// `version`, avec la fin de validite du certificat presente ; une
+    /// connexion precedente du meme serveur est fermee. Renvoie la
+    /// generation (pour `detach`) et la file des ordres a ecrire.
     pub(crate) fn attach(
         &self,
         server: ServerId,
         conn: Connection,
         version: u16,
+        cert_not_after: Option<i64>,
     ) -> (u64, mpsc::Receiver<ControlToAgent>) {
-        self.attach_slot(server, Some(conn), version)
+        self.attach_slot(server, Some(conn), version, cert_not_after)
     }
 
     /// Inscrit un agent sans connexion QUIC (agent dans le meme processus,
@@ -216,7 +230,7 @@ impl AgentRegistry {
     /// arrivent sur la file renvoyee. Une connexion precedente du meme
     /// serveur est fermee.
     pub fn attach_channel(&self, server: ServerId) -> mpsc::Receiver<ControlToAgent> {
-        self.attach_slot(server, None, proto::PROTO_VERSION).1
+        self.attach_slot(server, None, proto::PROTO_VERSION, None).1
     }
 
     fn attach_slot(
@@ -224,6 +238,7 @@ impl AgentRegistry {
         server: ServerId,
         conn: Option<Connection>,
         version: u16,
+        cert_not_after: Option<i64>,
     ) -> (u64, mpsc::Receiver<ControlToAgent>) {
         let generation = self.inner.next_generation.fetch_add(1, Ordering::Relaxed);
         self.link_errors().remove(&server);
@@ -235,6 +250,7 @@ impl AgentRegistry {
                 version,
                 outbox,
                 conn,
+                cert_not_after,
             },
         );
         if let Some(old) = previous {

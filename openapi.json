@@ -4717,6 +4717,52 @@
         ]
       }
     },
+    "/api/servers": {
+      "get": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Serveurs non revoques (le local d'abord, puis par date d'ajout), ou\nseulement les revoques avec `?revoked=true`.",
+        "operationId": "list_servers",
+        "parameters": [
+          {
+            "name": "revoked",
+            "in": "query",
+            "description": "`true` : seulement les serveurs revoques",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Serveurs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Server"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role insuffisant"
+          },
+          "422": {
+            "description": "Parametre invalide"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/api/servers/join-tokens": {
       "post": {
         "tags": [
@@ -4821,6 +4867,188 @@
         },
         "security": [
           {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/api/servers/{id}": {
+      "get": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Un serveur, revoque compris.",
+        "operationId": "get_server",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant du serveur",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Serveur",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Server"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role insuffisant"
+          },
+          "404": {
+            "description": "Serveur introuvable"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Revoque un serveur distant (proprietaire, confirmation renforcee) :\nconnexion de l'agent fermee tout de suite et refusee ensuite ; la ligne\nest gardee (historique). Audite `server.revoke`.",
+        "operationId": "revoke_server",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant du serveur",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Jeton CSRF de la session (obligatoire)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RevokeServer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Serveur revoque"
+          },
+          "401": {
+            "description": "`invalid_credentials`, `second_factor_required` ou `invalid_code`"
+          },
+          "403": {
+            "description": "Pas proprietaire, ou jeton CSRF absent ou invalide"
+          },
+          "404": {
+            "description": "Serveur introuvable"
+          },
+          "409": {
+            "description": "`local_server` (le serveur local ne se revoque pas), `server_revoked` (deja revoque), `second_factor_unavailable`"
+          },
+          "422": {
+            "description": "Mot de passe absent ou corps invalide"
+          },
+          "429": {
+            "description": "Trop de tentatives de mot de passe"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Renomme un serveur distant et/ou le met en drainage (audite\n`server.rename`, `server.drain`, `server.undrain`).",
+        "operationId": "update_server",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant du serveur",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Jeton CSRF de la session (obligatoire)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateServer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Serveur modifie",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Server"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role insuffisant, ou jeton CSRF absent ou invalide"
+          },
+          "404": {
+            "description": "Serveur introuvable"
+          },
+          "409": {
+            "description": "`local_server` (le serveur local ne se renomme ni ne se draine), `server_revoked`, `name_taken`"
+          },
+          "422": {
+            "description": "Corps invalide ou vide, nom invalide ou reserve"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
             "sessionCookie": []
           }
         ]
@@ -10946,6 +11174,31 @@
           }
         }
       },
+      "RevokeServer": {
+        "type": "object",
+        "description": "Corps de `DELETE /api/servers/{id}` (confirmation renforcee).",
+        "required": [
+          "password"
+        ],
+        "properties": {
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "password",
+            "description": "Code du second facteur : exige si le compte en a un.",
+            "maxLength": 64
+          },
+          "password": {
+            "type": "string",
+            "format": "password",
+            "description": "Mot de passe du compte (re-authentification).",
+            "maxLength": 1024
+          }
+        },
+        "additionalProperties": false
+      },
       "SecretFormat": {
         "type": "string",
         "description": "Alphabet d'une valeur generee.",
@@ -10955,6 +11208,142 @@
           "base64url",
           "uuid",
           "alnum"
+        ]
+      },
+      "Server": {
+        "type": "object",
+        "description": "Serveur. `hostname`, `os`, `kernel`, `arch` et `agent_version` sont\n**declares par l'agent** (non fiables, a afficher comme du texte, jamais\na utiliser pour une decision) et peuvent manquer (`null`) : agent jamais\nconnecte, ou en version 6 du protocole.",
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "role",
+          "status",
+          "online",
+          "created_at",
+          "draining",
+          "outdated_agent"
+        ],
+        "properties": {
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Adresse IP de la derniere connexion au lien, vue par le panneau\n(adresse du NAT le cas echeant ; `127.0.0.1` ou `::1` : le serveur\nlocal)."
+          },
+          "agent_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Version de l'agent declaree par l'agent."
+          },
+          "arch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Architecture declaree par l'agent."
+          },
+          "cert_expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Fin de validite du certificat presente par l'agent sur sa connexion\nen cours (RFC 3339) ; `null` hors ligne."
+          },
+          "created_at": {
+            "type": "string",
+            "description": "Enregistrement (RFC 3339)."
+          },
+          "draining": {
+            "type": "boolean",
+            "description": "Exclu des nouveaux deploiements ; les deploiements en place restent."
+          },
+          "hostname": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Nom d'hote declare par l'agent."
+          },
+          "id": {
+            "type": "string"
+          },
+          "kernel": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Noyau declare par l'agent."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ServerKind"
+          },
+          "last_seen_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Derniere connexion ou deconnexion observee (RFC 3339)."
+          },
+          "link_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cause du dernier refus de la connexion (version du protocole\nincompatible), tant que l'agent n'est pas en ligne."
+          },
+          "name": {
+            "type": "string",
+            "description": "Nom donne dans le panneau (celui a afficher)."
+          },
+          "online": {
+            "type": "boolean",
+            "description": "Agent connecte au lien en ce moment (memoire du service, pas\n`last_seen_at`)."
+          },
+          "os": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Systeme declare par l'agent."
+          },
+          "outdated_agent": {
+            "type": "boolean",
+            "description": "Agent en version du protocole plus ancienne que celle du plan de\ncontrole : a mettre a jour."
+          },
+          "proto_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Version du protocole negociee a la derniere connexion.",
+            "minimum": 0
+          },
+          "revoked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Revocation (RFC 3339), pour un serveur revoque."
+          },
+          "role": {
+            "$ref": "#/components/schemas/ServerRole"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ServerStatus"
+          }
+        }
+      },
+      "ServerKind": {
+        "type": "string",
+        "description": "Type de serveur.",
+        "enum": [
+          "local",
+          "remote"
         ]
       },
       "ServerLoad": {
@@ -11089,6 +11478,24 @@
             "description": "Largeur d'un point, en secondes."
           }
         }
+      },
+      "ServerRole": {
+        "type": "string",
+        "description": "Role du serveur, fixe a l'enregistrement (jamais declare par l'agent).",
+        "enum": [
+          "control",
+          "node"
+        ]
+      },
+      "ServerStatus": {
+        "type": "string",
+        "description": "Etat d'un serveur, dans cet ordre de priorite : revoque, en drainage,\nen ligne, hors ligne.",
+        "enum": [
+          "online",
+          "offline",
+          "draining",
+          "revoked"
+        ]
       },
       "Service": {
         "type": "object",
@@ -12156,6 +12563,27 @@
             "description": "Version demandee."
           }
         }
+      },
+      "UpdateServer": {
+        "type": "object",
+        "description": "Corps de `PATCH /api/servers/{id}` : au moins un champ.",
+        "properties": {
+          "draining": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`true` : en drainage (plus choisi pour les nouveaux deploiements) ;\n`false` : de nouveau disponible."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Nouveau nom : memes regles que pour un jeton de jonction (1 a 64\ncaracteres parmi lettres ASCII, chiffres, `-`, `_` et `.` ; `local`\nreserve ; unique, sans tenir compte de la casse, parmi les serveurs\ndistants non revoques et les jetons en attente)."
+          }
+        },
+        "additionalProperties": false
       },
       "UpdateService": {
         "type": "object",

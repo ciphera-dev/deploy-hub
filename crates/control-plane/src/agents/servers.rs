@@ -1,5 +1,7 @@
 //! Table `servers` : agents autorises a se connecter (empreinte de leur
-//! certificat client), et enregistrement du serveur local.
+//! certificat client), enregistrement du serveur local, et gestion d'un
+//! serveur (renommage, drainage, revocation), commune au panneau et a
+//! `ciphera admin`.
 
 use std::fmt;
 use std::net::IpAddr;
@@ -8,8 +10,229 @@ use std::path::Path;
 use proto::NodeInfo;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
+use serde_json::json;
 use shared::ids::ServerId;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
+use uuid::Uuid;
+
+use crate::agents::enroll;
+use crate::agents::registry::AgentRegistry;
+
+/// Serveur verrouille (`FOR UPDATE`) pour une modification.
+#[derive(sqlx::FromRow)]
+struct Locked {
+    name: String,
+    local: bool,
+    revoked: bool,
+    draining: bool,
+}
+
+async fn lock_server(conn: &mut PgConnection, id: ServerId) -> sqlx::Result<Option<Locked>> {
+    sqlx::query_as(
+        "SELECT name, kind = 'local' AS local, revoked_at IS NOT NULL AS revoked, \
+                draining_at IS NOT NULL AS draining \
+         FROM servers WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(conn)
+    .await
+}
+
+async fn audit(
+    conn: &mut PgConnection,
+    actor: Option<Uuid>,
+    action: &str,
+    detail: serde_json::Value,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO audit_events (id, actor_id, action, target, detail) \
+         VALUES ($1, $2, $3, 'server', $4)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(actor)
+    .bind(action)
+    .bind(detail)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Modification ou revocation d'un serveur refusee.
+#[derive(Debug)]
+pub enum ManageError {
+    NotFound,
+    /// Le serveur local (plan de controle) ne se revoque, ne se renomme ni
+    /// ne se draine.
+    LocalServer,
+    /// Serveur revoque : plus modifiable.
+    Revoked,
+    /// Nom pris par un serveur distant actif ou un jeton encore utilisable.
+    NameTaken,
+    Db(sqlx::Error),
+}
+
+impl From<sqlx::Error> for ManageError {
+    fn from(e: sqlx::Error) -> Self {
+        Self::Db(e)
+    }
+}
+
+impl fmt::Display for ManageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("serveur introuvable"),
+            Self::LocalServer => f.write_str(
+                "le serveur local (plan de controle) ne se revoque, ne se renomme ni ne se draine",
+            ),
+            Self::Revoked => f.write_str("serveur revoque"),
+            Self::NameTaken => f.write_str("nom deja pris"),
+            Self::Db(e) => write!(f, "base de donnees : {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ManageError {}
+
+/// Issue d'une revocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Revocation {
+    /// `revoked_at` pose maintenant.
+    Revoked,
+    /// Deja revoque : date d'origine conservee, rien d'audite.
+    AlreadyRevoked,
+}
+
+/// Revoque le serveur `id` : la seule fonction de revocation, pour le
+/// panneau (`action` = `server.revoke`, `actor` = compte) et pour `ciphera
+/// admin revoke-agent` (`server.revoke.cli`, sans acteur).
+///
+/// Dans une transaction, sous le verrou de la ligne : `revoked_at` pose,
+/// audit (identifiant et nom), la ligne est gardee (historique, metriques,
+/// nom libere pour un nouveau serveur). Puis, apres validation, la connexion
+/// de l'agent est fermee tout de suite par `registry` (le service) ; sans
+/// registre (`ciphera admin`, autre processus), le service la ferme en
+/// quelques secondes (`transport::watch_revocations`). Dans les deux cas,
+/// le lien refuse ensuite l'agent a l'authentification
+/// ([`is_authorized`] exige `revoked_at IS NULL`, relu apres l'inscription),
+/// bien que son certificat reste valide. Le serveur local est refuse
+/// ([`ManageError::LocalServer`]).
+pub async fn revoke(
+    db: &PgPool,
+    registry: Option<&AgentRegistry>,
+    id: ServerId,
+    actor: Option<Uuid>,
+    action: &str,
+) -> Result<Revocation, ManageError> {
+    let mut tx = db.begin().await?;
+    let server = lock_server(&mut tx, id)
+        .await?
+        .ok_or(ManageError::NotFound)?;
+    if server.local {
+        return Err(ManageError::LocalServer);
+    }
+    if server.revoked {
+        return Ok(Revocation::AlreadyRevoked);
+    }
+    sqlx::query("UPDATE servers SET revoked_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    audit(
+        &mut tx,
+        actor,
+        action,
+        json!({ "server_id": id, "name": server.name }),
+    )
+    .await?;
+    tx.commit().await?;
+    // Apres la validation (voir `AgentRegistry::disconnect`).
+    if let Some(registry) = registry {
+        registry.disconnect(id);
+    }
+    tracing::warn!(server_id = %id, "serveur revoque");
+    Ok(Revocation::Revoked)
+}
+
+/// Modification d'un serveur distant : nouveau nom (deja passe par
+/// `enroll::clean_server_name`) et/ou drainage.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Changes {
+    pub name: Option<String>,
+    pub draining: Option<bool>,
+}
+
+/// Renomme et/ou draine le serveur distant `id`, dans une transaction,
+/// sous le verrou des jetons de jonction (`enroll::lock`, le meme que la
+/// creation d'un jeton : un nom ne peut pas etre pris par les deux a la
+/// fois) puis de la ligne. Nom : unique parmi les serveurs distants non
+/// revoques et les jetons encore utilisables (`enroll::name_taken`, casse
+/// ignoree ; le serveur peut changer la casse de son propre nom). Audit
+/// `server.rename` (ancien et nouveau nom), `server.drain`,
+/// `server.undrain`, seulement pour ce qui change. Serveur local ou
+/// revoque : refuse.
+pub async fn update(
+    db: &PgPool,
+    id: ServerId,
+    actor: Uuid,
+    changes: &Changes,
+) -> Result<(), ManageError> {
+    let mut tx = db.begin().await?;
+    enroll::lock(&mut tx).await?;
+    let server = lock_server(&mut tx, id)
+        .await?
+        .ok_or(ManageError::NotFound)?;
+    if server.local {
+        return Err(ManageError::LocalServer);
+    }
+    if server.revoked {
+        return Err(ManageError::Revoked);
+    }
+    if let Some(name) = changes.name.as_deref().filter(|n| *n != server.name) {
+        if !name.eq_ignore_ascii_case(&server.name) && enroll::name_taken(&mut tx, name).await? {
+            return Err(ManageError::NameTaken);
+        }
+        let renamed = sqlx::query("UPDATE servers SET name = $2 WHERE id = $1")
+            .bind(id)
+            .bind(name)
+            .execute(&mut *tx)
+            .await;
+        match renamed {
+            Ok(_) => {}
+            // Filet : l'index unique des noms actifs.
+            Err(e)
+                if e.as_database_error().and_then(|d| d.constraint())
+                    == Some("servers_active_remote_name") =>
+            {
+                return Err(ManageError::NameTaken);
+            }
+            Err(e) => return Err(e.into()),
+        }
+        audit(
+            &mut tx,
+            Some(actor),
+            "server.rename",
+            json!({ "server_id": id, "from": server.name, "to": name }),
+        )
+        .await?;
+    }
+    if let Some(draining) = changes.draining.filter(|d| *d != server.draining) {
+        sqlx::query(
+            "UPDATE servers SET draining_at = CASE WHEN $2 THEN now() ELSE NULL END WHERE id = $1",
+        )
+        .bind(id)
+        .bind(draining)
+        .execute(&mut *tx)
+        .await?;
+        let action = if draining {
+            "server.drain"
+        } else {
+            "server.undrain"
+        };
+        audit(&mut tx, Some(actor), action, json!({ "server_id": id })).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
 
 /// Copie publique du certificat de l'agent local, ecrite par `ciphera init`
 /// (relative au dossier de configuration).
