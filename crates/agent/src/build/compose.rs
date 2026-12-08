@@ -431,6 +431,7 @@ pub(crate) async fn build<B: BuildBackend>(
     log_bounded(sink, compose_policy::notices(&raw)).await;
     check_read_files(&raw, src)?;
     let resolved = build_args::resolve(&raw, args)?;
+    log_bounded(sink, resolved.warnings().to_vec()).await;
 
     let project = targets.compose_project()?;
     let cache = targets.cache_scope()?;

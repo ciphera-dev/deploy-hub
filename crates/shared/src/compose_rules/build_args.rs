@@ -16,7 +16,8 @@
 //! - Valeurs : interpolation de Compose (`$$`, `$NOM`, `${NOM}`,
 //!   `${NOM:-defaut}`, `${NOM-defaut}`, `${NOM:?}`, `${NOM?}`, `${NOM:+x}`,
 //!   `${NOM+x}`), imbrication bornee a [`MAX_TEMPLATE_DEPTH`] ; un `$` seul
-//!   est refuse (ecrire `$$`).
+//!   est refuse (ecrire `$$`). Retour a la ligne et NUL refuses
+//!   ([`build_arg_value_problem`]).
 
 use serde_json::Value;
 
@@ -129,6 +130,20 @@ pub fn config_placeholder_allowed(name: &str) -> bool {
         && !upper.ends_with("_PROXY")
 }
 
+/// Caractere refuse dans une valeur d'argument (texte du fichier ou valeur
+/// resolue) : `buildctl` lit chaque `--opt` comme une ligne CSV ; l'option
+/// est toujours guillemetee (virgules et guillemets y restent du texte),
+/// mais un retour a la ligne ou un NUL n'y ont pas leur place.
+pub fn build_arg_value_problem(value: &str) -> Option<&'static str> {
+    if value.contains('\0') {
+        Some("caractere NUL : retirez-le")
+    } else if value.contains(['\n', '\r']) {
+        Some("valeur sur plusieurs lignes : une seule ligne attendue")
+    } else {
+        None
+    }
+}
+
 /// Entree de `build.args`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuildArgEntry {
@@ -234,6 +249,8 @@ pub fn build_args(value: &Value, raw: bool) -> Vec<Finding> {
             .is_some_and(|v| v.len() > MAX_BUILD_ARG_VALUE)
         {
             format!("valeur trop longue ({MAX_BUILD_ARG_VALUE} octets au plus) : raccourcissez-la")
+        } else if let Some(why) = e.value.as_deref().and_then(build_arg_value_problem) {
+            why.to_string()
         } else if let (true, Some(v)) = (raw, &e.value)
             && let Err(TemplateError::Invalid(why)) = Template::parse(v)
         {
@@ -688,6 +705,24 @@ mod tests {
             .collect();
         let f = build_args(&Value::Object(big), true);
         assert_eq!(suffixes(&f), [""], "{f:?}");
+        // Retour a la ligne et NUL refuses (texte du fichier ou forme
+        // normalisee) ; virgule et guillemet acceptes (option guillemetee).
+        for raw in [true, false] {
+            let f = build_args(
+                &json!({"A": "a\nb", "B": "a\r\nb", "C": "a\u{0}b", "D": "1,build-arg:X=\"y\""}),
+                raw,
+            );
+            assert_eq!(suffixes(&f), [".A", ".B", ".C"], "{f:?}");
+            assert!(
+                f.iter()
+                    .all(|(_, why)| why.contains("une seule ligne") || why.contains("NUL")),
+                "{f:?}"
+            );
+        }
+        assert_eq!(build_arg_value_problem("a,b\"c=d"), None);
+        assert!(build_arg_value_problem("a\nb").is_some());
+        assert!(build_arg_value_problem("a\rb").is_some());
+        assert!(build_arg_value_problem("a\0b").is_some());
         for (_, reason) in build_args(&json!({"BUILDKIT_SYNTAX": "x", "a-b": 1}), true) {
             assert!(
                 reason.contains("retirez") || reason.contains("renommez"),

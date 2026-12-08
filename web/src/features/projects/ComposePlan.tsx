@@ -228,8 +228,14 @@ function argSource(a: ComposeBuildArg): string {
   return `variable ${vars} du projet${a.required ? " (obligatoire)" : a.has_default ? ", sinon défaut du fichier" : ", sinon vide"}`;
 }
 
-/** Arguments (noms distincts) dont la valeur viendrait d'une variable saisie comme secrète. */
-export function secretBuildArgs(analysis: ComposeAnalysis | null, inputs: Record<string, VarInput>): string[] {
+/** Couple confirmable : l'argument et la variable secrète dont sa valeur viendrait. */
+export type SecretBuildArg = { arg: string; variable: string };
+
+/** Clé d'une case (argument et variable). */
+export const freezeKey = (c: SecretBuildArg) => `${c.arg}/${c.variable}`;
+
+/** Couples distincts (argument, variable saisie comme secrète et non vide) : une confirmation par couple. */
+export function secretBuildArgs(analysis: ComposeAnalysis | null, inputs: Record<string, VarInput>): SecretBuildArg[] {
   if (!analysis) return [];
   const byName = new Map(analysis.variables.map((v) => [v.name, v]));
   const secretVar = (name: string) => {
@@ -237,53 +243,66 @@ export function secretBuildArgs(analysis: ComposeAnalysis | null, inputs: Record
     const input = inputs[name];
     return !!v && (input?.value ?? "") !== "" && (input?.secret ?? v.secret);
   };
-  return [...new Set((analysis.build_args ?? []).filter((a) => a.variables.some(secretVar)).map((a) => a.name))];
+  const out = new Map<string, SecretBuildArg>();
+  for (const a of analysis.build_args ?? []) {
+    for (const variable of a.variables.filter(secretVar)) {
+      const c = { arg: a.name, variable };
+      out.set(freezeKey(c), c);
+    }
+  }
+  return [...out.values()];
 }
 
-/** Confirmations à envoyer avec le projet : cases cochées des arguments encore concernés. */
-export function buildArgConfirmations(analysis: ComposeAnalysis | null, inputs: Record<string, VarInput>, checked: Record<string, boolean>): string[] {
-  return secretBuildArgs(analysis, inputs).filter((name) => checked[name]);
+/** Confirmations à envoyer avec le projet : cases cochées des couples encore concernés. */
+export function buildArgConfirmations(analysis: ComposeAnalysis | null, inputs: Record<string, VarInput>, checked: Record<string, boolean>): SecretBuildArg[] {
+  return secretBuildArgs(analysis, inputs).filter((c) => checked[freezeKey(c)]);
 }
 
-/** Case « Figer cette valeur secrète dans l'image » (décochée par défaut). */
-export function FreezeCheckbox({ checked, onChange, disabled }: { checked: boolean; onChange: (next: boolean) => void; disabled?: boolean }) {
+/** Case « Figer cette valeur secrète dans l'image » (décochée par défaut), qui nomme la variable source quand elle est connue. */
+export function FreezeCheckbox({ checked, onChange, disabled, variable }: { checked: boolean; onChange: (next: boolean) => void; disabled?: boolean; variable?: string }) {
   return (
     <label style={{ display: "flex", alignItems: "flex-start", gap: 10, cursor: disabled ? "not-allowed" : "pointer", font: "400 12px/1.4 var(--font-sans)", color: "var(--text-body)" }}>
       <input type="checkbox" checked={checked} disabled={disabled} onChange={(e) => onChange(e.target.checked)} style={{ accentColor: "#8b7cf6", width: 16, height: 16, marginTop: 1, flex: "none" }} />
-      {FREEZE_LABEL}
+      {variable ? `${FREEZE_LABEL} : valeur de la variable secrète ${variable}` : FREEZE_LABEL}
     </label>
   );
 }
 
+/** Ce que Ciphera garantit sur les valeurs, et ce qu'il ne peut pas empêcher. */
+export const BUILD_LOG_NOTE = "Ciphera n'affiche pas ces valeurs et ne les écrit pas dans ses journaux ; votre Dockerfile peut les afficher pendant le build.";
+
 /** Encadré « Arguments de build » : chaque argument, l'origine de sa valeur et, pour un secret, la case à cocher. */
-export function BuildArgsBox({ analysis, inputs, checked, onCheck }: { analysis: ComposeAnalysis; inputs: Record<string, VarInput>; checked: Record<string, boolean>; onCheck: (name: string, next: boolean) => void }) {
+export function BuildArgsBox({ analysis, inputs, checked, onCheck }: { analysis: ComposeAnalysis; inputs: Record<string, VarInput>; checked: Record<string, boolean>; onCheck: (key: string, next: boolean) => void }) {
   const id = useId();
   const args = analysis.build_args ?? [];
   if (!args.length) return null;
-  const secret = new Set(secretBuildArgs(analysis, inputs));
+  const secret = secretBuildArgs(analysis, inputs);
   const shown = new Set<string>();
   return (
     <section aria-labelledby={id} style={box}>
       <h3 id={id} style={title}>
         Arguments de build
       </h3>
-      <span style={lbl}>Passés au build de l'image, variables remplacées par Ciphera. Les valeurs ne sont jamais affichées ni écrites dans les journaux.</span>
-      {secret.size > 0 && <span style={lbl}>{FREEZE_ALTERNATIVES}</span>}
+      <span style={lbl}>{`Passés au build de l'image, variables remplacées par Ciphera. ${BUILD_LOG_NOTE}`}</span>
+      {secret.length > 0 && <span style={lbl}>{FREEZE_ALTERNATIVES}</span>}
       <ul style={{ listStyle: "none", margin: 0, padding: 0 }}>
         {args.map((a, i) => {
-          // Une confirmation vaut pour le nom : une seule case par nom.
-          const ask = secret.has(a.name) && !shown.has(a.name);
-          if (ask) shown.add(a.name);
+          // Une confirmation vaut pour le nom et la variable : une case par couple, au premier argument de ce nom.
+          const ask = shown.has(a.name) ? [] : secret.filter((c) => c.arg === a.name);
+          shown.add(a.name);
+          const missing = ask.filter((c) => !checked[freezeKey(c)]);
           return (
             <li key={i} style={{ display: "flex", flexDirection: "column", gap: 6, padding: "8px 0", borderTop: hair }}>
               <span data-arg style={mono}>
                 {a.name}
               </span>
               <span style={lbl}>{`${a.service} · ${argSource(a)}`}</span>
-              {ask && <FreezeCheckbox checked={!!checked[a.name]} onChange={(next) => onCheck(a.name, next)} />}
-              {ask && !checked[a.name] && (
+              {ask.map((c) => (
+                <FreezeCheckbox key={c.variable} variable={c.variable} checked={!!checked[freezeKey(c)]} onChange={(next) => onCheck(freezeKey(c), next)} />
+              ))}
+              {missing.length > 0 && (
                 <span role="note" style={{ ...lbl, color: "var(--text-body)" }}>
-                  {`Sans cette case, le déploiement sera refusé : ${a.name} vient d'une variable secrète.`}
+                  {`Sans cette case, le déploiement sera refusé : ${a.name} vient de la variable secrète ${missing.map((c) => c.variable).join(", ")}.`}
                 </span>
               )}
             </li>

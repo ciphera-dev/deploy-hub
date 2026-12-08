@@ -1049,7 +1049,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{id}/build-args/{arg}": {
+    "/api/projects/{id}/build-args/{arg}/{variable}": {
         parameters: {
             query?: never;
             header?: never;
@@ -1058,8 +1058,9 @@ export interface paths {
         };
         get?: never;
         /**
-         * Accepte de figer dans l'image l'argument de build qui vient d'une variable
-         *     secrete (Write sur les variables : developer, admin, owner). Idempotent.
+         * Accepte de figer dans l'image l'argument de build `arg` quand sa valeur
+         *     vient de la variable secrete `variable` (Write sur les variables :
+         *     developer, admin, owner). Idempotent. Projet Compose seulement.
          */
         put: operations["confirm_build_arg"];
         post?: never;
@@ -2097,6 +2098,12 @@ export interface components {
             confirmed_at: string;
             /** @description Nom de la personne qui a confirme (`null` si son compte a ete supprime). */
             confirmed_by?: string | null;
+            /**
+             * @description Variable secrete dont la valeur peut etre figee dans cet argument
+             *     (`^[A-Z_][A-Z0-9_]{0,127}$`). Seules les variables secretes citees
+             *     par une confirmation sont transmises a l'agent pour le build.
+             */
+            variable: string;
         };
         /**
          * @description Corps de `PUT /api/projects/{id}/variables/bulk` : contenu `.env` qui
@@ -2179,7 +2186,7 @@ export interface components {
             /**
              * @description Le nom de l'argument ou d'une de ses variables ressemble a un
              *     secret : une valeur secrete du projet demande une confirmation
-             *     (`PUT /api/projects/{id}/build-args/{arg}`).
+             *     (`PUT /api/projects/{id}/build-args/{arg}/{variable}`).
              */
             secret: boolean;
             service: string;
@@ -3132,6 +3139,16 @@ export interface components {
         MfaVerified: {
             csrf_token: string;
         };
+        /**
+         * @description Couple (argument de build, variable secrete source) confirme a la
+         *     creation du projet.
+         */
+        NewBuildArgConfirmation: {
+            /** @description `^[A-Za-z_][A-Za-z0-9_]{0,127}$`, nom non reserve. */
+            arg: string;
+            /** @description `^[A-Z_][A-Z0-9_]{0,127}$`. */
+            variable: string;
+        };
         /** @description Corps de `POST /api/projects/{id}/deploy-hooks`. */
         NewDeployHook: {
             /**
@@ -3224,11 +3241,11 @@ export interface components {
             build?: components["schemas"]["Build"] | null;
             /**
              * @description Arguments de build (`build.args`, source Compose) a figer dans l'image
-             *     bien que leur valeur vienne d'une variable secrete (64 au plus, noms
-             *     distincts) : cases « Figer cette valeur secrete dans l'image » de
-             *     l'assistant. Demande aussi le droit d'ecriture des variables.
+             *     bien que leur valeur vienne d'une variable secrete (64 au plus,
+             *     couples distincts) : cases « Figer cette valeur secrete dans l'image »
+             *     de l'assistant. Demande aussi le droit d'ecriture des variables.
              */
-            build_arg_confirmations?: string[];
+            build_arg_confirmations?: components["schemas"]["NewBuildArgConfirmation"][];
             /**
              * Format: int32
              * @description Port ecoute par le service expose sur le reseau du projet (1 a
@@ -7386,7 +7403,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Confirmations, par nom d'argument */
+            /** @description Confirmations, par nom d'argument puis de variable */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -7426,6 +7443,8 @@ export interface operations {
                 id: string;
                 /** @description Nom de l'argument de build */
                 arg: string;
+                /** @description Variable secrete source */
+                variable: string;
             };
             cookie?: never;
         };
@@ -7454,7 +7473,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Nom d'argument invalide ou reserve, ou trop de confirmations */
+            /** @description Projet qui ne se construit pas avec Compose, nom d'argument ou de variable invalide, argument reserve, ou trop de confirmations */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -7478,6 +7497,8 @@ export interface operations {
                 id: string;
                 /** @description Nom de l'argument de build */
                 arg: string;
+                /** @description Variable secrete source */
+                variable: string;
             };
             cookie?: never;
         };

@@ -433,7 +433,7 @@ pub struct ComposeBuildArg {
     pub required: bool,
     /// Le nom de l'argument ou d'une de ses variables ressemble a un
     /// secret : une valeur secrete du projet demande une confirmation
-    /// (`PUT /api/projects/{id}/build-args/{arg}`).
+    /// (`PUT /api/projects/{id}/build-args/{arg}/{variable}`).
     pub secret: bool,
 }
 

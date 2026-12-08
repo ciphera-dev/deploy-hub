@@ -19,7 +19,7 @@ use bollard::query_parameters::{
     ListContainersOptions, ListVolumesOptions, RemoveContainerOptions, RemoveImageOptions,
     RemoveVolumeOptions,
 };
-use ciphera_agent::build::argv::AllowedBin;
+use ciphera_agent::build::argv::{AllowedBin, ValidatedArg};
 use ciphera_agent::build::local::LocalBackend;
 use ciphera_agent::build::railpack;
 use ciphera_agent::build::sandbox::{PREPARE_NETWORK, PrepareConfig};
@@ -1421,6 +1421,61 @@ async fn cache_marker_invisible_even_with_same_namespace() {
         raw_dockerfile_build(&tmp, lease.socket().unwrap(), CACHE_READER, &namespace);
     assert!(ok, "lecture (A) : {stderr}");
     assert!(stderr.contains("MARKER-SEEN"), "temoin : {stderr}");
+}
+
+/// Argument de build avec virgule et guillemet (`build.args`, C6) : l'option
+/// produite par l'agent (`ValidatedArg::build_arg`, champ CSV entre
+/// guillemets) arrive intacte dans l'`ARG` du Dockerfile, et une tentative
+/// d'injection de `BUILDKIT_SYNTAX` par la valeur ne change pas le frontend.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "Docker reel, buildkitd et outils de build : job agent-docker de la CI"]
+async fn build_arg_with_comma_and_quote_reaches_the_dockerfile_intact() {
+    let tmp = TempDir::new();
+    let cleanup = Cleanup { images: Vec::new() };
+    cleanup.run().await;
+    let (_build_cfg, _backend, manager) = start_buildkit(&tmp).await;
+    let lease = manager.ensure(ProjectId::new()).await.unwrap();
+    let injected = "1,build-arg:BUILDKIT_SYNTAX=docker.io/ciphera-invalid/frontend:1";
+    let a = ValidatedArg::build_arg("A", "a,b\"c=d").unwrap();
+    let v = ValidatedArg::build_arg("V", injected).unwrap();
+    // `ARGS-""OK` : le temoin n'apparait que si la commande a tourne (pas
+    // dans son propre texte).
+    let dockerfile = format!(
+        "FROM docker.io/library/busybox:1.37\n\
+         ARG A\n\
+         ARG V\n\
+         RUN test \"$A\" = 'a,b\"c=d' && test \"$V\" = '{injected}' && echo ARGS-\"\"OK\n"
+    );
+    let dir = tmp.0.join(format!("raw-{}", DeploymentId::new()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(dir.join("Dockerfile"), dockerfile).unwrap();
+    let home = tmp.subdir(&format!("home-{}", DeploymentId::new()), 0o700);
+    let d = dir.to_str().unwrap();
+    let (ok, stderr) = raw_buildctl(
+        lease.socket().unwrap(),
+        &home,
+        &[
+            "--frontend",
+            "dockerfile.v0",
+            "--local",
+            &format!("context={d}"),
+            "--local",
+            &format!("dockerfile={d}"),
+            "--opt",
+            a.as_str(),
+            "--opt",
+            v.as_str(),
+        ],
+    );
+    assert!(ok, "build : {stderr}");
+    assert!(stderr.contains("ARGS-OK"), "{stderr}");
+    // Frontend injecte : buildctl resoudrait son image (inexistante) et le
+    // build echouerait.
+    assert!(
+        !stderr.contains("docker-image://docker.io/ciphera-invalid"),
+        "frontend change : {stderr}"
+    );
 }
 
 /// Un buildkitd sans build est arrete (son etat reste) ; un buildkitd qui

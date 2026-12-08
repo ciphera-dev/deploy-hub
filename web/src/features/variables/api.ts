@@ -99,11 +99,11 @@ export async function fetchBuildArgConfirmations(projectId: string, env: string)
   return unwrap(await api.GET("/api/projects/{id}/build-args", { params: { path: { id: projectId }, query: { env } } }));
 }
 
-/** PUT /api/projects/{id}/build-args/{arg}?env= (écriture des variables) : renvoie la liste à jour. */
-export async function confirmBuildArg(projectId: string, env: string, arg: string): Promise<{ ok: true; list: BuildArgConfirmation[] } | Failure> {
+/** PUT /api/projects/{id}/build-args/{arg}/{variable}?env= (écriture des variables) : renvoie la liste à jour. */
+export async function confirmBuildArg(projectId: string, env: string, arg: string, variable: string): Promise<{ ok: true; list: BuildArgConfirmation[] } | Failure> {
   let result;
   try {
-    result = await api.PUT("/api/projects/{id}/build-args/{arg}", { params: { path: { id: projectId, arg }, query: { env } } });
+    result = await api.PUT("/api/projects/{id}/build-args/{arg}/{variable}", { params: { path: { id: projectId, arg, variable }, query: { env } } });
   } catch {
     return UNREACHABLE;
   }
@@ -111,11 +111,11 @@ export async function confirmBuildArg(projectId: string, env: string, arg: strin
   return { ok: false, message: refusal(result.response.status, result.error, "Enregistrement impossible pour le moment. Réessayez.") };
 }
 
-/** DELETE /api/projects/{id}/build-args/{arg}?env= : le prochain build refusera l'argument s'il vient d'un secret. */
-export async function revokeBuildArg(projectId: string, env: string, arg: string): Promise<{ ok: true } | Failure> {
+/** DELETE /api/projects/{id}/build-args/{arg}/{variable}?env= : le prochain build refusera l'argument s'il prend la valeur de ce secret. */
+export async function revokeBuildArg(projectId: string, env: string, arg: string, variable: string): Promise<{ ok: true } | Failure> {
   let result;
   try {
-    result = await api.DELETE("/api/projects/{id}/build-args/{arg}", { params: { path: { id: projectId, arg }, query: { env } } });
+    result = await api.DELETE("/api/projects/{id}/build-args/{arg}/{variable}", { params: { path: { id: projectId, arg, variable }, query: { env } } });
   } catch {
     return UNREACHABLE;
   }

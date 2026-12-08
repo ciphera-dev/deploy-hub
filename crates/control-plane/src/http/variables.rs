@@ -8,7 +8,7 @@
 //!
 //! - arguments de build secrets confirmes (Compose C6) :
 //!   `GET /api/projects/{id}/build-args` (Read), `PUT|DELETE
-//!   /api/projects/{id}/build-args/{arg}` (Write).
+//!   /api/projects/{id}/build-args/{arg}/{variable}` (Write).
 //!
 //! Ecritures sous CSRF (couche du routeur) et auditees, sans valeur dans
 //! l'audit. Un secret n'est jamais renvoye. Chaque ecriture verifie les
@@ -54,7 +54,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/projects/{id}/variables/{key}", delete(delete_project))
         .route("/api/projects/{id}/build-args", get(list_build_args))
         .route(
-            "/api/projects/{id}/build-args/{arg}",
+            "/api/projects/{id}/build-args/{arg}/{variable}",
             put(confirm_build_arg).delete(revoke_build_arg),
         )
         .route("/api/variables", get(list_globals).post(create_global))
@@ -443,30 +443,38 @@ async fn list_build_args(
     build_args_list(&mut conn, environment).await
 }
 
-/// `PUT /api/projects/{id}/build-args/{arg}?env=` : figer dans l'image
-/// l'argument qui vient d'une variable secrete (idempotent : qui et quand
-/// restent ceux de la premiere confirmation).
+/// `PUT /api/projects/{id}/build-args/{arg}/{variable}?env=` : figer dans
+/// l'image l'argument `arg` quand sa valeur vient de la variable secrete
+/// `variable` (idempotent : qui et quand restent ceux de la premiere
+/// confirmation). Projet Compose seulement (422 sinon).
 async fn confirm_build_arg(
     State(state): State<AppState>,
     auth: Require<res::Variables, lvl::Write>,
-    Path((id, arg)): Path<(String, String)>,
+    Path((id, arg, variable)): Path<(String, String, String)>,
     query: Result<Query<EnvQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let env = env_name(query)?;
     build_args::check_name(&arg).map_err(unprocessable)?;
+    build_args::check_variable(&variable).map_err(unprocessable)?;
     let mut tx = state
         .db
         .begin()
         .await
         .map_err(db("transaction des arguments de build"))?;
     let (project, environment) = target(&mut tx, &id, &env).await?;
-    vars::lock_environment(&mut tx, environment)
+    if !build_args::is_compose(&mut tx, project)
         .await
-        .map_err(db("verrou de l'environnement"))?;
+        .map_err(db("lecture du projet"))?
+    {
+        return Err(unprocessable(
+            "Arguments de build à figer : projet construit avec Compose seulement.",
+        ));
+    }
     match build_args::confirm(
         &mut tx,
         environment,
         &arg,
+        &variable,
         auth.user.id,
         state.clock.unix_secs(),
     )
@@ -485,7 +493,7 @@ async fn confirm_build_arg(
                 auth.user.id,
                 "build_arg.confirm",
                 "build_arg",
-                json!({ "project_id": project, "environment": env, "arg": arg }),
+                json!({ "project_id": project, "environment": env, "arg": arg, "variable": variable }),
             )
             .await?;
         }
@@ -498,15 +506,15 @@ async fn confirm_build_arg(
     Ok(res)
 }
 
-/// `DELETE /api/projects/{id}/build-args/{arg}?env=`
+/// `DELETE /api/projects/{id}/build-args/{arg}/{variable}?env=`
 async fn revoke_build_arg(
     State(state): State<AppState>,
     auth: Require<res::Variables, lvl::Write>,
-    Path((id, arg)): Path<(String, String)>,
+    Path((id, arg, variable)): Path<(String, String, String)>,
     query: Result<Query<EnvQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let env = env_name(query)?;
-    if build_args::check_name(&arg).is_err() {
+    if build_args::check_name(&arg).is_err() || build_args::check_variable(&variable).is_err() {
         return Err(confirmation_not_found());
     }
     let mut tx = state
@@ -515,7 +523,7 @@ async fn revoke_build_arg(
         .await
         .map_err(db("transaction des arguments de build"))?;
     let (project, environment) = target(&mut tx, &id, &env).await?;
-    if !build_args::revoke(&mut tx, environment, &arg)
+    if !build_args::revoke(&mut tx, environment, &arg, &variable)
         .await
         .map_err(db("retrait de l'argument de build"))?
     {
@@ -526,7 +534,7 @@ async fn revoke_build_arg(
         auth.user.id,
         "build_arg.revoke",
         "build_arg",
-        json!({ "project_id": project, "environment": env, "arg": arg }),
+        json!({ "project_id": project, "environment": env, "arg": arg, "variable": variable }),
     )
     .await?;
     tx.commit()

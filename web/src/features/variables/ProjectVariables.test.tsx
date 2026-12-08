@@ -17,8 +17,8 @@ let bulks: { env: string | null; body: unknown }[] = [];
 let envPending = false;
 let patches: { id: string; body: unknown; csrf: string | null }[] = [];
 let globalGets = 0;
-let confirmations: { arg: string; confirmed_at: string; confirmed_by: string | null }[] = [];
-let argWrites: { method: string; arg: string; env: string | null; csrf: string | null }[] = [];
+let confirmations: { arg: string; variable: string; confirmed_at: string; confirmed_by: string | null }[] = [];
+let argWrites: { method: string; arg: string; variable: string; env: string | null; csrf: string | null }[] = [];
 
 const server = setupServer(
   http.get("*/api/me", () => HttpResponse.json({ id: "u1", name: "Alice Martin", email: "alice@example.com", role, csrf_token: "csrf-1" })),
@@ -39,14 +39,14 @@ const server = setupServer(
     return HttpResponse.json(PROJECT_VARIABLES);
   }),
   http.get("*/api/projects/:id/build-args", () => HttpResponse.json(confirmations)),
-  http.put("*/api/projects/:id/build-args/:arg", ({ params, request }) => {
-    argWrites.push({ method: "PUT", arg: String(params.arg), env: new URL(request.url).searchParams.get("env"), csrf: request.headers.get("x-csrf-token") });
-    confirmations = [...confirmations, { arg: String(params.arg), confirmed_at: "2026-12-07T10:00:00Z", confirmed_by: "Alice Martin" }];
+  http.put("*/api/projects/:id/build-args/:arg/:variable", ({ params, request }) => {
+    argWrites.push({ method: "PUT", arg: String(params.arg), variable: String(params.variable), env: new URL(request.url).searchParams.get("env"), csrf: request.headers.get("x-csrf-token") });
+    confirmations = [...confirmations, { arg: String(params.arg), variable: String(params.variable), confirmed_at: "2026-12-07T10:00:00Z", confirmed_by: "Alice Martin" }];
     return HttpResponse.json(confirmations);
   }),
-  http.delete("*/api/projects/:id/build-args/:arg", ({ params, request }) => {
-    argWrites.push({ method: "DELETE", arg: String(params.arg), env: new URL(request.url).searchParams.get("env"), csrf: request.headers.get("x-csrf-token") });
-    confirmations = confirmations.filter((c) => c.arg !== params.arg);
+  http.delete("*/api/projects/:id/build-args/:arg/:variable", ({ params, request }) => {
+    argWrites.push({ method: "DELETE", arg: String(params.arg), variable: String(params.variable), env: new URL(request.url).searchParams.get("env"), csrf: request.headers.get("x-csrf-token") });
+    confirmations = confirmations.filter((c) => c.arg !== params.arg || c.variable !== params.variable);
     return new HttpResponse(null, { status: 204 });
   }),
   http.put("*/api/projects/:id/variables/bulk", async ({ request }) => {
@@ -225,36 +225,40 @@ it("développeur : aucune liste des globales demandée, aucune proposition d'app
 const SITE = PROJECT_SUMMARIES[4];
 
 it("projet Compose : arguments de build secrets confirmés listés, retrait et ajout par la case « Figer »", async () => {
-  confirmations = [{ arg: "SENTRY_AUTH_TOKEN", confirmed_at: "2026-12-07T09:00:00Z", confirmed_by: "Alice Martin" }];
+  confirmations = [{ arg: "SENTRY_AUTH_TOKEN", variable: "SENTRY_TOKEN", confirmed_at: "2026-12-07T09:00:00Z", confirmed_by: "Alice Martin" }];
   mount(`/projects/${SITE.id}/variables`);
   const section = await screen.findByRole("region", { name: "Arguments de build secrets" }, { timeout: 5000 });
-  const row = within(section).getByTestId("build-arg-SENTRY_AUTH_TOKEN");
+  const row = within(section).getByTestId("build-arg-SENTRY_AUTH_TOKEN-SENTRY_TOKEN");
   expect(row).toHaveTextContent("Alice Martin");
+  expect(row).toHaveTextContent("variable secrète SENTRY_TOKEN");
   // Alternatives rappelées.
   expect(within(section).getByText(/variable d'exécution/)).toBeInTheDocument();
   fireEvent.click(within(row).getByRole("button", { name: "Retirer" }));
-  await waitFor(() => expect(argWrites).toEqual([{ method: "DELETE", arg: "SENTRY_AUTH_TOKEN", env: "production", csrf: "csrf-1" }]));
-  await waitFor(() => expect(within(section).queryByTestId("build-arg-SENTRY_AUTH_TOKEN")).not.toBeInTheDocument());
-  // Ajout : nom, puis case décochée par défaut ; le bouton attend la case.
+  await waitFor(() => expect(argWrites).toEqual([{ method: "DELETE", arg: "SENTRY_AUTH_TOKEN", variable: "SENTRY_TOKEN", env: "production", csrf: "csrf-1" }]));
+  await waitFor(() => expect(within(section).queryByTestId("build-arg-SENTRY_AUTH_TOKEN-SENTRY_TOKEN")).not.toBeInTheDocument());
+  // Ajout : argument et variable source, puis case décochée par défaut ; le bouton attend les deux noms et la case.
   fireEvent.change(within(section).getByLabelText("Nom de l'argument"), { target: { value: "API_TOKEN" } });
   const box = within(section).getByRole("checkbox", { name: "Figer cette valeur secrète dans l'image (elle restera lisible dans l'historique de l'image)" });
   expect(box).not.toBeChecked();
   const confirm = within(section).getByRole("button", { name: "Confirmer" });
-  expect(confirm).toBeDisabled();
   fireEvent.click(box);
+  expect(confirm).toBeDisabled();
+  fireEvent.change(within(section).getByLabelText("Variable secrète source"), { target: { value: "api_token" } });
+  expect(confirm).toBeDisabled();
+  fireEvent.change(within(section).getByLabelText("Variable secrète source"), { target: { value: "API_TOKEN_SECRET" } });
   expect(confirm).toBeEnabled();
   fireEvent.click(confirm);
-  await waitFor(() => expect(argWrites[1]).toEqual({ method: "PUT", arg: "API_TOKEN", env: "production", csrf: "csrf-1" }));
-  expect(await within(section).findByTestId("build-arg-API_TOKEN")).toBeInTheDocument();
+  await waitFor(() => expect(argWrites[1]).toEqual({ method: "PUT", arg: "API_TOKEN", variable: "API_TOKEN_SECRET", env: "production", csrf: "csrf-1" }));
+  expect(await within(section).findByTestId("build-arg-API_TOKEN-API_TOKEN_SECRET")).toBeInTheDocument();
   expect(box).not.toBeChecked();
 });
 
 it("projet Compose, ops : confirmations visibles, ni retrait ni ajout", async () => {
   role = "ops";
-  confirmations = [{ arg: "SENTRY_AUTH_TOKEN", confirmed_at: "2026-12-07T09:00:00Z", confirmed_by: null }];
+  confirmations = [{ arg: "SENTRY_AUTH_TOKEN", variable: "SENTRY_TOKEN", confirmed_at: "2026-12-07T09:00:00Z", confirmed_by: null }];
   mount(`/projects/${SITE.id}/variables`);
   const section = await screen.findByRole("region", { name: "Arguments de build secrets" }, { timeout: 5000 });
-  expect(within(section).getByTestId("build-arg-SENTRY_AUTH_TOKEN")).toBeInTheDocument();
+  expect(within(section).getByTestId("build-arg-SENTRY_AUTH_TOKEN-SENTRY_TOKEN")).toBeInTheDocument();
   expect(within(section).queryByRole("button", { name: "Retirer" })).not.toBeInTheDocument();
   expect(within(section).queryByRole("checkbox")).not.toBeInTheDocument();
 });

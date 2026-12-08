@@ -190,7 +190,10 @@ fn build_args() -> BuildArgs {
                 secret: true,
             },
         ],
-        confirmed: vec!["SENTRY_AUTH".into()],
+        confirmed: vec![ConfirmedArg {
+            arg: "SENTRY_AUTH".into(),
+            variable: "SENTRY_TOKEN".into(),
+        }],
     }
 }
 

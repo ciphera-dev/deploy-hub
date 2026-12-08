@@ -1219,16 +1219,18 @@ pub async fn resolve_env(
 
 /// Variables offertes aux arguments de build d'un fichier Compose
 /// (`build.args`), comme `resolve_env`, avec leur caractere secret. La valeur
-/// d'un secret n'est jointe que si `with_secrets` (au moins un argument
-/// secret confirme dans l'environnement) : sinon l'agent sait seulement que
-/// le secret existe, et refuse l'argument qui l'utiliserait.
+/// d'un secret n'est jointe que si sa cle est dans `sent` (citee par une
+/// confirmation de l'environnement), ou s'il est vide (rien a figer) : sinon
+/// l'agent sait seulement que le secret existe, le traite comme absent et
+/// refuse l'argument qui prendrait sa valeur. Un secret illisible fait
+/// echouer la resolution seulement s'il devait partir.
 pub async fn resolve_build_vars(
     conn: &mut PgConnection,
     secrets: &SecretBox,
     project: Uuid,
     environment: Uuid,
     environment_name: &str,
-    with_secrets: bool,
+    sent: &HashSet<&str>,
 ) -> Result<Vec<BuildVar>, ResolveError> {
     let rows = effective_rows(conn, project, environment, environment_name)
         .await
@@ -1245,15 +1247,21 @@ pub async fn resolve_build_vars(
             }
         };
         let (value, secret) = match (r.secret, r.value, r.value_sealed) {
-            (true, _, Some(sealed)) if with_secrets => {
-                let clear = owner
-                    .open(secrets, &sealed)
-                    .map_err(|_| ResolveError::Unreadable(key.clone()))?;
-                let text = std::str::from_utf8(&clear)
-                    .map_err(|_| ResolveError::Unreadable(key.clone()))?;
-                (Some(EnvValue::new(text.to_string())), true)
+            (true, _, Some(sealed)) => {
+                // Dechiffre (memoire effacee a la liberation) ; seule une
+                // valeur citee par une confirmation, ou vide, est copiee.
+                let clear = owner.open(secrets, &sealed);
+                if sent.contains(key.as_str()) {
+                    let clear = clear.map_err(|_| ResolveError::Unreadable(key.clone()))?;
+                    let text = std::str::from_utf8(&clear)
+                        .map_err(|_| ResolveError::Unreadable(key.clone()))?;
+                    (Some(EnvValue::new(text.to_string())), true)
+                } else if clear.is_ok_and(|c| c.is_empty()) {
+                    (Some(EnvValue::new(String::new())), true)
+                } else {
+                    (None, true)
+                }
             }
-            (true, _, Some(_)) => (None, true),
             (false, Some(v), _) => (Some(EnvValue::new(v)), false),
             _ => continue,
         };

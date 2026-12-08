@@ -13,7 +13,9 @@
 
 use std::collections::HashSet;
 
-use api_types::projects::{Build, NewProject, NewProjectVariable, Source, UpdateProject};
+use api_types::projects::{
+    Build, NewBuildArgConfirmation, NewProject, NewProjectVariable, Source, UpdateProject,
+};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
@@ -161,8 +163,11 @@ fn valid_extras(port: Option<u16>, variables: &[NewProjectVariable]) -> Result<(
 }
 
 /// Arguments de build secrets confirmes a la creation : source Compose, au
-/// plus [`build_args::MAX_CONFIRMATIONS`] noms valides et distincts.
-fn valid_confirmations(build: Option<&Build>, args: &[String]) -> Result<(), ApiError> {
+/// plus [`build_args::MAX_CONFIRMATIONS`] couples valides et distincts.
+fn valid_confirmations(
+    build: Option<&Build>,
+    args: &[NewBuildArgConfirmation],
+) -> Result<(), ApiError> {
     if args.is_empty() {
         return Ok(());
     }
@@ -178,10 +183,14 @@ fn valid_confirmations(build: Option<&Build>, args: &[String]) -> Result<(), Api
         )));
     }
     let mut seen = HashSet::new();
-    for arg in args {
-        build_args::check_name(arg).map_err(|m| invalid(&m))?;
-        if !seen.insert(arg.as_str()) {
-            return Err(invalid(&format!("Argument de build {arg} en double.")));
+    for c in args {
+        build_args::check_name(&c.arg).map_err(|m| invalid(&m))?;
+        build_args::check_variable(&c.variable).map_err(|m| invalid(&m))?;
+        if !seen.insert((c.arg.as_str(), c.variable.as_str())) {
+            return Err(invalid(&format!(
+                "Argument de build {} pour {} en double.",
+                c.arg, c.variable
+            )));
         }
     }
     Ok(())
@@ -194,23 +203,29 @@ async fn write_confirmations(
     tx: &mut PgConnection,
     actor: Uuid,
     project: Uuid,
-    args: &[String],
+    args: &[NewBuildArgConfirmation],
 ) -> Result<(), ApiError> {
     let environment = vars::environment(tx, project, PRODUCTION)
         .await
         .map_err(|e| internal("environnement du projet", e))?
         .ok_or_else(not_found)?;
     let now = state.clock.unix_secs();
-    for arg in args {
-        build_args::confirm(tx, environment, arg, actor, now)
+    for c in args {
+        build_args::confirm(tx, environment, &c.arg, &c.variable, actor, now)
             .await
             .map_err(|e| internal("arguments de build", e))?;
         sqlx::query(
-            "INSERT INTO audit_events (id, actor_id, action, target, detail)              VALUES ($1, $2, 'build_arg.confirm', 'build_arg', $3)",
+            "INSERT INTO audit_events (id, actor_id, action, target, detail) \
+             VALUES ($1, $2, 'build_arg.confirm', 'build_arg', $3)",
         )
         .bind(Uuid::new_v4())
         .bind(actor)
-        .bind(json!({ "project_id": project, "environment": PRODUCTION, "arg": arg }))
+        .bind(json!({
+            "project_id": project,
+            "environment": PRODUCTION,
+            "arg": c.arg,
+            "variable": c.variable,
+        }))
         .execute(&mut *tx)
         .await
         .map_err(|e| internal("audit des arguments de build", e))?;

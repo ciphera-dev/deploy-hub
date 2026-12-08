@@ -274,6 +274,7 @@ use utoipa::OpenApi;
         github::ComposeNotice,
         github::ComposeAnalysis,
         projects::NewProjectVariable,
+        projects::NewBuildArgConfirmation,
         deployments::DeploymentStatus,
         deployments::DeploymentTrigger,
         deployments::DeploymentStage,

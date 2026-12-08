@@ -1721,7 +1721,7 @@ fn build_arg_points(name: &str, args: &Value, points: &mut Points) {
                 "build.args (secret)",
                 Confirm,
                 Confirm,
-                "Passé au build. Si sa valeur vient d'une variable secrète, elle restera lisible dans l'historique de l'image : le déploiement est refusé tant que la case « Figer cette valeur secrète dans l'image » n'est pas cochée pour cet argument.",
+                "Passé au build. Si sa valeur vient d'une variable secrète, elle restera lisible dans l'historique de l'image : le déploiement est refusé tant que la case « Figer cette valeur secrète dans l'image » n'est pas cochée pour cet argument et la variable secrète dont il vient.",
                 Some("Passez plutôt ce secret en variable d'exécution (ou, plus tard, RUN --mount=type=secret).".into()),
             );
         } else {
@@ -3078,6 +3078,8 @@ mod tests {
         - REQ=${REQ_VAR:?}
         - BOTH=${SHARED_REQ:?}
         - PLAIN
+        - \"ML=one\\ntwo\"
+        - \"NUL=a\\0b\"
     environment:
       SHARED_REQ: ${SHARED_REQ}
 ";
@@ -3088,10 +3090,21 @@ mod tests {
         let token = build_arg(&a, "app", "TOKEN_ARG");
         assert_eq!(token.source, ComposeBuildArgSource::Variable);
         assert!(token.secret);
-        assert_eq!(
-            point(&a, "app.build.args.TOKEN_ARG").action,
-            ComposeAction::Confirm
+        let confirm = point(&a, "app.build.args.TOKEN_ARG");
+        assert_eq!(confirm.action, ComposeAction::Confirm);
+        assert!(
+            confirm.reason.contains("variable secrète dont il vient"),
+            "{}",
+            confirm.reason
         );
+        // Valeur sur plusieurs lignes ou avec NUL : refusee (regle partagee
+        // avec l'agent), jamais listee.
+        for (arg, at, why) in [("ML", 6, "plusieurs lignes"), ("NUL", 7, "NUL")] {
+            let p = point(&a, &format!("app.build.args[{at}]"));
+            assert_eq!(p.action, ComposeAction::Refused, "{arg}");
+            assert!(p.reason.contains(why), "{arg}: {}", p.reason);
+            assert!(a.build_args.iter().all(|b| b.name != arg), "{arg}");
+        }
         let url = build_arg(&a, "app", "URL");
         assert_eq!(url.source, ComposeBuildArgSource::Composed);
         assert_eq!(url.variables, ["HOST"]);

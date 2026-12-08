@@ -69,6 +69,7 @@ pub struct DeploySpec {
     pub env: Vec<EnvVar>,
     /// Environnement du deploiement. Ajoute apres `env` (v6) : champ de fin
     /// (une trame plus ancienne, sans lui, se lit avec `None`).
+    #[serde(default)]
     pub environment_id: Option<EnvironmentId>,
     /// Utilisateur du conteneur (v6), sans valeur : celui de l'image. Ajoute
     /// apres `environment_id`.
@@ -381,9 +382,19 @@ pub struct BuildSpec {
 pub struct BuildArgs {
     /// Variables effectives de l'environnement (projet puis globales).
     pub vars: Vec<BuildVar>,
-    /// Arguments (noms) que l'utilisateur a accepte de figer dans l'image
-    /// bien que leur valeur vienne d'une variable secrete.
-    pub confirmed: Vec<String>,
+    /// Couples (argument, variable secrete) que l'utilisateur a accepte de
+    /// figer dans l'image : seules les variables secretes qu'ils citent ont
+    /// leur valeur dans `vars`.
+    pub confirmed: Vec<ConfirmedArg>,
+}
+
+/// Argument de build confirme pour une variable secrete precise : la
+/// confirmation ne vaut plus si le fichier fait pointer l'argument vers une
+/// autre variable.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmedArg {
+    pub arg: String,
+    pub variable: String,
 }
 
 /// Variable du projet utilisable par `build.args`.
@@ -391,9 +402,10 @@ pub struct BuildArgs {
 pub struct BuildVar {
     /// `^[A-Z_][A-Z0-9_]{0,127}$`.
     pub key: String,
-    /// `None` : secret dont la valeur n'est pas transmise (aucun argument
-    /// secret confirme dans l'environnement) ; l'agent sait seulement qu'il
-    /// existe, et refuse l'argument qui l'utiliserait.
+    /// `None` : secret dont la valeur n'est pas transmise (aucune
+    /// confirmation ne le cite) ; l'agent sait seulement qu'il existe : il
+    /// le traite comme absent (`${S:-d}` prend le defaut) et refuse
+    /// l'argument qui prendrait sa valeur.
     pub value: Option<EnvValue>,
     pub secret: bool,
 }

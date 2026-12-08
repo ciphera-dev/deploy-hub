@@ -137,8 +137,10 @@ impl BuildBackend for FakeBackend {
         sink: &ProgressSink,
     ) -> Result<(), BuildError> {
         self.calls.lock().unwrap().push(Call::of(&cmd));
-        if let Some(line) = &self.echo_build {
-            sink.log(LogStream::Stdout, line).await;
+        if let Some(text) = &self.echo_build {
+            for line in text.split('\n') {
+                sink.log(LogStream::Stdout, line).await;
+            }
         }
         if self.fail_build {
             return Err(BuildError::Tool {
@@ -1972,11 +1974,18 @@ fn var(key: &str, value: Option<&str>, secret: bool) -> proto::BuildVar {
     }
 }
 
-fn args_spec(vars: Vec<proto::BuildVar>, confirmed: &[&str]) -> BuildSpec {
+/// `confirmed` : couples (argument, variable secrete) confirmes.
+fn args_spec(vars: Vec<proto::BuildVar>, confirmed: &[(&str, &str)]) -> BuildSpec {
     BuildSpec {
         build_args: Some(proto::BuildArgs {
             vars,
-            confirmed: confirmed.iter().map(|s| s.to_string()).collect(),
+            confirmed: confirmed
+                .iter()
+                .map(|(arg, variable)| proto::ConfirmedArg {
+                    arg: arg.to_string(),
+                    variable: variable.to_string(),
+                })
+                .collect(),
         }),
         ..spec(BuildMethod::Compose {
             path: "compose.yaml".into(),
@@ -1993,12 +2002,80 @@ fn args_backend(compose: &'static str, json: &str) -> FakeBackend {
     }
 }
 
+/// Lit une option `--opt` comme `buildctl` (`attrMap` : une ligne
+/// `encoding/csv` de Go, reglages par defaut) : champs separes par des
+/// virgules ; un champ entre guillemets garde virgules et retours a la
+/// ligne, `""` y vaut `"` ; un guillemet dans un champ sans guillemets, ou
+/// apres le guillemet fermant, est une erreur. Seul le premier
+/// enregistrement est lu (comme `csv.Reader.Read`).
+fn go_csv_fields(line: &str) -> Result<Vec<String>, String> {
+    let mut fields = Vec::new();
+    let mut chars = line.chars().peekable();
+    loop {
+        let mut field = String::new();
+        if chars.peek() == Some(&'"') {
+            chars.next();
+            loop {
+                match chars.next() {
+                    None => return Err("guillemet non ferme".into()),
+                    Some('"') if chars.peek() == Some(&'"') => {
+                        chars.next();
+                        field.push('"');
+                    }
+                    Some('"') => break,
+                    Some(c) => field.push(c),
+                }
+            }
+            match chars.next() {
+                None | Some('\n') => {
+                    fields.push(field);
+                    return Ok(fields);
+                }
+                Some('\r') if matches!(chars.peek(), None | Some('\n')) => {
+                    fields.push(field);
+                    return Ok(fields);
+                }
+                Some(',') => fields.push(field),
+                Some(c) => return Err(format!("{c:?} apres le guillemet fermant")),
+            }
+        } else {
+            loop {
+                match chars.next() {
+                    None | Some('\n') => {
+                        fields.push(field.trim_end_matches('\r').to_string());
+                        return Ok(fields);
+                    }
+                    Some(',') => break,
+                    Some('"') => return Err("guillemet dans un champ sans guillemets".into()),
+                    Some(c) => field.push(c),
+                }
+            }
+            fields.push(field);
+        }
+    }
+}
+
+/// Paires `cle=valeur` qu'obtient `buildctl` d'une option `--opt`.
+fn buildctl_pairs(opt: &str) -> Vec<(String, String)> {
+    go_csv_fields(opt)
+        .unwrap_or_else(|e| panic!("option illisible par buildctl ({e}) : {opt:?}"))
+        .into_iter()
+        .map(|f| {
+            let (k, v) = f.split_once('=').expect("champ sans =");
+            (k.to_string(), v.to_string())
+        })
+        .collect()
+}
+
+/// Arguments de build tels que `buildctl` les lit (`build-arg:NOM=VALEUR`).
 fn build_args_of(backend: &FakeBackend) -> Vec<String> {
     let calls = buildctl_calls(backend);
     assert_eq!(calls.len(), 1, "{calls:?}");
     opts(&calls[0])
-        .into_iter()
-        .filter(|o| o.starts_with("build-arg:"))
+        .iter()
+        .flat_map(|o| buildctl_pairs(o))
+        .filter(|(k, _)| k.starts_with("build-arg:"))
+        .map(|(k, v)| format!("{k}={v}"))
         .collect()
 }
 
@@ -2148,7 +2225,10 @@ async fn secret_build_arg_needs_a_confirmation() {
     // Valeur transmise mais argument non confirme : refuse aussi.
     let dir = BuildsDir::new();
     let backend = args_backend(compose, json);
-    let spec = args_spec(vec![var("SENTRY_TOKEN", Some(SECRET), true)], &["OTHER"]);
+    let spec = args_spec(
+        vec![var("SENTRY_TOKEN", Some(SECRET), true)],
+        &[("OTHER", "SENTRY_TOKEN"), ("SENTRY_AUTH", "OTHER_TOKEN")],
+    );
     assert!(run(&spec, &backend, &dir).await.0.is_err());
     assert!(buildctl_calls(&backend).is_empty());
 
@@ -2160,7 +2240,7 @@ async fn secret_build_arg_needs_a_confirmation() {
     };
     let spec = args_spec(
         vec![var("SENTRY_TOKEN", Some(SECRET), true)],
-        &["SENTRY_AUTH"],
+        &[("SENTRY_AUTH", "SENTRY_TOKEN")],
     );
     let (result, messages) = run(&spec, &backend, &dir).await;
     result.unwrap();
@@ -2178,11 +2258,233 @@ async fn secret_build_arg_needs_a_confirmation() {
 #[test]
 fn build_arg_argument_is_validated() {
     assert_eq!(
-        ValidatedArg::build_arg("A", "x=y, z\n").unwrap().as_str(),
-        "build-arg:A=x=y, z\n"
+        ValidatedArg::build_arg("A", "x=y, z").unwrap().as_str(),
+        "\"build-arg:A=x=y, z\""
     );
-    assert!(ValidatedArg::build_arg("A", "nul\0").is_err());
+    // Retour a la ligne et NUL : refuses (une seule ligne CSV pour buildctl).
+    for value in ["nul\0", "a\nb", "a\r\nb", "a\rb"] {
+        assert!(ValidatedArg::build_arg("A", value).is_err(), "{value:?}");
+    }
     assert!(ValidatedArg::build_arg("BUILDKIT_SYNTAX", "x").is_err());
     assert!(ValidatedArg::build_arg("a-b", "x").is_err());
     assert!(ValidatedArg::build_arg("A", &"x".repeat(5000)).is_err());
+}
+
+/// L'option est toujours un seul champ CSV entre guillemets : `buildctl`
+/// n'en tire qu'une paire, quelle que soit la valeur (virgules, guillemets,
+/// `=`, tentative d'injection d'une autre option).
+#[test]
+fn build_arg_option_is_a_single_csv_field() {
+    let cases = [
+        ("a,b", "\"build-arg:A=a,b\""),
+        ("x\"y", "\"build-arg:A=x\"\"y\""),
+        ("\"", "\"build-arg:A=\"\"\""),
+        ("", "\"build-arg:A=\""),
+        (
+            "1,build-arg:BUILDKIT_SYNTAX=docker.io/x/frontend",
+            "\"build-arg:A=1,build-arg:BUILDKIT_SYNTAX=docker.io/x/frontend\"",
+        ),
+        (
+            "1\",cmdline=x,filename=y,\"",
+            "\"build-arg:A=1\"\",cmdline=x,filename=y,\"\"\"",
+        ),
+    ];
+    for (value, exact) in cases {
+        let opt = ValidatedArg::build_arg("A", value).unwrap();
+        assert_eq!(opt.as_str(), exact);
+        assert_eq!(
+            buildctl_pairs(opt.as_str()),
+            [("build-arg:A".to_string(), value.to_string())],
+            "{value:?}"
+        );
+    }
+    // Temoin : sans guillemets, buildctl aurait lu deux options.
+    assert_eq!(
+        buildctl_pairs("build-arg:A=1,build-arg:BUILDKIT_SYNTAX=x").len(),
+        2
+    );
+    assert!(go_csv_fields("build-arg:A=x\"y").is_err());
+}
+
+#[tokio::test]
+async fn build_arg_value_with_comma_cannot_inject_an_option() {
+    let compose = "services:\n  web:\n    build:\n      context: .\n      args:\n        APP_VERSION: \"1,build-arg:BUILDKIT_SYNTAX=docker.io/x/frontend\"\n        NOTE: ${NOTE}\n";
+    let dir = BuildsDir::new();
+    let backend = args_backend(compose, ONE_SERVICE_JSON);
+    let spec = args_spec(vec![var("NOTE", Some("a,b\"c=d"), false)], &[]);
+    run(&spec, &backend, &dir).await.0.unwrap();
+    let raw = opts(&buildctl_calls(&backend)[0]);
+    assert!(
+        raw.contains(
+            &"\"build-arg:APP_VERSION=1,build-arg:BUILDKIT_SYNTAX=docker.io/x/frontend\""
+                .to_string()
+        ),
+        "{raw:?}"
+    );
+    assert!(
+        raw.contains(&"\"build-arg:NOTE=a,b\"\"c=d\"".to_string()),
+        "{raw:?}"
+    );
+    // Ni BUILDKIT_SYNTAX ni cmdline pour buildctl ; seul le `filename` de
+    // Ciphera.
+    let pairs: Vec<(String, String)> = raw.iter().flat_map(|o| buildctl_pairs(o)).collect();
+    assert!(
+        pairs
+            .iter()
+            .all(|(k, _)| !k.eq_ignore_ascii_case("build-arg:BUILDKIT_SYNTAX") && k != "cmdline"),
+        "{pairs:?}"
+    );
+    let filenames: Vec<&str> = pairs
+        .iter()
+        .filter(|(k, _)| k == "filename")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(filenames, ["Dockerfile"], "{pairs:?}");
+    assert!(pairs.contains(&(
+        "build-arg:APP_VERSION".into(),
+        "1,build-arg:BUILDKIT_SYNTAX=docker.io/x/frontend".into()
+    )));
+}
+
+#[tokio::test]
+async fn build_arg_value_on_several_lines_is_refused() {
+    let compose =
+        "services:\n  web:\n    build:\n      context: .\n      args:\n        NOTE: ${NOTE}\n";
+    for value in ["a\nb", "a\r\nb"] {
+        let dir = BuildsDir::new();
+        let backend = args_backend(compose, ONE_SERVICE_JSON);
+        let spec = args_spec(vec![var("NOTE", Some(value), false)], &[]);
+        let (result, _) = run(&spec, &backend, &dir).await;
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("NOTE") && err.contains("une seule ligne"),
+            "{err}"
+        );
+        assert!(buildctl_calls(&backend).is_empty());
+    }
+}
+
+/// La confirmation vaut pour un couple (argument, variable) : un argument
+/// confirme qui cite une autre variable secrete, ou deux, est refuse.
+#[tokio::test]
+async fn confirmation_is_bound_to_the_source_variable() {
+    let compose = "services:\n  web:\n    build:\n      context: .\n      args:\n        SENTRY_AUTH: ${SENTRY_TOKEN}${STRIPE_KEY}\n";
+    let vars = || {
+        vec![
+            var("SENTRY_TOKEN", Some(SECRET), true),
+            var("STRIPE_KEY", Some("xxxxxxxx-stripe-key"), true),
+        ]
+    };
+    let dir = BuildsDir::new();
+    let backend = args_backend(compose, ONE_SERVICE_JSON);
+    let spec = args_spec(vars(), &[("SENTRY_AUTH", "SENTRY_TOKEN")]);
+    let err = run(&spec, &backend, &dir).await.0.unwrap_err().to_string();
+    assert!(
+        err.contains("SENTRY_AUTH") && err.contains("STRIPE_KEY"),
+        "{err}"
+    );
+    assert!(buildctl_calls(&backend).is_empty());
+
+    let dir = BuildsDir::new();
+    let backend = args_backend(compose, ONE_SERVICE_JSON);
+    let spec = args_spec(
+        vars(),
+        &[
+            ("SENTRY_AUTH", "SENTRY_TOKEN"),
+            ("SENTRY_AUTH", "STRIPE_KEY"),
+        ],
+    );
+    run(&spec, &backend, &dir).await.0.unwrap();
+    assert!(build_args_of(&backend).contains(&format!(
+        "build-arg:SENTRY_AUTH={SECRET}xxxxxxxx-stripe-key"
+    )));
+}
+
+/// Secret non transmis (aucune confirmation ne le cite) : traite comme une
+/// variable absente (`${S:-d}` prend le defaut, avec un avertissement) ;
+/// `${S:?}` est refuse avec le moyen de confirmer.
+#[tokio::test]
+async fn untransmitted_secret_behaves_as_unset() {
+    let compose = "services:\n  web:\n    build:\n      context: .\n      args:\n        TOKEN: ${API_TOKEN:-dev}\n";
+    let dir = BuildsDir::new();
+    let backend = args_backend(compose, ONE_SERVICE_JSON);
+    let spec = args_spec(vec![var("API_TOKEN", None, true)], &[]);
+    let (result, messages) = run(&spec, &backend, &dir).await;
+    result.unwrap();
+    assert!(build_args_of(&backend).contains(&"build-arg:TOKEN=dev".to_string()));
+    let logs = log_lines(&messages);
+    assert!(
+        logs.iter()
+            .any(|l| l.contains("TOKEN") && l.contains("API_TOKEN") && l.contains("Figer")),
+        "{logs:?}"
+    );
+
+    let compose = "services:\n  web:\n    build:\n      context: .\n      args:\n        TOKEN: ${API_TOKEN:?}\n";
+    let dir = BuildsDir::new();
+    let backend = args_backend(compose, ONE_SERVICE_JSON);
+    let err = run(&spec, &backend, &dir).await.0.unwrap_err().to_string();
+    assert!(err.contains("API_TOKEN") && err.contains("Figer"), "{err}");
+    assert!(buildctl_calls(&backend).is_empty());
+}
+
+/// Un secret de plusieurs lignes affiche par un `RUN` est masque ligne par
+/// ligne dans le journal du build.
+#[tokio::test]
+async fn multi_line_secret_is_masked_line_by_line() {
+    let compose = "services:\n  web:\n    build:\n      context: .\n      args:\n        HAS_KEY: ${PEM_KEY:+yes}\n";
+    let pem = "ligne-un-xxxx\nligne-deux-xxxx";
+    let dir = BuildsDir::new();
+    let backend = FakeBackend {
+        echo_build: Some(format!("#5 {pem}")),
+        ..args_backend(compose, ONE_SERVICE_JSON)
+    };
+    let spec = args_spec(
+        vec![var("PEM_KEY", Some(pem), true)],
+        &[("HAS_KEY", "PEM_KEY")],
+    );
+    let (result, messages) = run(&spec, &backend, &dir).await;
+    result.unwrap();
+    let logs = log_lines(&messages);
+    assert!(logs.iter().any(|l| l == "#5 ***"), "{logs:?}");
+    assert!(logs.iter().any(|l| l == "***"), "{logs:?}");
+    for m in &messages {
+        let text = format!("{m:?}");
+        assert!(
+            !text.contains("ligne-un-xxxx") && !text.contains("ligne-deux-xxxx"),
+            "{text}"
+        );
+    }
+}
+
+/// Plafond de 64 arguments sur la liste effective (`extends` compris),
+/// avant tout appel a `docker compose config`.
+#[tokio::test]
+async fn build_args_cap_applies_after_extends() {
+    let mut compose =
+        String::from("services:\n  base:\n    build:\n      context: .\n      args:\n");
+    for i in 0..40 {
+        compose.push_str(&format!("        A{i}: x\n"));
+    }
+    compose.push_str("  web:\n    extends: base\n    build:\n      context: .\n      args:\n");
+    for i in 0..40 {
+        compose.push_str(&format!("        B{i}: y\n"));
+    }
+    let compose: &'static str = Box::leak(compose.into_boxed_str());
+    let dir = BuildsDir::new();
+    let backend = args_backend(compose, ONE_SERVICE_JSON);
+    let err = run(&args_spec(Vec::new(), &[]), &backend, &dir)
+        .await
+        .0
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("80") && err.contains("64"), "{err}");
+    assert!(
+        backend
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|c| !c.args.iter().any(|a| a == "config")),
+        "config lance"
+    );
 }

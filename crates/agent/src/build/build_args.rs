@@ -8,10 +8,16 @@
 //!   projet (`BuildSpec::build_args`), sinon le defaut ; `${VAR:?}` sans
 //!   valeur : refuse avant tout appel a Compose ou BuildKit, message qui
 //!   nomme `VAR`.
-//! - Une valeur qui vient d'une variable secrete n'est passee que si
-//!   l'argument est confirme (« Figer cette valeur secrete dans l'image »)
-//!   pour l'environnement : sinon le build est refuse, message qui nomme
-//!   l'argument, la variable et la facon de confirmer.
+//! - Une valeur qui vient d'une variable secrete n'est passee que si le
+//!   couple (argument, variable) est confirme (« Figer cette valeur secrete
+//!   dans l'image ») pour l'environnement : sinon le build est refuse,
+//!   message qui nomme l'argument, la variable et la facon de confirmer. Le
+//!   plan de controle ne transmet que la valeur des secrets cites par une
+//!   confirmation ; un secret non transmis est traite comme absent
+//!   (`${S:-d}` prend le defaut, avec un avertissement au journal), et un
+//!   argument qui prendrait sa valeur (`${S}`, `${S:?}`, `S` seul) est refuse.
+//! - Valeur d'une seule ligne, sans NUL (`build_arg_value_problem`) ; au
+//!   plus `MAX_BUILD_ARGS` arguments par service, `extends` compris.
 //! - `docker compose config` tourne toujours sans environnement : une
 //!   variable exigee (`${VAR:?}`) par un argument seulement y recoit le
 //!   repere `CONFIG_PLACEHOLDER`, jamais sa valeur (`config_placeholders`).
@@ -27,8 +33,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use proto::{BuildArgs, BuildVar};
 use serde_json::Value;
 use shared::compose_rules::{
-    self as rules, BUILD_ARGS_KEY, BuildArgEntry, MAX_BUILD_ARG_VALUE, MAX_BUILD_ARGS_BYTES,
-    Template, TemplateError,
+    self as rules, BUILD_ARGS_KEY, BuildArgEntry, MAX_BUILD_ARG_VALUE, MAX_BUILD_ARGS,
+    MAX_BUILD_ARGS_BYTES, Template, TemplateError, TemplateOp,
 };
 
 use super::BuildError;
@@ -39,17 +45,13 @@ use super::compose_policy::shown;
 /// Niveaux d'`extends` suivis au plus.
 pub const MAX_EXTENDS: usize = 8;
 
-/// Valeur d'un secret que le plan de controle n'a pas transmise (aucun
-/// argument confirme) : jamais passee (NUL refuse par `build_arg`), seulement
-/// non vide pour evaluer `${VAR:-d}` comme si la variable etait renseignee.
-const WITHHELD: &str = "\0";
-
 /// Arguments resolus, par service, et variables a donner a
 /// `docker compose config` avec le repere.
 #[derive(Debug, Default)]
 pub struct Resolved {
     by_service: BTreeMap<String, Vec<ValidatedArg>>,
     placeholders: Vec<String>,
+    warnings: Vec<String>,
 }
 
 impl Resolved {
@@ -62,6 +64,12 @@ impl Resolved {
     /// `docker compose config` les recoit avec `CONFIG_PLACEHOLDER`.
     pub fn config_placeholders(&self) -> &[String] {
         &self.placeholders
+    }
+
+    /// Avertissements pour le journal du build (secret non transmis
+    /// remplace par le defaut du fichier) : noms seulement, jamais de valeur.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 }
 
@@ -140,7 +148,7 @@ fn outside_args(doc: &Value) -> String {
 
 struct Vars<'a> {
     by_key: HashMap<&'a str, &'a BuildVar>,
-    confirmed: HashSet<&'a str>,
+    confirmed: HashSet<(&'a str, &'a str)>,
 }
 
 impl<'a> Vars<'a> {
@@ -152,27 +160,36 @@ impl<'a> Vars<'a> {
                 by_key.insert(v.key.as_str(), v);
             }
             for c in &a.confirmed {
-                confirmed.insert(c.as_str());
+                confirmed.insert((c.arg.as_str(), c.variable.as_str()));
             }
         }
         Self { by_key, confirmed }
     }
 
+    /// Valeur de la variable ; `None` : absente, ou secret non transmis.
     fn value(&self, key: &str) -> Option<&'a str> {
-        let v = self.by_key.get(key)?;
-        Some(match &v.value {
-            Some(value) => value.expose(),
-            None if v.secret => WITHHELD,
-            None => "",
-        })
+        self.by_key
+            .get(key)
+            .and_then(|v| v.value.as_ref())
+            .map(|v| v.expose())
     }
 
+    /// Secret qui a une valeur (un secret vide ne fige rien).
     fn secret(&self, key: &str) -> bool {
-        self.by_key.get(key).is_some_and(|v| v.secret)
+        self.by_key
+            .get(key)
+            .is_some_and(|v| v.secret && v.value.as_ref().is_none_or(|x| !x.expose().is_empty()))
     }
 
+    /// Secret dont le plan de controle n'a pas transmis la valeur.
     fn withheld(&self, key: &str) -> bool {
-        self.by_key.get(key).is_some_and(|v| v.value.is_none())
+        self.by_key
+            .get(key)
+            .is_some_and(|v| v.secret && v.value.is_none())
+    }
+
+    fn confirmed(&self, arg: &str, variable: &str) -> bool {
+        self.confirmed.contains(&(arg, variable))
     }
 }
 
@@ -180,14 +197,27 @@ fn refused(message: String) -> BuildError {
     BuildError::Compose(message)
 }
 
-/// Valeur d'une entree (`None` : argument non passe) et variables recopiees.
+/// Refus d'un argument qui prendrait la valeur de la variable secrete
+/// `secret` sans confirmation du couple.
+fn unconfirmed(arg: &str, service: &str, secret: &str) -> BuildError {
+    refused(format!(
+        "argument de build {arg} (service {service}) : vient de la variable secrete {secret}, il resterait lisible dans l'historique de l'image. Pour le figer quand meme, cochez « Figer cette valeur secrete dans l'image » pour {arg} et {secret} dans Variables du projet (arguments de build secrets), puis redeployez ; sinon passez la valeur en variable d'execution du service"
+    ))
+}
+
+/// Valeur d'une entree (`None` : argument non passe) et variables recopiees ;
+/// `warnings` recoit les secrets non transmis remplaces par un defaut.
 fn entry_value(
     e: &BuildArgEntry,
     vars: &Vars<'_>,
     service: &str,
+    warnings: &mut Vec<String>,
 ) -> Result<Option<(String, Vec<String>)>, BuildError> {
     let Some(text) = &e.value else {
         // `NOM` seul : la variable du projet de meme nom, sinon rien.
+        if vars.withheld(&e.name) {
+            return Err(unconfirmed(&e.name, service, &e.name));
+        }
         return Ok(vars
             .value(&e.name)
             .map(|v| (v.to_string(), vec![e.name.clone()])));
@@ -198,6 +228,26 @@ fn entry_value(
             e.name
         ))
     })?;
+    // Secret non transmis : absent. Cite directement (sa valeur serait
+    // recopiee) : refus ; derriere un defaut ou `:+` : avertissement.
+    for r in template.refs() {
+        if !vars.withheld(&r.name) {
+            continue;
+        }
+        match r.op {
+            TemplateOp::Plain | TemplateOp::Required | TemplateOp::RequiredNonEmpty => {
+                return Err(unconfirmed(&e.name, service, &r.name));
+            }
+            TemplateOp::DefaultIfEmpty
+            | TemplateOp::DefaultIfUnset
+            | TemplateOp::AltIfNonEmpty
+            | TemplateOp::AltIfSet => warnings.push(format!(
+                "argument de build {arg} (service {service}) : la variable secrete {var} n'est pas transmise (aucune confirmation), elle compte comme absente. Pour passer sa valeur, cochez « Figer cette valeur secrete dans l'image » pour {arg} et {var} dans Variables du projet",
+                arg = e.name,
+                var = r.name
+            )),
+        }
+    }
     match template.eval(|n| vars.value(n)) {
         Ok(r) => Ok(Some((r.value, r.used))),
         Err(TemplateError::Missing(var)) => Err(refused(format!(
@@ -225,7 +275,14 @@ pub fn resolve(raw: &ComposeFile, args: Option<&BuildArgs>) -> Result<Resolved, 
         let service = shown(name);
         let mut out = Vec::new();
         let mut total = 0usize;
-        for e in effective_entries(&raw.doc, name) {
+        let entries = effective_entries(&raw.doc, name);
+        if entries.len() > MAX_BUILD_ARGS {
+            return Err(refused(format!(
+                "service {service} : {} arguments de build (extends compris), {MAX_BUILD_ARGS} au plus : retirez-en",
+                entries.len()
+            )));
+        }
+        for e in entries {
             if let Some(text) = &e.value
                 && let Ok(t) = Template::parse(text)
             {
@@ -236,22 +293,21 @@ pub fn resolve(raw: &ComposeFile, args: Option<&BuildArgs>) -> Result<Resolved, 
                         .map(|r| r.name),
                 );
             }
-            let Some((value, used)) = entry_value(&e, &vars, &service)? else {
+            let Some((value, used)) = entry_value(&e, &vars, &service, &mut resolved.warnings)?
+            else {
                 continue;
             };
-            if let Some(secret) = used.iter().find(|u| vars.secret(u)) {
-                if !vars.confirmed.contains(e.name.as_str()) {
-                    return Err(refused(format!(
-                        "argument de build {arg} (service {service}) : vient de la variable secrete {secret}, il resterait lisible dans l'historique de l'image. Pour le figer quand meme, cochez « Figer cette valeur secrete dans l'image » pour {arg} dans Variables du projet (arguments de build secrets), puis redeployez ; sinon passez la valeur en variable d'execution du service",
-                        arg = e.name
-                    )));
-                }
-                if let Some(w) = used.iter().find(|u| vars.secret(u) && vars.withheld(u)) {
-                    return Err(refused(format!(
-                        "argument de build {} (service {service}) : valeur de la variable secrete {w} non transmise par le plan de controle ; redeployez",
-                        e.name
-                    )));
-                }
+            if let Some(secret) = used
+                .iter()
+                .find(|u| vars.secret(u) && !vars.confirmed(&e.name, u))
+            {
+                return Err(unconfirmed(&e.name, &service, secret));
+            }
+            if let Some(why) = rules::build_arg_value_problem(&value) {
+                return Err(refused(format!(
+                    "argument de build {} (service {service}) : {why}",
+                    e.name
+                )));
             }
             if value.len() > MAX_BUILD_ARG_VALUE {
                 return Err(refused(format!(

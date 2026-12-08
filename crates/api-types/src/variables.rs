@@ -281,6 +281,10 @@ pub fn delete_project_variable() {}
 pub struct BuildArgConfirmation {
     /// Nom de l'argument (`^[A-Za-z_][A-Za-z0-9_]{0,127}$`).
     pub arg: String,
+    /// Variable secrete dont la valeur peut etre figee dans cet argument
+    /// (`^[A-Z_][A-Z0-9_]{0,127}$`). Seules les variables secretes citees
+    /// par une confirmation sont transmises a l'agent pour le build.
+    pub variable: String,
     /// RFC 3339.
     pub confirmed_at: String,
     /// Nom de la personne qui a confirme (`null` si son compte a ete supprime).
@@ -298,7 +302,7 @@ pub struct BuildArgConfirmation {
         ("env" = Option<String>, Query, description = "Environnement (`production` par defaut)"),
     ),
     responses(
-        (status = 200, description = "Confirmations, par nom d'argument", body = Vec<BuildArgConfirmation>),
+        (status = 200, description = "Confirmations, par nom d'argument puis de variable", body = Vec<BuildArgConfirmation>),
         (status = 403, description = "Role insuffisant"),
         (status = 404, description = "Projet ou environnement introuvable"),
     )
@@ -306,15 +310,17 @@ pub struct BuildArgConfirmation {
 #[allow(dead_code)]
 pub fn list_build_arg_confirmations() {}
 
-/// Accepte de figer dans l'image l'argument de build qui vient d'une variable
-/// secrete (Write sur les variables : developer, admin, owner). Idempotent.
+/// Accepte de figer dans l'image l'argument de build `arg` quand sa valeur
+/// vient de la variable secrete `variable` (Write sur les variables :
+/// developer, admin, owner). Idempotent. Projet Compose seulement.
 #[utoipa::path(
     put,
-    path = "/api/projects/{id}/build-args/{arg}",
+    path = "/api/projects/{id}/build-args/{arg}/{variable}",
     tag = "variables",
     params(
         ("id" = String, Path, description = "Identifiant du projet"),
         ("arg" = String, Path, description = "Nom de l'argument de build"),
+        ("variable" = String, Path, description = "Variable secrete source"),
         ("env" = Option<String>, Query, description = "Environnement (`production` par defaut)"),
         ("X-CSRF-Token" = Option<String>, Header, description = "Jeton CSRF de la session (obligatoire)"),
     ),
@@ -322,7 +328,7 @@ pub fn list_build_arg_confirmations() {}
         (status = 200, description = "Confirmations de l'environnement apres l'ecriture", body = Vec<BuildArgConfirmation>),
         (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
         (status = 404, description = "Projet ou environnement introuvable"),
-        (status = 422, description = "Nom d'argument invalide ou reserve, ou trop de confirmations"),
+        (status = 422, description = "Projet qui ne se construit pas avec Compose, nom d'argument ou de variable invalide, argument reserve, ou trop de confirmations"),
     )
 )]
 #[allow(dead_code)]
@@ -332,11 +338,12 @@ pub fn confirm_build_arg() {}
 /// toujours d'une variable secrete (Write sur les variables).
 #[utoipa::path(
     delete,
-    path = "/api/projects/{id}/build-args/{arg}",
+    path = "/api/projects/{id}/build-args/{arg}/{variable}",
     tag = "variables",
     params(
         ("id" = String, Path, description = "Identifiant du projet"),
         ("arg" = String, Path, description = "Nom de l'argument de build"),
+        ("variable" = String, Path, description = "Variable secrete source"),
         ("env" = Option<String>, Query, description = "Environnement (`production` par defaut)"),
         ("X-CSRF-Token" = Option<String>, Header, description = "Jeton CSRF de la session (obligatoire)"),
     ),

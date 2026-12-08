@@ -262,16 +262,31 @@ impl ProgressSink {
     }
 
     /// Meme destination, qui masque `token` et les valeurs secretes de
-    /// `args` (celles de moins de `MIN_MASKED` caracteres ne le sont pas : le
-    /// plan de controle signale ces secrets trop courts).
+    /// `args`, et chaque ligne d'une valeur de plusieurs lignes (BuildKit
+    /// ecrit une ligne a la fois ; comme `local::env_secrets`). Celles de
+    /// moins de `MIN_MASKED` caracteres ne le sont pas : le plan de controle
+    /// signale ces secrets trop courts.
     fn redacting(&self, token: Option<&GitToken>, args: Option<&BuildArgs>) -> Self {
-        let mut values: Vec<EnvValue> = args
+        let mut values: Vec<EnvValue> = Vec::new();
+        let mut add = |v: &str| {
+            if v.chars().count() >= MIN_MASKED && !values.iter().any(|o| o.expose() == v) {
+                values.push(EnvValue::new(v.to_string()));
+            }
+        };
+        for value in args
             .into_iter()
             .flat_map(|a| &a.vars)
             .filter(|v| v.secret)
-            .filter_map(|v| v.value.clone())
-            .filter(|v| v.expose().chars().count() >= MIN_MASKED)
-            .collect();
+            .filter_map(|v| v.value.as_ref())
+        {
+            let value = value.expose();
+            add(value);
+            if value.contains(['\n', '\r']) {
+                for line in value.split(['\n', '\r']) {
+                    add(line.trim());
+                }
+            }
+        }
         values.sort_by_key(|v| std::cmp::Reverse(v.expose().len()));
         Self {
             secret: token.cloned(),

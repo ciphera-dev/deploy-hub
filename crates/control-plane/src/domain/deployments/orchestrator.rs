@@ -16,7 +16,7 @@
 //! d'etat a moitie ecrit, et sa reprise refait le meme travail sans danger
 //! (l'agent ignore un ordre rejoue ou renvoie son issue gardee).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use proto::{
@@ -1155,9 +1155,10 @@ fn build_method(info: &Info) -> BuildMethod {
 const BUILD_ARGS_VERSION: u16 = 8;
 
 /// De quoi resoudre les `build.args` d'un projet Compose : variables de
-/// l'environnement et arguments secrets confirmes. Les valeurs secretes ne
-/// partent que si au moins un argument est confirme (sinon l'agent n'en a
-/// pas besoin : il refuse tout argument qui viendrait d'un secret).
+/// l'environnement et couples (argument, variable secrete) confirmes. Seule
+/// la valeur des variables secretes citees par une confirmation part ; les
+/// autres secrets sont annonces sans valeur (l'agent refuse l'argument qui
+/// les utiliserait).
 async fn resolve_build_args(
     conn: &mut PgConnection,
     state: &AppState,
@@ -1166,13 +1167,14 @@ async fn resolve_build_args(
     let confirmed = build_args::confirmed(conn, info.environment_id)
         .await
         .map_err(variables::ResolveError::Db)?;
+    let sent: HashSet<&str> = confirmed.iter().map(|c| c.variable.as_str()).collect();
     let vars = variables::resolve_build_vars(
         conn,
         &state.secrets,
         info.project_id,
         info.environment_id,
         &info.environment,
-        !confirmed.is_empty(),
+        &sent,
     )
     .await?;
     Ok(BuildArgs { vars, confirmed })

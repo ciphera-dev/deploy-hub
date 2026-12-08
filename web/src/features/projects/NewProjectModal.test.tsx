@@ -659,20 +659,42 @@ it("arguments de build : valeur secrète, case « Figer » décochée par défau
   await importAndCompose();
   fireEvent.change(await screen.findByLabelText("API_TOKEN"), { target: { value: "xxxxxxxx" } });
   const args = screen.getByRole("region", { name: "Arguments de build" });
-  const box = within(args).getByRole("checkbox", { name: "Figer cette valeur secrète dans l'image (elle restera lisible dans l'historique de l'image)" });
+  // La case nomme la variable secrète source.
+  const box = within(args).getByRole("checkbox", { name: "Figer cette valeur secrète dans l'image (elle restera lisible dans l'historique de l'image) : valeur de la variable secrète API_TOKEN" });
   expect(box).not.toBeChecked();
   // Une seule case : seul API_TOKEN vient d'une variable secrète.
   expect(within(args).getAllByRole("checkbox")).toHaveLength(1);
   expect(within(args).getByText(/variable d'exécution/)).toBeInTheDocument();
   expect(within(args).getByText(/RUN --mount=type=secret/)).toBeInTheDocument();
-  expect(within(args).getByRole("note")).toHaveTextContent("Sans cette case, le déploiement sera refusé : API_TOKEN vient d'une variable secrète.");
+  expect(within(args).getByRole("note")).toHaveTextContent("Sans cette case, le déploiement sera refusé : API_TOKEN vient de la variable secrète API_TOKEN.");
+  // Ciphera ne montre pas les valeurs, mais le Dockerfile peut les afficher.
+  expect(args).toHaveTextContent("Ciphera n'affiche pas ces valeurs et ne les écrit pas dans ses journaux ; votre Dockerfile peut les afficher pendant le build.");
   fireEvent.click(box);
   expect(box).toBeChecked();
   expect(within(args).queryByRole("note")).not.toBeInTheDocument();
   await clickCreate();
   await waitFor(() => expect(posts).toHaveLength(1));
-  expect(posts[0].body.build_arg_confirmations).toEqual(["API_TOKEN"]);
+  expect(posts[0].body.build_arg_confirmations).toEqual([{ arg: "API_TOKEN", variable: "API_TOKEN" }]);
   expect(posts[0].body.variables).toEqual([{ key: "API_TOKEN", value: "xxxxxxxx", secret: true }]);
+});
+
+it("arguments de build : un argument fait de deux secrets, une case par variable, seule la cochée est envoyée", async () => {
+  analysisReply = () =>
+    HttpResponse.json({
+      ...BUILD_ARGS_ANALYSIS,
+      variables: [...BUILD_ARGS_ANALYSIS.variables, { name: "API_SECRET", need: "required", forms: ["required"], secret: true, build: true, places: ["web.build.args"], settable: true, today: "applied" }],
+      build_args: [{ service: "web", name: "AUTH", source: "composed", variables: ["API_TOKEN", "API_SECRET"], has_default: false, required: true, secret: true }],
+    });
+  await importAndCompose();
+  fireEvent.change(await screen.findByLabelText("API_TOKEN"), { target: { value: "xxxxxxxx" } });
+  fireEvent.change(screen.getByLabelText("API_SECRET"), { target: { value: "xxxxxxxx" } });
+  const args = screen.getByRole("region", { name: "Arguments de build" });
+  expect(within(args).getAllByRole("checkbox")).toHaveLength(2);
+  fireEvent.click(within(args).getByRole("checkbox", { name: "Figer cette valeur secrète dans l'image (elle restera lisible dans l'historique de l'image) : valeur de la variable secrète API_SECRET" }));
+  expect(within(args).getByRole("note")).toHaveTextContent("AUTH vient de la variable secrète API_TOKEN");
+  await clickCreate();
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0].body.build_arg_confirmations).toEqual([{ arg: "AUTH", variable: "API_SECRET" }]);
 });
 
 it("arguments de build : variable rendue non secrète, plus de case ni de confirmation envoyée", async () => {

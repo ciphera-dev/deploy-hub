@@ -209,12 +209,12 @@ const MATRIX: &[(&str, &str, Guard)] = &[
     ("GET", "/api/projects/{id}/build-args", R(Variables, Rd)),
     (
         "PUT",
-        "/api/projects/{id}/build-args/{arg}",
+        "/api/projects/{id}/build-args/{arg}/{variable}",
         R(Variables, W),
     ),
     (
         "DELETE",
-        "/api/projects/{id}/build-args/{arg}",
+        "/api/projects/{id}/build-args/{arg}/{variable}",
         R(Variables, W),
     ),
     ("GET", "/api/variables", R(Variables, A)),
@@ -360,7 +360,7 @@ fn concrete(path: &str) -> String {
     path.split('/')
         .map(|segment| match segment {
             "{token}" => "inconnu".to_string(),
-            "{key}" | "{arg}" => "INCONNUE".to_string(),
+            "{key}" | "{arg}" | "{variable}" => "INCONNUE".to_string(),
             s if s.starts_with('{') => Uuid::new_v4().to_string(),
             s => s.to_string(),
         })

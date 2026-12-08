@@ -94,11 +94,22 @@ pub struct NewProject {
     #[serde(default)]
     pub variables: Vec<NewProjectVariable>,
     /// Arguments de build (`build.args`, source Compose) a figer dans l'image
-    /// bien que leur valeur vienne d'une variable secrete (64 au plus, noms
-    /// distincts) : cases « Figer cette valeur secrete dans l'image » de
-    /// l'assistant. Demande aussi le droit d'ecriture des variables.
+    /// bien que leur valeur vienne d'une variable secrete (64 au plus,
+    /// couples distincts) : cases « Figer cette valeur secrete dans l'image »
+    /// de l'assistant. Demande aussi le droit d'ecriture des variables.
     #[serde(default)]
-    pub build_arg_confirmations: Vec<String>,
+    pub build_arg_confirmations: Vec<NewBuildArgConfirmation>,
+}
+
+/// Couple (argument de build, variable secrete source) confirme a la
+/// creation du projet.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewBuildArgConfirmation {
+    /// `^[A-Za-z_][A-Za-z0-9_]{0,127}$`, nom non reserve.
+    pub arg: String,
+    /// `^[A-Z_][A-Z0-9_]{0,127}$`.
+    pub variable: String,
 }
 
 /// Variable ecrite a la creation du projet. Jamais renvoyee ni journalisee.

@@ -1826,11 +1826,13 @@ async fn project_view_shows_inherited_globals() {
 // --- arguments de build secrets (Compose C6) --------------------------------
 
 const BUILD_SECRET: &str = "xxxxxxxx-build-secret-42";
+const OTHER_BUILD_SECRET: &str = "xxxxxxxx-other-secret-42";
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
-/// Projet Compose (depot public, aucun appel a GitHub) cree avec ses
-/// variables et ses confirmations ; renvoie (projet, environnement).
-async fn compose_project(state: &AppState, confirmations: Value) -> (Uuid, Uuid) {
+/// Projet Compose `name` (depot public, aucun appel a GitHub) cree avec ses
+/// variables (deux secrets) et ses confirmations ; renvoie (projet,
+/// environnement).
+async fn compose_project(state: &AppState, name: &str, confirmations: Value) -> (Uuid, Uuid) {
     let dev = login(state, "developer").await;
     let r = send(
         state,
@@ -1838,12 +1840,13 @@ async fn compose_project(state: &AppState, confirmations: Value) -> (Uuid, Uuid)
         "POST",
         "/api/projects",
         Some(json!({
-            "name": "stack",
-            "source": { "type": "git", "repository": "example-org/app-a-stack", "branch": "main" },
+            "name": name,
+            "source": { "type": "git", "repository": format!("example-org/app-a-{name}"), "branch": "main" },
             "build": { "kind": "compose", "path": "compose.yaml", "service": "web" },
             "variables": [
                 { "key": "NEXT_PUBLIC_SITE_URL", "value": "https://app_a.example.com", "secret": false },
                 { "key": "SENTRY_TOKEN", "value": BUILD_SECRET, "secret": true },
+                { "key": "OTHER_SECRET", "value": OTHER_BUILD_SECRET, "secret": true },
             ],
             "build_arg_confirmations": confirmations,
         })),
@@ -1911,30 +1914,44 @@ fn build_var<'a>(spec: &'a proto::BuildSpec, key: &str) -> &'a proto::BuildVar {
         .unwrap_or_else(|| panic!("{key} absente"))
 }
 
+fn confirmed(spec: &proto::BuildSpec) -> Vec<(String, String)> {
+    spec.build_args
+        .as_ref()
+        .expect("variables des arguments de build")
+        .confirmed
+        .iter()
+        .map(|c| (c.arg.clone(), c.variable.clone()))
+        .collect()
+}
+
+fn pair(arg: &str, variable: &str) -> (String, String) {
+    (arg.to_string(), variable.to_string())
+}
+
 #[tokio::test]
 async fn secret_build_args_need_a_confirmation_by_a_variable_writer() {
     let (state, _pg) = common::state().await;
     let mut agent = attach_agent(&state).await;
-    let (project, environment) = compose_project(&state, json!([])).await;
-    let path = |arg: &str| format!("/api/projects/{project}/build-args/{arg}?env=production");
+    let (project, environment) = compose_project(&state, "stack", json!([])).await;
+    let path = |arg: &str, var: &str| {
+        format!("/api/projects/{project}/build-args/{arg}/{var}?env=production")
+    };
     let list_path = format!("/api/projects/{project}/build-args?env=production");
 
-    // Sans confirmation : l'agent sait qu'un secret existe, sans sa valeur.
+    // Sans confirmation : l'agent sait que les secrets existent, sans valeur.
     let spec = compose_build(&state, &mut agent, project, environment).await;
-    let args = spec
-        .build_args
-        .as_ref()
-        .expect("build Compose : variables envoyees");
-    assert!(args.confirmed.is_empty());
+    assert!(confirmed(&spec).is_empty());
     let site = build_var(&spec, "NEXT_PUBLIC_SITE_URL");
     assert_eq!(
         (site.value.as_ref().map(|v| v.expose()), site.secret),
         (Some("https://app_a.example.com"), false)
     );
-    let token = build_var(&spec, "SENTRY_TOKEN");
-    assert!(token.secret && token.value.is_none(), "{token:?}");
+    for key in ["SENTRY_TOKEN", "OTHER_SECRET"] {
+        let v = build_var(&spec, key);
+        assert!(v.secret && v.value.is_none(), "{v:?}");
+    }
 
-    // Ops lit, mais ne confirme pas ; le viewer ne lit pas.
+    // Ops lit (200), mais ne confirme pas (403) ; le viewer ne lit pas.
     let viewer = login(&state, "viewer").await;
     assert_eq!(
         send(&state, &viewer, "GET", &list_path, None).await.status,
@@ -1943,18 +1960,30 @@ async fn secret_build_args_need_a_confirmation_by_a_variable_writer() {
     let ops = login(&state, "ops").await;
     let r = send(&state, &ops, "GET", &list_path, None).await;
     assert_eq!((r.status, r.json()), (200, json!([])), "{}", r.raw);
-    assert_eq!(
-        send(&state, &ops, "PUT", &path("SENTRY_AUTH"), None)
-            .await
-            .status,
-        403
-    );
+    let r = send(
+        &state,
+        &ops,
+        "PUT",
+        &path("SENTRY_AUTH", "SENTRY_TOKEN"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 403, "{}", r.raw);
+    let r = send(
+        &state,
+        &ops,
+        "DELETE",
+        &path("SENTRY_AUTH", "SENTRY_TOKEN"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 403, "{}", r.raw);
     // Sans jeton CSRF : refuse.
     let dev = login(&state, "developer").await;
     let r = call(
         &state,
         "PUT",
-        &path("SENTRY_AUTH"),
+        &path("SENTRY_AUTH", "SENTRY_TOKEN"),
         Req {
             cookie: Some(&dev.0),
             ..Req::default()
@@ -1962,26 +1991,51 @@ async fn secret_build_args_need_a_confirmation_by_a_variable_writer() {
     )
     .await;
     assert_eq!(r.status, 403, "{}", r.raw);
-    // Noms invalides ou reserves.
-    for bad in ["BUILDKIT_SYNTAX", "HTTP_PROXY", "a-b", "1X"] {
-        let r = send(&state, &dev, "PUT", &path(bad), None).await;
-        assert_eq!(r.status, 422, "{bad}: {}", r.raw);
+    // Noms d'argument ou de variable invalides ou reserves.
+    for (arg, var) in [
+        ("BUILDKIT_SYNTAX", "SENTRY_TOKEN"),
+        ("HTTP_PROXY", "SENTRY_TOKEN"),
+        ("a-b", "SENTRY_TOKEN"),
+        ("1X", "SENTRY_TOKEN"),
+        ("SENTRY_AUTH", "sentry_token"),
+        ("SENTRY_AUTH", "A-B"),
+    ] {
+        let r = send(&state, &dev, "PUT", &path(arg, var), None).await;
+        assert_eq!(r.status, 422, "{arg}/{var}: {}", r.raw);
     }
 
     // Le developpeur (droit d'ecriture des variables) confirme : qui et quand.
-    let r = send(&state, &dev, "PUT", &path("SENTRY_AUTH"), None).await;
+    let r = send(
+        &state,
+        &dev,
+        "PUT",
+        &path("SENTRY_AUTH", "SENTRY_TOKEN"),
+        None,
+    )
+    .await;
     assert_eq!(r.status, 200, "{}", r.raw);
     let rows = r.json();
     assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
     assert_eq!(rows[0]["arg"], "SENTRY_AUTH");
+    assert_eq!(rows[0]["variable"], "SENTRY_TOKEN");
     assert_eq!(rows[0]["confirmed_by"], "Test");
     assert!(
         rows[0]["confirmed_at"]
             .as_str()
             .is_some_and(|t| t.contains('T'))
     );
+    // Ops voit la confirmation.
+    let r = send(&state, &ops, "GET", &list_path, None).await;
+    assert_eq!(r.json()[0]["variable"], "SENTRY_TOKEN", "{}", r.raw);
     // Idempotent.
-    let r = send(&state, &dev, "PUT", &path("SENTRY_AUTH"), None).await;
+    let r = send(
+        &state,
+        &dev,
+        "PUT",
+        &path("SENTRY_AUTH", "SENTRY_TOKEN"),
+        None,
+    )
+    .await;
     assert_eq!(r.json().as_array().unwrap().len(), 1);
     let audit: Vec<String> = sqlx::query_scalar(
         "SELECT action FROM audit_events WHERE action LIKE 'build_arg.%' ORDER BY at",
@@ -1995,12 +2049,13 @@ async fn secret_build_args_need_a_confirmation_by_a_variable_writer() {
         "une seule confirmation auditee"
     );
 
-    // Confirme : la valeur du secret part, avec le nom confirme.
+    // Confirme : seule la valeur du secret cite part, avec le couple.
     let spec = compose_build(&state, &mut agent, project, environment).await;
-    let args = spec.build_args.as_ref().unwrap();
-    assert_eq!(args.confirmed, ["SENTRY_AUTH"]);
+    assert_eq!(confirmed(&spec), [pair("SENTRY_AUTH", "SENTRY_TOKEN")]);
     let token = build_var(&spec, "SENTRY_TOKEN");
     assert_eq!(token.value.as_ref().map(|v| v.expose()), Some(BUILD_SECRET));
+    let other = build_var(&spec, "OTHER_SECRET");
+    assert!(other.secret && other.value.is_none(), "{other:?}");
     // ... sans passer par la base.
     let dump: String = sqlx::query_scalar(
         "SELECT coalesce(string_agg(t, ' '), '') FROM ( \
@@ -2012,15 +2067,83 @@ async fn secret_build_args_need_a_confirmation_by_a_variable_writer() {
     .fetch_one(&state.db)
     .await
     .unwrap();
-    assert!(!dump.contains(BUILD_SECRET));
+    assert!(!dump.contains(BUILD_SECRET) && !dump.contains(OTHER_BUILD_SECRET));
 
     // Retrait : de nouveau refuse cote agent.
-    let r = send(&state, &dev, "DELETE", &path("SENTRY_AUTH"), None).await;
+    let r = send(
+        &state,
+        &dev,
+        "DELETE",
+        &path("SENTRY_AUTH", "SENTRY_TOKEN"),
+        None,
+    )
+    .await;
     assert_eq!(r.status, 204, "{}", r.raw);
-    let r = send(&state, &dev, "DELETE", &path("SENTRY_AUTH"), None).await;
+    let r = send(
+        &state,
+        &dev,
+        "DELETE",
+        &path("SENTRY_AUTH", "SENTRY_TOKEN"),
+        None,
+    )
+    .await;
     assert_eq!(r.status, 404, "{}", r.raw);
     let spec = compose_build(&state, &mut agent, project, environment).await;
-    assert!(spec.build_args.as_ref().unwrap().confirmed.is_empty());
+    assert!(confirmed(&spec).is_empty());
+    assert!(build_var(&spec, "SENTRY_TOKEN").value.is_none());
+}
+
+/// Une confirmation vaut pour son projet et son environnement seulement.
+#[tokio::test]
+async fn build_arg_confirmation_of_another_project_or_environment_does_not_count() {
+    let (state, _pg) = common::state().await;
+    let mut agent = attach_agent(&state).await;
+    let (a, env_a) = compose_project(&state, "stack", json!([])).await;
+    let (b, _) = compose_project(
+        &state,
+        "other",
+        json!([{ "arg": "SENTRY_AUTH", "variable": "SENTRY_TOKEN" }]),
+    )
+    .await;
+    let staging = Uuid::new_v4();
+    sqlx::query("INSERT INTO environments (id, project_id, name) VALUES ($1, $2, 'staging')")
+        .bind(staging)
+        .bind(a)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let dev = login(&state, "developer").await;
+    let r = send(
+        &state,
+        &dev,
+        "PUT",
+        &format!("/api/projects/{a}/build-args/SENTRY_AUTH/SENTRY_TOKEN?env=staging"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let r = send(
+        &state,
+        &dev,
+        "GET",
+        &format!("/api/projects/{b}/build-args?env=production"),
+        None,
+    )
+    .await;
+    assert_eq!(r.json().as_array().unwrap().len(), 1, "{}", r.raw);
+
+    // Production de A : ni la confirmation de B, ni celle de staging.
+    let r = send(
+        &state,
+        &dev,
+        "GET",
+        &format!("/api/projects/{a}/build-args?env=production"),
+        None,
+    )
+    .await;
+    assert_eq!(r.json(), json!([]), "{}", r.raw);
+    let spec = compose_build(&state, &mut agent, a, env_a).await;
+    assert!(confirmed(&spec).is_empty());
     assert!(build_var(&spec, "SENTRY_TOKEN").value.is_none());
 }
 
@@ -2028,9 +2151,15 @@ async fn secret_build_args_need_a_confirmation_by_a_variable_writer() {
 async fn build_arg_confirmations_at_creation() {
     let (state, _pg) = common::state().await;
     let mut agent = attach_agent(&state).await;
-    let (project, environment) = compose_project(&state, json!(["SENTRY_AUTH"])).await;
+    let (project, environment) = compose_project(
+        &state,
+        "stack",
+        json!([{ "arg": "SENTRY_AUTH", "variable": "SENTRY_TOKEN" }]),
+    )
+    .await;
     let spec = compose_build(&state, &mut agent, project, environment).await;
-    assert_eq!(spec.build_args.as_ref().unwrap().confirmed, ["SENTRY_AUTH"]);
+    assert_eq!(confirmed(&spec), [pair("SENTRY_AUTH", "SENTRY_TOKEN")]);
+    assert!(build_var(&spec, "OTHER_SECRET").value.is_none());
     let dev = login(&state, "developer").await;
     let r = send(
         &state,
@@ -2041,11 +2170,15 @@ async fn build_arg_confirmations_at_creation() {
     )
     .await;
     assert_eq!(r.json()[0]["arg"], "SENTRY_AUTH", "{}", r.raw);
-    // Nom reserve ou en double : la creation est refusee.
+    assert_eq!(r.json()[0]["variable"], "SENTRY_TOKEN", "{}", r.raw);
+    // Nom reserve, couple en double ou nom invalide : la creation est refusee.
+    let c = |arg: &str, variable: &str| json!({ "arg": arg, "variable": variable });
     for bad in [
-        json!(["BUILDKIT_SYNTAX"]),
-        json!(["A", "A"]),
-        json!(["a-b"]),
+        json!([c("BUILDKIT_SYNTAX", "SENTRY_TOKEN")]),
+        json!([c("A", "SENTRY_TOKEN"), c("A", "SENTRY_TOKEN")]),
+        json!([c("a-b", "SENTRY_TOKEN")]),
+        json!([c("A", "token")]),
+        json!(["A"]),
     ] {
         let r = send(
             &state,
@@ -2053,8 +2186,8 @@ async fn build_arg_confirmations_at_creation() {
             "POST",
             "/api/projects",
             Some(json!({
-                "name": "other",
-                "source": { "type": "git", "repository": "example-org/app-a-other", "branch": "main" },
+                "name": "bad",
+                "source": { "type": "git", "repository": "example-org/app-a-bad", "branch": "main" },
                 "build": { "kind": "compose", "path": "compose.yaml", "service": "web" },
                 "build_arg_confirmations": bad,
             })),
@@ -2062,7 +2195,23 @@ async fn build_arg_confirmations_at_creation() {
         .await;
         assert_eq!(r.status, 422, "{bad}: {}", r.raw);
     }
-    // Un projet qui ne se construit pas avec Compose ne recoit rien.
+    // Deux variables pour un meme argument : accepte.
+    let r = send(
+        &state,
+        &dev,
+        "POST",
+        "/api/projects",
+        Some(json!({
+            "name": "two",
+            "source": { "type": "git", "repository": "example-org/app-a-two", "branch": "main" },
+            "build": { "kind": "compose", "path": "compose.yaml", "service": "web" },
+            "build_arg_confirmations": [c("A", "SENTRY_TOKEN"), c("A", "OTHER_SECRET")],
+        })),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+    // Un projet qui ne se construit pas avec Compose ne recoit rien, et ne
+    // peut rien confirmer.
     let (railpack, env2) = {
         let r = send(
             &state,
@@ -2083,6 +2232,16 @@ async fn build_arg_confirmations_at_creation() {
             Uuid::parse_str(p["environments"][0]["id"].as_str().unwrap()).unwrap(),
         )
     };
+    let r = send(
+        &state,
+        &dev,
+        "PUT",
+        &format!("/api/projects/{railpack}/build-args/SENTRY_AUTH/SENTRY_TOKEN?env=production"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 422, "{}", r.raw);
+    assert!(r.raw.contains("Compose"), "{}", r.raw);
     let spec = compose_build(&state, &mut agent, railpack, env2).await;
     assert!(spec.build_args.is_none());
 }
