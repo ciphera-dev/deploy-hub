@@ -45,14 +45,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use api_types::github::{
-    ComposeAction, ComposeAnalysis, ComposeBuildTarget, ComposeCandidate, ComposeCandidateKind,
-    ComposeEnvFile, ComposeNotice, ComposePoint, ComposePortSource, ComposeVarForm, ComposeVarNeed,
-    ComposeVarToday, ComposeVariable,
+    ComposeAction, ComposeAnalysis, ComposeBuildArg, ComposeBuildArgSource, ComposeBuildTarget,
+    ComposeCandidate, ComposeCandidateKind, ComposeEnvFile, ComposeNotice, ComposePoint,
+    ComposePortSource, ComposeVarForm, ComposeVarNeed, ComposeVarToday, ComposeVariable,
 };
 use serde_json::Value;
 use shared::compose_rules::{
-    self as rules, BUILD_DENIED, BUILD_KEYS, Finding, IGNORED_NETWORK_KEYS, MAX_ALIASES,
-    MOUNT_OPTIONS, ROOT_KEYS, SECURITY_OPTS, SERVICE_DENIED, SERVICE_KEYS, is_empty, valid_alias,
+    self as rules, BUILD_DENIED, BUILD_KEYS, BuildArgEntry, Finding, IGNORED_NETWORK_KEYS,
+    MAX_ALIASES, MOUNT_OPTIONS, ROOT_KEYS, SECURITY_OPTS, SERVICE_DENIED, SERVICE_KEYS, Template,
+    TemplateOp, is_empty, valid_alias,
 };
 
 use super::detect::{self, HTTP_PORTS, ParseError, Role};
@@ -90,6 +91,8 @@ pub const MAX_ANALYSIS_BYTES: usize = 256 * 1024;
 const MAX_REFS: usize = 20_000;
 /// Remarques « defaut qui ressemble a un secret » au plus.
 const MAX_SECRET_DEFAULT_NOTICES: usize = 10;
+/// Arguments de build au plus dans la reponse.
+const MAX_BUILD_ARG_LIST: usize = 256;
 
 /// Capacites permises par l'agent (R61) : profil Docker moins les retraits
 /// de Ciphera.
@@ -716,9 +719,11 @@ struct VarAcc {
     build: bool,
     /// Un defaut non vide existe (jamais renvoye).
     default_set: bool,
-    /// Au moins une reference ailleurs que sous son propre nom dans
-    /// `environment` (valeur composee, label, `build.args`, autre cle…).
+    /// Au moins une reference hors de `build.args` ailleurs que sous son
+    /// propre nom dans `environment` (valeur composee, label, autre cle…).
     elsewhere: bool,
+    /// Au moins une reference hors de `build.args` (Compose la lit).
+    outside_args: bool,
 }
 
 struct Points {
@@ -795,10 +800,15 @@ fn collect_vars(doc: &Value, vars: &mut BTreeMap<String, VarAcc>) {
             let acc = vars.entry(r.name.clone()).or_default();
             acc.forms.insert(r.form);
             acc.build |= build;
-            // Sous son propre nom ET seule dans la valeur : l'agent remplace
-            // toute la valeur, rien n'est perdu ; sinon (`prefix-${FOO}`),
-            // la composition du fichier disparait.
-            acc.elsewhere |= own != Some(r.name.as_str()) || !only_reference(text, &r.name);
+            // `build.args` : resolu par l'agent avec la valeur du projet
+            // (composition comprise, C6).
+            if !build {
+                acc.outside_args = true;
+                // Sous son propre nom ET seule dans la valeur : l'agent
+                // remplace toute la valeur, rien n'est perdu ; sinon
+                // (`prefix-${FOO}`), la composition du fichier disparait.
+                acc.elsewhere |= own != Some(r.name.as_str()) || !only_reference(text, &r.name);
+            }
             if r.default.as_deref().is_some_and(|d| !d.is_empty()) {
                 acc.default_set = true;
             }
@@ -851,18 +861,17 @@ fn collect_vars(doc: &Value, vars: &mut BTreeMap<String, VarAcc>) {
                 ("build", Value::Object(build)) => {
                     for (bk, bv) in build {
                         match (bk.as_str(), bv) {
-                            ("args", Value::Object(args)) => {
-                                for (k, v) in args {
-                                    if let Some(s) = v.as_str() {
-                                        add(format!("{name}.build.args.{k}"), s, true, None);
-                                    }
-                                }
-                            }
-                            ("args", Value::Array(list)) => {
-                                for e in list {
-                                    if let (Some(k), Some(s)) = (env_key(e, None), e.as_str()) {
-                                        let value = s.split_once('=').map_or("", |(_, v)| v);
-                                        add(format!("{name}.build.args.{k}"), value, true, None);
+                            ("args", args) => {
+                                for e in rules::build_arg_entries(args).0 {
+                                    let place = format!("{name}.build.args.{}", e.name);
+                                    match &e.value {
+                                        Some(text) => add(place, text, true, None),
+                                        // `NOM` seul : la variable du projet de
+                                        // meme nom.
+                                        None if valid_name(&e.name) => {
+                                            add(place, &format!("${{{}}}", e.name), true, None)
+                                        }
+                                        None => {}
                                     }
                                 }
                             }
@@ -919,7 +928,14 @@ fn variables(
             });
         }
         let today = if need == ComposeVarNeed::Required {
-            ComposeVarToday::Fails
+            // Exigee par `build.args` seulement : l'agent verifie la valeur et
+            // donne un repere a `docker compose config` ; lue aussi ailleurs
+            // (ou nom reserve a Compose), Compose echoue sans environnement.
+            if !acc.outside_args && rules::config_placeholder_allowed(name) {
+                ComposeVarToday::Applied
+            } else {
+                ComposeVarToday::Fails
+            }
         } else if acc.elsewhere {
             ComposeVarToday::NotApplied
         } else {
@@ -1204,11 +1220,6 @@ fn rule_points(location: &str, construction: &str, findings: Vec<Finding>, point
 fn normalize_cap(cap: &str) -> String {
     let cap = cap.trim().to_ascii_uppercase();
     cap.strip_prefix("CAP_").unwrap_or(&cap).to_string()
-}
-
-fn reserved_build_arg(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    upper.starts_with("BUILDKIT_") || upper.ends_with("_PROXY") || upper == "CACHE-KEY"
 }
 
 fn dev_tool(image: &str) -> Option<&'static str> {
@@ -1622,54 +1633,130 @@ fn service_points(
     raw_port
 }
 
+/// Arguments acceptes de `build.args` (refus de la regle partagee avec
+/// l'agent ecartes) ; aucun si la section entiere est refusee (trop
+/// d'arguments, trop volumineuse).
+fn accepted_build_args(args: &Value) -> Vec<BuildArgEntry> {
+    let findings = rules::build_args(args, true);
+    if findings.iter().any(|(suffix, _)| suffix.is_empty()) {
+        return Vec::new();
+    }
+    let refused: HashSet<&str> = findings.iter().map(|(s, _)| s.as_str()).collect();
+    rules::build_arg_entries(args)
+        .0
+        .into_iter()
+        .filter(|e| !refused.contains(e.suffix.as_str()))
+        .collect()
+}
+
+/// Argument tel que l'assistant l'annonce (jamais sa valeur ni son defaut).
+fn build_arg_info(service: &str, e: &BuildArgEntry) -> ComposeBuildArg {
+    let (source, variables, has_default, required) = match &e.value {
+        None => (
+            ComposeBuildArgSource::Variable,
+            vec![e.name.clone()],
+            false,
+            false,
+        ),
+        // Syntaxe deja verifiee (`accepted_build_args`).
+        Some(text) => match Template::parse(text) {
+            Err(_) => (ComposeBuildArgSource::Literal, Vec::new(), false, false),
+            Ok(t) => {
+                let refs = t.refs();
+                let mut variables: Vec<String> = Vec::new();
+                for r in &refs {
+                    if !variables.contains(&r.name) {
+                        variables.push(r.name.clone());
+                    }
+                }
+                let source = if t.is_literal() {
+                    ComposeBuildArgSource::Literal
+                } else if t.is_single_reference() {
+                    ComposeBuildArgSource::Variable
+                } else {
+                    ComposeBuildArgSource::Composed
+                };
+                (
+                    source,
+                    variables,
+                    refs.iter().any(|r| {
+                        matches!(
+                            r.op,
+                            TemplateOp::DefaultIfEmpty | TemplateOp::DefaultIfUnset
+                        )
+                    }),
+                    refs.iter().any(|r| r.op.is_required()),
+                )
+            }
+        },
+    };
+    let secret = looks_secret(&e.name) || variables.iter().any(|v| looks_secret(v));
+    ComposeBuildArg {
+        service: shown(service),
+        name: e.name.clone(),
+        source,
+        variables,
+        has_default,
+        required,
+        secret,
+    }
+}
+
+/// `build.args` (C6) : refus de la regle partagee avec l'agent (memes
+/// emplacements) ; argument accepte garde (a confirmer s'il ressemble a un
+/// secret).
 fn build_arg_points(name: &str, args: &Value, points: &mut Points) {
     use ComposeAction::*;
-    let entries: Vec<(String, String)> = match args {
-        Value::Object(map) => map
-            .iter()
-            .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
-            .collect(),
-        Value::Array(list) => list
-            .iter()
-            .filter_map(Value::as_str)
-            .map(|s| match s.split_once('=') {
-                Some((k, v)) => (k.trim().to_string(), v.to_string()),
-                None => (s.trim().to_string(), String::new()),
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-    for (key, value) in entries {
-        let location = format!("{name}.build.args.{key}");
-        if reserved_build_arg(&key) {
-            points.push(
-                location,
-                "build.args",
-                Refused,
-                Refused,
-                "Argument réservé (BUILDKIT_*, *_PROXY) : il changerait le moteur de build ou son réseau.",
-                Some("Retirez cet argument.".into()),
-            );
-        } else if looks_secret(&key) || refs(&value).iter().any(|r| looks_secret(&r.name)) {
+    rule_points(
+        &format!("{name}.build.args"),
+        "build.args",
+        rules::build_args(args, true),
+        points,
+    );
+    for e in accepted_build_args(args) {
+        let location = format!("{name}.build.args.{}", e.name);
+        if build_arg_info(name, &e).secret {
             points.push(
                 location,
                 "build.args (secret)",
-                Unsupported,
-                Refused,
-                "Pas encore pris en charge : figer un secret dans l'image demande une décision (il resterait lisible dans l'historique de l'image). Aujourd'hui, le fichier est refusé tant que cet argument reste ; plus tard, Ciphera le retirera avec un avertissement.",
-                Some("Passez ce secret en variable d'exécution.".into()),
+                Confirm,
+                Confirm,
+                "Passé au build. Si sa valeur vient d'une variable secrète, elle restera lisible dans l'historique de l'image : le déploiement est refusé tant que la case « Figer cette valeur secrète dans l'image » n'est pas cochée pour cet argument.",
+                Some("Passez plutôt ce secret en variable d'exécution (ou, plus tard, RUN --mount=type=secret).".into()),
             );
         } else {
             points.push(
                 location,
                 "build.args",
-                Converted,
-                Refused,
-                "Passé au build : valeur de la variable non secrète du projet, sinon défaut du fichier.",
+                Kept,
+                Kept,
+                "Passé au build : valeur de la variable du projet, sinon défaut du fichier.",
                 None,
             );
         }
     }
+}
+
+/// Arguments de build de chaque service, pour l'assistant ; vrai si la
+/// liste a atteint sa borne.
+fn build_arg_list(doc: &Value) -> (Vec<ComposeBuildArg>, bool) {
+    let mut out = Vec::new();
+    for (name, s) in services_of(doc) {
+        let Some(args) = s
+            .get("build")
+            .and_then(Value::as_object)
+            .and_then(|b| b.get("args"))
+        else {
+            continue;
+        };
+        for e in accepted_build_args(args) {
+            if out.len() == MAX_BUILD_ARG_LIST {
+                return (out, true);
+            }
+            out.push(build_arg_info(name, &e));
+        }
+    }
+    (out, false)
 }
 
 fn volume_point(name: &str, i: usize, v: &Value, compose_dir: &str, points: &mut Points) {
@@ -2279,6 +2366,7 @@ pub fn analyze(
     let mut vars: BTreeMap<String, VarAcc> = BTreeMap::new();
     collect_vars(doc, &mut vars);
     let (variables, vars_truncated) = variables(vars, &ctx.env_example, &mut notices);
+    let (build_args, args_truncated) = build_arg_list(doc);
     if notices.len() > MAX_NOTICES {
         truncated = true;
         notices.truncate(MAX_NOTICES);
@@ -2291,10 +2379,11 @@ pub fn analyze(
         variables,
         env_files,
         build_targets,
-        truncated: truncated || points.truncated || vars_truncated,
+        truncated: truncated || points.truncated || vars_truncated || args_truncated,
         points: points.list,
         candidates,
         notices,
+        build_args,
     })
 }
 
@@ -2464,7 +2553,7 @@ mod tests {
         );
         assert_eq!(
             point(&a, "app.build.args.APP_PORT").action,
-            ComposeAction::Converted
+            ComposeAction::Kept
         );
         assert_eq!(
             point(&a, "networks.internal").action,
@@ -2540,7 +2629,7 @@ mod tests {
         assert!(tcp.alternative.as_deref().unwrap().contains("38471/TCP"));
         assert_eq!(
             point(&a, "frontend.build.args.VITE_API_URL").action,
-            ComposeAction::Converted
+            ComposeAction::Kept
         );
         // Sans healthcheck, le port vient du seul EXPOSE du Dockerfile.
         let no_hc = APP_E.replace("\"http://127.0.0.1:80/\"", "\"/dev/null\"");
@@ -2934,5 +3023,91 @@ mod tests {
         ] {
             assert!(!looks_secret(s), "{s}");
         }
+    }
+
+    fn build_arg<'a>(a: &'a ComposeAnalysis, service: &str, name: &str) -> &'a ComposeBuildArg {
+        a.build_args
+            .iter()
+            .find(|b| b.service == service && b.name == name)
+            .unwrap_or_else(|| panic!("{service}.{name} absent : {:#?}", a.build_args))
+    }
+
+    /// C6 : `build.args` pris en charge. Le cas reel (fichier 3) n'a plus
+    /// aucun point refuse a cause de ses arguments ; chaque argument dit d'ou
+    /// vient sa valeur.
+    #[test]
+    fn build_args_are_listed_with_their_source() {
+        let a = analyze_text(F3, "docker-compose-3-.yml", &Context::default()).unwrap();
+        for p in a
+            .points
+            .iter()
+            .filter(|p| p.construction.starts_with("build.args"))
+        {
+            assert_eq!(p.action, ComposeAction::Kept, "{p:#?}");
+            assert_eq!(p.today, None, "{p:#?}");
+        }
+        assert!(
+            !a.points
+                .iter()
+                .any(|p| p.today.unwrap_or(p.action) == ComposeAction::Refused),
+            "{:#?}",
+            a.points
+        );
+        let site = build_arg(&a, "web", "NEXT_PUBLIC_SITE_URL");
+        assert_eq!(site.source, ComposeBuildArgSource::Variable);
+        assert_eq!(site.variables, ["NEXT_PUBLIC_SITE_URL"]);
+        assert!(site.has_default && !site.required && !site.secret);
+        assert_eq!(a.build_args.len(), 2);
+        // La valeur saisie arrive au build : plus « pas remplacee ».
+        let v = a
+            .variables
+            .iter()
+            .find(|v| v.name == "NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION")
+            .unwrap();
+        assert_eq!(v.today, ComposeVarToday::Applied);
+        assert!(v.build);
+
+        let text = "services:
+  app:
+    build:
+      context: .
+      args:
+        - MODE=prod
+        - TOKEN_ARG=${SENTRY_TOKEN}
+        - URL=https://${HOST}/x
+        - REQ=${REQ_VAR:?}
+        - BOTH=${SHARED_REQ:?}
+        - PLAIN
+    environment:
+      SHARED_REQ: ${SHARED_REQ}
+";
+        let a = analyze_text(text, "compose.yml", &Context::default()).unwrap();
+        let mode = build_arg(&a, "app", "MODE");
+        assert_eq!(mode.source, ComposeBuildArgSource::Literal);
+        assert!(mode.variables.is_empty());
+        let token = build_arg(&a, "app", "TOKEN_ARG");
+        assert_eq!(token.source, ComposeBuildArgSource::Variable);
+        assert!(token.secret);
+        assert_eq!(
+            point(&a, "app.build.args.TOKEN_ARG").action,
+            ComposeAction::Confirm
+        );
+        let url = build_arg(&a, "app", "URL");
+        assert_eq!(url.source, ComposeBuildArgSource::Composed);
+        assert_eq!(url.variables, ["HOST"]);
+        let req = build_arg(&a, "app", "REQ");
+        assert!(req.required);
+        let plain = build_arg(&a, "app", "PLAIN");
+        assert_eq!(plain.source, ComposeBuildArgSource::Variable);
+        assert_eq!(plain.variables, ["PLAIN"]);
+        let today = |n: &str| a.variables.iter().find(|v| v.name == n).unwrap().today;
+        // Exigee seulement par un argument : Ciphera la verifie et la passe.
+        assert_eq!(today("REQ_VAR"), ComposeVarToday::Applied);
+        // Exigee par un argument mais lue aussi ailleurs : Compose echoue.
+        assert_eq!(today("SHARED_REQ"), ComposeVarToday::Fails);
+        assert_eq!(today("HOST"), ComposeVarToday::Applied);
+        // Aucune valeur ni defaut dans la reponse.
+        let json = serde_json::to_string(&a).unwrap();
+        assert!(!json.contains("prod\""), "{json}");
     }
 }

@@ -1067,3 +1067,72 @@ fn shared_drift_sample_is_refused_where_the_preview_says() {
     expected.sort();
     assert_eq!(sorted(&err), expected, "{err:?}");
 }
+
+// --- build.args (C6) ---------------------------------------------------------------
+
+#[test]
+fn build_args_accepted_in_both_forms_reserved_and_oversized_refused() {
+    let ok = "services:
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_SITE_URL: ${NEXT_PUBLIC_SITE_URL:-https://example.com}
+        NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION: ${NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION:-}
+  worker:
+    build:
+      context: .
+      args: [\"A=1\", B, \"C=${C:?}\"]
+";
+    compose_policy::check(&repo(ok)).unwrap();
+    // Forme normalisee (table, valeurs deja interpolees, `null` pour `B`).
+    let mut doc = normalize(ok);
+    doc["services"]["worker"]["build"]["args"] = json!({"A": "1", "B": null, "C": "x"});
+    compose_policy::check(&normalized(&doc)).unwrap();
+
+    let refused = "services:
+  web:
+    build:
+      context: .
+      args:
+        BUILDKIT_SYNTAX: docker.io/autre/frontend
+        HTTP_PROXY: http://example.com:3128
+        no_proxy: example.com
+        BUILDKIT_CACHE_MOUNT_NS: x
+        TARGETPLATFORM: linux/arm64
+        a-b: x
+        LONG: LONGVALUE
+        DOLLAR: a$1
+  worker:
+    build:
+      context: .
+      args: [\"A=1\", \"A=2\", 3]
+";
+    let long = "x".repeat(shared::compose_rules::MAX_BUILD_ARG_VALUE + 1);
+    let err = compose_policy::check(&repo(&refused.replace("LONGVALUE", &long))).unwrap_err();
+    assert_eq!(
+        sorted(&err),
+        [
+            "services.web.build.args.BUILDKIT_CACHE_MOUNT_NS",
+            "services.web.build.args.BUILDKIT_SYNTAX",
+            "services.web.build.args.DOLLAR",
+            "services.web.build.args.HTTP_PROXY",
+            "services.web.build.args.LONG",
+            "services.web.build.args.TARGETPLATFORM",
+            "services.web.build.args.a-b",
+            "services.web.build.args.no_proxy",
+            "services.worker.build.args[1]",
+            "services.worker.build.args[2]",
+        ],
+        "{err:?}"
+    );
+
+    // Trop d'arguments.
+    let many: String = (0..=shared::compose_rules::MAX_BUILD_ARGS)
+        .map(|i| format!("        A{i}: x\n"))
+        .collect();
+    let text = format!("services:\n  web:\n    build:\n      context: .\n      args:\n{many}");
+    let err = compose_policy::check(&repo(&text)).unwrap_err();
+    assert_eq!(sorted(&err), ["services.web.build.args"], "{err:?}");
+}

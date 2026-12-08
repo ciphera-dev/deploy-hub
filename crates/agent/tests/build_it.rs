@@ -160,6 +160,7 @@ fn spec(project: &str, source: BuildSource, build: BuildMethod) -> BuildSpec {
         root_directory: None,
         project_id: Some(ProjectId::new()),
         environment_id: Some(EnvironmentId::new()),
+        build_args: None,
     }
 }
 

@@ -878,6 +878,7 @@ async fn cancel_during_build_cleans_up() {
         root_directory: None,
         project_id: Some(ProjectId::new()),
         environment_id: Some(EnvironmentId::new()),
+        build_args: None,
     };
     let cfg = BuildConfig {
         builds_dir: bench.builds_dir(),
@@ -1218,6 +1219,7 @@ fn image_build(id: DeploymentId) -> BuildSpec {
         root_directory: None,
         project_id: None,
         environment_id: None,
+        build_args: None,
     }
 }
 

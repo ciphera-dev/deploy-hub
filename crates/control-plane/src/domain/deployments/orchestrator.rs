@@ -20,8 +20,8 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use proto::{
-    AgentState, AgentToControl, BuildMethod, BuildSource, BuildSpec, ComposeDeploy, ControlToAgent,
-    DeploySpec, GitToken, Healthcheck, ImageRef, LogTarget, Stage, StageStatus,
+    AgentState, AgentToControl, BuildArgs, BuildMethod, BuildSource, BuildSpec, ComposeDeploy,
+    ControlToAgent, DeploySpec, GitToken, Healthcheck, ImageRef, LogTarget, Stage, StageStatus,
 };
 use serde_json::json;
 use shared::ids::{DeploymentId, EnvironmentId, ProjectId, ServerId, ServiceId};
@@ -36,7 +36,7 @@ use super::{
 use crate::agents::registry::SendError;
 use crate::connectors::github;
 use crate::domain::notifications::{self, Event};
-use crate::domain::{domains, variables};
+use crate::domain::{build_args, domains, variables};
 use crate::jobs::worker::{HandlerError, Handlers};
 use crate::jobs::{self, Job, JobKind};
 use crate::secrets::labels;
@@ -1151,6 +1151,33 @@ fn build_method(info: &Info) -> BuildMethod {
     }
 }
 
+/// Version du protocole qui porte `BuildSpec::build_args`.
+const BUILD_ARGS_VERSION: u16 = 8;
+
+/// De quoi resoudre les `build.args` d'un projet Compose : variables de
+/// l'environnement et arguments secrets confirmes. Les valeurs secretes ne
+/// partent que si au moins un argument est confirme (sinon l'agent n'en a
+/// pas besoin : il refuse tout argument qui viendrait d'un secret).
+async fn resolve_build_args(
+    conn: &mut PgConnection,
+    state: &AppState,
+    info: &Info,
+) -> Result<BuildArgs, variables::ResolveError> {
+    let confirmed = build_args::confirmed(conn, info.environment_id)
+        .await
+        .map_err(variables::ResolveError::Db)?;
+    let vars = variables::resolve_build_vars(
+        conn,
+        &state.secrets,
+        info.project_id,
+        info.environment_id,
+        &info.environment,
+        !confirmed.is_empty(),
+    )
+    .await?;
+    Ok(BuildArgs { vars, confirmed })
+}
+
 /// Envoie `Build`. Le jeton GitHub est obtenu juste avant et n'existe que
 /// dans l'ordre (efface de la memoire a sa liberation).
 async fn send_build(state: &AppState, info: Info) -> Result<(), HandlerError> {
@@ -1210,7 +1237,7 @@ async fn send_build(state: &AppState, info: Info) -> Result<(), HandlerError> {
     // Registre jamais resolu (`ciphera.invalid`) : l'agent ne la telecharge
     // jamais. Un ancien deploiement garde le nom enregistre.
     let image = shared::images::deployment_image(&info.project_name, &info.environment, info.id);
-    let spec = BuildSpec {
+    let mut spec = BuildSpec {
         deployment_id: DeploymentId(id),
         project: info.project_name.clone(),
         environment: info.environment.clone(),
@@ -1221,6 +1248,7 @@ async fn send_build(state: &AppState, info: Info) -> Result<(), HandlerError> {
         root_directory: info.root_directory.clone().filter(|r| !r.is_empty()),
         project_id: Some(ProjectId(info.project_id)),
         environment_id: Some(EnvironmentId(info.environment_id)),
+        build_args: None,
     };
 
     let mut tx = state
@@ -1248,6 +1276,39 @@ async fn send_build(state: &AppState, info: Info) -> Result<(), HandlerError> {
     let Some(server) = fresh.server_id else {
         return Ok(());
     };
+    // Projet Compose : variables offertes a `build.args` (agent v8 ; un agent
+    // plus ancien refuse lui-meme `build.args`).
+    if matches!(spec.build, BuildMethod::Compose { .. })
+        && state
+            .agents
+            .version(ServerId(server))
+            .is_some_and(|v| v >= BUILD_ARGS_VERSION)
+    {
+        match resolve_build_args(&mut tx, state, &info).await {
+            Ok(args) => spec.build_args = Some(args),
+            Err(variables::ResolveError::Db(e)) => {
+                return Err(db_error("variables des arguments de build", e));
+            }
+            Err(e) => {
+                finish(
+                    &mut tx,
+                    state,
+                    id,
+                    fresh.environment_id,
+                    Finish::Failed {
+                        message: e.to_string(),
+                        presumed: false,
+                    },
+                )
+                .await
+                .map_err(|e| db_error("echec du deploiement", e))?;
+                return tx
+                    .commit()
+                    .await
+                    .map_err(|e| db_error("transaction du deploiement", e));
+            }
+        }
+    }
     // Le flux en direct n'ecoute que ce serveur pour ce build.
     state.logs.assign_build(
         proto::LogTarget::Deployment(DeploymentId(id)),

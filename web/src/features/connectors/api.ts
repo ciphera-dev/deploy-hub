@@ -108,6 +108,7 @@ export class ScanError extends Error {
 export type ComposeAnalysis = components["schemas"]["ComposeAnalysis"];
 export type ComposeAction = components["schemas"]["ComposeAction"];
 export type ComposeVariable = components["schemas"]["ComposeVariable"];
+export type ComposeBuildArg = components["schemas"]["ComposeBuildArg"];
 
 type ScanPath = "/api/git/providers/github/branches" | "/api/git/providers/github/compose-files" | "/api/git/providers/github/compose-services" | "/api/git/providers/github/compose-analysis";
 

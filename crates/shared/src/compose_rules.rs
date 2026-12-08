@@ -141,10 +141,6 @@ pub const BUILD_DENIED: &[(&str, &str)] = &[
         "extra_hosts",
         "reseau du build : retirez extra_hosts du build",
     ),
-    (
-        "args",
-        "arguments de build non pris en charge en v0.1 : retirez args (valeurs par defaut dans le Dockerfile)",
-    ),
 ];
 
 /// Cles de premier niveau acceptees (`x-*` aussi) ; `include` est refuse,
@@ -164,6 +160,10 @@ pub const MOUNT_OPTIONS: &[&str] = &["ro", "readonly"];
 /// Cles acceptees d'une section `build` (texte seulement) ; `BUILD_DENIED`
 /// refusees si non vides, toute autre refusee.
 pub const BUILD_KEYS: &[&str] = &["context", "dockerfile", "target"];
+
+/// Cle `args` d'une section `build` : arguments de build, regles propres
+/// (`build_args`).
+pub const BUILD_ARGS_KEY: &str = "args";
 
 /// Reglages d'un reseau d'un service ignores (le service est rattache au
 /// reseau du projet par Ciphera ; Docker attribue les adresses).
@@ -206,7 +206,11 @@ pub fn valid_alias(alias: &str) -> bool {
 }
 
 #[cfg(feature = "compose")]
+mod build_args;
+#[cfg(feature = "compose")]
 mod values;
+#[cfg(feature = "compose")]
+pub use build_args::*;
 #[cfg(feature = "compose")]
 pub use values::*;
 

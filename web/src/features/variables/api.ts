@@ -8,10 +8,12 @@ export type GlobalVariable = components["schemas"]["GlobalVariable"];
 export type NewGlobalVariable = components["schemas"]["NewGlobalVariable"];
 export type UpdateGlobalVariable = components["schemas"]["UpdateGlobalVariable"];
 export type VariablesStatus = components["schemas"]["VariablesStatus"];
+export type BuildArgConfirmation = components["schemas"]["BuildArgConfirmation"];
 
 export const projectVariablesQueryKey = (projectId: string, env: string) => ["projects", projectId, "variables", env] as const;
 /** Sous la clé de la liste : invalidé avec elle. */
 export const variablesStatusQueryKey = (projectId: string, env: string) => [...projectVariablesQueryKey(projectId, env), "status"] as const;
+export const buildArgConfirmationsQueryKey = (projectId: string, env: string) => ["projects", projectId, "build-args", env] as const;
 export const GLOBAL_VARIABLES_QUERY_KEY = ["variables"] as const;
 
 /** Environnements de la maquette (portée des variables globales), dans l'ordre affiché. */
@@ -85,6 +87,35 @@ export async function deleteProjectVariable(projectId: string, env: string, key:
   let result;
   try {
     result = await api.DELETE("/api/projects/{id}/variables/{key}", { params: { path: { id: projectId, key }, query: { env } } });
+  } catch {
+    return UNREACHABLE;
+  }
+  if (result.response.ok) return { ok: true };
+  return { ok: false, message: refusal(result.response.status, result.error, "Suppression impossible pour le moment. Réessayez.") };
+}
+
+/** GET /api/projects/{id}/build-args?env= : arguments de build secrets confirmés (lecture des variables). */
+export async function fetchBuildArgConfirmations(projectId: string, env: string): Promise<BuildArgConfirmation[]> {
+  return unwrap(await api.GET("/api/projects/{id}/build-args", { params: { path: { id: projectId }, query: { env } } }));
+}
+
+/** PUT /api/projects/{id}/build-args/{arg}?env= (écriture des variables) : renvoie la liste à jour. */
+export async function confirmBuildArg(projectId: string, env: string, arg: string): Promise<{ ok: true; list: BuildArgConfirmation[] } | Failure> {
+  let result;
+  try {
+    result = await api.PUT("/api/projects/{id}/build-args/{arg}", { params: { path: { id: projectId, arg }, query: { env } } });
+  } catch {
+    return UNREACHABLE;
+  }
+  if (result.data) return { ok: true, list: result.data };
+  return { ok: false, message: refusal(result.response.status, result.error, "Enregistrement impossible pour le moment. Réessayez.") };
+}
+
+/** DELETE /api/projects/{id}/build-args/{arg}?env= : le prochain build refusera l'argument s'il vient d'un secret. */
+export async function revokeBuildArg(projectId: string, env: string, arg: string): Promise<{ ok: true } | Failure> {
+  let result;
+  try {
+    result = await api.DELETE("/api/projects/{id}/build-args/{arg}", { params: { path: { id: projectId, arg }, query: { env } } });
   } catch {
     return UNREACHABLE;
   }

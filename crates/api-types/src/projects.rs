@@ -93,6 +93,12 @@ pub struct NewProject {
     /// variables.
     #[serde(default)]
     pub variables: Vec<NewProjectVariable>,
+    /// Arguments de build (`build.args`, source Compose) a figer dans l'image
+    /// bien que leur valeur vienne d'une variable secrete (64 au plus, noms
+    /// distincts) : cases « Figer cette valeur secrete dans l'image » de
+    /// l'assistant. Demande aussi le droit d'ecriture des variables.
+    #[serde(default)]
+    pub build_arg_confirmations: Vec<String>,
 }
 
 /// Variable ecrite a la creation du projet. Jamais renvoyee ni journalisee.

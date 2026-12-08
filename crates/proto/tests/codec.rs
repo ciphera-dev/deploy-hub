@@ -96,6 +96,10 @@ fn control_messages() -> Vec<ControlToAgent> {
         ControlToAgent::RemoveDeployment { deployment_id },
         ControlToAgent::Build(build_spec(deployment_id)),
         ControlToAgent::Build(BuildSpec {
+            build_args: Some(build_args()),
+            ..build_spec(deployment_id)
+        }),
+        ControlToAgent::Build(BuildSpec {
             source: BuildSource::Image { reference: image() },
             build: BuildMethod::Railpack,
             git_token: None,
@@ -163,7 +167,66 @@ fn build_spec(deployment_id: DeploymentId) -> BuildSpec {
         root_directory: Some("apps/web".into()),
         project_id: Some(ProjectId::new()),
         environment_id: Some(EnvironmentId::new()),
+        build_args: None,
     }
+}
+
+fn build_args() -> BuildArgs {
+    BuildArgs {
+        vars: vec![
+            BuildVar {
+                key: "NEXT_PUBLIC_SITE_URL".into(),
+                value: Some(EnvValue::new("https://app_a.example.com".into())),
+                secret: false,
+            },
+            BuildVar {
+                key: "API_TOKEN".into(),
+                value: None,
+                secret: true,
+            },
+            BuildVar {
+                key: "SENTRY_TOKEN".into(),
+                value: Some(EnvValue::new("xxxxxxxx-sentry".into())),
+                secret: true,
+            },
+        ],
+        confirmed: vec!["SENTRY_AUTH".into()],
+    }
+}
+
+/// `build_args` (C6, v8) : aller-retour ; sans lui, trame d'avant C6 octet
+/// pour octet (un agent v7 la lit) ; trame coupee dans le champ : erreur ;
+/// valeurs masquees par `Debug`.
+#[test]
+fn buildspec_build_args_round_trip_and_old_frames() {
+    let msg = ControlToAgent::Build(BuildSpec {
+        build_args: Some(build_args()),
+        ..build_spec(DeploymentId::new())
+    });
+    assert_eq!(proto::min_version(&msg), 8);
+    let full = codec::encode(&msg).unwrap();
+    assert_eq!(codec::decode::<ControlToAgent>(&full).unwrap(), msg);
+    // Sans arguments : la charge s'arrete apres `environment_id`, comme
+    // avant C6 (aucune etiquette `None` en plus).
+    let spec = build_spec(DeploymentId::new());
+    let environment = spec.environment_id.unwrap();
+    let old = ControlToAgent::Build(spec);
+    assert_eq!(proto::min_version(&old), 6);
+    let frame = codec::encode(&old).unwrap();
+    assert!(frame.ends_with(environment.0.as_bytes()));
+    assert_eq!(codec::decode::<ControlToAgent>(&frame).unwrap(), old);
+    // Coupe n'importe ou dans `build_args` present : erreur.
+    let field = full.len() - frame.len();
+    assert!(field > 10);
+    for n in 1..field {
+        assert!(
+            codec::decode::<ControlToAgent>(&framed(&full[4..full.len() - n])).is_err(),
+            "coupe de {n} octets dans build_args"
+        );
+    }
+    let shown = format!("{msg:?}");
+    assert!(!shown.contains("app_a.example.com"), "{shown}");
+    assert!(!shown.contains("xxxxxxxx-sentry"), "{shown}");
 }
 
 #[test]
@@ -796,15 +859,16 @@ fn v7_variants_are_appended_in_order() {
 }
 
 #[test]
-fn negotiate_accepts_6_and_7_only() {
-    assert_eq!(PROTO_VERSION, 7);
+fn negotiate_accepts_6_to_8_only() {
+    assert_eq!(PROTO_VERSION, 8);
     assert_eq!(MIN_PROTO_VERSION, 6);
     assert_eq!(negotiate(0), None);
     assert_eq!(negotiate(5), None);
     assert_eq!(negotiate(6), Some(6));
     assert_eq!(negotiate(7), Some(7));
-    assert_eq!(negotiate(8), Some(7));
-    assert_eq!(negotiate(u16::MAX), Some(7));
+    assert_eq!(negotiate(8), Some(8));
+    assert_eq!(negotiate(9), Some(8));
+    assert_eq!(negotiate(u16::MAX), Some(8));
 }
 
 #[test]
@@ -815,8 +879,12 @@ fn min_version_gates_server_op() {
     };
     assert_eq!(min_version(&op), 7);
     for msg in control_messages() {
-        if !matches!(msg, ControlToAgent::ServerOp { .. }) {
-            assert_eq!(min_version(&msg), 6, "{msg:?}");
+        match &msg {
+            ControlToAgent::ServerOp { .. } => {}
+            ControlToAgent::Build(spec) if spec.build_args.is_some() => {
+                assert_eq!(min_version(&msg), 8, "{msg:?}")
+            }
+            _ => assert_eq!(min_version(&msg), 6, "{msg:?}"),
         }
     }
     assert_eq!(

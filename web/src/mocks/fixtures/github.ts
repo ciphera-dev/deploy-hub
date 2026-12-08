@@ -146,6 +146,7 @@ export const REFERENCE_ANALYSIS: ComposeAnalysis = {
   recommended_port: 3000,
   suggested_domain: "app.example.com",
   notices: [{ service: "mailhog", message: "Outil de développement : à retirer en production." }],
+  build_args: [],
   truncated: false,
 };
 

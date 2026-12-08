@@ -397,10 +397,44 @@ pub struct ComposeAnalysis {
     pub recommended_port: Option<u16>,
     pub suggested_domain: Option<String>,
     pub notices: Vec<ComposeNotice>,
+    /// Arguments de build acceptes (`build.args`), par service puis dans
+    /// l'ordre du fichier ; les arguments refuses sont des `points`.
+    pub build_args: Vec<ComposeBuildArg>,
     /// Une liste a atteint sa borne (variables, points, fichiers
-    /// `env_file`, services par fichier, candidats, etages, remarques) :
-    /// resultat partiel.
+    /// `env_file`, services par fichier, candidats, etages, remarques,
+    /// arguments de build) : resultat partiel.
     pub truncated: bool,
+}
+
+/// D'ou vient la valeur d'un argument de build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ComposeBuildArgSource {
+    /// Texte du fichier, sans variable.
+    Literal,
+    /// Une seule variable (`${X}`, `${X:-defaut}`, `${X:?}`, ou `X` seul) :
+    /// sa valeur dans le projet, sinon le defaut du fichier (ou vide).
+    Variable,
+    /// Texte et variables assembles (`https://${HOTE}/x`).
+    Composed,
+}
+
+/// Argument de build d'un service. Jamais sa valeur ni son defaut.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ComposeBuildArg {
+    pub service: String,
+    pub name: String,
+    pub source: ComposeBuildArgSource,
+    /// Variables lues (noms), defauts imbriques compris.
+    pub variables: Vec<String>,
+    /// Le fichier donne un defaut (`${X:-…}`, `${X-…}`).
+    pub has_default: bool,
+    /// `${X:?}` ou `${X?}` : le deploiement est refuse sans valeur.
+    pub required: bool,
+    /// Le nom de l'argument ou d'une de ses variables ressemble a un
+    /// secret : une valeur secrete du projet demande une confirmation
+    /// (`PUT /api/projects/{id}/build-args/{arg}`).
+    pub secret: bool,
 }
 
 /// Etat de la GitHub App de l'instance et de ses installations (owner et

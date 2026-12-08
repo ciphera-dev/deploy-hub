@@ -36,6 +36,7 @@ Les limites de Ciphera s'appliquent par-dessus : processus, mémoire et CPU plaf
 | `ulimits` | `nofile` jusqu'à 1 048 576, `nproc` jusqu'à 65 536, `memlock` jusqu'à 64 Mio (en octets), `core` à 0 seulement. Valeur entière ou `{soft, hard}` avec `soft` au plus `hard`, jamais `-1`. `rtprio`, `rttime`, `nice` et les autres limites sont refusées. | `rtprio`, `rttime` et `nice` donneraient au conteneur la main sur l'ordonnanceur de l'hôte ; les bornes empêchent de lever les plafonds de mémoire verrouillée ou de fichiers. Le plan de déploiement refiltre ces limites. |
 | `logging` | Pilote absent, `json-file` ou `local` ; options `max-size` (100 Mio au plus), `max-file` (1 à 10) et `compress` seulement. | Un pilote réseau (`syslog`, `gelf`, `fluentd`, `awslogs`…) enverrait les journaux hors du nœud sans le filtrage de sortie des applications. Sans options, la rotation de Ciphera s'applique (10 Mio × 3). |
 | Montage d'un fichier ou dossier du dépôt | Lecture seule (`./chemin:/cible:ro`, ou forme longue `type: bind` avec `read_only: true`), chemin à l'intérieur du dépôt, sans option (`z`, `Z`, propagation… refusés). | Voir ci-dessous. |
+| `build.args` | Table `NOM: valeur` ou liste `NOM=valeur` ; 64 arguments au plus par service, noms `[A-Za-z_][A-Za-z0-9_]*` (128 caractères au plus), 4 Kio par valeur et 32 Kio en tout. Noms refusés : `BUILDKIT_*` (dont `BUILDKIT_SYNTAX`), `*_PROXY` / `*_proxy`, `CACHE_KEY` et les arguments de plateforme fixés par BuildKit (`TARGETPLATFORM`, `BUILDPLATFORM`…). Un argument qui vient d'une variable secrète demande une confirmation. | Voir ci-dessous. |
 | Montages en forme longue | Types `volume`, `tmpfs` et `bind` seulement (`image`, `cluster`, `npipe`… refusés). Sous-clés acceptées : `volume.nocopy`, `tmpfs.size`, `tmpfs.mode`, `bind.create_host_path`, ainsi que `type`, `source`, `target` et `read_only`. Une source d'une seule lettre suivie de `:` (`C:/…`, lecteur Windows) est refusée. | Liste blanche : une option inconnue pourrait changer ce qui est monté (sous-chemin d'un volume, propagation, étiquette SELinux). |
 
 ### Fichiers du dépôt montés en lecture seule
@@ -53,6 +54,24 @@ SELinux : la copie n'est pas réétiquetée, et les options `z` et `Z` sont refu
 
 L'ensemble enregistré ne désigne que cette copie (`ciphera-files/<n>`), montée en lecture seule au déploiement, jamais le dépôt lui-même ni un autre chemin de l'hôte. La copie vit aussi longtemps que l'ensemble Compose du build : un rollback vers ce build la retrouve ; elle est supprimée avec le déploiement (rétention, suppression du déploiement ou du projet) et le balayage horaire retire celles dont l'ensemble n'existe plus. Un build en échec ou annulé ne garde aucune copie.
 
+### Arguments de build (`build.args`)
+
+L'agent résout chaque argument avant tout appel à Compose et le passe à BuildKit (`--opt build-arg:NOM=VALEUR`), avant les options que Ciphera fixe lui-même (cache) : un argument ne peut donc pas les remplacer.
+
+- Valeur littérale : telle quelle (`$$` donne `$`). `NOM` seul : la variable du projet de même nom, sinon l'argument n'est pas passé (défaut du Dockerfile).
+- `${VAR}`, `${VAR:-défaut}`, `${VAR-défaut}`, `${VAR:+x}` : la variable du projet (environnement du déploiement, variables globales comprises), sinon le défaut du fichier. Seules les variables du projet comptent : jamais l'environnement du nœud.
+- `${VAR:?}` ou `${VAR?}` sans valeur : le build est refusé avant de commencer, et le message nomme `VAR`.
+- `extends` vers un service du même fichier : les arguments du service de base, remplacés nom par nom.
+- Noms réservés : `BUILDKIT_SYNTAX` choisirait le frontal du Dockerfile (une image quelconque exécutée par BuildKit), les autres `BUILDKIT_*` changent le comportement du build ou le cache que Ciphera isole par projet, `*_PROXY` détournerait le trafic du build, `CACHE_KEY` et les arguments de plateforme sont fixés par Ciphera ou BuildKit.
+
+**Variable secrète.** Une valeur d'argument de build reste lisible dans l'historique de l'image (`docker history`, métadonnées de l'image). Si un argument tire sa valeur d'une variable marquée secrète, le build est refusé tant que l'argument n'est pas confirmé pour l'environnement : case « Figer cette valeur secrète dans l'image » dans l'assistant « Nouveau projet », ou dans Variables du projet › Arguments de build secrets (rôles qui écrivent les variables : developer, admin, owner). La confirmation vaut pour un nom d'argument, dans un environnement ; elle enregistre qui l'a donnée et quand (table `build_arg_confirmations`, journal d'audit `build_arg.confirm` / `build_arg.revoke`). Sans confirmation dans l'environnement, le plan de contrôle n'envoie même pas la valeur des secrets à l'agent. Alternatives : passer la valeur en variable d'exécution du service (`environment`), ou plus tard la lire au build avec `RUN --mount=type=secret` (pas encore pris en charge).
+
+**Ce qui reste visible.** Les valeurs ne sont jamais écrites sur le disque par Ciphera ni dans le journal du build : l'agent masque celles des secrets (4 caractères et plus) dans chaque ligne, comme les secrets du projet. Elles passent en revanche dans les arguments de la commande `buildctl` le temps du build : sur le nœud, un utilisateur local peut les lire dans `/proc/<pid>/cmdline`, comme avec `docker build --build-arg`. Pour l'éviter, montez `/proc` avec `hidepid=2` (Linux : `mount -o remount,hidepid=2 /proc`, ou `proc /proc proc defaults,hidepid=2 0 0` dans `/etc/fstab`) : seul root et l'utilisateur du processus voient alors ses arguments. Un nœud Ciphera ne devrait de toute façon pas avoir d'autre utilisateur.
+
+**Agent et plan de contrôle d'âges différents.** Les valeurs voyagent dans un champ ajouté en fin de `BuildSpec` (protocole 8), omis quand il est vide. Un agent plus ancien ne reçoit jamais ce champ (le plan de contrôle ne l'envoie qu'à un agent qui annonce le protocole 8) : il refuse `build.args` comme avant. Un agent récent sous un plan de contrôle plus ancien ne reçoit aucune variable : les arguments prennent les défauts du fichier, et `${VAR:?}` est refusé.
+
+**Virgules.** BuildKit ne découpe pas la valeur d'un `--opt` aux virgules : une valeur `a,b` arrive entière.
+
 ## Accepté mais neutralisé
 
 Un avertissement dans le journal du déploiement liste ce qui est ignoré.
@@ -65,7 +84,7 @@ Un avertissement dans le journal du déploiement liste ce qui est ignoré.
 
 ## Refusé
 
-`privileged`, `network_mode`, `pid`, `ipc`, `uts`, `userns_mode`, `cgroup`, `cgroup_parent`, `devices`, `device_cgroup_rules`, `gpus`, `sysctls`, `runtime`, `isolation`, `ports` (le proxy publie le service exposé : utiliser `expose`), `volumes_from`, `external_links`, `container_name`, `configs`, `secrets`, `label_file`, `use_api_socket`, `provider`, `post_start`, `pre_stop`, `security_opt` autre que `no-new-privileges`, `ulimits` hors bornes ou `rtprio`, `rttime`, `nice`, montage d'un chemin de l'hôte (absolu, `~`, lecteur Windows, socket Docker), montage du dépôt en écriture ou hors du dépôt, volumes externes ou avec pilote, `include`, `extends` vers un autre fichier, `env_file`, contexte ou Dockerfile hors du dépôt, et dans `build` : `entitlements`, `network`, `privileged`, `additional_contexts`, `ssh`, `secrets`, `cache_from`, `cache_to`, `extra_hosts`, `args`. Toute clé inconnue est refusée.
+`privileged`, `network_mode`, `pid`, `ipc`, `uts`, `userns_mode`, `cgroup`, `cgroup_parent`, `devices`, `device_cgroup_rules`, `gpus`, `sysctls`, `runtime`, `isolation`, `ports` (le proxy publie le service exposé : utiliser `expose`), `volumes_from`, `external_links`, `container_name`, `configs`, `secrets`, `label_file`, `use_api_socket`, `provider`, `post_start`, `pre_stop`, `security_opt` autre que `no-new-privileges`, `ulimits` hors bornes ou `rtprio`, `rttime`, `nice`, montage d'un chemin de l'hôte (absolu, `~`, lecteur Windows, socket Docker), montage du dépôt en écriture ou hors du dépôt, volumes externes ou avec pilote, `include`, `extends` vers un autre fichier, `env_file`, contexte ou Dockerfile hors du dépôt, et dans `build` : `entitlements`, `network`, `privileged`, `additional_contexts`, `ssh`, `secrets`, `cache_from`, `cache_to`, `extra_hosts`. Toute clé inconnue est refusée.
 
 ## Détection dans l'assistant « Nouveau projet »
 

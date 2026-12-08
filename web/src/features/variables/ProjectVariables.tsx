@@ -11,6 +11,7 @@ import { copyText } from "@/lib/clipboard";
 import { gridCols, tableMin } from "@/lib/responsive";
 
 import { bulkProjectVariables, deleteProjectVariable, download, envLabel, fetchGlobalVariables, fetchProjectVariables, fetchVariablesStatus, GLOBAL_VARIABLES_QUERY_KEY, projectVariablesQueryKey, putProjectVariable, shortSecretKeys, shortSecretNotice, updateGlobalVariable, variablesStatusQueryKey, type GlobalVariable, type ProjectVariable } from "./api";
+import { BuildArgConfirmations } from "./BuildArgConfirmations";
 import { dotenvLine } from "./dotenv";
 import "./variables.css";
 
@@ -29,7 +30,9 @@ import "./variables.css";
 //   (seule la valeur effective l'est) ;
 // - écriture réservée aux rôles développeur et plus (ops : lecture) ;
 // - un secret global nomme ses projets : un administrateur voit ceux qui ne
-//   visent pas encore ce projet et peut les « Appliquer à ce projet ».
+//   visent pas encore ce projet et peut les « Appliquer à ce projet » ;
+// - projet Compose : arguments de build secrets confirmés (« Figer cette
+//   valeur secrète dans l'image »), par environnement.
 
 const hair = "1px solid var(--border-subtle)";
 const lbl: CSSProperties = { font: "400 12px/1 var(--font-sans)", color: "var(--text-subtle)" };
@@ -407,6 +410,7 @@ export function ProjectVariables({ project }: { project: Project }) {
           </div>
         )}
       </div>
+      {project.build?.kind === "compose" && <BuildArgConfirmations projectId={project.id} env={env} canEdit={canEdit} />}
     </div>
   );
 }

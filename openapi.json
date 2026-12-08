@@ -3285,6 +3285,206 @@
         ]
       }
     },
+    "/api/projects/{id}/build-args": {
+      "get": {
+        "tags": [
+          "variables"
+        ],
+        "summary": "Arguments de build secrets confirmes dans l'environnement (Read sur les\nvariables : ops, developer, admin, owner).",
+        "operationId": "list_build_arg_confirmations",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "env",
+            "in": "query",
+            "description": "Environnement (`production` par defaut)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Confirmations, par nom d'argument",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/BuildArgConfirmation"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role insuffisant"
+          },
+          "404": {
+            "description": "Projet ou environnement introuvable"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/api/projects/{id}/build-args/{arg}": {
+      "put": {
+        "tags": [
+          "variables"
+        ],
+        "summary": "Accepte de figer dans l'image l'argument de build qui vient d'une variable\nsecrete (Write sur les variables : developer, admin, owner). Idempotent.",
+        "operationId": "confirm_build_arg",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "arg",
+            "in": "path",
+            "description": "Nom de l'argument de build",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "env",
+            "in": "query",
+            "description": "Environnement (`production` par defaut)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Jeton CSRF de la session (obligatoire)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Confirmations de l'environnement apres l'ecriture",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/BuildArgConfirmation"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role insuffisant, ou jeton CSRF absent ou invalide"
+          },
+          "404": {
+            "description": "Projet ou environnement introuvable"
+          },
+          "422": {
+            "description": "Nom d'argument invalide ou reserve, ou trop de confirmations"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "variables"
+        ],
+        "summary": "Retire la confirmation : le prochain build refusera l'argument s'il vient\ntoujours d'une variable secrete (Write sur les variables).",
+        "operationId": "revoke_build_arg",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "arg",
+            "in": "path",
+            "description": "Nom de l'argument de build",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "env",
+            "in": "query",
+            "description": "Environnement (`production` par defaut)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Jeton CSRF de la session (obligatoire)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Retiree"
+          },
+          "403": {
+            "description": "Role insuffisant, ou jeton CSRF absent ou invalide"
+          },
+          "404": {
+            "description": "Projet, environnement ou confirmation introuvable"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/api/projects/{id}/deploy-hooks": {
       "get": {
         "tags": [
@@ -6948,6 +7148,31 @@
         ],
         "description": "Methode de build d'une source Git."
       },
+      "BuildArgConfirmation": {
+        "type": "object",
+        "description": "Argument de build (`build.args` du fichier Compose) que l'utilisateur a\naccepte de figer dans l'image bien que sa valeur vienne d'une variable\nsecrete : elle restera lisible dans l'historique de l'image.",
+        "required": [
+          "arg",
+          "confirmed_at"
+        ],
+        "properties": {
+          "arg": {
+            "type": "string",
+            "description": "Nom de l'argument (`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)."
+          },
+          "confirmed_at": {
+            "type": "string",
+            "description": "RFC 3339."
+          },
+          "confirmed_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Nom de la personne qui a confirme (`null` si son compte a ete supprime)."
+          }
+        }
+      },
       "BulkProjectVariables": {
         "type": "object",
         "description": "Corps de `PUT /api/projects/{id}/variables/bulk` : contenu `.env` qui\nremplace les variables de l'environnement.",
@@ -7036,9 +7261,17 @@
           "points",
           "candidates",
           "notices",
+          "build_args",
           "truncated"
         ],
         "properties": {
+          "build_args": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ComposeBuildArg"
+            },
+            "description": "Arguments de build acceptes (`build.args`), par service puis dans\nl'ordre du fichier ; les arguments refuses sont des `points`."
+          },
           "build_targets": {
             "type": "array",
             "items": {
@@ -7091,7 +7324,7 @@
           },
           "truncated": {
             "type": "boolean",
-            "description": "Une liste a atteint sa borne (variables, points, fichiers\n`env_file`, services par fichier, candidats, etages, remarques) :\nresultat partiel."
+            "description": "Une liste a atteint sa borne (variables, points, fichiers\n`env_file`, services par fichier, candidats, etages, remarques,\narguments de build) : resultat partiel."
           },
           "variables": {
             "type": "array",
@@ -7101,6 +7334,58 @@
             "description": "Obligatoires d'abord, puis sans defaut, avec defaut, proposees."
           }
         }
+      },
+      "ComposeBuildArg": {
+        "type": "object",
+        "description": "Argument de build d'un service. Jamais sa valeur ni son defaut.",
+        "required": [
+          "service",
+          "name",
+          "source",
+          "variables",
+          "has_default",
+          "required",
+          "secret"
+        ],
+        "properties": {
+          "has_default": {
+            "type": "boolean",
+            "description": "Le fichier donne un defaut (`${X:-…}`, `${X-…}`)."
+          },
+          "name": {
+            "type": "string"
+          },
+          "required": {
+            "type": "boolean",
+            "description": "`${X:?}` ou `${X?}` : le deploiement est refuse sans valeur."
+          },
+          "secret": {
+            "type": "boolean",
+            "description": "Le nom de l'argument ou d'une de ses variables ressemble a un\nsecret : une valeur secrete du projet demande une confirmation\n(`PUT /api/projects/{id}/build-args/{arg}`)."
+          },
+          "service": {
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/ComposeBuildArgSource"
+          },
+          "variables": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Variables lues (noms), defauts imbriques compris."
+          }
+        }
+      },
+      "ComposeBuildArgSource": {
+        "type": "string",
+        "description": "D'ou vient la valeur d'un argument de build.",
+        "enum": [
+          "literal",
+          "variable",
+          "composed"
+        ]
       },
       "ComposeBuildTarget": {
         "type": "object",
@@ -9440,6 +9725,13 @@
                 "type": "null"
               }
             ]
+          },
+          "build_arg_confirmations": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Arguments de build (`build.args`, source Compose) a figer dans l'image\nbien que leur valeur vienne d'une variable secrete (64 au plus, noms\ndistincts) : cases « Figer cette valeur secrete dans l'image » de\nl'assistant. Demande aussi le droit d'ecriture des variables."
           },
           "internal_port": {
             "type": [

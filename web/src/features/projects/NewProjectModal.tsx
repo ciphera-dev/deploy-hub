@@ -8,7 +8,7 @@ import { createDeployment, DEPLOYMENTS_QUERY_KEY, deploymentQueryKey, fetchDeplo
 import { gridCols } from "@/lib/responsive";
 
 import { createProject, type Build, type NewProject, type Project } from "./api";
-import { AdaptBox, missingRequired, VariableFields, variablesToSend, type VarInput } from "./ComposePlan";
+import { AdaptBox, buildArgConfirmations, BuildArgsBox, missingRequired, VariableFields, variablesToSend, type VarInput } from "./ComposePlan";
 import { updateServiceSecurity } from "./overview/api";
 import { DeployProgress } from "./DeployProgress";
 import { ScanField, type ScanStatus } from "./ScanField";
@@ -33,7 +33,10 @@ import { timeAgo } from "./format";
 // Analyse du fichier (`compose-analysis`) : ce que Ciphera va adapter, variables
 // a renseigner (obligatoires d'abord ; creation bloquee tant qu'il en manque),
 // port interne prerempli et domaine suggere. Le projet est cree avec ses
-// variables (environnement production) et son port.
+// variables (environnement production) et son port. Arguments de build
+// (`build.args`) : origine de chaque valeur ; un argument qui vient d'une
+// variable saisie comme secrete demande la case « Figer cette valeur secrete
+// dans l'image » (decochee par defaut), envoyee en `build_arg_confirmations`.
 
 /** Utilisateur proposé par « Exécuter sans root ». */
 const NON_ROOT = "1000:1000";
@@ -181,6 +184,7 @@ export function NewProjectModal({ onClose, onOpen, onCreated, onOpenDeployment }
   const analysisQuery = useQuery({ queryKey: composeAnalysisQueryKey(repoName, scanBranch, effPath), queryFn: () => fetchComposeAnalysis(repoName, scanBranch, effPath), enabled: servicesOn, retry: false, staleTime: 60_000 });
   const analysis = servicesOn && kind === "compose" ? (analysisQuery.data ?? null) : null;
   const [varInputs, setVarInputs] = useState<Record<string, VarInput>>({});
+  const [argChecks, setArgChecks] = useState<Record<string, boolean>>({});
   const missing = missingRequired(analysis, varInputs);
   const candidate = analysis?.candidates.find((c) => c.service === effService.trim() && c.kind === "web");
   const [portInput, setPortInput] = useState<string | null>(null);
@@ -223,6 +227,8 @@ export function NewProjectModal({ onClose, onOpen, onCreated, onOpenDeployment }
       if (typeof port === "number" && !Number.isNaN(port)) body.internal_port = port;
       const variables = variablesToSend(analysis, varInputs);
       if (variables.length) body.variables = variables;
+      const confirmations = buildArgConfirmations(analysis, varInputs, argChecks);
+      if (confirmations.length) body.build_arg_confirmations = confirmations;
     }
     setPending(true);
     setError(null);
@@ -424,6 +430,7 @@ export function NewProjectModal({ onClose, onOpen, onCreated, onOpenDeployment }
                 {analyzing && <span style={lbl}>Analyse du fichier…</span>}
                 {analysis && <AdaptBox analysis={analysis} />}
                 {analysis && <VariableFields analysis={analysis} inputs={varInputs} onChange={(k, next) => setVarInputs((all) => ({ ...all, [k]: next }))} />}
+                {analysis && <BuildArgsBox analysis={analysis} inputs={varInputs} checked={argChecks} onCheck={(k, next) => setArgChecks((all) => ({ ...all, [k]: next }))} />}
                 {kind === "compose" && missing.length > 0 && (
                   <div role="status" style={{ padding: "10px 14px", borderRadius: "var(--radius-lg)", border: hair, font: "400 12px/1.4 var(--font-sans)", color: "var(--text-body)" }}>
                     {`Variables obligatoires à renseigner : ${missing.join(", ")}.`}

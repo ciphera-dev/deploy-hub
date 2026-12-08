@@ -69,7 +69,6 @@ pub struct DeploySpec {
     pub env: Vec<EnvVar>,
     /// Environnement du deploiement. Ajoute apres `env` (v6) : champ de fin
     /// (une trame plus ancienne, sans lui, se lit avec `None`).
-    #[serde(default)]
     pub environment_id: Option<EnvironmentId>,
     /// Utilisateur du conteneur (v6), sans valeur : celui de l'image. Ajoute
     /// apres `environment_id`.
@@ -347,7 +346,7 @@ pub enum BuildMethod {
 
 /// Ordre de build : l'agent clone, construit avec BuildKit et etiquette
 /// l'image `ciphera.invalid/<projet>-<environnement>:<deployment_id>`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuildSpec {
     pub deployment_id: DeploymentId,
     /// Nom du projet (`^[a-z0-9][a-z0-9-]{0,62}$`).
@@ -361,20 +360,70 @@ pub struct BuildSpec {
     /// Dossier du depot ou se fait le build (monorepo), relatif ; `None` ou
     /// vide : racine du depot. Ajoute apres la v1 : champ de fin (une trame
     /// plus ancienne, sans lui, se lit avec `None`). Valide par l'agent.
-    #[serde(default)]
     pub root_directory: Option<String>,
     /// Projet du build (v6). Ajoute apres `root_directory` : une trame plus
     /// ancienne, sans lui, se lit avec `None`.
-    #[serde(default)]
     pub project_id: Option<ProjectId>,
-    /// Environnement du build (v6). Ajoute apres `project_id`, en dernier.
-    #[serde(default)]
+    /// Environnement du build (v6). Ajoute apres `project_id`.
     pub environment_id: Option<EnvironmentId>,
+    /// Projet Compose : de quoi resoudre `build.args` (variables du projet,
+    /// arguments secrets confirmes) (v8). Ajoute apres `environment_id`, en
+    /// dernier, et omis de la trame s'il vaut `None` : la trame reste alors
+    /// celle d'avant (un agent v7 la lit), et une trame sans lui se lit avec
+    /// `None` (valeurs du fichier seulement). Jamais envoye a un agent qui
+    /// parle une version plus ancienne (`min_version`).
+    pub build_args: Option<BuildArgs>,
+}
+
+/// De quoi resoudre les `build.args` d'un projet Compose. Jamais ecrit par
+/// l'agent (ni etat local, ni journal) ; valeurs masquees par `Debug`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildArgs {
+    /// Variables effectives de l'environnement (projet puis globales).
+    pub vars: Vec<BuildVar>,
+    /// Arguments (noms) que l'utilisateur a accepte de figer dans l'image
+    /// bien que leur valeur vienne d'une variable secrete.
+    pub confirmed: Vec<String>,
+}
+
+/// Variable du projet utilisable par `build.args`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildVar {
+    /// `^[A-Z_][A-Z0-9_]{0,127}$`.
+    pub key: String,
+    /// `None` : secret dont la valeur n'est pas transmise (aucun argument
+    /// secret confirme dans l'environnement) ; l'agent sait seulement qu'il
+    /// existe, et refuse l'argument qui l'utiliserait.
+    pub value: Option<EnvValue>,
+    pub secret: bool,
+}
+
+/// Ecriture de `BuildSpec` : `build_args` absent (`None`) n'est pas ecrit,
+/// pour que la trame reste celle d'avant la v8.
+impl Serialize for BuildSpec {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let len = if self.build_args.is_some() { 10 } else { 9 };
+        let mut s = serializer.serialize_struct("BuildSpec", len)?;
+        s.serialize_field("deployment_id", &self.deployment_id)?;
+        s.serialize_field("project", &self.project)?;
+        s.serialize_field("environment", &self.environment)?;
+        s.serialize_field("source", &self.source)?;
+        s.serialize_field("build", &self.build)?;
+        s.serialize_field("git_token", &self.git_token)?;
+        s.serialize_field("root_directory", &self.root_directory)?;
+        s.serialize_field("project_id", &self.project_id)?;
+        s.serialize_field("environment_id", &self.environment_id)?;
+        if self.build_args.is_some() {
+            s.serialize_field("build_args", &self.build_args)?;
+        }
+        s.end()
+    }
 }
 
 /// Lecture de `BuildSpec` : postcard ignore `#[serde(default)]` (champs lus
 /// dans l'ordre, sans noms), d'ou ce visiteur, qui lit `root_directory`,
-/// `project_id` et `environment_id` absents (fin de la charge exactement a
+/// `project_id`, `environment_id` et `build_args` absents (fin de la charge exactement a
 /// la frontiere du champ, trame d'un pair plus ancien) comme `None`. Une
 /// charge coupee au milieu d'un champ, ou toute autre erreur, reste une
 /// erreur.
@@ -392,6 +441,7 @@ impl<'de> Deserialize<'de> for BuildSpec {
             "root_directory",
             "project_id",
             "environment_id",
+            "build_args",
         ];
         const EXPECTING: &str = "un ordre de build";
 
@@ -428,9 +478,20 @@ impl<'de> Deserialize<'de> for BuildSpec {
                 } else {
                     Tail::Absent
                 };
+                let build_args = if environment_id.is_present() {
+                    tail_option::<_, BuildArgs>(&mut seq)?
+                } else {
+                    Tail::Absent
+                };
                 let root_directory = root_directory.into_value();
                 let project_id = project_id.into_value();
                 let environment_id = environment_id.into_value();
+                // Absent s'ecrit en omettant le champ : un `None` ecrit (octet
+                // 0 en fin de trame) n'est jamais produit, il est refuse.
+                if matches!(build_args, Tail::Present(None)) {
+                    return Err(A::Error::custom("build_args vide ecrit en fin de trame"));
+                }
+                let build_args = build_args.into_value();
                 Ok(BuildSpec {
                     deployment_id,
                     project,
@@ -441,6 +502,7 @@ impl<'de> Deserialize<'de> for BuildSpec {
                     root_directory,
                     project_id,
                     environment_id,
+                    build_args,
                 })
             }
         }
@@ -1150,6 +1212,7 @@ pub fn min_version(msg: &ControlToAgent) -> u16 {
             | ServerOp::SetSshKeys { .. }
             | ServerOp::ResetRootPassword => 7,
         },
+        ControlToAgent::Build(spec) if spec.build_args.is_some() => 8,
         ControlToAgent::Hello { .. }
         | ControlToAgent::Deploy(_)
         | ControlToAgent::Stop { .. }

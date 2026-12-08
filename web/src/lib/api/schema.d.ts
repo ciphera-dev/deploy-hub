@@ -1029,6 +1029,50 @@ export interface paths {
         patch: operations["update_project"];
         trace?: never;
     };
+    "/api/projects/{id}/build-args": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Arguments de build secrets confirmes dans l'environnement (Read sur les
+         *     variables : ops, developer, admin, owner).
+         */
+        get: operations["list_build_arg_confirmations"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{id}/build-args/{arg}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Accepte de figer dans l'image l'argument de build qui vient d'une variable
+         *     secrete (Write sur les variables : developer, admin, owner). Idempotent.
+         */
+        put: operations["confirm_build_arg"];
+        post?: never;
+        /**
+         * Retire la confirmation : le prochain build refusera l'argument s'il vient
+         *     toujours d'une variable secrete (Write sur les variables).
+         */
+        delete: operations["revoke_build_arg"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{id}/deploy-hooks": {
         parameters: {
             query?: never;
@@ -2042,6 +2086,19 @@ export interface components {
             service: string;
         };
         /**
+         * @description Argument de build (`build.args` du fichier Compose) que l'utilisateur a
+         *     accepte de figer dans l'image bien que sa valeur vienne d'une variable
+         *     secrete : elle restera lisible dans l'historique de l'image.
+         */
+        BuildArgConfirmation: {
+            /** @description Nom de l'argument (`^[A-Za-z_][A-Za-z0-9_]{0,127}$`). */
+            arg: string;
+            /** @description RFC 3339. */
+            confirmed_at: string;
+            /** @description Nom de la personne qui a confirme (`null` si son compte a ete supprime). */
+            confirmed_by?: string | null;
+        };
+        /**
          * @description Corps de `PUT /api/projects/{id}/variables/bulk` : contenu `.env` qui
          *     remplace les variables de l'environnement.
          */
@@ -2089,6 +2146,11 @@ export interface components {
          *     variable, ni defaut, ni contenu de fichier.
          */
         ComposeAnalysis: {
+            /**
+             * @description Arguments de build acceptes (`build.args`), par service puis dans
+             *     l'ordre du fichier ; les arguments refuses sont des `points`.
+             */
+            build_args: components["schemas"]["ComposeBuildArg"][];
             build_targets: components["schemas"]["ComposeBuildTarget"][];
             candidates: components["schemas"]["ComposeCandidate"][];
             env_files: components["schemas"]["ComposeEnvFile"][];
@@ -2100,13 +2162,36 @@ export interface components {
             suggested_domain?: string | null;
             /**
              * @description Une liste a atteint sa borne (variables, points, fichiers
-             *     `env_file`, services par fichier, candidats, etages, remarques) :
-             *     resultat partiel.
+             *     `env_file`, services par fichier, candidats, etages, remarques,
+             *     arguments de build) : resultat partiel.
              */
             truncated: boolean;
             /** @description Obligatoires d'abord, puis sans defaut, avec defaut, proposees. */
             variables: components["schemas"]["ComposeVariable"][];
         };
+        /** @description Argument de build d'un service. Jamais sa valeur ni son defaut. */
+        ComposeBuildArg: {
+            /** @description Le fichier donne un defaut (`${X:-…}`, `${X-…}`). */
+            has_default: boolean;
+            name: string;
+            /** @description `${X:?}` ou `${X?}` : le deploiement est refuse sans valeur. */
+            required: boolean;
+            /**
+             * @description Le nom de l'argument ou d'une de ses variables ressemble a un
+             *     secret : une valeur secrete du projet demande une confirmation
+             *     (`PUT /api/projects/{id}/build-args/{arg}`).
+             */
+            secret: boolean;
+            service: string;
+            source: components["schemas"]["ComposeBuildArgSource"];
+            /** @description Variables lues (noms), defauts imbriques compris. */
+            variables: string[];
+        };
+        /**
+         * @description D'ou vient la valeur d'un argument de build.
+         * @enum {string}
+         */
+        ComposeBuildArgSource: "literal" | "variable" | "composed";
         /** @description Etage `build.target` et Dockerfile qui doit le porter. */
         ComposeBuildTarget: {
             /** @description Chemin du Dockerfile dans le depot (`inline` : `dockerfile_inline`). */
@@ -3137,6 +3222,13 @@ export interface components {
         /** @description Corps de `POST /api/projects`. */
         NewProject: {
             build?: components["schemas"]["Build"] | null;
+            /**
+             * @description Arguments de build (`build.args`, source Compose) a figer dans l'image
+             *     bien que leur valeur vienne d'une variable secrete (64 au plus, noms
+             *     distincts) : cases « Figer cette valeur secrete dans l'image » de
+             *     l'assistant. Demande aussi le droit d'ecriture des variables.
+             */
+            build_arg_confirmations?: string[];
             /**
              * Format: int32
              * @description Port ecoute par le service expose sur le reseau du projet (1 a
@@ -7272,6 +7364,141 @@ export interface operations {
             };
             /** @description Valeur invalide, aucun champ, ou champ sans objet pour une image */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    list_build_arg_confirmations: {
+        parameters: {
+            query?: {
+                /** @description Environnement (`production` par defaut) */
+                env?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Identifiant du projet */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Confirmations, par nom d'argument */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BuildArgConfirmation"][];
+                };
+            };
+            /** @description Role insuffisant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Projet ou environnement introuvable */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    confirm_build_arg: {
+        parameters: {
+            query?: {
+                /** @description Environnement (`production` par defaut) */
+                env?: string;
+            };
+            header?: {
+                /** @description Jeton CSRF de la session (obligatoire) */
+                "X-CSRF-Token"?: string | null;
+            };
+            path: {
+                /** @description Identifiant du projet */
+                id: string;
+                /** @description Nom de l'argument de build */
+                arg: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Confirmations de l'environnement apres l'ecriture */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BuildArgConfirmation"][];
+                };
+            };
+            /** @description Role insuffisant, ou jeton CSRF absent ou invalide */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Projet ou environnement introuvable */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Nom d'argument invalide ou reserve, ou trop de confirmations */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    revoke_build_arg: {
+        parameters: {
+            query?: {
+                /** @description Environnement (`production` par defaut) */
+                env?: string;
+            };
+            header?: {
+                /** @description Jeton CSRF de la session (obligatoire) */
+                "X-CSRF-Token"?: string | null;
+            };
+            path: {
+                /** @description Identifiant du projet */
+                id: string;
+                /** @description Nom de l'argument de build */
+                arg: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Retiree */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Role insuffisant, ou jeton CSRF absent ou invalide */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Projet, environnement ou confirmation introuvable */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

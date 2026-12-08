@@ -194,8 +194,8 @@ const OUTSIDE: &str = "chemin hors du depot ou invalide : utilisez un chemin rel
 // Listes et regles partagees avec l'apercu du plan de controle
 // (`compose_analysis`).
 use shared::compose_rules::{
-    self as rules, BUILD_DENIED, BUILD_KEYS, Finding, MOUNT_OPTIONS, ROOT_KEYS, SECURITY_OPTS,
-    SERVICE_DENIED, SERVICE_KEYS, UNSUPPORTED, is_empty,
+    self as rules, BUILD_ARGS_KEY, BUILD_DENIED, BUILD_KEYS, Finding, MOUNT_OPTIONS, ROOT_KEYS,
+    SECURITY_OPTS, SERVICE_DENIED, SERVICE_KEYS, UNSUPPORTED, is_empty,
 };
 pub use shared::compose_rules::{
     IGNORED_NETWORK_KEYS, LOG_DRIVERS, MAX_ALIASES, MAX_LOG_FILES, MAX_LOG_SIZE, MAX_MEMLOCK,
@@ -445,6 +445,14 @@ impl Policy<'_> {
             Value::Object(b) => {
                 for (key, v) in b {
                     let at = format!("{path}.{key}");
+                    if key == BUILD_ARGS_KEY {
+                        // Arguments de build (regle partagee) ; la syntaxe des
+                        // interpolations n'est relue que dans le fichier du
+                        // depot (la forme normalisee est interpolee).
+                        let raw = matches!(self.mode, Mode::Repo);
+                        self.deny_all(&at, rules::build_args(v, raw));
+                        continue;
+                    }
                     if let Some((_, reason)) = BUILD_DENIED.iter().find(|(k, _)| k == key) {
                         if !is_empty(v) {
                             self.deny(at, *reason);

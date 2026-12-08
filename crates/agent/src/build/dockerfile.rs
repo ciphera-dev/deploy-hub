@@ -6,6 +6,7 @@
 //! `buildctl ... build --frontend dockerfile.v0 --local context=<contexte>
 //!  --local dockerfile=<dossier du Dockerfile> --opt filename=<nom>
 //!  [--opt target=<etape>]
+//!  [--opt build-arg:<NOM>=<valeur>]... (`build.args` d'un service Compose)
 //!  --opt build-arg:BUILDKIT_CACHE_MOUNT_NS=<UUID projet>-<UUID environnement>
 //!  --opt build-arg:cache-key=<UUID projet>-<UUID environnement>
 //!  --output type=docker,name=...`
@@ -208,7 +209,14 @@ fn check_dockerfile(t: &DockerfileTarget) -> Result<(), BuildError> {
 
 /// Arguments du frontend `dockerfile.v0` pour `buildctl`, caches ranges
 /// sous `cache`.
-pub fn frontend_args(t: &DockerfileTarget, cache: &CacheScope) -> Vec<ValidatedArg> {
+/// Arguments du frontend ; `build_args` (`ValidatedArg::build_arg`) passent
+/// avant ceux de Ciphera, qui l'emportent donc toujours (BuildKit garde la
+/// derniere valeur d'une option).
+pub fn frontend_args(
+    t: &DockerfileTarget,
+    cache: &CacheScope,
+    build_args: &[ValidatedArg],
+) -> Vec<ValidatedArg> {
     let mut args = vec![
         ValidatedArg::lit("--frontend"),
         ValidatedArg::lit("dockerfile.v0"),
@@ -225,6 +233,10 @@ pub fn frontend_args(t: &DockerfileTarget, cache: &CacheScope) -> Vec<ValidatedA
             &ValidatedArg::lit("target="),
             target,
         ]));
+    }
+    for a in build_args {
+        args.push(ValidatedArg::lit("--opt"));
+        args.push(a.clone());
     }
     args.extend([
         ValidatedArg::lit("--opt"),
@@ -249,10 +261,11 @@ pub(crate) async fn build_target<B: BuildBackend>(
     t: &DockerfileTarget,
     cache: &CacheScope,
     staging: &ValidatedArg,
+    build_args: &[ValidatedArg],
 ) -> Result<proto::ImageRef, BuildError> {
     check_dockerfile(t)?;
     let home = ValidatedArg::path(&workdir.home())?;
-    let cmd = buildctl_command(socket, frontend_args(t, cache), staging, &home);
+    let cmd = buildctl_command(socket, frontend_args(t, cache, build_args), staging, &home);
     let staging = proto::ImageRef(staging.as_str().to_string());
     backend.build_and_load(cmd, &staging, sink).await?;
     Ok(staging)
@@ -279,6 +292,7 @@ pub(crate) async fn build<B: BuildBackend>(
         &t,
         &cache,
         &targets.staging(None),
+        &[],
     )
     .await?;
     staged.push(Staged {

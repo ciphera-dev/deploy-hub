@@ -8,11 +8,14 @@
 //! 1. fichier resolu dans le depot (liens symboliques compris), 1 Mio au plus ;
 //! 2. `compose_policy::check` sur le fichier du depot, puis les fichiers
 //!    qu'il fait lire a Compose (`env_file`) verifies dans le depot ;
+//!    arguments de build (`build.args`) resolus avec les variables du projet
+//!    (`build_args`), refus avant tout appel a Compose ;
 //! 3. `docker compose --env-file /dev/null --project-directory <dossier>
 //!    -f <fichier> -p cp-<UUID du projet>-<debut de l'UUID de
 //!    l'environnement> config --format json` (environnement vide et `.env`
 //!    du depot jamais lu : aucune variable `COMPOSE_*` ni interpolation
-//!    venue du depot ; volumes nommes d'apres ce projet Compose) ;
+//!    venue du depot ; volumes nommes d'apres ce projet Compose ; seules les
+//!    variables exigees par un argument de build y recoivent un repere) ;
 //! 4. `compose_policy::check` sur la forme normalisee ; fichiers du depot
 //!    montes en lecture seule copies (`repo_files`) ; contextes et
 //!    Dockerfiles resolus dans le depot ; build de chaque service.
@@ -26,10 +29,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use proto::{ImageRef, LogStream};
+use proto::{BuildArgs, ImageRef, LogStream};
 use serde_json::{Map, Value, json};
 
 use super::argv::{self, AllowedBin, ValidatedArg};
+use super::build_args;
 use super::compose_policy::{self, PolicyError, PolicyViolation, env_file_paths, lexical};
 use super::dockerfile::{self, DockerfileTarget, split_file};
 use super::repo_files;
@@ -114,6 +118,19 @@ pub fn config_command(
     project: &ValidatedArg,
     home: &ValidatedArg,
 ) -> Command {
+    config_command_with(base, file, project, home, &[])
+}
+
+/// `config_command`, plus `NOM=CONFIG_PLACEHOLDER` pour chaque variable de
+/// `placeholders` (exigee par un argument de build seulement, voir
+/// `build_args::Resolved::config_placeholders`) : jamais une vraie valeur.
+pub fn config_command_with(
+    base: &ValidatedArg,
+    file: &ValidatedArg,
+    project: &ValidatedArg,
+    home: &ValidatedArg,
+    placeholders: &[String],
+) -> Command {
     let mut cmd = argv::command(
         AllowedBin::DockerCompose,
         &[
@@ -131,6 +148,11 @@ pub fn config_command(
         ],
     );
     cmd.env("HOME", home.as_str());
+    for name in placeholders {
+        if shared::compose_rules::config_placeholder_allowed(name) {
+            cmd.env(name, shared::compose_rules::CONFIG_PLACEHOLDER);
+        }
+    }
     cmd
 }
 
@@ -381,6 +403,7 @@ pub(crate) async fn build<B: BuildBackend>(
     socket: &ValidatedArg,
     user_path: &ValidatedArg,
     service: &str,
+    args: Option<&BuildArgs>,
     staged: &mut Vec<Staged>,
     files: &Path,
 ) -> Result<String, BuildError> {
@@ -407,13 +430,20 @@ pub(crate) async fn build<B: BuildBackend>(
     checked(sink, &raw).await?;
     log_bounded(sink, compose_policy::notices(&raw)).await;
     check_read_files(&raw, src)?;
+    let resolved = build_args::resolve(&raw, args)?;
 
     let project = targets.compose_project()?;
     let cache = targets.cache_scope()?;
     let json = backend
         .exec(
             AllowedBin::DockerCompose,
-            config_command(&base_arg, &file_arg, &project, &home),
+            config_command_with(
+                &base_arg,
+                &file_arg,
+                &project,
+                &home,
+                resolved.config_placeholders(),
+            ),
             sink,
             true,
         )
@@ -429,9 +459,17 @@ pub(crate) async fn build<B: BuildBackend>(
     let mut built = Vec::new();
     for s in service_builds(&normalized, src)? {
         let staging = targets.staging(Some(&s.name));
-        let staging =
-            dockerfile::build_target(backend, sink, workdir, socket, &s.target, &cache, &staging)
-                .await?;
+        let staging = dockerfile::build_target(
+            backend,
+            sink,
+            workdir,
+            socket,
+            &s.target,
+            &cache,
+            &staging,
+            resolved.for_service(s.name.as_str()),
+        )
+        .await?;
         let target = targets.service_tag(&s.name);
         built.push((s.name.as_str().to_string(), target.clone()));
         staged.push(Staged { staging, target });

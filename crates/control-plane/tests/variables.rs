@@ -1822,3 +1822,267 @@ async fn project_view_shows_inherited_globals() {
     assert!(rows.iter().all(|r| r["key"] != "TOKEN"), "{rows:?}");
     assert_eq!(row(&rows, "REGION")["inherited"], true);
 }
+
+// --- arguments de build secrets (Compose C6) --------------------------------
+
+const BUILD_SECRET: &str = "xxxxxxxx-build-secret-42";
+const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// Projet Compose (depot public, aucun appel a GitHub) cree avec ses
+/// variables et ses confirmations ; renvoie (projet, environnement).
+async fn compose_project(state: &AppState, confirmations: Value) -> (Uuid, Uuid) {
+    let dev = login(state, "developer").await;
+    let r = send(
+        state,
+        &dev,
+        "POST",
+        "/api/projects",
+        Some(json!({
+            "name": "stack",
+            "source": { "type": "git", "repository": "example-org/app-a-stack", "branch": "main" },
+            "build": { "kind": "compose", "path": "compose.yaml", "service": "web" },
+            "variables": [
+                { "key": "NEXT_PUBLIC_SITE_URL", "value": "https://app_a.example.com", "secret": false },
+                { "key": "SENTRY_TOKEN", "value": BUILD_SECRET, "secret": true },
+            ],
+            "build_arg_confirmations": confirmations,
+        })),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+    let p = r.json();
+    (
+        Uuid::parse_str(p["id"].as_str().unwrap()).unwrap(),
+        Uuid::parse_str(p["environments"][0]["id"].as_str().unwrap()).unwrap(),
+    )
+}
+
+/// Build envoye a l'agent pour un push du commit ; le deploiement est
+/// ensuite marque en echec pour liberer l'environnement.
+async fn compose_build(
+    state: &AppState,
+    agent: &mut Agent,
+    project: Uuid,
+    environment: Uuid,
+) -> proto::BuildSpec {
+    jobs::enqueue(
+        &state.db,
+        JobKind::Deploy,
+        json!({ "project_id": project, "environment_id": environment, "commit_sha": COMMIT }),
+        None,
+    )
+    .await
+    .unwrap();
+    run_jobs(state).await;
+    let spec = agent
+        .orders()
+        .into_iter()
+        .find_map(|o| match o {
+            ControlToAgent::Build(spec) => Some(spec),
+            _ => None,
+        })
+        .expect("ordre Build");
+    let id = spec.deployment_id.0;
+    agent
+        .progress(state, id, Stage::Image, StageStatus::Started)
+        .await;
+    agent
+        .progress(
+            state,
+            id,
+            Stage::Image,
+            StageStatus::Failed {
+                message: "fin du test".into(),
+            },
+        )
+        .await;
+    run_jobs(state).await;
+    agent.orders();
+    spec
+}
+
+fn build_var<'a>(spec: &'a proto::BuildSpec, key: &str) -> &'a proto::BuildVar {
+    spec.build_args
+        .as_ref()
+        .expect("variables des arguments de build")
+        .vars
+        .iter()
+        .find(|v| v.key == key)
+        .unwrap_or_else(|| panic!("{key} absente"))
+}
+
+#[tokio::test]
+async fn secret_build_args_need_a_confirmation_by_a_variable_writer() {
+    let (state, _pg) = common::state().await;
+    let mut agent = attach_agent(&state).await;
+    let (project, environment) = compose_project(&state, json!([])).await;
+    let path = |arg: &str| format!("/api/projects/{project}/build-args/{arg}?env=production");
+    let list_path = format!("/api/projects/{project}/build-args?env=production");
+
+    // Sans confirmation : l'agent sait qu'un secret existe, sans sa valeur.
+    let spec = compose_build(&state, &mut agent, project, environment).await;
+    let args = spec
+        .build_args
+        .as_ref()
+        .expect("build Compose : variables envoyees");
+    assert!(args.confirmed.is_empty());
+    let site = build_var(&spec, "NEXT_PUBLIC_SITE_URL");
+    assert_eq!(
+        (site.value.as_ref().map(|v| v.expose()), site.secret),
+        (Some("https://app_a.example.com"), false)
+    );
+    let token = build_var(&spec, "SENTRY_TOKEN");
+    assert!(token.secret && token.value.is_none(), "{token:?}");
+
+    // Ops lit, mais ne confirme pas ; le viewer ne lit pas.
+    let viewer = login(&state, "viewer").await;
+    assert_eq!(
+        send(&state, &viewer, "GET", &list_path, None).await.status,
+        403
+    );
+    let ops = login(&state, "ops").await;
+    let r = send(&state, &ops, "GET", &list_path, None).await;
+    assert_eq!((r.status, r.json()), (200, json!([])), "{}", r.raw);
+    assert_eq!(
+        send(&state, &ops, "PUT", &path("SENTRY_AUTH"), None)
+            .await
+            .status,
+        403
+    );
+    // Sans jeton CSRF : refuse.
+    let dev = login(&state, "developer").await;
+    let r = call(
+        &state,
+        "PUT",
+        &path("SENTRY_AUTH"),
+        Req {
+            cookie: Some(&dev.0),
+            ..Req::default()
+        },
+    )
+    .await;
+    assert_eq!(r.status, 403, "{}", r.raw);
+    // Noms invalides ou reserves.
+    for bad in ["BUILDKIT_SYNTAX", "HTTP_PROXY", "a-b", "1X"] {
+        let r = send(&state, &dev, "PUT", &path(bad), None).await;
+        assert_eq!(r.status, 422, "{bad}: {}", r.raw);
+    }
+
+    // Le developpeur (droit d'ecriture des variables) confirme : qui et quand.
+    let r = send(&state, &dev, "PUT", &path("SENTRY_AUTH"), None).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let rows = r.json();
+    assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
+    assert_eq!(rows[0]["arg"], "SENTRY_AUTH");
+    assert_eq!(rows[0]["confirmed_by"], "Test");
+    assert!(
+        rows[0]["confirmed_at"]
+            .as_str()
+            .is_some_and(|t| t.contains('T'))
+    );
+    // Idempotent.
+    let r = send(&state, &dev, "PUT", &path("SENTRY_AUTH"), None).await;
+    assert_eq!(r.json().as_array().unwrap().len(), 1);
+    let audit: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM audit_events WHERE action LIKE 'build_arg.%' ORDER BY at",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        audit,
+        ["build_arg.confirm"],
+        "une seule confirmation auditee"
+    );
+
+    // Confirme : la valeur du secret part, avec le nom confirme.
+    let spec = compose_build(&state, &mut agent, project, environment).await;
+    let args = spec.build_args.as_ref().unwrap();
+    assert_eq!(args.confirmed, ["SENTRY_AUTH"]);
+    let token = build_var(&spec, "SENTRY_TOKEN");
+    assert_eq!(token.value.as_ref().map(|v| v.expose()), Some(BUILD_SECRET));
+    // ... sans passer par la base.
+    let dump: String = sqlx::query_scalar(
+        "SELECT coalesce(string_agg(t, ' '), '') FROM ( \
+           SELECT row_to_json(d)::text AS t FROM deployments d \
+           UNION ALL SELECT row_to_json(j)::text FROM jobs j \
+           UNION ALL SELECT row_to_json(a)::text FROM audit_events a \
+           UNION ALL SELECT row_to_json(b)::text FROM build_arg_confirmations b) x",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert!(!dump.contains(BUILD_SECRET));
+
+    // Retrait : de nouveau refuse cote agent.
+    let r = send(&state, &dev, "DELETE", &path("SENTRY_AUTH"), None).await;
+    assert_eq!(r.status, 204, "{}", r.raw);
+    let r = send(&state, &dev, "DELETE", &path("SENTRY_AUTH"), None).await;
+    assert_eq!(r.status, 404, "{}", r.raw);
+    let spec = compose_build(&state, &mut agent, project, environment).await;
+    assert!(spec.build_args.as_ref().unwrap().confirmed.is_empty());
+    assert!(build_var(&spec, "SENTRY_TOKEN").value.is_none());
+}
+
+#[tokio::test]
+async fn build_arg_confirmations_at_creation() {
+    let (state, _pg) = common::state().await;
+    let mut agent = attach_agent(&state).await;
+    let (project, environment) = compose_project(&state, json!(["SENTRY_AUTH"])).await;
+    let spec = compose_build(&state, &mut agent, project, environment).await;
+    assert_eq!(spec.build_args.as_ref().unwrap().confirmed, ["SENTRY_AUTH"]);
+    let dev = login(&state, "developer").await;
+    let r = send(
+        &state,
+        &dev,
+        "GET",
+        &format!("/api/projects/{project}/build-args?env=production"),
+        None,
+    )
+    .await;
+    assert_eq!(r.json()[0]["arg"], "SENTRY_AUTH", "{}", r.raw);
+    // Nom reserve ou en double : la creation est refusee.
+    for bad in [
+        json!(["BUILDKIT_SYNTAX"]),
+        json!(["A", "A"]),
+        json!(["a-b"]),
+    ] {
+        let r = send(
+            &state,
+            &dev,
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "other",
+                "source": { "type": "git", "repository": "example-org/app-a-other", "branch": "main" },
+                "build": { "kind": "compose", "path": "compose.yaml", "service": "web" },
+                "build_arg_confirmations": bad,
+            })),
+        )
+        .await;
+        assert_eq!(r.status, 422, "{bad}: {}", r.raw);
+    }
+    // Un projet qui ne se construit pas avec Compose ne recoit rien.
+    let (railpack, env2) = {
+        let r = send(
+            &state,
+            &dev,
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "rp",
+                "source": { "type": "git", "repository": "example-org/app-a-rp", "branch": "main" },
+                "build": { "kind": "railpack" },
+            })),
+        )
+        .await;
+        assert_eq!(r.status, 201, "{}", r.raw);
+        let p = r.json();
+        (
+            Uuid::parse_str(p["id"].as_str().unwrap()).unwrap(),
+            Uuid::parse_str(p["environments"][0]["id"].as_str().unwrap()).unwrap(),
+        )
+    };
+    let spec = compose_build(&state, &mut agent, railpack, env2).await;
+    assert!(spec.build_args.is_none());
+}

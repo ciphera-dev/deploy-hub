@@ -73,6 +73,8 @@ struct FakeBackend {
     fail_build: bool,
     /// Un outil ecrit le jeton dans son journal.
     echo_token: bool,
+    /// Ligne ecrite au journal par le faux buildctl (sortie d'un `RUN`).
+    echo_build: Option<String>,
     unavailable: bool,
     /// Conteneurs `railpack prepare` demandes.
     prepared: Mutex<Vec<PrepareContainer>>,
@@ -132,9 +134,12 @@ impl BuildBackend for FakeBackend {
         &self,
         cmd: Command,
         staging: &ImageRef,
-        _sink: &ProgressSink,
+        sink: &ProgressSink,
     ) -> Result<(), BuildError> {
         self.calls.lock().unwrap().push(Call::of(&cmd));
+        if let Some(line) = &self.echo_build {
+            sink.log(LogStream::Stdout, line).await;
+        }
         if self.fail_build {
             return Err(BuildError::Tool {
                 tool: "buildctl".into(),
@@ -231,6 +236,7 @@ fn spec(build: BuildMethod) -> BuildSpec {
         root_directory: None,
         project_id: Some(ProjectId::new()),
         environment_id: Some(EnvironmentId::new()),
+        build_args: None,
     }
 }
 
@@ -1937,4 +1943,246 @@ async fn compose_policy_violations_are_all_logged_and_reported() {
     });
     let failed = failed.expect("echec rapporte");
     assert!(failed.contains("2 points a corriger"), "{failed}");
+}
+
+// --- build.args (C6) ---------------------------------------------------------
+
+/// Cas reel : site Next.js dont les arguments viennent des variables du
+/// projet, sinon du defaut du fichier.
+const ARGS_COMPOSE: &str = "services:
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_SITE_URL: ${NEXT_PUBLIC_SITE_URL:-https://example.com}
+        NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION: ${NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION:-}
+    expose: ['3000']
+";
+/// Sortie de `docker compose config` (environnement vide : defauts).
+const ARGS_JSON: &str = r#"{"name":"web-production","services":{"web":{"build":{"context":".","dockerfile":"Dockerfile","args":{"NEXT_PUBLIC_SITE_URL":"https://example.com","NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION":""}},"expose":["3000"],"networks":{"default":null}}},"networks":{"default":{"name":"web-production_default"}}}"#;
+const SITE: &str = "https://app_a.example.com";
+const SECRET: &str = "xxxxxxxx-secret-value";
+
+fn var(key: &str, value: Option<&str>, secret: bool) -> proto::BuildVar {
+    proto::BuildVar {
+        key: key.into(),
+        value: value.map(|v| proto::EnvValue::new(v.into())),
+        secret,
+    }
+}
+
+fn args_spec(vars: Vec<proto::BuildVar>, confirmed: &[&str]) -> BuildSpec {
+    BuildSpec {
+        build_args: Some(proto::BuildArgs {
+            vars,
+            confirmed: confirmed.iter().map(|s| s.to_string()).collect(),
+        }),
+        ..spec(BuildMethod::Compose {
+            path: "compose.yaml".into(),
+            service: "web".into(),
+        })
+    }
+}
+
+fn args_backend(compose: &'static str, json: &str) -> FakeBackend {
+    FakeBackend {
+        repo: vec![("compose.yaml", compose), ("Dockerfile", "FROM busybox\n")],
+        compose_json: Some(json.into()),
+        ..Default::default()
+    }
+}
+
+fn build_args_of(backend: &FakeBackend) -> Vec<String> {
+    let calls = buildctl_calls(backend);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    opts(&calls[0])
+        .into_iter()
+        .filter(|o| o.starts_with("build-arg:"))
+        .collect()
+}
+
+fn log_lines(messages: &[AgentToControl]) -> Vec<String> {
+    messages
+        .iter()
+        .filter_map(|m| match m {
+            AgentToControl::LogLine(l) => Some(l.line.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn failure(messages: &[AgentToControl]) -> String {
+    messages
+        .iter()
+        .find_map(|m| match m {
+            AgentToControl::DeployProgress {
+                status: StageStatus::Failed { message },
+                ..
+            } => Some(message.clone()),
+            _ => None,
+        })
+        .expect("echec rapporte")
+}
+
+#[tokio::test]
+async fn build_args_take_the_project_variable_or_the_default() {
+    // Variable du projet renseignee : sa valeur ; l'autre, vide par defaut.
+    let dir = BuildsDir::new();
+    let backend = args_backend(ARGS_COMPOSE, ARGS_JSON);
+    let spec = args_spec(vec![var("NEXT_PUBLIC_SITE_URL", Some(SITE), false)], &[]);
+    let (result, messages) = run(&spec, &backend, &dir).await;
+    result.unwrap();
+    let args = build_args_of(&backend);
+    let site = format!("build-arg:NEXT_PUBLIC_SITE_URL={SITE}");
+    assert!(args.contains(&site), "{args:?}");
+    assert!(
+        args.contains(&"build-arg:NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION=".to_string()),
+        "{args:?}"
+    );
+    // Les options de Ciphera passent apres (elles l'emportent toujours).
+    let pos = |p: &str| args.iter().position(|a| a.starts_with(p)).unwrap();
+    assert!(pos("build-arg:NEXT_PUBLIC_SITE_URL") < pos("build-arg:BUILDKIT_CACHE_MOUNT_NS"));
+    // Jamais au journal, jamais dans l'environnement de Compose.
+    for line in log_lines(&messages) {
+        assert!(!line.contains(SITE), "{line}");
+    }
+    for call in backend.calls.lock().unwrap().iter() {
+        assert!(call.envs.iter().all(|(_, v)| !v.contains(SITE)), "{call:?}");
+    }
+
+    // Sans variable (ni ordre d'un plan de controle plus ancien) : defaut.
+    for spec in [
+        args_spec(Vec::new(), &[]),
+        BuildSpec {
+            build_args: None,
+            ..args_spec(Vec::new(), &[])
+        },
+    ] {
+        let dir = BuildsDir::new();
+        let backend = args_backend(ARGS_COMPOSE, ARGS_JSON);
+        run(&spec, &backend, &dir).await.0.unwrap();
+        let args = build_args_of(&backend);
+        assert!(
+            args.contains(&"build-arg:NEXT_PUBLIC_SITE_URL=https://example.com".to_string()),
+            "{args:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn build_args_list_form() {
+    let compose = "services:\n  web:\n    build:\n      context: .\n      args:\n        - A=1\n        - B\n        - C=${C:-z}\n        - D\n";
+    let json = r#"{"name":"web-production","services":{"web":{"build":{"context":".","dockerfile":"Dockerfile","args":{"A":"1","B":null,"C":"z","D":null}},"networks":{"default":null}}},"networks":{"default":{"name":"web-production_default"}}}"#;
+    let dir = BuildsDir::new();
+    let backend = args_backend(compose, json);
+    let spec = args_spec(vec![var("B", Some("b"), false)], &[]);
+    run(&spec, &backend, &dir).await.0.unwrap();
+    let mut args = build_args_of(&backend);
+    args.retain(|a| !a.starts_with("build-arg:BUILDKIT_") && !a.starts_with("build-arg:cache-key"));
+    // `D` seul, sans variable du projet : non passe (defaut du Dockerfile).
+    assert_eq!(args, ["build-arg:A=1", "build-arg:B=b", "build-arg:C=z"]);
+}
+
+#[tokio::test]
+async fn required_build_arg_without_value_names_the_variable() {
+    let compose = "services:\n  web:\n    build:\n      context: .\n      args:\n        API_URL: ${PUBLIC_API_URL:?indiquez l'URL}\n";
+    let dir = BuildsDir::new();
+    let backend = args_backend(compose, ONE_SERVICE_JSON);
+    let (result, messages) = run(&args_spec(Vec::new(), &[]), &backend, &dir).await;
+    let err = result.unwrap_err().to_string();
+    assert!(err.contains("PUBLIC_API_URL"), "{err}");
+    assert!(failure(&messages).contains("PUBLIC_API_URL"));
+    // Refuse avant `docker compose config` et avant tout build.
+    assert!(
+        backend
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|c| !c.args.iter().any(|a| a == "config")),
+    );
+    assert!(buildctl_calls(&backend).is_empty());
+}
+
+#[tokio::test]
+async fn required_build_arg_with_a_value_builds_without_exposing_it_to_compose() {
+    let compose = "services:\n  web:\n    build:\n      context: .\n      args:\n        API_URL: ${PUBLIC_API_URL:?}\n";
+    let json = r#"{"name":"web-production","services":{"web":{"build":{"context":".","dockerfile":"Dockerfile","args":{"API_URL":"ciphera-build-arg"}},"networks":{"default":null}}},"networks":{"default":{"name":"web-production_default"}}}"#;
+    let dir = BuildsDir::new();
+    let backend = args_backend(compose, json);
+    let spec = args_spec(vec![var("PUBLIC_API_URL", Some(SITE), false)], &[]);
+    run(&spec, &backend, &dir).await.0.unwrap();
+    assert!(build_args_of(&backend).contains(&format!("build-arg:API_URL={SITE}")));
+    let calls = backend.calls.lock().unwrap().clone();
+    let config = calls
+        .iter()
+        .find(|c| c.args.iter().any(|a| a == "config"))
+        .unwrap();
+    // `config` recoit un repere pour `:?`, jamais la valeur.
+    assert!(
+        config
+            .envs
+            .iter()
+            .any(|(k, v)| k == "PUBLIC_API_URL" && !v.is_empty() && v != SITE),
+        "{config:?}"
+    );
+}
+
+#[tokio::test]
+async fn secret_build_arg_needs_a_confirmation() {
+    let compose = "services:\n  web:\n    build:\n      context: .\n      args:\n        SENTRY_AUTH: ${SENTRY_TOKEN}\n";
+    let json = r#"{"name":"web-production","services":{"web":{"build":{"context":".","dockerfile":"Dockerfile","args":{"SENTRY_AUTH":""}},"networks":{"default":null}}},"networks":{"default":{"name":"web-production_default"}}}"#;
+    // Sans confirmation (valeur du secret non transmise) : refuse, nomme
+    // l'argument et dit comment confirmer.
+    let dir = BuildsDir::new();
+    let backend = args_backend(compose, json);
+    let spec = args_spec(vec![var("SENTRY_TOKEN", None, true)], &[]);
+    let (result, messages) = run(&spec, &backend, &dir).await;
+    let err = result.unwrap_err().to_string();
+    assert!(err.contains("SENTRY_AUTH"), "{err}");
+    assert!(err.contains("SENTRY_TOKEN"), "{err}");
+    assert!(err.contains("Figer cette valeur secrete"), "{err}");
+    assert!(failure(&messages).contains("SENTRY_AUTH"));
+    assert!(buildctl_calls(&backend).is_empty());
+    // Valeur transmise mais argument non confirme : refuse aussi.
+    let dir = BuildsDir::new();
+    let backend = args_backend(compose, json);
+    let spec = args_spec(vec![var("SENTRY_TOKEN", Some(SECRET), true)], &["OTHER"]);
+    assert!(run(&spec, &backend, &dir).await.0.is_err());
+    assert!(buildctl_calls(&backend).is_empty());
+
+    // Confirme : passe a BuildKit, masque dans le journal du build.
+    let dir = BuildsDir::new();
+    let backend = FakeBackend {
+        echo_build: Some(format!("#5 RUN echo {SECRET}")),
+        ..args_backend(compose, json)
+    };
+    let spec = args_spec(
+        vec![var("SENTRY_TOKEN", Some(SECRET), true)],
+        &["SENTRY_AUTH"],
+    );
+    let (result, messages) = run(&spec, &backend, &dir).await;
+    result.unwrap();
+    assert!(build_args_of(&backend).contains(&format!("build-arg:SENTRY_AUTH={SECRET}")));
+    let logs = log_lines(&messages);
+    assert!(logs.iter().any(|l| l.contains("RUN echo ***")), "{logs:?}");
+    for m in &messages {
+        assert!(!format!("{m:?}").contains(SECRET), "{m:?}");
+    }
+    // Les arguments de buildctl ne s'affichent pas en clair (Debug).
+    let cmd_args: Vec<ValidatedArg> = vec![ValidatedArg::build_arg("SENTRY_AUTH", SECRET).unwrap()];
+    assert!(!format!("{cmd_args:?}").contains(SECRET));
+}
+
+#[test]
+fn build_arg_argument_is_validated() {
+    assert_eq!(
+        ValidatedArg::build_arg("A", "x=y, z\n").unwrap().as_str(),
+        "build-arg:A=x=y, z\n"
+    );
+    assert!(ValidatedArg::build_arg("A", "nul\0").is_err());
+    assert!(ValidatedArg::build_arg("BUILDKIT_SYNTAX", "x").is_err());
+    assert!(ValidatedArg::build_arg("a-b", "x").is_err());
+    assert!(ValidatedArg::build_arg("A", &"x".repeat(5000)).is_err());
 }

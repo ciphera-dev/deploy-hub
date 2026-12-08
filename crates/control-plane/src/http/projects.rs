@@ -29,6 +29,7 @@ use uuid::Uuid;
 use crate::auth::internal;
 use crate::authz::{Level, Require, Resource, allowed, forbidden, lvl, res};
 use crate::connectors::github::app::{RepoLink, resolve_link};
+use crate::domain::build_args;
 use crate::domain::deployments::orchestrator;
 use crate::domain::projects::store::{self, Draft, PRODUCTION, StoreError};
 use crate::domain::projects::validate;
@@ -159,6 +160,64 @@ fn valid_extras(port: Option<u16>, variables: &[NewProjectVariable]) -> Result<(
     Ok(())
 }
 
+/// Arguments de build secrets confirmes a la creation : source Compose, au
+/// plus [`build_args::MAX_CONFIRMATIONS`] noms valides et distincts.
+fn valid_confirmations(build: Option<&Build>, args: &[String]) -> Result<(), ApiError> {
+    if args.is_empty() {
+        return Ok(());
+    }
+    if !matches!(build, Some(Build::Compose { .. })) {
+        return Err(invalid(
+            "Arguments de build à figer : projet construit avec Compose seulement.",
+        ));
+    }
+    if args.len() > build_args::MAX_CONFIRMATIONS {
+        return Err(invalid(&format!(
+            "{} arguments de build confirmés au plus.",
+            build_args::MAX_CONFIRMATIONS
+        )));
+    }
+    let mut seen = HashSet::new();
+    for arg in args {
+        build_args::check_name(arg).map_err(|m| invalid(&m))?;
+        if !seen.insert(arg.as_str()) {
+            return Err(invalid(&format!("Argument de build {arg} en double.")));
+        }
+    }
+    Ok(())
+}
+
+/// Ecrit les confirmations de l'environnement `production` du projet cree,
+/// dans la transaction de la creation (auditees, sans valeur).
+async fn write_confirmations(
+    state: &AppState,
+    tx: &mut PgConnection,
+    actor: Uuid,
+    project: Uuid,
+    args: &[String],
+) -> Result<(), ApiError> {
+    let environment = vars::environment(tx, project, PRODUCTION)
+        .await
+        .map_err(|e| internal("environnement du projet", e))?
+        .ok_or_else(not_found)?;
+    let now = state.clock.unix_secs();
+    for arg in args {
+        build_args::confirm(tx, environment, arg, actor, now)
+            .await
+            .map_err(|e| internal("arguments de build", e))?;
+        sqlx::query(
+            "INSERT INTO audit_events (id, actor_id, action, target, detail)              VALUES ($1, $2, 'build_arg.confirm', 'build_arg', $3)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(actor)
+        .bind(json!({ "project_id": project, "environment": PRODUCTION, "arg": arg }))
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| internal("audit des arguments de build", e))?;
+    }
+    Ok(())
+}
+
 fn var_error(e: VarError) -> ApiError {
     match e {
         VarError::Invalid(m) => invalid(&m),
@@ -235,8 +294,12 @@ async fn create(
 ) -> Result<Response, ApiError> {
     let Json(input) = body.map_err(|_| invalid("Requête invalide."))?;
     valid_extras(input.internal_port, &input.variables)?;
-    // Variables ecrites avec le projet : droit d'ecriture des variables aussi.
-    if !input.variables.is_empty() && !allowed(auth.role, Resource::Variables, Level::Write) {
+    valid_confirmations(input.build.as_ref(), &input.build_arg_confirmations)?;
+    // Variables et confirmations ecrites avec le projet : droit d'ecriture
+    // des variables aussi.
+    if (!input.variables.is_empty() || !input.build_arg_confirmations.is_empty())
+        && !allowed(auth.role, Resource::Variables, Level::Write)
+    {
         return Err(forbidden());
     }
     let draft = valid_draft(input.name, input.source, input.build)?;
@@ -262,6 +325,16 @@ async fn create(
     }
     if !input.variables.is_empty() {
         write_variables(&state, &mut tx, auth.user.id, id, &input.variables).await?;
+    }
+    if !input.build_arg_confirmations.is_empty() {
+        write_confirmations(
+            &state,
+            &mut tx,
+            auth.user.id,
+            id,
+            &input.build_arg_confirmations,
+        )
+        .await?;
     }
     // Domaine genere `<projet>.<ip>.sslip.io` (desactivable).
     crate::domain::domains::ensure_generated(&mut tx, &state.cfg, id, true)

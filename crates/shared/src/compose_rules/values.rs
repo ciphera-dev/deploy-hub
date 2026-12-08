@@ -423,6 +423,10 @@ pub const DRIFT_SAMPLE: &str = r#"services:
       cache_from: []
       network: null
       pull: true
+      args:
+        BUILDKIT_SYNTAX: docker.io/autre/frontend
+        HTTP_PROXY: http://example.com:3128
+        OK: ${OK:-z}
   img:
     image: 3
 volumes:
@@ -446,6 +450,8 @@ pub const DRIFT_REFUSED: &[&str] = &[
     "web.volumes[3].volume.subpath",
     "web.networks.default.link_local",
     "web.build.pull",
+    "web.build.args.BUILDKIT_SYNTAX",
+    "web.build.args.HTTP_PROXY",
     "img.image",
 ];
 

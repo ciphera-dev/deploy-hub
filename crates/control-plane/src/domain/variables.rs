@@ -23,7 +23,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use api_types::variables::{GlobalVariable, ProjectVariable};
-use proto::{EnvValue, EnvVar};
+use proto::{BuildVar, EnvValue, EnvVar};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -1215,6 +1215,55 @@ pub async fn resolve_env(
         env.push(EnvVar { key, value });
     }
     Ok(env)
+}
+
+/// Variables offertes aux arguments de build d'un fichier Compose
+/// (`build.args`), comme `resolve_env`, avec leur caractere secret. La valeur
+/// d'un secret n'est jointe que si `with_secrets` (au moins un argument
+/// secret confirme dans l'environnement) : sinon l'agent sait seulement que
+/// le secret existe, et refuse l'argument qui l'utiliserait.
+pub async fn resolve_build_vars(
+    conn: &mut PgConnection,
+    secrets: &SecretBox,
+    project: Uuid,
+    environment: Uuid,
+    environment_name: &str,
+    with_secrets: bool,
+) -> Result<Vec<BuildVar>, ResolveError> {
+    let rows = effective_rows(conn, project, environment, environment_name)
+        .await
+        .map_err(ResolveError::Db)?;
+    let mut vars = Vec::with_capacity(rows.len());
+    let mut total = 0usize;
+    for (key, (global, r)) in rows {
+        let owner = if global {
+            Owner::Global { id: r.owner }
+        } else {
+            Owner::Project {
+                environment: r.owner,
+                key: &key,
+            }
+        };
+        let (value, secret) = match (r.secret, r.value, r.value_sealed) {
+            (true, _, Some(sealed)) if with_secrets => {
+                let clear = owner
+                    .open(secrets, &sealed)
+                    .map_err(|_| ResolveError::Unreadable(key.clone()))?;
+                let text = std::str::from_utf8(&clear)
+                    .map_err(|_| ResolveError::Unreadable(key.clone()))?;
+                (Some(EnvValue::new(text.to_string())), true)
+            }
+            (true, _, Some(_)) => (None, true),
+            (false, Some(v), _) => (Some(EnvValue::new(v)), false),
+            _ => continue,
+        };
+        total += env_entry_bytes(&key, value.as_ref().map_or("", |v| v.expose()));
+        if total > MAX_ENV_BYTES {
+            return Err(ResolveError::TooLarge);
+        }
+        vars.push(BuildVar { key, value, secret });
+    }
+    Ok(vars)
 }
 
 /// Taille de l'environnement envoye a l'agent (comme `resolve_env`) ; un

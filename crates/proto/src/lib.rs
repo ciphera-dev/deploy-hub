@@ -20,7 +20,8 @@ pub use messages::*;
 /// (rotation de la CA de l'instance). 7 : version negociee (`negotiate`),
 /// `AgentToControl::NodeInfo` (informations du noeud),
 /// `ControlToAgent::ServerOp` et `AgentToControl::ServerOpResult` (actions
-/// serveur typees).
+/// serveur typees). 8 : `BuildSpec::build_args` (arguments de build d'un
+/// projet Compose ; omis de la trame quand il est absent).
 ///
 /// Regle : la version change avec chaque version publiee de Ciphera dont les
 /// messages different ; les nouveautes sont ajoutees en fin d'enum. Depuis
@@ -39,7 +40,7 @@ pub use messages::*;
 /// ferme le lien d'un agent v7 avec `VERSION_MISMATCH`, erreur fatale pour
 /// l'agent, qui s'arrete (relance par systemd, refusee de nouveau tant que
 /// le plan de controle n'est pas mis a jour).
-pub const PROTO_VERSION: u16 = 7;
+pub const PROTO_VERSION: u16 = 8;
 
 /// Plus ancienne version du protocole encore parlee.
 pub const MIN_PROTO_VERSION: u16 = 6;

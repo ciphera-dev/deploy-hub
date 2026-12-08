@@ -6,6 +6,10 @@
 //!   et `GET /api/variables/export` (Admin) ; un secret global nomme ses
 //!   projets (jamais « tous les projets », 422).
 //!
+//! - arguments de build secrets confirmes (Compose C6) :
+//!   `GET /api/projects/{id}/build-args` (Read), `PUT|DELETE
+//!   /api/projects/{id}/build-args/{arg}` (Write).
+//!
 //! Ecritures sous CSRF (couche du routeur) et auditees, sans valeur dans
 //! l'audit. Un secret n'est jamais renvoye. Chaque ecriture verifie les
 //! plafonds des projets concernes (`vars::check_caps`, 422 sinon), relit le
@@ -30,6 +34,7 @@ use uuid::Uuid;
 
 use crate::auth::internal;
 use crate::authz::{Require, lvl, res};
+use crate::domain::build_args::{self, Confirmed};
 use crate::domain::logs::redact::TOO_SHORT_TO_REDACT;
 use crate::domain::projects::store::PRODUCTION;
 use crate::domain::variables::{self as vars, Scope, VarError, Wanted};
@@ -47,6 +52,11 @@ pub fn routes() -> Router<AppState> {
         .route("/api/projects/{id}/variables/bulk", put(bulk_project))
         .route("/api/projects/{id}/variables/status", get(status_project))
         .route("/api/projects/{id}/variables/{key}", delete(delete_project))
+        .route("/api/projects/{id}/build-args", get(list_build_args))
+        .route(
+            "/api/projects/{id}/build-args/{arg}",
+            put(confirm_build_arg).delete(revoke_build_arg),
+        )
         .route("/api/variables", get(list_globals).post(create_global))
         .route("/api/variables/export", get(export_globals))
         .route(
@@ -400,6 +410,128 @@ async fn delete_project(
     .await?;
     tx.commit().await.map_err(db("transaction des variables"))?;
     state.logs.invalidate(project);
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+// --- arguments de build secrets ---------------------------------------------------
+
+fn confirmation_not_found() -> ApiError {
+    ApiError::new(404, "not_found", "Confirmation introuvable.")
+}
+
+async fn build_args_list(conn: &mut PgConnection, environment: Uuid) -> Result<Response, ApiError> {
+    let list = build_args::list(conn, environment)
+        .await
+        .map_err(db("liste des arguments de build"))?;
+    Ok(no_store(Json(list).into_response()))
+}
+
+/// `GET /api/projects/{id}/build-args?env=`
+async fn list_build_args(
+    State(state): State<AppState>,
+    _auth: Require<res::Variables, lvl::Read>,
+    Path(id): Path<String>,
+    query: Result<Query<EnvQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let env = env_name(query)?;
+    let mut conn = state
+        .db
+        .acquire()
+        .await
+        .map_err(db("connexion a la base"))?;
+    let (_, environment) = target(&mut conn, &id, &env).await?;
+    build_args_list(&mut conn, environment).await
+}
+
+/// `PUT /api/projects/{id}/build-args/{arg}?env=` : figer dans l'image
+/// l'argument qui vient d'une variable secrete (idempotent : qui et quand
+/// restent ceux de la premiere confirmation).
+async fn confirm_build_arg(
+    State(state): State<AppState>,
+    auth: Require<res::Variables, lvl::Write>,
+    Path((id, arg)): Path<(String, String)>,
+    query: Result<Query<EnvQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let env = env_name(query)?;
+    build_args::check_name(&arg).map_err(unprocessable)?;
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(db("transaction des arguments de build"))?;
+    let (project, environment) = target(&mut tx, &id, &env).await?;
+    vars::lock_environment(&mut tx, environment)
+        .await
+        .map_err(db("verrou de l'environnement"))?;
+    match build_args::confirm(
+        &mut tx,
+        environment,
+        &arg,
+        auth.user.id,
+        state.clock.unix_secs(),
+    )
+    .await
+    .map_err(db("confirmation de l'argument de build"))?
+    {
+        Confirmed::Full => {
+            return Err(unprocessable(format!(
+                "{} arguments de build confirmés au plus par environnement.",
+                build_args::MAX_CONFIRMATIONS
+            )));
+        }
+        Confirmed::Added => {
+            audit(
+                &mut tx,
+                auth.user.id,
+                "build_arg.confirm",
+                "build_arg",
+                json!({ "project_id": project, "environment": env, "arg": arg }),
+            )
+            .await?;
+        }
+        Confirmed::Already => {}
+    }
+    let res = build_args_list(&mut tx, environment).await?;
+    tx.commit()
+        .await
+        .map_err(db("transaction des arguments de build"))?;
+    Ok(res)
+}
+
+/// `DELETE /api/projects/{id}/build-args/{arg}?env=`
+async fn revoke_build_arg(
+    State(state): State<AppState>,
+    auth: Require<res::Variables, lvl::Write>,
+    Path((id, arg)): Path<(String, String)>,
+    query: Result<Query<EnvQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let env = env_name(query)?;
+    if build_args::check_name(&arg).is_err() {
+        return Err(confirmation_not_found());
+    }
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(db("transaction des arguments de build"))?;
+    let (project, environment) = target(&mut tx, &id, &env).await?;
+    if !build_args::revoke(&mut tx, environment, &arg)
+        .await
+        .map_err(db("retrait de l'argument de build"))?
+    {
+        return Err(confirmation_not_found());
+    }
+    audit(
+        &mut tx,
+        auth.user.id,
+        "build_arg.revoke",
+        "build_arg",
+        json!({ "project_id": project, "environment": env, "arg": arg }),
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(db("transaction des arguments de build"))?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

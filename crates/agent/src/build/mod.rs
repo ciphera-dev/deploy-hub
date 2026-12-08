@@ -16,6 +16,7 @@
 //! la tache est annulee).
 
 pub mod argv;
+pub mod build_args;
 pub mod clone;
 pub mod compose;
 pub mod compose_policy;
@@ -32,8 +33,8 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use proto::{
-    AgentToControl, BuildMethod, BuildSource, BuildSpec, GitToken, ImageRef, LogLine, LogStream,
-    LogTarget, Stage, StageStatus,
+    AgentToControl, BuildArgs, BuildMethod, BuildSource, BuildSpec, EnvValue, GitToken, ImageRef,
+    LogLine, LogStream, LogTarget, Stage, StageStatus,
 };
 use shared::ids::{DeploymentId, EnvironmentId, ProjectId};
 use tokio::sync::mpsc;
@@ -53,6 +54,9 @@ pub const DEFAULT_BUILDKIT_SOCKET: &str = "/run/ciphera-agent/buildkit/buildkitd
 /// Message d'un build demande sans buildkitd (agent en mode degrade).
 pub const UNAVAILABLE: &str = "BuildKit indisponible : ciphera-buildkitd n'est pas lance (compte \
      ciphera-build absent ? relancer install.sh), builds impossibles";
+/// Longueur (caracteres) au-dessous de laquelle une valeur secrete n'est pas
+/// masquee (comme les journaux du plan de controle).
+pub const MIN_MASKED: usize = 4;
 /// Longueur maximale d'une ligne de journal de build transmise.
 pub const MAX_LOG_LINE: usize = crate::docker::MAX_ASSEMBLED_LINE;
 
@@ -209,8 +213,9 @@ fn truncate(s: &str, max: usize) -> &str {
 }
 
 /// Messages d'un build vers le plan de controle (`DeployProgress`,
-/// `LogLine`). Le jeton Git du build, s'il apparait dans une ligne ou un
-/// message, est masque avant l'envoi.
+/// `LogLine`). Le jeton Git du build et les valeurs secretes recues pour
+/// ses arguments de build (4 caracteres au moins), s'ils apparaissent dans
+/// une ligne ou un message, sont masques avant l'envoi.
 /// Appele pour chaque etat d'etape avant son envoi (message deja masque) :
 /// l'agent y enregistre les issues definitives.
 pub type StageHook = std::sync::Arc<dyn Fn(Stage, &StageStatus) + Send + Sync>;
@@ -220,6 +225,8 @@ pub struct ProgressSink {
     deployment_id: DeploymentId,
     tx: mpsc::Sender<AgentToControl>,
     secret: Option<GitToken>,
+    /// Valeurs secretes des arguments de build, les plus longues d'abord.
+    values: Vec<EnvValue>,
     hook: Option<StageHook>,
 }
 
@@ -237,6 +244,7 @@ impl ProgressSink {
             deployment_id,
             tx,
             secret: None,
+            values: Vec::new(),
             hook: None,
         }
     }
@@ -253,18 +261,36 @@ impl ProgressSink {
         }
     }
 
-    fn redacting(&self, token: Option<&GitToken>) -> Self {
+    /// Meme destination, qui masque `token` et les valeurs secretes de
+    /// `args` (celles de moins de `MIN_MASKED` caracteres ne le sont pas : le
+    /// plan de controle signale ces secrets trop courts).
+    fn redacting(&self, token: Option<&GitToken>, args: Option<&BuildArgs>) -> Self {
+        let mut values: Vec<EnvValue> = args
+            .into_iter()
+            .flat_map(|a| &a.vars)
+            .filter(|v| v.secret)
+            .filter_map(|v| v.value.clone())
+            .filter(|v| v.expose().chars().count() >= MIN_MASKED)
+            .collect();
+        values.sort_by_key(|v| std::cmp::Reverse(v.expose().len()));
         Self {
             secret: token.cloned(),
+            values,
             ..self.clone()
         }
     }
 
     fn scrub(&self, text: &str) -> String {
-        match &self.secret {
+        let mut out = match &self.secret {
             Some(t) if !t.expose().is_empty() => text.replace(t.expose(), "***"),
             _ => text.to_string(),
+        };
+        for v in &self.values {
+            if out.contains(v.expose()) {
+                out = out.replace(v.expose(), "***");
+            }
         }
+        out
     }
 
     /// Envoie l'etat d'une etape (lien coupe : ignore, l'etat sera
@@ -859,7 +885,7 @@ where
     F: FnOnce(&BuiltImages) -> Result<(), BuildError>,
 {
     let _running = InFlight::claim(spec.deployment_id)?;
-    let sink = sink.redacting(spec.git_token.as_ref());
+    let sink = sink.redacting(spec.git_token.as_ref(), spec.build_args.as_ref());
     let mut stages = Stages::new(&sink);
     let mut result = run_stages(spec, cfg, backend, &sink, &mut stages).await;
     if let Ok(built) = &result {
@@ -930,6 +956,7 @@ async fn run_stages<B: BuildBackend>(
                     &targets,
                     &method,
                     root.as_ref(),
+                    spec.build_args.as_ref(),
                 )
                 .await
             }
@@ -974,7 +1001,7 @@ pub async fn build_checkout<B: BuildBackend>(
     sink: &ProgressSink,
     workdir: &Workdir,
 ) -> Result<BuiltImages, BuildError> {
-    let sink = sink.redacting(spec.git_token.as_ref());
+    let sink = sink.redacting(spec.git_token.as_ref(), spec.build_args.as_ref());
     let mut stages = Stages::new(&sink);
     // Tenu jusqu'a la fin du build ; `Build` n'est rapporte qu'une fois le
     // creneau obtenu.
@@ -997,6 +1024,7 @@ pub async fn build_checkout<B: BuildBackend>(
             &targets,
             &method,
             root.as_ref(),
+            spec.build_args.as_ref(),
         )
         .await
     }
@@ -1034,6 +1062,7 @@ async fn build_stages<B: BuildBackend>(
     targets: &Targets,
     method: &Method,
     root: Option<&ValidatedArg>,
+    build_args: Option<&BuildArgs>,
 ) -> Result<BuiltImages, BuildError> {
     if stages.current != Some(Stage::Build) {
         stages.start(Stage::Build).await;
@@ -1097,6 +1126,7 @@ async fn build_stages<B: BuildBackend>(
                         &socket,
                         path,
                         service,
+                        build_args,
                         &mut staged,
                         &files,
                     )

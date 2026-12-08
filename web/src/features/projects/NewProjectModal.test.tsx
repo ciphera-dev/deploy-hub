@@ -618,3 +618,72 @@ it("détection : la liste est nommée par son libellé et décrite par sa note",
   expect(branch.getAttribute("aria-describedby")).toBe(note.id);
   expect(document.getElementById(branch.getAttribute("aria-labelledby") ?? "")).toHaveTextContent("Branche");
 });
+
+/** Fichier du cas réel (`web` construit avec deux arguments publics) et un argument secret. */
+const BUILD_ARGS_ANALYSIS = {
+  ...REFERENCE_ANALYSIS,
+  variables: [
+    { name: "API_TOKEN", need: "required", forms: ["required"], secret: true, build: true, places: ["web.build.args"], settable: true, today: "applied" },
+    { name: "NEXT_PUBLIC_SITE_URL", need: "default", forms: ["default"], secret: false, build: true, places: ["web.build.args"], settable: true, today: "applied" },
+  ],
+  points: [
+    { location: "web.build.args.API_TOKEN", construction: "build.args", action: "confirm", today: null, reason: "Valeur secrète figée dans l'image si elle vient d'une variable secrète.", alternative: "Variable d'exécution du service." },
+    { location: "web.build.args.NEXT_PUBLIC_SITE_URL", construction: "build.args", action: "kept", today: null, reason: "Passé au build : valeur de la variable du projet, sinon défaut du fichier.", alternative: null },
+  ],
+  build_args: [
+    { service: "web", name: "NEXT_PUBLIC_SITE_URL", source: "variable", variables: ["NEXT_PUBLIC_SITE_URL"], has_default: true, required: false, secret: false },
+    { service: "web", name: "APP_VERSION", source: "literal", variables: [], has_default: false, required: false, secret: false },
+    { service: "web", name: "API_TOKEN", source: "variable", variables: ["API_TOKEN"], has_default: false, required: true, secret: true },
+  ],
+} satisfies typeof REFERENCE_ANALYSIS;
+
+it("arguments de build : liste avec l'origine de chaque valeur, aucun n'est annoncé refusé", async () => {
+  analysisReply = () => HttpResponse.json(BUILD_ARGS_ANALYSIS);
+  await importAndCompose();
+  const args = await screen.findByRole("region", { name: "Arguments de build" });
+  const rows = within(args).getAllByRole("listitem");
+  expect(rows.map((r) => r.querySelector("[data-arg]")?.textContent)).toEqual(["NEXT_PUBLIC_SITE_URL", "APP_VERSION", "API_TOKEN"]);
+  expect(rows[0]).toHaveTextContent("web · variable NEXT_PUBLIC_SITE_URL du projet, sinon défaut du fichier");
+  expect(rows[1]).toHaveTextContent("web · texte du fichier");
+  expect(rows[2]).toHaveTextContent("web · variable API_TOKEN du projet (obligatoire)");
+  // Sans valeur saisie, rien à figer : aucune case.
+  expect(within(args).queryByRole("checkbox")).not.toBeInTheDocument();
+  expect(screen.queryByText(/arguments de build non pris en charge/)).not.toBeInTheDocument();
+  // Les variables des arguments sont remplacées par Ciphera : pas d'avertissement « interpolation ».
+  const fields = screen.getByRole("region", { name: "Variables à renseigner" });
+  expect(within(fields).queryByText(/interpolation par Ciphera/)).not.toBeInTheDocument();
+});
+
+it("arguments de build : valeur secrète, case « Figer » décochée par défaut, refus annoncé, confirmation envoyée une fois cochée", async () => {
+  analysisReply = () => HttpResponse.json(BUILD_ARGS_ANALYSIS);
+  await importAndCompose();
+  fireEvent.change(await screen.findByLabelText("API_TOKEN"), { target: { value: "xxxxxxxx" } });
+  const args = screen.getByRole("region", { name: "Arguments de build" });
+  const box = within(args).getByRole("checkbox", { name: "Figer cette valeur secrète dans l'image (elle restera lisible dans l'historique de l'image)" });
+  expect(box).not.toBeChecked();
+  // Une seule case : seul API_TOKEN vient d'une variable secrète.
+  expect(within(args).getAllByRole("checkbox")).toHaveLength(1);
+  expect(within(args).getByText(/variable d'exécution/)).toBeInTheDocument();
+  expect(within(args).getByText(/RUN --mount=type=secret/)).toBeInTheDocument();
+  expect(within(args).getByRole("note")).toHaveTextContent("Sans cette case, le déploiement sera refusé : API_TOKEN vient d'une variable secrète.");
+  fireEvent.click(box);
+  expect(box).toBeChecked();
+  expect(within(args).queryByRole("note")).not.toBeInTheDocument();
+  await clickCreate();
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0].body.build_arg_confirmations).toEqual(["API_TOKEN"]);
+  expect(posts[0].body.variables).toEqual([{ key: "API_TOKEN", value: "xxxxxxxx", secret: true }]);
+});
+
+it("arguments de build : variable rendue non secrète, plus de case ni de confirmation envoyée", async () => {
+  analysisReply = () => HttpResponse.json(BUILD_ARGS_ANALYSIS);
+  await importAndCompose();
+  fireEvent.change(await screen.findByLabelText("API_TOKEN"), { target: { value: "xxxxxxxx" } });
+  const args = screen.getByRole("region", { name: "Arguments de build" });
+  fireEvent.click(within(args).getByRole("checkbox"));
+  fireEvent.click(screen.getByRole("switch", { name: "Secret API_TOKEN" }));
+  expect(within(args).queryByRole("checkbox")).not.toBeInTheDocument();
+  await clickCreate();
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0].body).not.toHaveProperty("build_arg_confirmations");
+});
