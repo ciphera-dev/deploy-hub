@@ -1544,3 +1544,9 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 - Tant que T12 n'existe pas, l'updater refuse tous ses modes sur un nœud (sinon il installerait et démarrerait le panneau et certsign) ; `install.sh` d'une autre version refuse aussi sur un nœud.
 - tmpfiles propre au nœud (`deploy/systemd/ciphera-node.tmpfiles.conf`) ; `ciphera-updater.path` installé mais pas activé sur un nœud ; les unités `ciphera-nodeop.*` viendront avec T12.
 - Test de bout en bout : plan de contrôle dans un conteneur Podman, nœud = le runner CI (l'agent a besoin de Docker).
+
+## 2026-12-08 — v0.2 T11 : serveurs, révocation et drainage
+- Le serveur local (plan de contrôle) ne se révoque, ne se draine ni ne se renomme (409 `local_server`), en HTTP comme en CLI : seule cible de déploiement en tranche 1. Fin de rotation de CA bloquée par le local : `ciphera admin renew-certs`.
+- La révocation ne révoque pas le certificat (pas de CRL) : le lien refuse l'agent révoqué après la poignée de main TLS (`authenticate`, avant tout `Hello`). Risque accepté, à inscrire au modèle de menaces (T17).
+- Step-up de la révocation validé dans sa propre transaction avant la révocation (comme `DELETE /api/organization`) : code TOTP consommé même si une révocation concurrente passe devant.
+- `cert_expires_at` = fin de validité du certificat présenté sur la connexion en cours (null hors ligne) ; nouveau code `409 server_revoked` ; `Server` porte aussi `online`, `revoked_at`, `created_at`.

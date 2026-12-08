@@ -320,3 +320,7 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - `updater::Paths::under` est public : le réserver aux tests.
 - T12 : rôle nœud réel dans l'updater (REQUIRED_UNITS, tmpfiles du nœud, `ReadWritePaths=/etc/ciphera` facultatif, reprise `Recover`), unités `ciphera-nodeop.*` dans `NODE_UNITS`.
 - Proxy d'un nœud : redirige encore les hôtes IP vers 8443 où il n'y a pas de panneau (T17 ou tâche du proxy de nœud).
+
+## 2026-12-08 — Suivis de v0.2 T11, non bloquants
+- T15/T16 : champs déclarés par l'agent dans `<bdi>` avec « déclaré par l'agent », « local » pour une adresse de boucle locale, révocation et drainage masqués pour le serveur local.
+- Révocation par la CLI : déconnexion par `watch_revocations` (5 s au plus), la CLI n'a pas le registre.
