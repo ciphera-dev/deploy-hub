@@ -9,7 +9,7 @@ pub mod images;
 pub mod join;
 #[cfg(feature = "latest")]
 pub mod latest;
-#[cfg(feature = "opsig")]
+#[cfg(feature = "opsig-types")]
 pub mod opsig;
 #[cfg(feature = "owner")]
 pub mod owner;

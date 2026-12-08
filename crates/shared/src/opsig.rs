@@ -17,15 +17,22 @@
 //! Algorithme : Ed25519 (aws-lc-rs, deja la bibliotheque cryptographique de
 //! Ciphera) ; le champ [`Alg`] permet d'ajouter ML-DSA sans changer
 //! l'enveloppe.
+//!
+//! Fonctionnalite `opsig-types` : enveloppe, octets signes et erreurs, sans
+//! cryptographie (protocole, decodeur fuzze). Fonctionnalite `opsig` : cles,
+//! `sign` et `verify` (aws-lc-rs).
 
 use std::fmt;
 use std::time::Duration;
 
+#[cfg(feature = "opsig")]
 use aws_lc_rs::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
+#[cfg(feature = "opsig")]
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+#[cfg(feature = "opsig")]
 use zeroize::Zeroizing;
 
 /// Duree de validite d'un ordre signe.
@@ -41,9 +48,12 @@ pub const MAX_SIGNATURE_BYTES: usize = 8 * 1024;
 /// Prefixe de domaine des octets signes.
 const DOMAIN: &[u8] = b"ciphera-opsig-v1\0";
 /// Prefixe de la forme texte d'une cle publique.
+#[cfg(feature = "opsig")]
 const ED25519_TEXT: &str = "ed25519";
+#[cfg(feature = "opsig")]
 const ED25519_PUBLIC_LEN: usize = 32;
 /// Taille maximale d'une cle privee PKCS#8 relue.
+#[cfg(feature = "opsig")]
 pub const MAX_PRIVATE_KEY_BYTES: usize = 1024;
 
 /// Algorithme de signature.
@@ -199,10 +209,12 @@ pub fn signed_bytes(
 }
 
 /// Cle privee du plan de controle (Ed25519).
+#[cfg(feature = "opsig")]
 pub struct SigningKey {
     pair: Ed25519KeyPair,
 }
 
+#[cfg(feature = "opsig")]
 impl fmt::Debug for SigningKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SigningKey")
@@ -211,6 +223,7 @@ impl fmt::Debug for SigningKey {
     }
 }
 
+#[cfg(feature = "opsig")]
 impl SigningKey {
     /// Nouvelle cle, et sa forme PKCS#8 (a garder en 0600).
     pub fn generate() -> Result<(SigningKey, Zeroizing<Vec<u8>>), OpSigError> {
@@ -242,18 +255,21 @@ impl SigningKey {
 }
 
 /// Cle publique de verification (forme texte : `ed25519 <base64>`).
+#[cfg(feature = "opsig")]
 #[derive(Clone, PartialEq, Eq)]
 pub struct PublicKey {
     alg: Alg,
     bytes: [u8; ED25519_PUBLIC_LEN],
 }
 
+#[cfg(feature = "opsig")]
 impl fmt::Debug for PublicKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.to_text())
     }
 }
 
+#[cfg(feature = "opsig")]
 impl PublicKey {
     pub fn alg(&self) -> Alg {
         self.alg
@@ -284,6 +300,7 @@ impl PublicKey {
 
 /// Signe `op` (action deja encodee) pour `server_id`, valable jusqu'a
 /// `not_after` (secondes Unix).
+#[cfg(feature = "opsig")]
 pub fn sign(
     key: &SigningKey,
     op_id: Uuid,
@@ -305,6 +322,7 @@ pub fn sign(
 
 /// Verifie l'ordre : algorithme de la cle, tailles, signature, serveur vise,
 /// echeance (`now`, secondes Unix). Rend l'action encodee.
+#[cfg(feature = "opsig")]
 pub fn verify<'a>(
     key: &PublicKey,
     expected_server: Uuid,
@@ -342,7 +360,7 @@ pub fn verify<'a>(
     Ok(&signed.op)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "opsig"))]
 mod tests {
     use super::*;
 

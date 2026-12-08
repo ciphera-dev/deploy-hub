@@ -38,10 +38,13 @@ join = ["dep:base64", "dep:zeroize"]
 # suivre de lien : plan de controle (`ciphera init`) et agent
 # (`ciphera-agent join`).
 owner = ["dep:rustix"]
-# Ordres signes des actions root des noeuds (Ed25519 par aws-lc-rs) : plan
-# de controle (signature), protocole (enveloppe) et assistant root de
-# l'agent (verification).
-opsig = ["dep:aws-lc-rs", "dep:base64", "dep:zeroize"]
+# Enveloppe des ordres signes des actions root des noeuds (structure
+# `SignedOp`, octets signes, erreurs), sans cryptographie : protocole
+# (`SignedServerOp`), donc decodeur fuzze sans aws-lc ni code C.
+opsig-types = ["dep:base64"]
+# Signature et verification Ed25519 (aws-lc-rs) des ordres : plan de
+# controle (signature) et assistant root de l'agent (verification).
+opsig = ["opsig-types", "dep:aws-lc-rs", "dep:zeroize"]
 
 [dependencies]
 # aws-lc-rs (decision D1) : seul fournisseur rustls qui offre l'echange de

@@ -1056,13 +1056,12 @@ fn ssh_block_cases(key: &str) -> Vec<String> {
         format!("a\n# BEGIN CIPHERA\n{key}\n# END CIPHERA\nb\n"),
         // Fin avant le debut, puis debut jamais ferme : rien de
         // l'administrateur n'est retire.
-        format!("# END CIPHERA\nadmin1\n# BEGIN CIPHERA\nadmin2\nadmin3\n"),
+        "# END CIPHERA\nadmin1\n# BEGIN CIPHERA\nadmin2\nadmin3\n".into(),
         // CRLF.
         format!("a\r\n# BEGIN CIPHERA\r\n{key}\r\n# END CIPHERA\r\nb\r\n"),
         // Deux blocs, debut imbrique.
-        format!(
-            "# BEGIN CIPHERA\nk1\n# END CIPHERA\nx\n# BEGIN CIPHERA\n# BEGIN CIPHERA\nk2\n# END CIPHERA\ny\n"
-        ),
+        "# BEGIN CIPHERA\nk1\n# END CIPHERA\nx\n# BEGIN CIPHERA\n# BEGIN CIPHERA\nk2\n# END CIPHERA\ny\n"
+            .into(),
         // Debut jamais ferme, second debut.
         "x\n# BEGIN CIPHERA\ny\n# BEGIN CIPHERA\nz\n".into(),
         // Marqueurs avec espaces : lignes ordinaires.

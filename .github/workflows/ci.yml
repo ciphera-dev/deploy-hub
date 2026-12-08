@@ -317,7 +317,15 @@ jobs:
       - run: cargo install cargo-audit --locked --version 0.22.2
       - run: cargo audit --file fuzz/Cargo.lock
       - run: cargo +"$NIGHTLY" install cargo-fuzz --locked --version 0.13.2
-      - run: cargo +"$NIGHTLY" fuzz run decode -- -max_total_time=300
+      # Corpus de travail (non versionne) puis graines versionnees
+      # (fuzz/seeds/decode, dont un SignedServerOp : test `codec`
+      # fuzz_seed_signed_server_op_is_current).
+      - run: |
+          mkdir -p "$GITHUB_WORKSPACE/crates/proto/fuzz/corpus/decode"
+          cargo +"$NIGHTLY" fuzz run decode \
+            "$GITHUB_WORKSPACE/crates/proto/fuzz/corpus/decode" \
+            "$GITHUB_WORKSPACE/crates/proto/fuzz/seeds/decode" \
+            -- -max_total_time=300
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

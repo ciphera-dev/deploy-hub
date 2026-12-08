@@ -13,8 +13,8 @@ name = "proto"
 bytes = "1.12.2"
 postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
 serde = { workspace = true }
-# Enveloppe des ordres signes (`SignedServerOp`, v8).
-shared = { path = "../shared", features = ["opsig"] }
+# Enveloppe des ordres signes (`SignedServerOp`, v8), sans cryptographie.
+shared = { path = "../shared", features = ["opsig-types"] }
 tokio = { workspace = true, features = ["io-util"] }
 # Identifiant des actions serveur (`ServerOp`) ; deja dans le workspace.
 uuid = { workspace = true }
@@ -23,4 +23,7 @@ zeroize = "1.9.2"
 
 [dev-dependencies]
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+# Tests seulement : ordres reellement signes (la bibliotheque n'a que
+# l'enveloppe).
+shared = { path = "../shared", features = ["opsig"] }
 tokio = { workspace = true }

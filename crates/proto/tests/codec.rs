@@ -1468,3 +1468,40 @@ fn signed_server_op_is_v8_and_decodes_strictly() {
         assert_eq!(decode_server_op(&encode_server_op(&op).unwrap()), Ok(op));
     }
 }
+
+/// Graine du fuzz (`crates/proto/fuzz/seeds/decode`) : trame complete d'un
+/// `SignedServerOp` valide (`validate`), pour que libFuzzer atteigne
+/// l'enveloppe signee et l'action qu'elle porte des le depart. La signature
+/// n'est pas verifiee par le decodeur : octets fixes, graine deterministe.
+/// Regenerer : `CIPHERA_BLESS_FUZZ_SEEDS=1 cargo test -p proto --test codec`.
+#[test]
+fn fuzz_seed_signed_server_op_is_current() {
+    use shared::opsig::{Alg, SignedOp};
+    let op = ServerOp::SetSshKeys {
+        keys: vec![
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGZ1enotc2VlZC1rZXktbm90LXJlYWwtMDAwMDA fuzz"
+                .into(),
+        ],
+    };
+    let msg = ControlToAgent::SignedServerOp {
+        signed: SignedOp {
+            alg: Alg::Ed25519,
+            op_id: Uuid::from_u128(0x0123_4567_89ab_4cde_8f01_2345_6789_abcd),
+            server_id: Uuid::from_u128(0xfedc_ba98_7654_4321_8fed_cba9_8765_4321),
+            not_after: 1_800_000_000,
+            op: encode_server_op(&op).unwrap(),
+            signature: vec![0x5a; 64],
+        },
+    };
+    assert_eq!(msg.validate(), Ok(()));
+    let frame = codec::encode(&msg).unwrap();
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/decode/signed-server-op");
+    if std::env::var_os("CIPHERA_BLESS_FUZZ_SEEDS").is_some() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &frame).unwrap();
+    }
+    let seed = std::fs::read(&path).expect("graine du fuzz absente");
+    assert_eq!(seed, frame, "graine du fuzz perimee");
+    assert_eq!(codec::decode::<ControlToAgent>(&seed).unwrap(), msg);
+}
