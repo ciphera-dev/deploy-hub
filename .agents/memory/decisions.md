@@ -1532,3 +1532,9 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 - « À fournir » (jamais prérempli) : clés tierces (table `PROVIDERS`, refusées en `generate` par le serveur), OAuth, `RAILS_MASTER_KEY`, adresse de base saisie par l'utilisateur ; le mot de passe de base devient « à fournir » (« identique au mot de passe du service ») si une adresse est à saisir ou écrite en clair dans le fichier.
 - `APP_KEY` (Laravel) : alnum 32. Défaut sans indice : base64url 32 octets, alnum 32 pour un mot de passe ; indice hors 16..256 ou contradictoire ignoré.
 - Une valeur générée n'est jamais réaffichée (aucune route de révélation des secrets de projet ; tâche à part si besoin). Aucune nouvelle dépendance.
+
+## 2026-12-08 — v0.2 T09 : agent.env lu par l'agent, pas par systemd
+- L'unité de l'agent ne charge pas `EnvironmentFile=` : `ExecStartPre=+` (egress load, root) recevrait aussi ces variables, et le compte de l'agent peut écrire `/etc/ciphera-agent` (risque `LD_PRELOAD` → root). `AgentConfig::from_env` lit `agent.env` lui-même : 3 clés seulement (`CIPHERA_AGENT_ROLE`, `CIPHERA_AGENT_CONTROL_ADDR`, `CIPHERA_AGENT_SERVER_NAME`), pas de doublon, 4 Kio au plus ; `SERVER_NAME` validé (`valid_link_name`, jamais une IP). Garde : test `agent_unit_loads_no_environment_file`.
+- Aucun composant root (updater, nodeop T12) ne doit tirer le rôle ou une adresse de `agent.env`.
+- Dépendances : reqwest 0.13.5 (`rustls-no-provider`, config rustls préconstruite sur `shared::tls::provider()`), `zeroize` 1.9.2 (agent), `base64` 0.23.1 optionnel (shared, feature `join`) ; déjà dans le lockfile. `rustls-platform-verifier` est compilé par reqwest mais jamais utilisé. Nouvelles features de `shared` : `join`, `owner`.
+- Le corps de la requête (avec le jeton) est un `Zeroizing<Vec<u8>>` remis à `Bytes::from_owner` ; hyper et rustls en font des copies transitoires non effacées (limite acceptée).
