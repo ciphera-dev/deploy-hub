@@ -2400,31 +2400,72 @@ async fn confirmation_is_bound_to_the_source_variable() {
     )));
 }
 
-/// Secret non transmis (aucune confirmation ne le cite) : traite comme une
-/// variable absente (`${S:-d}` prend le defaut, avec un avertissement) ;
-/// `${S:?}` est refuse avec le moyen de confirmer.
+/// Un secret non transmis (aucune confirmation) est renseigne et non vide
+/// (le plan de controle envoie les secrets vides) : toute branche qui
+/// recopierait sa valeur est refusee, comme Compose la prendrait ; `:+` et
+/// `+` donnent l'alternative sans recopier le secret. Seules les branches
+/// evaluees comptent (references imbriquees).
 #[tokio::test]
-async fn untransmitted_secret_behaves_as_unset() {
-    let compose = "services:\n  web:\n    build:\n      context: .\n      args:\n        TOKEN: ${API_TOKEN:-dev}\n";
-    let dir = BuildsDir::new();
-    let backend = args_backend(compose, ONE_SERVICE_JSON);
-    let spec = args_spec(vec![var("API_TOKEN", None, true)], &[]);
-    let (result, messages) = run(&spec, &backend, &dir).await;
-    result.unwrap();
-    assert!(build_args_of(&backend).contains(&"build-arg:TOKEN=dev".to_string()));
-    let logs = log_lines(&messages);
-    assert!(
-        logs.iter()
-            .any(|l| l.contains("TOKEN") && l.contains("API_TOKEN") && l.contains("Figer")),
-        "{logs:?}"
+async fn untransmitted_secret_counts_as_set_and_is_refused_where_copied() {
+    let spec = args_spec(
+        vec![
+            var("API_TOKEN", None, true),
+            var("PUBLIC_URL", Some("https://app_a.example.com"), false),
+        ],
+        &[],
     );
-
-    let compose = "services:\n  web:\n    build:\n      context: .\n      args:\n        TOKEN: ${API_TOKEN:?}\n";
-    let dir = BuildsDir::new();
-    let backend = args_backend(compose, ONE_SERVICE_JSON);
-    let err = run(&spec, &backend, &dir).await.0.unwrap_err().to_string();
-    assert!(err.contains("API_TOKEN") && err.contains("Figer"), "{err}");
-    assert!(buildctl_calls(&backend).is_empty());
+    for template in [
+        "${API_TOKEN}",
+        "$API_TOKEN",
+        "${API_TOKEN:-dev}",
+        "${API_TOKEN-dev}",
+        "${API_TOKEN:?}",
+        "${API_TOKEN?}",
+        "x-${API_TOKEN:-dev}",
+        "${PUBLIC_URL:+${API_TOKEN}}",
+        "${MISSING:-${API_TOKEN}}",
+        "${MISSING-${API_TOKEN:-dev}}",
+    ] {
+        let compose: &'static str = Box::leak(
+            format!("services:\n  web:\n    build:\n      context: .\n      args:\n        TOKEN: '{template}'\n")
+                .into_boxed_str(),
+        );
+        let dir = BuildsDir::new();
+        let backend = args_backend(compose, ONE_SERVICE_JSON);
+        let err = run(&spec, &backend, &dir)
+            .await
+            .0
+            .expect_err(template)
+            .to_string();
+        assert!(
+            err.contains("TOKEN") && err.contains("API_TOKEN") && err.contains("Figer"),
+            "{template}: {err}"
+        );
+        assert!(buildctl_calls(&backend).is_empty(), "{template}");
+    }
+    for (template, want) in [
+        ("${API_TOKEN:+yes}", "yes"),
+        ("${API_TOKEN+yes}", "yes"),
+        ("${PUBLIC_URL:-${API_TOKEN}}", "https://app_a.example.com"),
+        ("${MISSING:+${API_TOKEN}}", ""),
+        ("${MISSING:-${API_TOKEN:+on}}", "on"),
+    ] {
+        let compose: &'static str = Box::leak(
+            format!("services:\n  web:\n    build:\n      context: .\n      args:\n        TOKEN: '{template}'\n")
+                .into_boxed_str(),
+        );
+        let dir = BuildsDir::new();
+        let backend = args_backend(compose, ONE_SERVICE_JSON);
+        let (result, _) = run(&spec, &backend, &dir).await;
+        result.unwrap_or_else(|e| panic!("{template}: {e}"));
+        let args = build_args_of(&backend);
+        // Puis les arguments que Ciphera ajoute lui-meme (cache).
+        assert_eq!(args[0], format!("build-arg:TOKEN={want}"), "{template}");
+        assert!(
+            args.iter().all(|a| !a.contains("secret-non-transmis")),
+            "{args:?}"
+        );
+    }
 }
 
 /// Un secret de plusieurs lignes affiche par un `RUN` est masque ligne par

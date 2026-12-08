@@ -282,6 +282,10 @@ impl ProgressSink {
             let value = value.expose();
             add(value);
             if value.contains(['\n', '\r']) {
+                // Effet accepte : une ligne courte et banale du secret
+                // (`true`, `-----BEGIN PRIVATE KEY-----`) masque aussi ce
+                // texte ailleurs dans le journal. Rare : une valeur sur
+                // plusieurs lignes ne peut pas devenir un argument de build.
                 for line in value.split(['\n', '\r']) {
                     add(line.trim());
                 }

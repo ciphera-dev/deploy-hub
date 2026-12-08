@@ -13,9 +13,13 @@
 //!   dans l'image ») pour l'environnement : sinon le build est refuse,
 //!   message qui nomme l'argument, la variable et la facon de confirmer. Le
 //!   plan de controle ne transmet que la valeur des secrets cites par une
-//!   confirmation ; un secret non transmis est traite comme absent
-//!   (`${S:-d}` prend le defaut, avec un avertissement au journal), et un
-//!   argument qui prendrait sa valeur (`${S}`, `${S:?}`, `S` seul) est refuse.
+//!   confirmation. Un secret non transmis est evalue comme renseigne et non
+//!   vide (repere [`WITHHELD`]), meme s'il est vide en realite (plus strict
+//!   que Compose dans ce cas rare ; confirmer le couple le leve) ; si la
+//!   branche prise recopie sa valeur (`${S}`, `${S:-d}`,
+//!   `${S-d}`, `${S:?}`, `${S?}`, `S` seul), l'argument est refuse ; `${S:+x}`
+//!   et `${S+x}` donnent `x` sans recopier le secret. Seules les branches
+//!   evaluees comptent (`${A:-${S}}` avec `A` renseignee passe).
 //! - Valeur d'une seule ligne, sans NUL (`build_arg_value_problem`) ; au
 //!   plus `MAX_BUILD_ARGS` arguments par service, `extends` compris.
 //! - `docker compose config` tourne toujours sans environnement : une
@@ -34,13 +38,19 @@ use proto::{BuildArgs, BuildVar};
 use serde_json::Value;
 use shared::compose_rules::{
     self as rules, BUILD_ARGS_KEY, BuildArgEntry, MAX_BUILD_ARG_VALUE, MAX_BUILD_ARGS,
-    MAX_BUILD_ARGS_BYTES, Template, TemplateError, TemplateOp,
+    MAX_BUILD_ARGS_BYTES, Template, TemplateError,
 };
 
 use super::BuildError;
 use super::argv::ValidatedArg;
 use super::compose::ComposeFile;
 use super::compose_policy::shown;
+
+/// Valeur d'evaluation d'un secret non transmis : renseigne et non vide,
+/// sans jamais choisir le defaut du fichier a sa place. Jamais passee : une
+/// branche qui la recopie fait refuser l'argument (et le NUL serait refuse
+/// par `build_arg_value_problem`).
+const WITHHELD: &str = "\u{0}secret-non-transmis";
 
 /// Niveaux d'`extends` suivis au plus.
 pub const MAX_EXTENDS: usize = 8;
@@ -51,7 +61,6 @@ pub const MAX_EXTENDS: usize = 8;
 pub struct Resolved {
     by_service: BTreeMap<String, Vec<ValidatedArg>>,
     placeholders: Vec<String>,
-    warnings: Vec<String>,
 }
 
 impl Resolved {
@@ -64,12 +73,6 @@ impl Resolved {
     /// `docker compose config` les recoit avec `CONFIG_PLACEHOLDER`.
     pub fn config_placeholders(&self) -> &[String] {
         &self.placeholders
-    }
-
-    /// Avertissements pour le journal du build (secret non transmis
-    /// remplace par le defaut du fichier) : noms seulement, jamais de valeur.
-    pub fn warnings(&self) -> &[String] {
-        &self.warnings
     }
 }
 
@@ -205,13 +208,11 @@ fn unconfirmed(arg: &str, service: &str, secret: &str) -> BuildError {
     ))
 }
 
-/// Valeur d'une entree (`None` : argument non passe) et variables recopiees ;
-/// `warnings` recoit les secrets non transmis remplaces par un defaut.
+/// Valeur d'une entree (`None` : argument non passe) et variables recopiees.
 fn entry_value(
     e: &BuildArgEntry,
     vars: &Vars<'_>,
     service: &str,
-    warnings: &mut Vec<String>,
 ) -> Result<Option<(String, Vec<String>)>, BuildError> {
     let Some(text) = &e.value else {
         // `NOM` seul : la variable du projet de meme nom, sinon rien.
@@ -228,28 +229,20 @@ fn entry_value(
             e.name
         ))
     })?;
-    // Secret non transmis : absent. Cite directement (sa valeur serait
-    // recopiee) : refus ; derriere un defaut ou `:+` : avertissement.
-    for r in template.refs() {
-        if !vars.withheld(&r.name) {
-            continue;
+    // Secret non transmis : renseigne et non vide ([`WITHHELD`]) ; refus si
+    // la branche evaluee recopie sa valeur.
+    let evaluated = template.eval(|n| {
+        if vars.withheld(n) {
+            Some(WITHHELD)
+        } else {
+            vars.value(n)
         }
-        match r.op {
-            TemplateOp::Plain | TemplateOp::Required | TemplateOp::RequiredNonEmpty => {
-                return Err(unconfirmed(&e.name, service, &r.name));
-            }
-            TemplateOp::DefaultIfEmpty
-            | TemplateOp::DefaultIfUnset
-            | TemplateOp::AltIfNonEmpty
-            | TemplateOp::AltIfSet => warnings.push(format!(
-                "argument de build {arg} (service {service}) : la variable secrete {var} n'est pas transmise (aucune confirmation), elle compte comme absente. Pour passer sa valeur, cochez « Figer cette valeur secrete dans l'image » pour {arg} et {var} dans Variables du projet",
-                arg = e.name,
-                var = r.name
-            )),
-        }
-    }
-    match template.eval(|n| vars.value(n)) {
-        Ok(r) => Ok(Some((r.value, r.used))),
+    });
+    match evaluated {
+        Ok(r) => match r.used.iter().find(|u| vars.withheld(u)) {
+            Some(secret) => Err(unconfirmed(&e.name, service, secret)),
+            None => Ok(Some((r.value, r.used))),
+        },
         Err(TemplateError::Missing(var)) => Err(refused(format!(
             "argument de build {} (service {service}) : la variable {var} est exigee (${{{var}:?}}) mais n'a pas de valeur ; ajoutez-la dans Variables du projet, puis redeployez",
             e.name
@@ -293,8 +286,7 @@ pub fn resolve(raw: &ComposeFile, args: Option<&BuildArgs>) -> Result<Resolved, 
                         .map(|r| r.name),
                 );
             }
-            let Some((value, used)) = entry_value(&e, &vars, &service, &mut resolved.warnings)?
-            else {
+            let Some((value, used)) = entry_value(&e, &vars, &service)? else {
                 continue;
             };
             if let Some(secret) = used

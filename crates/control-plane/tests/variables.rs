@@ -2245,3 +2245,87 @@ async fn build_arg_confirmations_at_creation() {
     let spec = compose_build(&state, &mut agent, railpack, env2).await;
     assert!(spec.build_args.is_none());
 }
+
+/// Seuls les secrets confirmes sont dechiffres pour le build : un secret
+/// non confirme part sans valeur, meme vide ou illisible (l'agent le traite
+/// comme renseigne et refuse toute branche qui le recopierait) ; un secret
+/// confirme illisible fait echouer le deploiement avec un message clair.
+#[tokio::test]
+async fn only_confirmed_secrets_are_opened_for_the_build() {
+    let (state, _pg) = common::state().await;
+    let mut agent = attach_agent(&state).await;
+    let (project, environment) = compose_project(&state, "stack", json!([])).await;
+    let dev = login(&state, "developer").await;
+    // Secret vide : variable publique vide, puis rendue secrete.
+    let r = put_var(
+        &state,
+        &dev,
+        project,
+        json!({ "key": "EMPTY_SECRET", "value": "", "secret": false }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let r = put_var(
+        &state,
+        &dev,
+        project,
+        json!({ "key": "EMPTY_SECRET", "secret": true }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    // Secret non confirme illisible.
+    sqlx::query("UPDATE project_variables SET value_sealed = $1 WHERE key = 'OTHER_SECRET'")
+        .bind(vec![0u8])
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let spec = compose_build(&state, &mut agent, project, environment).await;
+    for key in ["EMPTY_SECRET", "OTHER_SECRET", "SENTRY_TOKEN"] {
+        let v = build_var(&spec, key);
+        assert!(v.secret && v.value.is_none(), "{key}: {v:?}");
+    }
+
+    // Secret confirme illisible : echec explicite, aucun ordre de build.
+    let r = send(
+        &state,
+        &dev,
+        "PUT",
+        &format!("/api/projects/{project}/build-args/SENTRY_AUTH/SENTRY_TOKEN?env=production"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    sqlx::query("UPDATE project_variables SET value_sealed = $1 WHERE key = 'SENTRY_TOKEN'")
+        .bind(vec![0u8])
+        .execute(&state.db)
+        .await
+        .unwrap();
+    jobs::enqueue(
+        &state.db,
+        JobKind::Deploy,
+        json!({ "project_id": project, "environment_id": environment, "commit_sha": COMMIT }),
+        None,
+    )
+    .await
+    .unwrap();
+    run_jobs(&state).await;
+    assert!(
+        !agent
+            .orders()
+            .iter()
+            .any(|o| matches!(o, ControlToAgent::Build(_)))
+    );
+    let error: Option<String> = sqlx::query_scalar(
+        "SELECT error FROM deployments WHERE project_id = $1 AND status = 'failed' \
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(project)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    let error = error.unwrap_or_default();
+    assert!(
+        error.contains("SENTRY_TOKEN") && error.contains("illisible"),
+        "{error}"
+    );
+}
