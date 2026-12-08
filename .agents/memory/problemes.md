@@ -301,3 +301,8 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - `check_main_source` vérifie la présence de l'appel, pas l'arrêt en cas d'échec : helper `install_or_exit`. aws-lc-rs accepte des exposants RSA faibles que ring refusait (`app.rs:202`).
 - Notices de licence d'AWS-LC et des crates tierces absentes des archives (`install/package.sh`), manque préexistant : avant v0.2.
 - Lien des agents : ClientHello PQ sur deux datagrammes dès PQ1 (double Retry vu en PQ0) ; effet bénin, test de comptage des Retry en tête de PQ2.
+
+## 2026-12-08 — Suivis de Compose C9, non bloquants
+- Quota GitHub : une analyse coûte 17 appels (au lieu de 11) et le quota est prélevé avant la lecture du cache (une analyse en cache coûte aussi 17). Les requêtes invalides ne coûtent plus rien.
+- `literal_address` et `address_to_provide` valent pour tout le fichier, pas par famille de service : un `REDIS_URL: redis://redis:6379` littéral rend « à fournir » un `POSTGRES_PASSWORD` cohérent (usage trompeur) ; limiter à la famille (Redis/Valkey vs bases) ou à l'hôte.
+- Pas de génération pour les projets Dockerfile/Railpack (pas d'analyse des variables) ; `expects_database` exposé sans effet (sera utilisé par la création auto des bases managées).

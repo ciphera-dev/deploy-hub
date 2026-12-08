@@ -1526,3 +1526,9 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 - `install()` idempotent, refuse un autre fournisseur déjà installé ; le binaire s'arrête (code 1) plutôt que de tourner sans PQ. Pingora prend le fournisseur par défaut du processus.
 - `ciphera-cli` sans fournisseur (aucune pile TLS ; l'updater passe par curl).
 - sqlx garde son propre fournisseur aws-lc-rs (ordre par défaut) pour PostgreSQL.
+
+## 2026-12-08 — Compose C9 : règles de génération des secrets
+- « À générer » : secrets internes (`*_SECRET`, `SALT`, clés de chiffrement/signature ; `JWT_`/`SESSION_`/`COOKIE_`/`CSRF_`/`XSRF_` seulement si le dernier mot est SECRET, KEY, SALT, PEPPER, TOKEN ou PASSWORD) ; mot de passe de données seulement si un service de données du fichier le lit ET que chaque adresse de données reçue par l'application le reprend par sa variable.
+- « À fournir » (jamais prérempli) : clés tierces (table `PROVIDERS`, refusées en `generate` par le serveur), OAuth, `RAILS_MASTER_KEY`, adresse de base saisie par l'utilisateur ; le mot de passe de base devient « à fournir » (« identique au mot de passe du service ») si une adresse est à saisir ou écrite en clair dans le fichier.
+- `APP_KEY` (Laravel) : alnum 32. Défaut sans indice : base64url 32 octets, alnum 32 pour un mot de passe ; indice hors 16..256 ou contradictoire ignoré.
+- Une valeur générée n'est jamais réaffichée (aucune route de révélation des secrets de projet ; tâche à part si besoin). Aucune nouvelle dépendance.
