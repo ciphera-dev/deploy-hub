@@ -261,7 +261,7 @@ fn agent_update_refuses_a_malformed_version() {
         version: "v0.2.0".into(),
     });
     t.pass();
-    assert_eq!(t.result(id), Some(ServerOpOutcome::Done));
+    assert_done(t.result(id));
     assert_eq!(
         t.runner.calls(),
         vec![vec![
@@ -342,14 +342,14 @@ fn result_is_returned_to_the_control_plane() {
     );
     assert_eq!(t.runner.results_seen(), vec![true]);
     assert_eq!(nodeop::ready_results_in(&t.paths), vec![id]);
-    assert_eq!(t.take(id), Some(ServerOpOutcome::Done));
+    assert_done(t.take(id));
     // Pris une fois : accuse depose, plus rendu ensuite.
     assert!(nodeop::ready_results_in(&t.paths).is_empty());
     // Le passage suivant efface le resultat accuse.
     let report = t.pass();
     assert_eq!(report.handled, None);
     assert!(!t.paths.results.join(format!("{id}.json")).exists());
-    assert_eq!(t.take(id), None);
+    assert!(t.take(id).is_none());
 }
 
 #[test]
@@ -375,7 +375,7 @@ fn request_for_another_op_id_is_rejected() {
     t.pass();
     assert!(t.runner.calls().is_empty());
     assert!(matches!(t.result(id), Some(ServerOpOutcome::Refused(_))));
-    assert_eq!(t.result(other), None);
+    assert!(t.result(other).is_none());
     // Enveloppe d'un autre ordre sous le bon `op_id` de la demande.
     let id = Uuid::new_v4();
     let request = OpRequest {
@@ -416,7 +416,7 @@ fn server_without_the_root_node_marker_refuses_every_op() {
     t.pass();
     match t.result(id) {
         Some(ServerOpOutcome::Refused(m)) => assert!(m.contains("serveur distant"), "{m}"),
-        other => panic!("{other:?}"),
+        other => panic!("{}", variant(&other)),
     }
     assert!(t.runner.calls().is_empty());
     // Marqueur d'une autre forme : refus aussi.
@@ -446,7 +446,7 @@ fn root_password_never_on_disk_nor_in_logs() {
     });
     let password = match outcome {
         Some(ServerOpOutcome::RootPassword(p)) => p,
-        other => panic!("{other:?}"),
+        other => panic!("{}", variant(&other)),
     };
     assert_eq!(password.len(), nodeop::PASSWORD_LEN);
     assert!(
@@ -456,7 +456,11 @@ fn root_password_never_on_disk_nor_in_logs() {
     );
     // Applique par chpasswd sur l'entree standard, jamais en argument.
     let stdin = t.runner.stdin();
-    assert_eq!(stdin, vec![format!("root:{}\n", password.as_str())]);
+    // Sans afficher l'entree (mot de passe) en cas d'echec.
+    assert!(
+        stdin == vec![format!("root:{}\n", password.as_str())],
+        "entree de chpasswd inattendue"
+    );
     let calls = t.runner.inner();
     assert_eq!(calls, vec![vec!["/usr/sbin/chpasswd".to_string()]]);
     assert!(!format!("{:?}", t.runner.calls()).contains(password.as_str()));
@@ -488,8 +492,13 @@ fn root_password_never_on_disk_nor_in_logs() {
         got
     });
     match second {
-        Some(ServerOpOutcome::RootPassword(p)) => assert_ne!(p.as_str(), password.as_str()),
-        other => panic!("{other:?}"),
+        Some(ServerOpOutcome::RootPassword(p)) => {
+            assert!(
+                p.as_str() != password.as_str(),
+                "meme mot de passe rendu deux fois"
+            )
+        }
+        other => panic!("{}", variant(&other)),
     }
 }
 
@@ -516,7 +525,7 @@ fn failed_command_reports_failure_without_secret() {
     t.pass();
     match t.take(id) {
         Some(ServerOpOutcome::Failed(m)) => assert!(m.contains("code 1"), "{m}"),
-        other => panic!("{other:?}"),
+        other => panic!("{}", variant(&other)),
     }
     let password = t.runner.stdin()[0].trim_end()["root:".len()..].to_string();
     assert!(!tree_contains(&t.root, password.as_bytes()));
@@ -568,7 +577,7 @@ fn system_update_runs_the_distribution_package_manager() {
     std::fs::write(&t.paths.os_release, "ID=debian\n").unwrap();
     let id = t.submit(ServerOp::SystemUpdate);
     t.pass();
-    assert_eq!(t.result(id), Some(ServerOpOutcome::Done));
+    assert_done(t.result(id));
     let calls = t.runner.inner();
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0], ["/usr/bin/apt-get", "update"]);
@@ -601,7 +610,7 @@ fn system_update_runs_the_distribution_package_manager() {
     assert!(t.runner.calls().is_empty());
     match t.result(id) {
         Some(ServerOpOutcome::Refused(m)) => assert!(m.contains("Debian, Ubuntu ou Fedora")),
-        other => panic!("{other:?}"),
+        other => panic!("{}", variant(&other)),
     }
 }
 
@@ -616,7 +625,7 @@ fn ssh_keys_are_written_in_the_ciphera_block() {
         keys: vec![key.clone()],
     });
     t.pass();
-    assert_eq!(t.result(id), Some(ServerOpOutcome::Done));
+    assert_done(t.result(id));
     assert_eq!(
         std::fs::read_to_string(&file).unwrap(),
         format!("ssh-ed25519 AAAAadmin admin\n# BEGIN CIPHERA\n{key}\n# END CIPHERA\n")
@@ -637,7 +646,7 @@ fn ssh_keys_are_written_in_the_ciphera_block() {
     t.pass();
     match t.result(id) {
         Some(ServerOpOutcome::Refused(m)) => assert!(m.contains('2'), "{m}"),
-        other => panic!("{other:?}"),
+        other => panic!("{}", variant(&other)),
     }
     assert!(std::fs::read_to_string(&file).unwrap().contains(&key));
 
@@ -645,7 +654,7 @@ fn ssh_keys_are_written_in_the_ciphera_block() {
     let t = Node::new();
     let id = t.submit(ServerOp::SetSshKeys { keys: vec![key] });
     t.pass();
-    assert_eq!(t.result(id), Some(ServerOpOutcome::Done));
+    assert_done(t.result(id));
     assert!(t.paths.ssh_dir.join("authorized_keys").is_file());
 }
 
@@ -665,6 +674,8 @@ fn symlinked_request_is_rejected() {
     let id = Uuid::new_v4();
     let target = t.root.join("ailleurs.json");
     std::fs::write(&target, t.request_json(id)).unwrap();
+    // Dossier des demandes cree par l'agent (submit_in), absent ici.
+    std::fs::create_dir_all(&t.paths.requests).unwrap();
     std::os::unix::fs::symlink(&target, t.paths.requests.join(format!("{id}.json"))).unwrap();
     t.pass();
     assert!(t.runner.calls().is_empty());
@@ -730,6 +741,8 @@ fn results_directory_planted_by_the_agent_is_refused() {
     let elsewhere = t.root.join("piege");
     std::fs::create_dir_all(&elsewhere).unwrap();
     let _ = std::fs::remove_dir_all(&t.paths.results);
+    // Dossier parent (/var/lib/ciphera-agent) a creer avant le lien.
+    std::fs::create_dir_all(t.paths.results.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(&elsewhere, &t.paths.results).unwrap();
     let id = t.submit(ServerOp::SetSshKeys { keys: vec![] });
     let report = t.pass();
@@ -802,7 +815,7 @@ fn missing_etc_os_release_falls_back_to_usr_lib() {
     std::fs::write(&t.paths.usr_os_release, "ID=fedora\n").unwrap();
     let id = t.submit(ServerOp::SystemUpdate);
     t.pass();
-    assert_eq!(t.result(id), Some(ServerOpOutcome::Done));
+    assert_done(t.result(id));
     assert_eq!(t.runner.inner(), vec![["/usr/bin/dnf", "-y", "upgrade"]]);
 }
 
@@ -818,7 +831,7 @@ fn symlinked_os_release_is_read_from_usr_lib_only() {
     std::os::unix::fs::symlink("../usr/lib/os-release", &t.paths.os_release).unwrap();
     let id = t.submit(ServerOp::SystemUpdate);
     t.pass();
-    assert_eq!(t.result(id), Some(ServerOpOutcome::Done));
+    assert_done(t.result(id));
     assert_eq!(t.runner.inner()[0], ["/usr/bin/apt-get", "update"]);
 
     let t = Node::new();
@@ -883,7 +896,7 @@ fn root_password_unchanged_when_it_cannot_be_handed_over() {
     assert!(t.runner.calls().is_empty(), "chpasswd lance");
     match t.result(id) {
         Some(ServerOpOutcome::Failed(m)) => assert!(m.contains("inchangé"), "{m}"),
-        other => panic!("{other:?}"),
+        other => panic!("{}", variant(&other)),
     }
 }
 
@@ -1073,11 +1086,32 @@ fn ssh_block_cases(key: &str) -> Vec<String> {
 
 // --- tour de correction 2 : ordres signes (I2) -----------------------------------
 
+/// Nom de la variante seulement : un resultat n'est jamais formate en entier
+/// (`RootPassword` porte le mot de passe).
+fn variant(outcome: &Option<ServerOpOutcome>) -> &'static str {
+    match outcome {
+        None => "aucun resultat",
+        Some(ServerOpOutcome::Done) => "Done",
+        Some(ServerOpOutcome::Refused(_)) => "Refused",
+        Some(ServerOpOutcome::Failed(_)) => "Failed",
+        Some(ServerOpOutcome::RootPassword(_)) => "RootPassword",
+    }
+}
+
+/// `Done` attendu, sans formater un autre resultat.
+fn assert_done(outcome: Option<ServerOpOutcome>) {
+    assert!(
+        matches!(outcome, Some(ServerOpOutcome::Done)),
+        "Done attendu : {}",
+        variant(&outcome)
+    );
+}
+
 /// Echec avec ce texte, et rien n'a ete lance.
 fn assert_failed_without_run(t: &Node, id: Uuid, needle: &str) {
     match t.result(id) {
         Some(ServerOpOutcome::Failed(m)) => assert!(m.contains(needle), "{needle:?} : {m}"),
-        other => panic!("{needle:?} : {other:?}"),
+        other => panic!("{needle:?} : {}", variant(&other)),
     }
     assert!(t.runner.calls().is_empty(), "{needle:?} : commande lancee");
 }
@@ -1149,14 +1183,14 @@ fn replayed_order_is_refused_and_runs_once() {
     t.submit_signed(&signed);
     t.pass();
     assert_eq!(t.runner.calls().len(), 1, "ordre rejoue execute");
-    assert_eq!(t.take(id), Some(ServerOpOutcome::Done));
+    assert_done(t.take(id));
     // Rejoue apres : echec explicite, toujours rien de relance.
     t.pass();
     t.submit_signed(&signed);
     t.pass();
     match t.result(id) {
         Some(ServerOpOutcome::Failed(m)) => assert!(m.contains("rejeu"), "{m}"),
-        other => panic!("{other:?}"),
+        other => panic!("{}", variant(&other)),
     }
     assert_eq!(t.runner.calls().len(), 1, "ordre rejoue execute");
 }
@@ -1333,7 +1367,7 @@ fn policy_refuses_unlisted_actions() {
     assert!(!t.paths.ssh_dir.join("authorized_keys").exists());
     let id = t.submit(ServerOp::Reboot);
     t.pass();
-    assert_eq!(t.take(id), Some(ServerOpOutcome::Done));
+    assert_done(t.take(id));
     assert_eq!(t.runner.calls().len(), 1);
 }
 
