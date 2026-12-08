@@ -415,7 +415,9 @@ fn server_without_the_root_node_marker_refuses_every_op() {
     let id = t.submit(ServerOp::Reboot);
     t.pass();
     match t.result(id) {
-        Some(ServerOpOutcome::Refused(m)) => assert!(m.contains("serveur distant"), "{m}"),
+        Some(ServerOpOutcome::Refused(m)) => {
+            assert!(m.contains("serveur distant"), "message inattendu")
+        }
         other => panic!("{}", variant(&other)),
     }
     assert!(t.runner.calls().is_empty());
@@ -524,7 +526,7 @@ fn failed_command_reports_failure_without_secret() {
     let id = t.submit(ServerOp::ResetRootPassword);
     t.pass();
     match t.take(id) {
-        Some(ServerOpOutcome::Failed(m)) => assert!(m.contains("code 1"), "{m}"),
+        Some(ServerOpOutcome::Failed(m)) => assert!(m.contains("code 1"), "message inattendu"),
         other => panic!("{}", variant(&other)),
     }
     let password = t.runner.stdin()[0].trim_end()["root:".len()..].to_string();
@@ -645,7 +647,7 @@ fn ssh_keys_are_written_in_the_ciphera_block() {
     });
     t.pass();
     match t.result(id) {
-        Some(ServerOpOutcome::Refused(m)) => assert!(m.contains('2'), "{m}"),
+        Some(ServerOpOutcome::Refused(m)) => assert!(m.contains('2'), "message inattendu"),
         other => panic!("{}", variant(&other)),
     }
     assert!(std::fs::read_to_string(&file).unwrap().contains(&key));
@@ -895,7 +897,7 @@ fn root_password_unchanged_when_it_cannot_be_handed_over() {
     t.pass();
     assert!(t.runner.calls().is_empty(), "chpasswd lance");
     match t.result(id) {
-        Some(ServerOpOutcome::Failed(m)) => assert!(m.contains("inchangé"), "{m}"),
+        Some(ServerOpOutcome::Failed(m)) => assert!(m.contains("inchangé"), "message inattendu"),
         other => panic!("{}", variant(&other)),
     }
 }
@@ -1110,7 +1112,9 @@ fn assert_done(outcome: Option<ServerOpOutcome>) {
 /// Echec avec ce texte, et rien n'a ete lance.
 fn assert_failed_without_run(t: &Node, id: Uuid, needle: &str) {
     match t.result(id) {
-        Some(ServerOpOutcome::Failed(m)) => assert!(m.contains(needle), "{needle:?} : {m}"),
+        Some(ServerOpOutcome::Failed(m)) => {
+            assert!(m.contains(needle), "{needle:?} absent du message")
+        }
         other => panic!("{needle:?} : {}", variant(&other)),
     }
     assert!(t.runner.calls().is_empty(), "{needle:?} : commande lancee");
@@ -1189,7 +1193,7 @@ fn replayed_order_is_refused_and_runs_once() {
     t.submit_signed(&signed);
     t.pass();
     match t.result(id) {
-        Some(ServerOpOutcome::Failed(m)) => assert!(m.contains("rejeu"), "{m}"),
+        Some(ServerOpOutcome::Failed(m)) => assert!(m.contains("rejeu"), "message inattendu"),
         other => panic!("{}", variant(&other)),
     }
     assert_eq!(t.runner.calls().len(), 1, "ordre rejoue execute");
