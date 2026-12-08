@@ -45,8 +45,10 @@ ReadWritePaths=-/var/lib/ciphera -/var/backups/ciphera -/run/ciphera
 ReadWritePaths=-/run/ciphera-agent -/var/lib/ciphera-buildkit
 # Profil AppArmor de buildkitd, remplace s'il est installe.
 ReadWritePaths=-/etc/apparmor.d
-# Cle des demandes (update-hmac.key), creee si elle manque.
-ReadWritePaths=/etc/ciphera
+# Cle des demandes (update-hmac.key), creee si elle manque. Facultatif :
+# absent d'un serveur distant (ni plan de controle ni cle), ou l'unite doit
+# quand meme demarrer (reprise au demarrage, mise a jour du noeud).
+ReadWritePaths=-/etc/ciphera
 # ... mais jamais l'autorite de certification (cle de la CA).
 ReadOnlyPaths=-/etc/ciphera/ca
 ProtectHome=yes

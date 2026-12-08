@@ -12,7 +12,9 @@
 #     ciphera-certsign.path actifs, ciphera-certsign.service passe au
 #     demarrage, aucun cycle casse dans le journal ;
 #   - une demande deposee dans /var/lib/ciphera/cert-requests declenche
-#     ciphera-certsign.service par son .path (le bouchon la consomme).
+#     ciphera-certsign.service par son .path (le bouchon la consomme) ;
+#   - une demande de l'agent deposee dans /var/lib/ciphera-agent/node-ops
+#     declenche ciphera-nodeop.service (assistant root du noeud) de meme.
 #
 #   install/tests/units-boot.sh [debian] [ubuntu] [fedora]
 #
@@ -72,6 +74,9 @@ for b in ciphera ciphera-agent ciphera-proxy ciphera-cli; do
 done
 # Signataire (ciphera admin sign-requests) : consomme les demandes, rend la main.
 printf "#!/bin/sh\nif [ \"\$1\" = admin ]; then rm -f /var/lib/ciphera/cert-requests/*.json; exit 0; fi\nexec sleep infinity\n" >/usr/local/bin/ciphera
+# Assistant root du noeud (ciphera-agent node-op) : consomme les demandes,
+# rend la main.
+printf "#!/bin/sh\nif [ \"\$1\" = node-op ]; then rm -f /var/lib/ciphera-agent/node-ops/*.json; exit 0; fi\nexec sleep infinity\n" >/usr/local/bin/ciphera-agent
 for u in ciphera ciphera-agent ciphera-proxy ciphera-postgres ciphera-build; do
 	getent passwd $u >/dev/null || useradd -r -M -s /usr/sbin/nologin $u
 done
@@ -81,7 +86,8 @@ systemd-tmpfiles --create /etc/tmpfiles.d/ciphera.conf
 systemctl daemon-reload
 systemctl enable ciphera-proxy.socket ciphera-proxy.service ciphera.service \
 	ciphera-agent.service ciphera-updater.path ciphera-updater-recover.service \
-	ciphera-egress-check.timer ciphera-certsign.path ciphera-certsign.service >/dev/null 2>&1'
+	ciphera-egress-check.timer ciphera-certsign.path ciphera-certsign.service \
+	ciphera-nodeop.path >/dev/null 2>&1'
 
 # shellcheck disable=SC2016
 verify='out=$(systemd-analyze verify multi-user.target /etc/systemd/system/ciphera*.service /etc/systemd/system/ciphera*.socket /etc/systemd/system/ciphera*.path /etc/systemd/system/ciphera*.timer 2>&1 || true)
@@ -95,7 +101,7 @@ bad=$(printf "%s\n" "$out" | grep -i ciphera | grep -Ei "unknown (key|lvalue|sec
 if [ -n "$bad" ]; then printf "%s\n" "$bad" >&2; exit 1; fi'
 
 # shellcheck disable=SC2016
-booted='for t in sockets.target paths.target timers.target ciphera-proxy.socket ciphera-egress-check.timer ciphera-certsign.path; do
+booted='for t in sockets.target paths.target timers.target ciphera-proxy.socket ciphera-egress-check.timer ciphera-certsign.path ciphera-nodeop.path; do
 	test "$(systemctl is-active $t)" = active || { echo "    $t : $(systemctl is-active $t)" >&2; exit 1; }
 done
 for _ in $(seq 1 30); do
@@ -121,6 +127,22 @@ test "$(systemctl show -p InvocationID --value ciphera-certsign.service)" != "$b
 test "$(systemctl show -p Result --value ciphera-certsign.service)" = success || { echo "    signataire : $(systemctl show -p Result --value ciphera-certsign.service)" >&2; exit 1; }
 test "$(systemctl is-active ciphera-certsign.path)" = active'
 
+# Demande d'action serveur deposee par le compte de l'agent : le .path lance
+# l'assistant root (ciphera-nodeop.service, bac a sable compris), qui la
+# consomme ; le service se termine avec succes.
+# shellcheck disable=SC2016
+nodeop='install -d -o ciphera-agent -g ciphera-agent -m 0700 /var/lib/ciphera-agent /var/lib/ciphera-agent/node-ops
+before=$(systemctl show -p InvocationID --value ciphera-nodeop.service)
+runuser -u ciphera-agent -- sh -c "printf {} >/var/lib/ciphera-agent/node-ops/.t.tmp && mv /var/lib/ciphera-agent/node-ops/.t.tmp /var/lib/ciphera-agent/node-ops/op.json"
+for _ in $(seq 1 30); do
+	test ! -e /var/lib/ciphera-agent/node-ops/op.json && test "$(systemctl show -p InvocationID --value ciphera-nodeop.service)" != "$before" && test "$(systemctl show -p ActiveState --value ciphera-nodeop.service)" != activating && break
+	sleep 1
+done
+test ! -e /var/lib/ciphera-agent/node-ops/op.json || { echo "    demande non consommee" >&2; exit 1; }
+test "$(systemctl show -p InvocationID --value ciphera-nodeop.service)" != "$before" || { echo "    assistant root non lance" >&2; exit 1; }
+test "$(systemctl show -p Result --value ciphera-nodeop.service)" = success || { echo "    assistant root : $(systemctl show -p Result --value ciphera-nodeop.service)" >&2; exit 1; }
+test "$(systemctl is-active ciphera-nodeop.path)" = active'
+
 run_distro() {
 	local distro=$1 image="ciphera-install-test-$1"
 	printf '== %s\n' "$distro"
@@ -135,6 +157,7 @@ run_distro() {
 	wait_boot
 	check "redemarrage : cibles, socket du proxy, minuterie et signataire actifs, aucun cycle" in_ctr "$booted"
 	check "signataire : une demande declenche ciphera-certsign.service" in_ctr "$triggered"
+	check "assistant root : une demande de l'agent declenche ciphera-nodeop.service" in_ctr "$nodeop"
 	podman rm -f "$cid" >/dev/null
 	cid=
 }

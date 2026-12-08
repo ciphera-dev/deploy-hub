@@ -51,6 +51,14 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "env-filter", "ansi"] }
 # Jeton de jonction efface de la memoire apres usage (meme version que pki).
 zeroize = "1.9.2"
+# Assistant root du noeud (`nodeop`) : demandes JSON (serde, uuid du
+# workspace), mot de passe root tire de SysRng (meme version et features que
+# pki et control-plane), cles SSH decodees (meme version que shared). Aucune
+# crate nouvelle dans Cargo.lock.
+serde = { workspace = true }
+uuid = { workspace = true }
+rand = { version = "0.10.4", default-features = false, features = ["sys_rng"] }
+base64 = "0.23.1"
 
 # Arret du groupe de processus d'un outil de build (killpg, API sure) ;
 # drapeaux d'ouverture O_NOFOLLOW et O_NONBLOCK (`build::repo_files`).

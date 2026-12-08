@@ -324,25 +324,32 @@ check "jeton absent de la sortie, des journaux et du disque" no_trace_of "${join
 check "proxy actif" sh -c 'test "$(systemctl is-active ciphera-proxy)" = active'
 check "agent actif" wait_for 60 'test "$(systemctl is-active ciphera-agent)" = active'
 check "ciphera-updater.path non active sur un noeud" sh -c '! systemctl is-enabled ciphera-updater.path >/dev/null 2>&1'
-# Autre version d'install.sh sur un noeud : jamais renvoye vers l'updater
-# (qui y installerait le plan de controle) ; l'updater refuse lui-meme.
-for other in v0.0.1 v99.0.0; do
-	printf '%s\n' "$other" >/usr/local/share/ciphera/VERSION
-	out="$work/node-other.log"
-	if host_install "$out"; then
-		check "noeud en $other : install.sh $version refuse" false
-	else
-		check "noeud en $other : install.sh $version refuse sans renvoyer vers l'updater" \
-			sh -c 'grep -qF "mise a jour d'"'"'un serveur distant arrivera dans une version ulterieure" "$1" && ! grep -qF "ciphera-cli updater" "$1"' sh "$out"
-	fi
-done
+check "assistant root du noeud surveille ses demandes" sh -c 'test "$(systemctl is-active ciphera-nodeop.path)" = active'
+check "/root/.ssh en 0700 root" sh -c 'test "$(stat -c %a:%U /root/.ssh)" = 700:root'
+# Autre version d'install.sh sur un noeud : montee de version renvoyee vers
+# l'updater (role noeud), retour arriere refuse.
+printf '%s\n' v0.0.1 >/usr/local/share/ciphera/VERSION
+out="$work/node-other.log"
+if host_install "$out"; then
+	check "noeud en v0.0.1 : install.sh $version refuse" false
+else
+	check "noeud en v0.0.1 : install.sh $version renvoie vers l'updater du noeud" \
+		grep -qF "pour passer a $version, lancer sudo ciphera-cli updater --version $version" "$out"
+fi
+printf '%s\n' v99.0.0 >/usr/local/share/ciphera/VERSION
+if host_install "$out"; then
+	check "noeud en v99.0.0 : install.sh $version refuse" false
+else
+	check "noeud en v99.0.0 : retour arriere refuse" \
+		grep -qF "retour a $version refuse (non pris en charge sur un serveur distant)" "$out"
+fi
 printf '%s\n' "$version" >/usr/local/share/ciphera/VERSION
 out="$work/node-updater.log"
-if /usr/local/bin/ciphera-cli updater --version v99.0.0 >"$out" 2>&1; then
-	check "updater refuse sur un noeud" false
+if /usr/local/bin/ciphera-cli updater --version v0.0.1 --allow-downgrade --restore-db /dev/null >"$out" 2>&1; then
+	check "updater : retour arriere refuse sur un noeud" false
 else
-	check "updater refuse sur un noeud" \
-		grep -qF 'serveur distant (noeud) : la mise a jour d'"'"'un serveur distant arrivera dans une version ulterieure' "$out"
+	check "updater : retour arriere refuse sur un noeud" \
+		grep -qF 'serveur distant : retour a une version anterieure non pris en charge' "$out"
 fi
 check "noeud intact apres les refus" \
 	sh -c 'test ! -e /usr/local/bin/ciphera && test ! -e /etc/systemd/system/ciphera.service && test "$(systemctl is-active ciphera-proxy)" = active'

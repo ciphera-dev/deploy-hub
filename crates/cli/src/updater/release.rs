@@ -16,7 +16,7 @@ use shared::update::Version;
 
 use super::{
     APPARMOR_PROFILE, APPARMOR_PROFILE_ABI3, ARCHIVE_LIMIT, BINARIES, Limit, METADATA_LIMIT,
-    REQUIRED_UNITS, Sources, System, TMPFILES, is_unit_name,
+    NODE_TMPFILES, Role, Sources, System, TMPFILES, is_unit_name,
 };
 
 /// Nombre maximal d'unites systemd dans une archive.
@@ -186,6 +186,7 @@ pub(super) fn fetch(
     staging: &Path,
     sources: &Sources,
     version: Version,
+    role: Role,
 ) -> Result<Staged, String> {
     let name = format!("ciphera-{version}-{}", sources.target);
     let archive = format!("{name}.tar.gz");
@@ -245,7 +246,7 @@ pub(super) fn fetch(
         containers,
         units,
         apparmor,
-    } = extract_release(&archive_path, &name, &pkg)?;
+    } = extract_release(&archive_path, &name, &pkg, role)?;
 
     let migration = read_small(&pkg.join("migration"))?;
     let migration = migration
@@ -294,7 +295,7 @@ fn wanted_release_file(rel: &str) -> bool {
     match rel.split_once('/') {
         None => rel == "tools.manifest" || rel == "migration",
         Some(("bin", b)) => BINARIES.contains(&b),
-        Some(("systemd", u)) => is_unit_name(u) || u == TMPFILES,
+        Some(("systemd", u)) => is_unit_name(u) || u == TMPFILES || u == NODE_TMPFILES,
         Some(("apparmor", a)) => a == APPARMOR_PROFILE || a == APPARMOR_PROFILE_ABI3,
         Some(("containers", c)) => is_name(c) && c.ends_with(".digest"),
         _ => false,
@@ -309,9 +310,15 @@ struct Extracted {
 }
 
 /// Extrait les fichiers utiles de l'archive dans `out`. Toute entree hors de
-/// `<name>/`, tout lien, tout fichier exige manquant et plus de
-/// [`MAX_UNITS`] unites font echouer.
-fn extract_release(archive: &Path, name: &str, out: &Path) -> Result<Extracted, String> {
+/// `<name>/`, tout lien, tout fichier exige manquant (tous les binaires,
+/// unites et tmpfiles exiges pour `role`) et plus de [`MAX_UNITS`] unites
+/// font echouer.
+fn extract_release(
+    archive: &Path,
+    name: &str,
+    out: &Path,
+    role: Role,
+) -> Result<Extracted, String> {
     let file = File::open(archive).map_err(|e| e.to_string())?;
     let mut tar = tar::Archive::new(GzDecoder::new(file));
     let mut seen = HashSet::new();
@@ -344,13 +351,14 @@ fn extract_release(archive: &Path, name: &str, out: &Path) -> Result<Extracted, 
         }
         write_entry(entry, &out.join(rel)).map_err(|e| format!("archive : {rel} ({e})"))?;
     }
+    let tmpfiles = [role.tmpfiles()];
     let required = BINARIES
         .iter()
         .map(|b| format!("bin/{b}"))
         .chain(
-            REQUIRED_UNITS
+            role.required_units()
                 .iter()
-                .chain(&[TMPFILES])
+                .chain(&tmpfiles)
                 .map(|u| format!("systemd/{u}")),
         )
         .chain(["tools.manifest".to_string(), "migration".to_string()]);
@@ -367,7 +375,7 @@ fn extract_release(archive: &Path, name: &str, out: &Path) -> Result<Extracted, 
     let mut units: Vec<String> = seen
         .iter()
         .filter_map(|r| r.strip_prefix("systemd/"))
-        .filter(|u| *u != TMPFILES)
+        .filter(|u| *u != TMPFILES && *u != NODE_TMPFILES)
         .map(str::to_string)
         .collect();
     if units.len() > MAX_UNITS {

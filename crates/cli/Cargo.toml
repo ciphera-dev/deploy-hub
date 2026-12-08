@@ -19,6 +19,10 @@ path = "src/main.rs"
 # `CIPHERA_TEST_*` et l'autorite de test de curl ne sont lus qu'avec cette
 # fonctionnalite. Jamais dans le binaire livre (release.yml le verifie).
 install-test = []
+# `updater::Paths::under` (arborescence de test, fichiers de root attendus a
+# l'utilisateur courant) : tests du crate seulement (dev-dependency sur
+# lui-meme ci-dessous), jamais dans le binaire livre.
+test-paths = []
 
 [dependencies]
 # Updater (`ciphera-cli updater`) : demande signee (HMAC, cle propre
@@ -40,3 +44,4 @@ rustix = { version = "1.1.6", default-features = false, features = ["fs", "proce
 [dev-dependencies]
 # Tests seulement : signe les releases de test (cles jetables).
 minisign = "0.10.0"
+ciphera-cli = { path = ".", features = ["test-paths"] }

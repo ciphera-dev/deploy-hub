@@ -58,6 +58,11 @@ fn main() {
     if let Some(code) = ciphera_agent::join::cli_main(&args) {
         std::process::exit(code);
     }
+    // Mode `node-op` (root, ciphera-nodeop.service, serveur distant) : une
+    // action serveur deposee par l'agent, puis sortie.
+    if let Some(code) = ciphera_agent::nodeop::cli_main(&args) {
+        std::process::exit(code);
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -236,6 +241,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         db.clone(),
         metrics_slot.clone(),
     ));
+    // Serveur distant : resultats de l'assistant root (ciphera-nodeop)
+    // renvoyes au plan de controle, y compris ceux ecrits pendant un
+    // redemarrage de l'agent (mise a jour de l'agent).
+    let role = cfg.role;
+    if role == proto::NodeRole::Node {
+        tokio::spawn(node_op_results(outbox_tx.clone()));
+    }
     let log_follows = LogFollows::new(docker.clone(), db.clone());
     let state_requests = ciphera_agent::reconcile::StateRequests::default();
     let metrics_db = db.clone();
@@ -374,10 +386,45 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             .await;
                     });
                 }
-                // Actions serveur : pas encore executees par cet agent ;
-                // refus explicite (`server_op::reply`) pour que le plan de
-                // controle ne les attende pas. Le contenu (cles SSH) n'est
-                // pas journalise.
+                // Action serveur valide sur un serveur distant : deposee pour
+                // l'assistant root (`nodeop::submit`) ; son resultat revient
+                // par `node_op_results`. Le contenu (cles SSH, version)
+                // n'est pas journalise.
+                ControlToAgent::ServerOp { op_id, op }
+                    if role == proto::NodeRole::Node && op.validate().is_ok() =>
+                {
+                    let outbox = outbox_tx.clone();
+                    tokio::spawn(async move {
+                        let submitted = tokio::task::spawn_blocking(move || {
+                            ciphera_agent::nodeop::submit(op_id, &op)
+                        })
+                        .await;
+                        match submitted {
+                            Ok(Ok(())) => {
+                                tracing::info!(
+                                    "action serveur {op_id} transmise a l'assistant root"
+                                )
+                            }
+                            Ok(Err(e)) => {
+                                tracing::warn!("action serveur {op_id} non deposee : {e}");
+                                let _ = outbox
+                                    .send(AgentToControl::ServerOpResult {
+                                        op_id,
+                                        outcome: proto::ServerOpOutcome::Failed(
+                                            "Demande non transmise à l'assistant root \
+                                             (voir journalctl -u ciphera-agent)."
+                                                .into(),
+                                        ),
+                                    })
+                                    .await;
+                            }
+                            Err(_) => {}
+                        }
+                    });
+                }
+                // Plan de controle (agent local, pas d'assistant root) ou
+                // ordre hors limites : refus explicite (`server_op::reply`)
+                // pour que le plan de controle ne l'attende pas.
                 msg @ ControlToAgent::ServerOp { .. } => {
                     if let Some(answer) = ciphera_agent::server_op::reply(&msg) {
                         if let AgentToControl::ServerOpResult { op_id, .. } = &answer {
@@ -398,6 +445,29 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     agent.endpoint.close(0u32.into(), b"arret de l'agent");
     result
+}
+
+/// Resultats de l'assistant root lus chaque seconde et renvoyes au plan de
+/// controle (chacun une fois : accuse depose a la lecture). Jamais
+/// journalises (mot de passe root).
+async fn node_op_results(outbox: mpsc::Sender<AgentToControl>) {
+    let mut every = tokio::time::interval(ciphera_agent::nodeop::RESULT_POLL);
+    loop {
+        every.tick().await;
+        let ready = tokio::task::spawn_blocking(ciphera_agent::nodeop::take_ready)
+            .await
+            .unwrap_or_default();
+        for (op_id, outcome) in ready {
+            tracing::info!("action serveur {op_id} terminee");
+            if outbox
+                .send(AgentToControl::ServerOpResult { op_id, outcome })
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
 }
 
 /// Nature d'un ordre, pour le journal (jamais son contenu).

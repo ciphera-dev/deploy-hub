@@ -1,0 +1,65 @@
+# Assistant root d'un serveur distant (ciphera-agent node-op), sur le modele
+# du signataire ciphera-certsign : lance par ciphera-nodeop.path a chaque
+# demande de l'agent, une demande par passage (5 s au moins entre deux).
+# Seulement des actions typees, a arguments fixes : redemarrage, mise a jour
+# du systeme (apt ou dnf selon /etc/os-release), mise a jour de l'agent
+# (ciphera-cli updater, role noeud), cles SSH de secours (bloc Ciphera de
+# /root/.ssh/authorized_keys), mot de passe root (chpasswd). Rien d'autre
+# n'est execute ; refus de tout si le marqueur root /etc/ciphera-updater/role
+# n'est pas `node` (jamais d'apres agent.env, que l'agent peut ecrire).
+# Demandes lues sans suivre de lien, du seul compte ciphera-agent, bornees
+# en taille, champs inconnus refuses ; rejets dans
+# /var/lib/ciphera-agent/node-op-rejects (root). Resultats dans
+# /var/lib/ciphera-agent/node-op-results (root, groupe ciphera-agent, 0750).
+# Le mot de passe root ne passe que par /run/ciphera-agent/node-op-secrets
+# (tmpfs, fichier 0600 de l'agent efface des qu'il l'a lu, 60 s au plus).
+[Unit]
+Description=Ciphera - assistant root du noeud (actions serveur)
+ConditionPathExists=/usr/local/bin/ciphera-agent
+After=ciphera-agent.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ciphera-agent node-op
+# Aucun EnvironmentFile : /etc/ciphera-agent/agent.env est modifiable par le
+# compte de l'agent.
+# Mise a jour du systeme ou de l'agent : 30 min au plus, plus l'attente de
+# l'accuse de l'agent.
+TimeoutStartSec=40min
+UMask=0077
+
+# NoNewPrivileges garde : ni chpasswd ni le gestionnaire de paquets ne
+# tournent dans ce bac a sable. Ils sont lances avec arguments fixes dans
+# des unites transitoires par PID 1 (systemd-run --wait, delai
+# RuntimeMaxSec), car ils ecrivent dans tout le systeme (/etc/shadow,
+# /usr, /boot) ; le redemarrage passe par systemctl. Ce bac a sable borne
+# l'assistant lui-meme, qui lit les fichiers deposes par l'agent.
+NoNewPrivileges=yes
+ProtectSystem=strict
+# Demandes (retirees), resultats et rejets ; mot de passe en transit (tmpfs).
+ReadWritePaths=-/var/lib/ciphera-agent
+ReadWritePaths=-/run/ciphera-agent
+# Cles SSH de secours de root (cree en 0700 par install.sh --join).
+ReadWritePaths=-/root/.ssh
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+# systemctl et systemd-run joignent PID 1 par son socket Unix ; aucun reseau.
+RestrictAddressFamilies=AF_UNIX
+# Dossier d'etat de l'agent (0700, compte ciphera-agent) traverse et
+# demandes retirees ; proprietaire et groupe des resultats et du mot de
+# passe en transit.
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_CHOWN
+SystemCallArchitectures=native
+SystemCallFilter=@system-service

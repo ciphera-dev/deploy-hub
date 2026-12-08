@@ -113,6 +113,78 @@ pub const REQUIRED_UNITS: [&str; 4] = [
 ];
 /// Dossiers des sockets (`systemd/` de l'archive, installe dans `tmpfiles`).
 pub const TMPFILES: &str = "ciphera.tmpfiles.conf";
+
+/// Serveur distant (role [`Role::Node`]) : binaires installes, jamais
+/// `ciphera` (plan de controle).
+pub const NODE_BINARIES: [&str; 3] = ["ciphera-agent", "ciphera-proxy", "ciphera-cli"];
+/// Unites du seul plan de controle : jamais installees ni demarrees sur un
+/// serveur distant.
+pub const CONTROL_ONLY_UNITS: [&str; 3] = [
+    "ciphera.service",
+    "ciphera-certsign.service",
+    "ciphera-certsign.path",
+];
+/// Unites du seul serveur distant (assistant root `ciphera-agent node-op`) :
+/// jamais installees sur le plan de controle.
+pub const NODE_ONLY_UNITS: [&str; 2] = ["ciphera-nodeop.service", "ciphera-nodeop.path"];
+/// Unites exigees dans l'archive pour un serveur distant : l'agent et la
+/// chaine de mise a jour du noeud (assistant root, updater, reprise).
+pub const NODE_REQUIRED_UNITS: [&str; 5] = [
+    "ciphera-agent.service",
+    "ciphera-updater.service",
+    "ciphera-updater-recover.service",
+    "ciphera-nodeop.service",
+    "ciphera-nodeop.path",
+];
+/// Dossiers des sockets d'un serveur distant (sans PostgreSQL ni compte du
+/// plan de controle), installes sous le meme nom que [`TMPFILES`].
+pub const NODE_TMPFILES: &str = "ciphera-node.tmpfiles.conf";
+
+/// Role de la machine, lu dans le marqueur root [`Paths::role`] (pose par
+/// `install.sh --join`), jamais dans `agent.env`, que le compte de l'agent
+/// peut ecrire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// Serveur du plan de controle (pas de marqueur).
+    Control,
+    /// Serveur distant : agent, proxy, assistant root ; ni plan de
+    /// controle, ni base, ni signataire de la CA.
+    Node,
+}
+
+impl Role {
+    /// Binaires installes.
+    pub fn binaries(self) -> &'static [&'static str] {
+        match self {
+            Role::Control => &BINARIES,
+            Role::Node => &NODE_BINARIES,
+        }
+    }
+
+    /// Unites exigees dans l'archive.
+    pub fn required_units(self) -> &'static [&'static str] {
+        match self {
+            Role::Control => &REQUIRED_UNITS,
+            Role::Node => &NODE_REQUIRED_UNITS,
+        }
+    }
+
+    /// Fichier tmpfiles de l'archive installe dans [`Paths::tmpfiles`].
+    pub fn tmpfiles(self) -> &'static str {
+        match self {
+            Role::Control => TMPFILES,
+            Role::Node => NODE_TMPFILES,
+        }
+    }
+
+    /// L'unite `unit` de l'archive est-elle installee sur ce role ?
+    pub fn installs_unit(self, unit: &str) -> bool {
+        match self {
+            Role::Control => !NODE_ONLY_UNITS.contains(&unit),
+            Role::Node => !CONTROL_ONLY_UNITS.contains(&unit),
+        }
+    }
+}
 /// Profil AppArmor de buildkitd (`apparmor/` de l'archive, variante
 /// AppArmor 4), installe sous ce nom dans `/etc/apparmor.d` ; remplace s'il
 /// est installe (`install.sh` ne le pose que la ou AppArmor est actif).
@@ -205,7 +277,7 @@ pub const UNITS_FILE: &str = "units.list";
 /// Unites installees par Ciphera et presentes dans `unit_dir` : celles du
 /// registre, ou celles de [`UNITS`] sans registre. Une autre unite
 /// `ciphera-*` (ecrite par l'administrateur) n'est jamais touchee.
-fn installed_units(paths: &Paths) -> Vec<String> {
+fn installed_units(paths: &Paths, role: Role) -> Vec<String> {
     let recorded: Vec<String> = match fs::read_to_string(paths.share_dir.join(UNITS_FILE)) {
         Ok(text) => text
             .lines()
@@ -213,7 +285,11 @@ fn installed_units(paths: &Paths) -> Vec<String> {
             .filter(|u| is_unit_name(u))
             .map(str::to_string)
             .collect(),
-        Err(_) => UNITS.iter().map(|u| u.to_string()).collect(),
+        Err(_) => UNITS
+            .iter()
+            .filter(|u| role.installs_unit(u))
+            .map(|u| u.to_string())
+            .collect(),
     };
     let mut units: Vec<String> = recorded
         .into_iter()
@@ -334,7 +410,10 @@ impl Paths {
         Paths::with_root(Path::new("/"), 0)
     }
 
-    /// Meme arborescence sous `root` (tests).
+    /// Meme arborescence sous `root`, fichiers de root attendus a
+    /// l'utilisateur courant : tests seulement (fonctionnalite `test-paths`,
+    /// activee par les seuls tests du crate), jamais dans le binaire livre.
+    #[cfg(any(test, feature = "test-paths"))]
     pub fn under(root: &Path) -> Paths {
         #[cfg(unix)]
         let uid = rustix::process::geteuid().as_raw();
@@ -492,6 +571,9 @@ pub trait System: Sync {
     fn stop_services(&self) -> io::Result<()>;
     /// Relit les unites et redemarre les services de Ciphera.
     fn restart_services(&self) -> io::Result<()>;
+    /// Serveur distant : relit les unites et relance l'agent et le proxy
+    /// s'ils tournaient ; jamais `ciphera.service`.
+    fn restart_node_services(&self) -> io::Result<()>;
     /// `GET /api/health` repond-il 200 (panneau servi, base jointe) avant
     /// `timeout` ?
     fn wait_healthy(&self, timeout: Duration) -> bool;
@@ -813,10 +895,11 @@ const ROLLBACK_FAILED: &str = "Retour arrière incomplet : intervention nécessa
 fn rollback(
     sys: &dyn System,
     paths: &Paths,
+    role: Role,
     live: bool,
     progress: &Progress,
 ) -> Result<(), UpdateError> {
-    restore(sys, paths, live).inspect_err(|_| progress.rollback_failed.set(true))
+    restore(sys, paths, role, live).inspect_err(|_| progress.rollback_failed.set(true))
 }
 
 /// Applique une mise a jour (voir la documentation du module). Une demande
@@ -827,24 +910,28 @@ pub fn run(
     paths: &Paths,
     sources: &Sources,
 ) -> Result<Outcome, UpdateError> {
-    // Avant tout le reste (verrou, demande, telechargement) : rien n'est lu
-    // ni ecrit sur un serveur distant.
-    check_role(paths)?;
-    let progress = Progress::new(sys, paths, matches!(mode, Mode::Request));
-    let result = run_with(mode, sys, paths, sources, &progress);
+    // Avant tout le reste (verrou, demande, telechargement).
+    let role = read_role(paths)?;
+    // Avancement pour le panneau : plan de controle seulement (un noeud n'a
+    // ni panneau ni /var/lib/ciphera).
+    let progress = Progress::new(
+        sys,
+        paths,
+        role == Role::Control && matches!(mode, Mode::Request),
+    );
+    let result = run_with(mode, role, sys, paths, sources, &progress);
     progress.finish(&result);
     result
 }
 
-/// Refus sur un serveur distant (`install.sh --join`) : l'updater ne sait
-/// mettre a jour que le plan de controle ; sur un noeud, il y installerait
-/// et demarrerait `ciphera.service`. Marqueur lu comme `install.sh` le lit :
-/// fichier ordinaire (jamais suivi s'il est un lien), de root, premiere
-/// ligne `node`. Un marqueur present sous une autre forme est refuse aussi.
-fn check_role(paths: &Paths) -> Result<(), UpdateError> {
+/// Role de la machine ([`Role`]) : marqueur absent, plan de controle ;
+/// marqueur lu comme `install.sh` le lit (fichier ordinaire jamais suivi
+/// s'il est un lien, de root, premiere ligne `node`), serveur distant. Un
+/// marqueur present sous une autre forme est refuse.
+fn read_role(paths: &Paths) -> Result<Role, UpdateError> {
     let meta = match fs::symlink_metadata(&paths.role) {
         Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Role::Control),
         Err(e) => {
             return Err(UpdateError::Refused(format!(
                 "role de la machine illisible ({}) : {e}",
@@ -867,12 +954,7 @@ fn check_role(paths: &Paths) -> Result<(), UpdateError> {
         None
     };
     if first_line.as_deref() == Some("node") {
-        return Err(UpdateError::Refused(
-            "serveur distant (noeud) : la mise a jour d'un serveur distant arrivera dans \
-             une version ulterieure de Ciphera ; l'updater ne met a jour que le plan de \
-             controle"
-                .into(),
-        ));
+        return Ok(Role::Node);
     }
     Err(UpdateError::Refused(format!(
         "role de la machine inattendu ({}) : fichier de root contenant node attendu, \
@@ -883,11 +965,33 @@ fn check_role(paths: &Paths) -> Result<(), UpdateError> {
 
 fn run_with(
     mode: Mode,
+    role: Role,
     sys: &dyn System,
     paths: &Paths,
     sources: &Sources,
     progress: &Progress,
 ) -> Result<Outcome, UpdateError> {
+    // Serveur distant : aucune base, donc aucun retour arriere de version
+    // (il exige une sauvegarde de la base de la version visee).
+    if role == Role::Node
+        && matches!(
+            &mode,
+            Mode::Manual {
+                allow_downgrade: true,
+                ..
+            } | Mode::Manual {
+                restore_db: Some(_),
+                ..
+            }
+        )
+    {
+        return Err(UpdateError::Refused(
+            "serveur distant : retour a une version anterieure non pris en charge (aucune \
+             base sur un noeud) ; installer la version voulue avec install.sh apres \
+             uninstall.sh"
+                .into(),
+        ));
+    }
     // 1. Version demandee.
     let live = !matches!(mode, Mode::Recover);
     let (target, allow_downgrade, restore_db) = match mode {
@@ -897,14 +1001,19 @@ fn run_with(
             restore_db,
         } => {
             // Cle des demandes creee si elle manque (le panneau en a besoin
-            // pour les prochaines) ; inutile a cette mise a jour.
-            if let Err(e) = request_key(paths) {
+            // pour les prochaines) ; inutile a cette mise a jour. Pas de
+            // panneau sur un serveur distant.
+            if role == Role::Control
+                && let Err(e) = request_key(paths)
+            {
                 eprintln!("attention : {e}");
             }
             (Some(version), allow_downgrade, restore_db)
         }
         Mode::Latest => {
-            if let Err(e) = request_key(paths) {
+            if role == Role::Control
+                && let Err(e) = request_key(paths)
+            {
                 eprintln!("attention : {e}");
             }
             let dir = paths
@@ -918,6 +1027,10 @@ fn run_with(
             let _ = fs::remove_dir_all(&dir);
             (Some(latest?), false, None)
         }
+        // Serveur distant : aucune demande du panneau (pas de
+        // /var/lib/ciphera) ; la mise a jour arrive par l'assistant root
+        // (`--version`). Reprise seule.
+        Mode::Request if role == Role::Node => (None, false, None),
         Mode::Request => (read_request(sys, paths, progress)?, false, None),
         Mode::Recover => (None, false, None),
     };
@@ -954,7 +1067,7 @@ fn run_with(
     let mut recovered = false;
     if paths.state_dir.join(JOURNAL).exists() {
         eprintln!("mise a jour interrompue detectee : retour a la version precedente");
-        if let Err(e) = rollback(sys, paths, live, progress) {
+        if let Err(e) = rollback(sys, paths, role, live, progress) {
             progress.interrupted(Recovery::Failed);
             return Err(e);
         }
@@ -981,11 +1094,19 @@ fn run_with(
     let staging = paths.state_dir.join(STAGING);
     reset_dir(&staging)?;
     progress.step(UpdateState::Downloading);
-    let staged = release::fetch(sys, &staging, sources, to).map_err(UpdateError::Verification);
+    // Unites du role seulement : jamais `ciphera.service` ni le signataire
+    // sur un noeud, jamais l'assistant du noeud sur le plan de controle.
+    let staged = release::fetch(sys, &staging, sources, to, role)
+        .map(|mut s| {
+            s.units.retain(|u| role.installs_unit(u));
+            s
+        })
+        .map_err(UpdateError::Verification);
     let result = staged.and_then(|staged| {
         install(
             sys,
             paths,
+            role,
             &staging,
             &staged,
             (from, to),
@@ -1285,9 +1406,11 @@ fn prepare_restore(paths: &Paths, dump: &Path) -> Result<RestoreSql, UpdateError
     Ok(sql)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn install(
     sys: &dyn System,
     paths: &Paths,
+    role: Role,
     staging: &Path,
     staged: &release::Staged,
     (from, to): (Version, Version),
@@ -1318,12 +1441,19 @@ fn install(
         .running_services()
         .map_err(io_err("etat des services"))?;
 
-    // 5. Sauvegarde de la base, puis anciennes sauvegardes retirees.
+    // 5. Sauvegarde de la base, puis anciennes sauvegardes retirees. Aucune
+    // base sur un serveur distant.
     progress.step(UpdateState::BackingUp);
-    let dump = backup(sys, paths, from)?;
-    let mut keep = vec![dump.as_path()];
-    keep.extend(given.map(|g| g.path.as_path()));
-    prune_backups(paths, &keep);
+    let dump = match role {
+        Role::Control => {
+            let dump = backup(sys, paths, from)?;
+            let mut keep = vec![dump.as_path()];
+            keep.extend(given.map(|g| g.path.as_path()));
+            prune_backups(paths, &keep);
+            Some(dump)
+        }
+        Role::Node => None,
+    };
 
     // 6. Remplacement (journal d'abord), puis unites activees ou
     // desactivees selon l'archive, puis etape du nouveau binaire.
@@ -1332,13 +1462,13 @@ fn install(
     let units_file = staging.join(UNITS_FILE);
     let listed: String = staged.units.iter().map(|u| format!("{u}\n")).collect();
     fs::write(&units_file, listed).map_err(io_err("registre des unites"))?;
-    let (units, change) = unit_changes(sys, paths, staged)?;
+    let (units, change) = unit_changes(sys, paths, role, staged)?;
     let apparmor = apparmor_source(sys, paths, staged);
-    let plan = plan(paths, staged, apparmor, &version_file, &units_file);
+    let plan = plan(paths, role, staged, apparmor, &version_file, &units_file);
     progress.step(UpdateState::Installing);
-    if let Err(e) = replace(paths, &plan, from, to, &dump, &units) {
+    if let Err(e) = replace(paths, &plan, from, to, dump.as_deref(), &units) {
         if paths.state_dir.join(JOURNAL).exists()
-            && let Err(r) = rollback(sys, paths, true, progress)
+            && let Err(r) = rollback(sys, paths, role, true, progress)
         {
             eprintln!("retour arriere en echec : {r}");
         }
@@ -1355,10 +1485,26 @@ fn install(
             .map_err(|e| format!("post-installation de {to} : {e}"))
     });
     if let Err(e) = prepared {
-        rollback(sys, paths, true, progress)?;
+        rollback(sys, paths, role, true, progress)?;
         return Err(UpdateError::RolledBack(format!(
             "{e} ; {from} remise en place"
         )));
+    }
+
+    // Serveur distant : ni base ni panneau ; succes quand l'agent et le
+    // proxy relances sur les nouveaux binaires restent stables.
+    if role == Role::Node {
+        let verdict = sys
+            .restart_node_services()
+            .map_err(|e| format!("redemarrage des services en echec : {e}"))
+            .and_then(|()| sys.services_settled(&running, SETTLE_WINDOW));
+        if let Err(why) = verdict {
+            rollback(sys, paths, role, true, progress)?;
+            return Err(UpdateError::RolledBack(format!(
+                "{to} installee mais {why} : {from} remise en place"
+            )));
+        }
+        return Ok(finish_install(sys, paths, &units, from, to));
     }
 
     // 7. Base de la version visee (retour arriere), puis redemarrage et
@@ -1371,12 +1517,13 @@ fn install(
                 .map_err(|e| UpdateError::Io(format!("restauration de {} : {e}", g.path.display())))
         });
         if let Err(e) = restored {
-            rollback(sys, paths, true, progress)?;
+            rollback(sys, paths, role, true, progress)?;
             return Err(UpdateError::RolledBack(format!(
                 "{e} ; {from} remise en place"
             )));
         }
     }
+    let dump = dump.unwrap_or_default();
     // Succes : panneau servi et base jointe, puis chaque service qui
     // tournait avant relance sur les nouveaux binaires et stable.
     let s = HEALTH_TIMEOUT.as_secs();
@@ -1392,7 +1539,7 @@ fn install(
         Err(e) => Err(format!("redemarrage des services en echec : {e}")),
     };
     if let Err(why) = verdict {
-        rollback(sys, paths, true, progress)?;
+        rollback(sys, paths, role, true, progress)?;
         if !sys.wait_healthy(HEALTH_TIMEOUT) {
             eprintln!("attention : le panneau ne repond pas non plus apres le retour arriere");
         }
@@ -1403,8 +1550,18 @@ fn install(
             dump = dump.display(),
         )));
     }
-    // Unites retirees de la release : fichiers supprimes une fois le succes
-    // acquis (gardes jusque-la pour le retour arriere).
+    Ok(finish_install(sys, paths, &units, from, to))
+}
+
+/// Succes acquis : unites retirees de la release supprimees (gardees
+/// jusque-la pour le retour arriere), journal et copies retires.
+fn finish_install(
+    sys: &dyn System,
+    paths: &Paths,
+    units: &UnitJournal,
+    from: Version,
+    to: Version,
+) -> Outcome {
     for u in &units.removed {
         if let Err(e) = fs::remove_file(paths.unit_dir.join(u)) {
             eprintln!("attention : unite retiree {u} non supprimee : {e}");
@@ -1417,7 +1574,7 @@ fn install(
     }
     let _ = fs::remove_file(paths.state_dir.join(JOURNAL));
     let _ = fs::remove_dir_all(paths.state_dir.join(PREVIOUS));
-    Ok(Outcome::Updated { from, to })
+    Outcome::Updated { from, to }
 }
 
 /// Unites de l'archive comparees aux unites installees par Ciphera
@@ -1429,9 +1586,10 @@ fn install(
 fn unit_changes(
     sys: &dyn System,
     paths: &Paths,
+    role: Role,
     staged: &release::Staged,
 ) -> Result<(UnitJournal, UnitChange), UpdateError> {
-    let old = installed_units(paths);
+    let old = installed_units(paths, role);
     let mut journal = UnitJournal::default();
     let mut change = UnitChange {
         stop: true,
@@ -1894,13 +2052,16 @@ fn apparmor_source(sys: &dyn System, paths: &Paths, staged: &release::Staged) ->
 
 fn plan(
     paths: &Paths,
+    role: Role,
     staged: &release::Staged,
     apparmor: Option<PathBuf>,
     version_file: &Path,
     units_file: &Path,
 ) -> Vec<Planned> {
     let file = |src: PathBuf, dest: PathBuf, mode| Planned { src, dest, mode };
-    let mut plan: Vec<Planned> = BINARIES
+    // Binaires du role : jamais `ciphera` (plan de controle) sur un noeud.
+    let mut plan: Vec<Planned> = role
+        .binaries()
         .iter()
         .map(|b| file(staged.pkg.join("bin").join(b), paths.bin_dir.join(b), 0o755))
         .collect();
@@ -1918,7 +2079,7 @@ fn plan(
         )
     }));
     plan.push(file(
-        staged.pkg.join("systemd").join(TMPFILES),
+        staged.pkg.join("systemd").join(role.tmpfiles()),
         paths.tmpfiles.clone(),
         0o644,
     ));
@@ -1955,8 +2116,10 @@ struct Journal {
     from: String,
     to: String,
     entries: Vec<JournalEntry>,
-    /// Sauvegarde de la base prise juste avant le remplacement.
-    dump: PathBuf,
+    /// Sauvegarde de la base prise juste avant le remplacement ; `None` sur
+    /// un noeud (aucune base).
+    #[serde(default)]
+    dump: Option<PathBuf>,
     /// La nouvelle version a pu tourner (ou la base a ete remplacee) : le
     /// retour arriere restaure aussi la base.
     #[serde(default)]
@@ -2045,7 +2208,7 @@ fn replace(
     plan: &[Planned],
     from: Version,
     to: Version,
-    dump: &Path,
+    dump: Option<&Path>,
     units: &UnitJournal,
 ) -> Result<(), UpdateError> {
     // Copies des fichiers actuels, puis journal : avant toute modification.
@@ -2078,7 +2241,7 @@ fn replace(
         from: from.to_string(),
         to: to.to_string(),
         entries,
-        dump: dump.to_path_buf(),
+        dump: dump.map(Path::to_path_buf),
         started: false,
         units: units.clone(),
     };
@@ -2157,19 +2320,28 @@ fn sync_dirs<'a>(dirs: impl Iterator<Item = &'a Path>) {
 /// fichier ou la base n'a pas pu etre remis : la prochaine execution
 /// reessaie. La sauvegarde decompressee (`restore.sql`) est effacee en
 /// sortie dans tous les cas ([`RestoreSql`]).
-fn restore(sys: &dyn System, paths: &Paths, live: bool) -> Result<(), UpdateError> {
+fn restore(sys: &dyn System, paths: &Paths, role: Role, live: bool) -> Result<(), UpdateError> {
     let path = paths.state_dir.join(JOURNAL);
     let journal = read_journal(paths)?;
-    // Sauvegarde verifiee avant de toucher a quoi que ce soit.
-    let sql: Option<RestoreSql> = if journal.started {
-        Some(prepare_restore(paths, &journal.dump).map_err(|e| {
-            UpdateError::Io(format!(
-                "{e} ; rien n'est modifie, journal garde ({}) : restaurer la base a la main",
+    // Sauvegarde verifiee avant de toucher a quoi que ce soit (aucune base
+    // sur un noeud : pas de sauvegarde au journal).
+    let sql: Option<RestoreSql> = match (role, journal.dump.as_deref()) {
+        (Role::Control, Some(dump)) if journal.started => {
+            Some(prepare_restore(paths, dump).map_err(|e| {
+                UpdateError::Io(format!(
+                    "{e} ; rien n'est modifie, journal garde ({}) : restaurer la base a la main",
+                    path.display()
+                ))
+            })?)
+        }
+        (Role::Control, None) if journal.started => {
+            return Err(UpdateError::Io(format!(
+                "journal sans sauvegarde de la base ; rien n'est modifie, journal garde ({}) : \
+                 restaurer a la main",
                 path.display()
-            ))
-        })?)
-    } else {
-        None
+            )));
+        }
+        _ => None,
     };
     if live
         && sql.is_some()
@@ -2219,14 +2391,15 @@ fn restore(sys: &dyn System, paths: &Paths, live: bool) -> Result<(), UpdateErro
     if let Some(sql) = sql {
         let restored = sys.restore_db(sql.path());
         drop(sql);
+        let dump = journal.dump.as_deref().unwrap_or(Path::new("?"));
         if let Err(e) = restored {
             return Err(UpdateError::Io(format!(
                 "restauration de la base depuis {} en echec : {e} (le journal est garde : \
                  relancer `systemctl start ciphera-updater.service`)",
-                journal.dump.display()
+                dump.display()
             )));
         }
-        eprintln!("base restauree depuis {}", journal.dump.display());
+        eprintln!("base restauree depuis {}", dump.display());
     }
     // Unites retirees qui etaient activees : reactivees, et redemarrees si
     // les services tournent. Les autres gardent leur etat.
@@ -2246,8 +2419,14 @@ fn restore(sys: &dyn System, paths: &Paths, live: bool) -> Result<(), UpdateErro
             eprintln!("reactivation des unites precedentes en echec : {e}");
         }
     }
-    if live && let Err(e) = sys.restart_services() {
-        eprintln!("redemarrage des services apres le retour arriere en echec : {e}");
+    if live {
+        let restarted = match role {
+            Role::Control => sys.restart_services(),
+            Role::Node => sys.restart_node_services(),
+        };
+        if let Err(e) = restarted {
+            eprintln!("redemarrage des services apres le retour arriere en echec : {e}");
+        }
     }
     let _ = fs::remove_file(&path);
     let _ = sync_dir(&paths.state_dir);

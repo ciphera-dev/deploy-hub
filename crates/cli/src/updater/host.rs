@@ -550,6 +550,35 @@ impl System for Host {
         systemctl(&["restart", "ciphera.service"])
     }
 
+    fn restart_node_services(&self) -> io::Result<()> {
+        systemctl(&["daemon-reload"])?;
+        // Dossiers du noeud (`ciphera-node.tmpfiles.conf`, installe au meme
+        // endroit) ; un echec n'empeche pas le redemarrage (la stabilite des
+        // services tranche).
+        if let Err(e) = status(
+            "systemd-tmpfiles",
+            clean_command("systemd-tmpfiles")
+                .arg("--create")
+                .arg(&self.tmpfiles)
+                .stdin(Stdio::null())
+                .status(),
+        ) {
+            eprintln!("attention : {e}");
+        }
+        if self.apparmor_profile.is_file()
+            && let Err(e) = systemctl(&["try-reload-or-restart", "apparmor.service"])
+        {
+            eprintln!("attention : {e}");
+        }
+        // Jamais ciphera.service : absent d'un serveur distant. L'agent et le
+        // proxy ne sont relances que s'ils tournaient.
+        systemctl(&[
+            "try-restart",
+            "ciphera-agent.service",
+            "ciphera-proxy.service",
+        ])
+    }
+
     fn running_services(&self) -> io::Result<Vec<(String, String)>> {
         let mut out = Vec::new();
         for unit in SERVICES {

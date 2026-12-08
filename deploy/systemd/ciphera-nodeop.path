@@ -1,0 +1,15 @@
+# Declenche ciphera-nodeop.service quand l'agent d'un serveur distant depose
+# une action serveur typee (ServerOp recue du panneau) : fichier
+# <op_id>.json ecrit de facon atomique (renommage) dans son dossier d'etat,
+# 0640, compte ciphera-agent. L'assistant retire chaque demande traitee,
+# executee ou rejetee : la condition retombe, jamais de boucle. Serveur
+# distant seulement (install.sh --join, et l'updater en role noeud).
+[Unit]
+Description=Ciphera - surveillance des actions serveur du noeud
+
+[Path]
+PathExistsGlob=/var/lib/ciphera-agent/node-ops/*.json
+Unit=ciphera-nodeop.service
+
+[Install]
+WantedBy=multi-user.target

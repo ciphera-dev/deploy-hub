@@ -1,6 +1,7 @@
-//! Actions serveur (`ControlToAgent::ServerOp`, protocole v7). Cet agent ne
-//! les execute pas encore : chacune recoit un refus explicite, pour que le
-//! plan de controle ne l'attende pas.
+//! Actions serveur (`ControlToAgent::ServerOp`, protocole v7) refusees : sur
+//! le serveur du plan de controle (aucun assistant root, voir `nodeop`, qui
+//! les execute sur un serveur distant), ou hors limites. Le refus est
+//! explicite, pour que le plan de controle ne les attende pas.
 
 use proto::{AgentToControl, ControlToAgent, ServerOpOutcome};
 

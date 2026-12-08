@@ -67,10 +67,11 @@ USERS='ciphera ciphera-proxy ciphera-agent ciphera-postgres ciphera-build'
 # ni plan de controle (ciphera.service, `ciphera init`), ni signataire de la
 # CA (ciphera-certsign.*), ni compte ciphera ni ciphera-postgres. Dossiers
 # des sockets sans PostgreSQL (ciphera-node.tmpfiles.conf, installe sous le
-# meme nom que celui du plan de controle). Les unites ciphera-nodeop.*
-# (assistant root du noeud) s'ajouteront ici avec leur livraison.
+# meme nom que celui du plan de controle). Assistant root du noeud
+# (ciphera-nodeop.*, `ciphera-agent node-op`) : actions serveur typees
+# demandees par le panneau, jamais installe sur le plan de controle.
 NODE_BINARIES='ciphera-agent ciphera-proxy ciphera-cli'
-NODE_UNITS='ciphera-proxy.socket ciphera-proxy.service ciphera-agent.service ciphera-updater.service ciphera-updater.path ciphera-updater-recover.service ciphera-egress-check.service ciphera-egress-check.timer'
+NODE_UNITS='ciphera-proxy.socket ciphera-proxy.service ciphera-agent.service ciphera-updater.service ciphera-updater.path ciphera-updater-recover.service ciphera-egress-check.service ciphera-egress-check.timer ciphera-nodeop.service ciphera-nodeop.path'
 NODE_TMPFILES=ciphera-node.tmpfiles.conf
 NODE_USERS='ciphera-proxy ciphera-agent ciphera-build'
 # Identite de l'agent (cle, certificat, CA, agent.env ecrits par
@@ -1351,10 +1352,14 @@ check_existing_install() {
 	if [ -e "$UPDATER_STATE_DIR/journal.json" ]; then
 		die "mise a jour interrompue en attente de reprise : lancer sudo ciphera-cli updater --recover (ou redemarrer la machine), puis relancer l'installation"
 	fi
-	if [ "$node" = yes ] && [ "$(version_cmp "$version" "$installed")" != 0 ]; then
-		# L'updater ne connait que le plan de controle (il refuse sur un
-		# noeud) : aucun renvoi vers lui.
-		die "serveur distant en $installed : installation de $version refusee. La mise a jour d'un serveur distant arrivera dans une version ulterieure de Ciphera ; pour reparer ce serveur, relancer l'installeur de $installed (--version $installed)"
+	if [ "$node" = yes ]; then
+		# L'updater en role noeud (marqueur root /etc/ciphera-updater/role)
+		# n'installe que les fichiers du noeud ; aucun retour arriere de
+		# version sur un noeud.
+		case $(version_cmp "$version" "$installed") in
+		-1) die "serveur distant en $installed : retour a $version refuse (non pris en charge sur un serveur distant) ; pour reparer ce serveur, relancer l'installeur de $installed (--version $installed)" ;;
+		1) die "serveur distant en $installed : pour passer a $version, lancer sudo ciphera-cli updater --version $version (fichiers du noeud seulement, retour arriere automatique), ou l'action Mettre a jour l'agent du panneau" ;;
+		esac
 	fi
 	case $(version_cmp "$version" "$installed") in
 	-1) die "Ciphera $installed est installe : retour a $version refuse (base deja migree). Retour arriere : sudo ciphera-cli updater --version $version --allow-downgrade --restore-db <sauvegarde de $version>" ;;
@@ -1762,6 +1767,16 @@ start_node_services() {
 		die "activation de ciphera-updater-recover.service impossible"
 	systemctl enable --now ciphera-egress-check.timer ||
 		die "activation de ciphera-egress-check.timer impossible (journalctl -u ciphera-egress-check)"
+	# Assistant root (actions serveur) : dossier des cles SSH de secours de
+	# root (ReadWritePaths de ciphera-nodeop.service), puis surveillance des
+	# demandes de l'agent.
+	if [ -L /root/.ssh ]; then
+		die "/root/.ssh est un lien symbolique : refuse (a remplacer par un dossier)"
+	fi
+	install -d -m 0700 -o root -g root /root/.ssh ||
+		die "creation de /root/.ssh impossible"
+	systemctl enable --now ciphera-nodeop.path ||
+		die "activation de ciphera-nodeop.path impossible (journalctl -u ciphera-nodeop)"
 	if [ "$repair" = yes ]; then
 		if [ "$have_docker" = yes ]; then
 			systemctl restart ciphera-proxy.service ciphera-agent.service ||

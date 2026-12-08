@@ -12,6 +12,7 @@ pub mod infra;
 pub mod join;
 pub mod logs;
 pub mod metrics;
+pub mod nodeop;
 pub mod ops;
 #[cfg(unix)]
 pub mod proxy_client;

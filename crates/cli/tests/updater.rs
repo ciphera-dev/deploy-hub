@@ -149,7 +149,13 @@ fn publish_with(
                 .iter()
                 .map(|(p, d)| (format!("{name}/{p}"), d.as_bytes().to_vec())),
         )
-        .chain(updater::UNITS.iter().chain(&[updater::TMPFILES]).filter(|u| !skip.contains(u)).map(|u| {
+        .chain(
+            updater::UNITS
+                .iter()
+                .chain(&updater::NODE_ONLY_UNITS)
+                .chain(&[updater::TMPFILES, updater::NODE_TMPFILES])
+                .filter(|u| !skip.contains(u))
+                .map(|u| {
             let mut unit = format!("# {u} {version}");
             if *u == "ciphera-agent.service" {
                 // Outil de l'hote exige par l'unite : nft, lance par
@@ -159,7 +165,8 @@ fn publish_with(
                 );
             }
             (format!("{name}/systemd/{u}"), unit.into_bytes())
-        }))
+                }),
+        )
         .chain([
             (
                 format!("{name}/containers/postgres.digest"),
@@ -237,6 +244,9 @@ struct Mock {
     /// au systeme : etats successifs observes (sans repetition).
     status: Option<PathBuf>,
     seen: Mutex<Vec<String>>,
+    /// Serveur distant : l'agent et le proxy tournent (pas de plan de
+    /// controle).
+    node: bool,
 }
 
 /// Base simulee : schema (numero de migration) et donnees.
@@ -525,6 +535,21 @@ impl System for Mock {
         Ok(())
     }
 
+    /// Serveur distant : jamais `ciphera` (absent) ; arret brutal simule
+    /// comme `restart_services`.
+    fn restart_node_services(&self) -> std::io::Result<()> {
+        self.see();
+        self.events.lock().unwrap().push("restart_node".into());
+        assert!(
+            !self.bin_dir.join("ciphera").exists(),
+            "binaire du plan de controle sur un noeud"
+        );
+        if self.crash_on_restart && self.count("restart_node") == 1 {
+            panic!("arret brutal simule");
+        }
+        Ok(())
+    }
+
     fn wait_healthy(&self, timeout: Duration) -> bool {
         self.see();
         assert_eq!(timeout, Duration::from_secs(60));
@@ -534,8 +559,13 @@ impl System for Mock {
 
     fn running_services(&self) -> std::io::Result<Vec<(String, String)>> {
         self.see();
+        let first = if self.node {
+            "ciphera-agent.service"
+        } else {
+            "ciphera.service"
+        };
         Ok(vec![
-            ("ciphera.service".into(), "avant".into()),
+            (first.into(), "avant".into()),
             ("ciphera-proxy.service".into(), "avant".into()),
         ])
     }
@@ -764,33 +794,233 @@ fn request_with_bad_hmac_ignored() {
     );
 }
 
-/// Serveur distant (marqueur de root `/etc/ciphera-updater/role` = `node`,
-/// pose par `install.sh --join`) : l'updater ne connait pas encore ce role
-/// (il y installerait le plan de controle) et refuse tout, avant le moindre
-/// telechargement ou la moindre ecriture.
-#[test]
-fn node_role_refuses_every_mode() {
+/// Serveur distant en v0.1.0, comme `install.sh --join` le laisse : marqueur
+/// de root `/etc/ciphera-updater/role` = `node`, binaires du noeud (jamais
+/// `ciphera`), ni `/etc/ciphera` ni cle des demandes.
+fn node_env() -> Env {
     let env = env();
     let role = env.paths.root.join("etc/ciphera-updater/role");
     std::fs::create_dir_all(role.parent().unwrap()).unwrap();
     std::fs::write(&role, "node\n").unwrap();
-    let key = env.key;
+    std::fs::remove_file(env.paths.bin_dir.join("ciphera")).unwrap();
+    std::fs::remove_dir_all(&env.paths.config_dir).unwrap();
+    for u in [
+        "ciphera-agent.service",
+        "ciphera-proxy.service",
+        "ciphera-updater.service",
+    ] {
+        std::fs::write(env.paths.unit_dir.join(u), format!("# {u} v0.1.0")).unwrap();
+    }
+    std::fs::write(
+        env.paths.tmpfiles.clone(),
+        "# ciphera-node.tmpfiles.conf v0.1.0",
+    )
+    .unwrap();
+    env
+}
+
+fn node_mock(env: &Env) -> Mock {
+    Mock {
+        node: true,
+        ..Mock::new(env, true)
+    }
+}
+
+/// Binaires du noeud en `version`, et toujours sans `ciphera`.
+fn assert_node_binaries(env: &Env, version: &str) {
+    for b in updater::NODE_BINARIES {
+        assert_eq!(env.bin(b), binary(b, v(version)), "{b}");
+    }
+    assert!(
+        !env.paths.bin_dir.join("ciphera").exists(),
+        "ciphera sur un noeud"
+    );
+}
+
+/// Aucune unite du seul plan de controle installee ou activee.
+fn assert_no_control_plane_unit(env: &Env, sys: &Mock) {
+    for u in updater::CONTROL_ONLY_UNITS {
+        assert!(!env.paths.unit_dir.join(u).exists(), "{u} installee");
+        for c in sys.unit_changes.lock().unwrap().iter() {
+            assert!(!c.enable.iter().any(|e| e == u), "{u} activee");
+            assert!(!c.start.iter().any(|e| e == u), "{u} demarree");
+        }
+    }
+    if let Ok(list) = std::fs::read_to_string(env.paths.share_dir.join("units.list")) {
+        for u in updater::CONTROL_ONLY_UNITS {
+            assert!(!list.lines().any(|l| l == u), "{u} au registre");
+        }
+    }
+}
+
+/// Serveur distant : mise a jour des seuls fichiers du noeud (binaires sans
+/// `ciphera`, unites sans plan de controle ni signataire, assistant root,
+/// tmpfiles du noeud), sans base, panneau ni cle des demandes ; succes quand
+/// l'agent et le proxy relances restent stables.
+#[test]
+fn node_update_installs_only_node_files() {
+    let env = node_env();
+    let sys = node_mock(&env);
+    let r = updater::run(manual("v0.2.0"), &sys, &env.paths, &env.sources);
+    assert_eq!(
+        r.unwrap(),
+        Outcome::Updated {
+            from: v("v0.1.0"),
+            to: v("v0.2.0")
+        }
+    );
+    assert_node_binaries(&env, "v0.2.0");
+    assert_eq!(env.installed(), "v0.2.0");
+    assert_no_control_plane_unit(&env, &sys);
+    for u in updater::NODE_ONLY_UNITS {
+        assert_eq!(
+            std::fs::read_to_string(env.paths.unit_dir.join(u)).unwrap(),
+            format!("# {u} v0.2.0")
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(&env.paths.tmpfiles).unwrap(),
+        "# ciphera-node.tmpfiles.conf v0.2.0"
+    );
+    let events = sys.events();
+    for absent in ["pg_dump", "health", "restart", "stop", "restore_db"] {
+        assert!(!events.iter().any(|e| e == absent), "{absent} : {events:?}");
+    }
+    assert_eq!(sys.count("restart_node"), 1);
+    assert_eq!(sys.count("settled"), 1);
+    assert!(env.backups().is_empty());
+    assert!(
+        !env.paths.config_dir.exists(),
+        "/etc/ciphera cree sur un noeud"
+    );
+    assert!(!env.journal().exists());
+    // Aucun etat pour le panneau (absent d'un noeud).
+    assert!(!env.paths.status.exists());
+}
+
+/// Plan de controle : jamais l'assistant root du noeud, ni le tmpfiles du
+/// noeud.
+#[test]
+fn control_plane_never_installs_node_units() {
+    let env = env();
     let sys = Mock::new(&env, true);
-    for mode in [manual("v0.2.0"), Mode::Latest, Mode::Request, Mode::Recover] {
-        env.write_request(&UpdateRequest::sign(v("v0.2.0"), NOW, &key));
+    let r = updater::run(manual("v0.2.0"), &sys, &env.paths, &env.sources);
+    assert!(matches!(r, Ok(Outcome::Updated { .. })), "{r:?}");
+    for u in updater::NODE_ONLY_UNITS {
+        assert!(!env.paths.unit_dir.join(u).exists(), "{u} installee");
+        for c in sys.unit_changes.lock().unwrap().iter() {
+            assert!(!c.enable.iter().any(|e| e == u), "{u} activee");
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(&env.paths.tmpfiles).unwrap(),
+        "# ciphera.tmpfiles.conf v0.2.0"
+    );
+    assert_eq!(env.bin("ciphera"), binary("ciphera", v("v0.2.0")));
+}
+
+/// Serveur distant : services instables apres la mise a jour, retour aux
+/// fichiers d'avant, sans base ni `ciphera`.
+#[test]
+fn unstable_node_services_roll_back() {
+    let env = node_env();
+    let sys = Mock {
+        unsettled: Some("ciphera-agent.service redemarre en boucle".into()),
+        ..node_mock(&env)
+    };
+    let r = updater::run(manual("v0.2.0"), &sys, &env.paths, &env.sources);
+    assert!(matches!(&r, Err(UpdateError::RolledBack(_))), "{r:?}");
+    assert_node_binaries(&env, "v0.1.0");
+    assert_eq!(env.installed(), "v0.1.0");
+    for u in updater::NODE_ONLY_UNITS {
+        assert!(!env.paths.unit_dir.join(u).exists(), "{u} gardee");
+    }
+    assert_eq!(
+        std::fs::read_to_string(&env.paths.tmpfiles).unwrap(),
+        "# ciphera-node.tmpfiles.conf v0.1.0"
+    );
+    assert_no_control_plane_unit(&env, &sys);
+    assert_eq!(sys.count("restart_node"), 2, "{:?}", sys.events());
+    assert_eq!(sys.count("restore_db"), 0);
+    assert!(!env.journal().exists());
+}
+
+/// Serveur distant : une mise a jour interrompue est reprise (au demarrage
+/// par `ciphera-updater-recover.service`, ou par l'execution suivante), sans
+/// base a restaurer.
+#[test]
+fn node_recovers_an_interrupted_update() {
+    for mode in [Mode::Recover, Mode::Request] {
+        let env = node_env();
+        let sys = Mock {
+            crash_on_restart: true,
+            ..node_mock(&env)
+        };
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            updater::run(manual("v0.2.0"), &sys, &env.paths, &env.sources)
+        }));
+        assert!(crashed.is_err());
+        assert!(env.journal().exists());
+        assert_node_binaries(&env, "v0.2.0");
+
+        let live = matches!(mode, Mode::Request);
+        let r = updater::run(mode, &sys, &env.paths, &env.sources);
+        assert_eq!(r.unwrap(), Outcome::Recovered);
+        assert_node_binaries(&env, "v0.1.0");
+        assert_eq!(env.installed(), "v0.1.0");
+        assert!(!env.journal().exists());
+        assert_eq!(sys.count("restore_db"), 0);
+        assert_eq!(sys.count("stop"), 0);
+        // Services relances seulement s'ils tournaient (pas au demarrage).
+        assert_eq!(sys.count("restart_node"), if live { 2 } else { 1 });
+        assert!(
+            !sys.events().iter().any(|e| e == "restart"),
+            "{:?}",
+            sys.events()
+        );
+    }
+}
+
+/// Serveur distant : aucune demande du panneau (pas de /var/lib/ciphera) ;
+/// une demande deposee quand meme est laissee, rien n'est telecharge.
+#[test]
+fn node_ignores_panel_requests() {
+    let env = node_env();
+    let key = env.key;
+    env.write_request(&UpdateRequest::sign(v("v0.2.0"), NOW, &key));
+    let sys = node_mock(&env);
+    let r = updater::run(Mode::Request, &sys, &env.paths, &env.sources);
+    assert_eq!(r.unwrap(), Outcome::NoRequest);
+    assert_eq!(sys.count("download"), 0);
+    assert!(sys.events().is_empty(), "{:?}", sys.events());
+    assert_node_binaries(&env, "v0.1.0");
+}
+
+/// Serveur distant : pas de retour a une version anterieure (il exige une
+/// sauvegarde de la base, absente d'un noeud), refuse avant tout.
+#[test]
+fn node_downgrade_refused() {
+    let env = node_env();
+    let sys = node_mock(&env);
+    let dump = write_backup(
+        &env._tmp.0.join("ailleurs"),
+        "x",
+        &Db::default(),
+        "v0.0.9",
+        1,
+    );
+    for mode in [downgrade("v0.0.9", Some(dump)), downgrade("v0.0.9", None)] {
         let r = updater::run(mode, &sys, &env.paths, &env.sources);
         match &r {
-            Err(UpdateError::Refused(m)) => {
-                assert!(m.contains("serveur distant"), "{m}");
-                assert!(m.contains("version ulterieure"), "{m}");
-            }
+            Err(UpdateError::Refused(m)) => assert!(m.contains("serveur distant"), "{m}"),
             other => panic!("refus attendu : {other:?}"),
         }
     }
+    // Plus ancienne sans --allow-downgrade : refusee comme partout.
+    let r = updater::run(manual("v0.0.9"), &sys, &env.paths, &env.sources);
+    assert!(matches!(r, Err(UpdateError::Refused(_))), "{r:?}");
     assert!(sys.events().is_empty(), "{:?}", sys.events());
-    assert_eq!(sys.count("download"), 0);
-    assert!(!env.paths.state_dir.exists(), "rien ecrit");
-    env.assert_untouched();
+    assert_node_binaries(&env, "v0.1.0");
 }
 
 /// Marqueur de role present mais pas un fichier de root contenant `node`

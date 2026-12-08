@@ -117,6 +117,7 @@ fn only_the_proxy_gets_ambient_capabilities() {
         "ciphera-updater.service",
         "ciphera-egress-check.service",
         "ciphera-certsign.service",
+        "ciphera-nodeop.service",
     ] {
         assert!(
             values(&unit(name), "AmbientCapabilities").is_empty(),
@@ -139,6 +140,8 @@ fn units_never_carry_secrets() {
         "ciphera-egress-check.timer",
         "ciphera-certsign.service",
         "ciphera-certsign.path",
+        "ciphera-nodeop.service",
+        "ciphera-nodeop.path",
     ] {
         let text = unit(name);
         for env in values(&text, "Environment") {
@@ -191,6 +194,7 @@ fn root_units_load_no_environment_file() {
         "ciphera-updater-recover.service",
         "ciphera-egress-check.service",
         "ciphera-certsign.service",
+        "ciphera-nodeop.service",
     ] {
         let text = unit(name);
         assert!(values(&text, "EnvironmentFile").is_empty(), "{name}");
@@ -263,6 +267,7 @@ fn default_dependency_services_are_never_ordered_before_early_boot_units() {
         "ciphera-updater-recover.service",
         "ciphera-egress-check.service",
         "ciphera-certsign.service",
+        "ciphera-nodeop.service",
     ] {
         let text = unit(name);
         if values(&text, "DefaultDependencies") == vec!["no"] {
@@ -300,8 +305,9 @@ fn updater_is_a_hardened_root_oneshot() {
     assert!(
         values(&svc, "ReadWritePaths")
             .iter()
-            .any(|v| v.split_whitespace().any(|p| p == "/etc/ciphera")),
-        "/etc/ciphera non inscriptible : cle des demandes jamais creee"
+            .any(|v| v.split_whitespace().any(|p| p == "-/etc/ciphera")),
+        "/etc/ciphera non inscriptible (ou exige, absent d'un noeud) : cle des demandes \
+         jamais creee, ou updater bloque sur un serveur distant"
     );
     // ... mais pas l'autorite de certification (R48/R49) : l'updater n'y
     // ecrit jamais (chemin plus profond : il l'emporte sur ReadWritePaths).
@@ -518,6 +524,66 @@ fn certsign_is_a_hardened_root_oneshot_triggered_by_requests() {
     );
     assert_eq!(values(&svc, "SystemCallFilter"), vec!["@system-service"]);
     assert_eq!(values(&svc, "WantedBy"), vec!["multi-user.target"]);
+}
+
+/// Assistant root d'un serveur distant (`ciphera-agent node-op`) : declenche
+/// par les demandes de l'agent, oneshot root durci sans fichier
+/// d'environnement ni reseau, `NoNewPrivileges` garde (les commandes
+/// privilegiees passent par des unites transitoires de PID 1), deux
+/// capacites seulement, ecritures limitees a l'etat de l'agent, au tmpfs du
+/// mot de passe en transit et aux cles SSH de root.
+#[test]
+fn nodeop_is_a_hardened_root_oneshot_triggered_by_agent_requests() {
+    let path = unit("ciphera-nodeop.path");
+    assert_eq!(
+        values(&path, "PathExistsGlob"),
+        vec!["/var/lib/ciphera-agent/node-ops/*.json"]
+    );
+    assert_eq!(values(&path, "Unit"), vec!["ciphera-nodeop.service"]);
+    assert_eq!(values(&path, "WantedBy"), vec!["multi-user.target"]);
+
+    let svc = unit("ciphera-nodeop.service");
+    assert!(values(&svc, "User").is_empty(), "root : aucun User=");
+    assert_eq!(values(&svc, "Type"), vec!["oneshot"]);
+    assert_eq!(
+        values(&svc, "ExecStart"),
+        vec!["/usr/local/bin/ciphera-agent node-op"]
+    );
+    for (key, want) in [
+        ("NoNewPrivileges", "yes"),
+        ("ProtectSystem", "strict"),
+        ("ProtectHome", "read-only"),
+        ("PrivateTmp", "yes"),
+        ("PrivateDevices", "yes"),
+        ("ProtectKernelTunables", "yes"),
+        ("ProtectKernelModules", "yes"),
+        ("ProtectKernelLogs", "yes"),
+        ("ProtectControlGroups", "yes"),
+        ("RestrictSUIDSGID", "yes"),
+        ("RestrictNamespaces", "yes"),
+        ("LockPersonality", "yes"),
+        ("MemoryDenyWriteExecute", "yes"),
+        ("UMask", "0077"),
+    ] {
+        assert_eq!(values(&svc, key), vec![want.to_string()], "{key}");
+    }
+    assert_eq!(
+        values(&svc, "CapabilityBoundingSet"),
+        vec!["CAP_DAC_OVERRIDE CAP_CHOWN"]
+    );
+    assert!(values(&svc, "AmbientCapabilities").is_empty());
+    assert_eq!(
+        values(&svc, "ReadWritePaths"),
+        vec![
+            "-/var/lib/ciphera-agent",
+            "-/run/ciphera-agent",
+            "-/root/.ssh"
+        ]
+    );
+    assert_eq!(values(&svc, "RestrictAddressFamilies"), vec!["AF_UNIX"]);
+    assert_eq!(values(&svc, "SystemCallFilter"), vec!["@system-service"]);
+    // Lance par l'unite .path seulement, jamais au demarrage.
+    assert!(values(&svc, "WantedBy").is_empty());
 }
 
 /// Le plan de controle ne peut jamais lire la cle de la CA, ni celle de la

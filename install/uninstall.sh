@@ -23,7 +23,7 @@ SHARE_DIR=/usr/local/share/ciphera
 TOOLS_ROOT=/usr/local/lib/ciphera
 UNIT_DIR=/etc/systemd/system
 BINARIES='ciphera ciphera-agent ciphera-proxy ciphera-cli'
-UNITS='ciphera-certsign.path ciphera-certsign.service ciphera-egress-check.timer ciphera-egress-check.service ciphera-updater.path ciphera-updater.service ciphera-updater-recover.service ciphera-agent.service ciphera-proxy.service ciphera-proxy.socket ciphera.service'
+UNITS='ciphera-nodeop.path ciphera-nodeop.service ciphera-certsign.path ciphera-certsign.service ciphera-egress-check.timer ciphera-egress-check.service ciphera-updater.path ciphera-updater.service ciphera-updater-recover.service ciphera-agent.service ciphera-proxy.service ciphera-proxy.socket ciphera.service'
 USERS='ciphera ciphera-proxy ciphera-agent ciphera-postgres ciphera-build'
 TMPFILES_DEST=/etc/tmpfiles.d/ciphera.conf
 # Marqueur root d'un serveur distant (install.sh --join) et identite de
@@ -55,6 +55,31 @@ is_node() {
 	[ -f "$NODE_ROLE_FILE" ] && [ ! -L "$NODE_ROLE_FILE" ] &&
 		[ "$(stat -c %u "$NODE_ROLE_FILE" 2>/dev/null)" = 0 ] &&
 		[ "$(head -n 1 "$NODE_ROLE_FILE" 2>/dev/null)" = node ]
+}
+
+# Cles SSH de secours posees par l'assistant root du noeud (bloc
+# `# BEGIN CIPHERA` ... `# END CIPHERA` de /root/.ssh/authorized_keys) :
+# retirees avec Ciphera, le reste du fichier garde. Fichier remplace par
+# renommage (0600, root) ; un lien symbolique n'est jamais suivi.
+remove_ciphera_ssh_keys() {
+	_keys=/root/.ssh/authorized_keys
+	if [ ! -f "$_keys" ] || [ -L "$_keys" ] || [ -L /root/.ssh ]; then
+		return 0
+	fi
+	grep -qx '# BEGIN CIPHERA' "$_keys" || return 0
+	# Bloc non ferme : rien n'est retire (la fin du fichier serait perdue).
+	if ! grep -qx '# END CIPHERA' "$_keys"; then
+		say "bloc # BEGIN CIPHERA sans fin dans $_keys : a retirer a la main"
+		return 0
+	fi
+	_tmp=$(mktemp /root/.ssh/.authorized_keys.XXXXXX) || return 0
+	if awk '$0 == "# BEGIN CIPHERA" { skip = 1; next } $0 == "# END CIPHERA" { skip = 0; next } !skip' "$_keys" >"$_tmp" &&
+		chmod 0600 "$_tmp" && mv -f "$_tmp" "$_keys"; then
+		say "cles SSH de secours de Ciphera retirees de $_keys"
+	else
+		rm -f "$_tmp"
+		say "cles SSH de secours de Ciphera non retirees de $_keys : retirer le bloc # BEGIN CIPHERA a la main"
+	fi
 }
 
 # Identifiant du serveur (SAN urn:ciphera:agent:<id> du certificat de
@@ -152,6 +177,9 @@ main() {
 	rm -rf "$SHARE_DIR" "$TOOLS_ROOT"
 	rm -f "$TMPFILES_DEST"
 	say "services arretes, binaires et unites retires"
+	if [ "$node" = yes ]; then
+		remove_ciphera_ssh_keys
+	fi
 
 	# Arguments fixes, aucune entree utilisateur.
 	have_docker=no
