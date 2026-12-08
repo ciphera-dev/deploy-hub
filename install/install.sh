@@ -1775,6 +1775,14 @@ start_node_services() {
 	fi
 	install -d -m 0700 -o root -g root /root/.ssh ||
 		die "creation de /root/.ssh impossible"
+	# Dossier d'etat de l'updater (root 0700, comme StateDirectory= de
+	# ciphera-updater.service) : l'assistant y depose la demande de mise a
+	# jour du noeud et ne le cree jamais lui-meme.
+	if [ -L "$UPDATER_STATE_DIR" ]; then
+		die "$UPDATER_STATE_DIR est un lien symbolique : refuse (a remplacer par un dossier)"
+	fi
+	install -d -m 0700 -o root -g root "$UPDATER_STATE_DIR" ||
+		die "creation de $UPDATER_STATE_DIR impossible"
 	systemctl enable --now ciphera-nodeop.path ||
 		die "activation de ciphera-nodeop.path impossible (journalctl -u ciphera-nodeop)"
 	if [ "$repair" = yes ]; then

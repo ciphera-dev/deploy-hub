@@ -57,23 +57,36 @@ is_node() {
 		[ "$(head -n 1 "$NODE_ROLE_FILE" 2>/dev/null)" = node ]
 }
 
+# Retire le bloc Ciphera de l'entree standard, exactement comme l'assistant
+# root (`authorized_keys_with_block(_, &[])` de crates/agent/src/nodeop.rs,
+# memes cas dans install/tests/ssh-block.sh) : fins de ligne CRLF ramenees a
+# LF ; un bloc complet `# BEGIN CIPHERA` ... `# END CIPHERA` est retire
+# (debut imbrique compris) ; un `# BEGIN CIPHERA` jamais ferme ne retire que
+# ses propres lignes de marqueur (rien de l'administrateur) ; un
+# `# END CIPHERA` isole est retire.
+strip_ciphera_block() {
+	awk '{ line = $0; sub(/\r$/, "", line) }
+	inblk && line == "# END CIPHERA" { inblk = 0; next }
+	inblk { buf[++n] = line; next }
+	line == "# BEGIN CIPHERA" { inblk = 1; n = 0; next }
+	line == "# END CIPHERA" { next }
+	{ print line }
+	END { if (inblk) for (i = 1; i <= n; i++) if (buf[i] != "# BEGIN CIPHERA") print buf[i] }'
+}
+
 # Cles SSH de secours posees par l'assistant root du noeud (bloc
 # `# BEGIN CIPHERA` ... `# END CIPHERA` de /root/.ssh/authorized_keys) :
-# retirees avec Ciphera, le reste du fichier garde. Fichier remplace par
-# renommage (0600, root) ; un lien symbolique n'est jamais suivi.
+# retirees avec Ciphera (strip_ciphera_block), le reste du fichier garde.
+# Fichier remplace par renommage (0600, root) ; un lien symbolique n'est
+# jamais suivi.
 remove_ciphera_ssh_keys() {
 	_keys=/root/.ssh/authorized_keys
 	if [ ! -f "$_keys" ] || [ -L "$_keys" ] || [ -L /root/.ssh ]; then
 		return 0
 	fi
-	grep -qx '# BEGIN CIPHERA' "$_keys" || return 0
-	# Bloc non ferme : rien n'est retire (la fin du fichier serait perdue).
-	if ! grep -qx '# END CIPHERA' "$_keys"; then
-		say "bloc # BEGIN CIPHERA sans fin dans $_keys : a retirer a la main"
-		return 0
-	fi
+	grep -Eq '^# (BEGIN|END) CIPHERA' "$_keys" || return 0
 	_tmp=$(mktemp /root/.ssh/.authorized_keys.XXXXXX) || return 0
-	if awk '$0 == "# BEGIN CIPHERA" { skip = 1; next } $0 == "# END CIPHERA" { skip = 0; next } !skip' "$_keys" >"$_tmp" &&
+	if strip_ciphera_block <"$_keys" >"$_tmp" &&
 		chmod 0600 "$_tmp" && mv -f "$_tmp" "$_keys"; then
 		say "cles SSH de secours de Ciphera retirees de $_keys"
 	else

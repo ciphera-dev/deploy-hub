@@ -462,7 +462,8 @@ jobs:
       - run: find install -type f -name '*.sh' -print0 | xargs -0 -r shellcheck
 
   # Affichage de install.sh : choix du mode, sortie simple hors terminal
-  # (lue par les autres tests), mode riche et pseudo-terminal (sans root).
+  # (lue par les autres tests), mode riche et pseudo-terminal (sans root) ;
+  # retrait du bloc SSH de Ciphera par uninstall.sh (sh et awk du runner).
   install-display:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -471,6 +472,7 @@ jobs:
         with:
           persist-credentials: false
       - run: bash install/tests/display.sh
+      - run: bash install/tests/ssh-block.sh
 
   # Scripts de publication (install.sh publie, signature, site Pages) et
   # script de creation de la cle de production (bouchons, aucune vraie cle).

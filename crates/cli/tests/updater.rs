@@ -996,6 +996,64 @@ fn node_ignores_panel_requests() {
     assert_node_binaries(&env, "v0.1.0");
 }
 
+/// Serveur distant : demande de l'assistant root (`node-request` dans le
+/// dossier d'etat de l'updater, root 0700), lue et consommee par
+/// `systemctl start ciphera-updater.service`, dans le bac a sable de
+/// l'updater.
+#[test]
+fn node_request_from_the_root_helper_updates() {
+    let env = node_env();
+    std::fs::create_dir_all(&env.paths.state_dir).unwrap();
+    let req = env.paths.state_dir.join(updater::NODE_REQUEST_FILE);
+    std::fs::write(&req, "v0.2.0\n").unwrap();
+    let sys = node_mock(&env);
+    let r = updater::run(Mode::Request, &sys, &env.paths, &env.sources);
+    assert_eq!(
+        r.unwrap(),
+        Outcome::Updated {
+            from: v("v0.1.0"),
+            to: v("v0.2.0")
+        }
+    );
+    assert!(!req.exists(), "demande non consommee");
+    assert_node_binaries(&env, "v0.2.0");
+}
+
+/// Demande du noeud malformee, trop longue ou pas un fichier ordinaire :
+/// ignoree et retiree, rien n'est telecharge.
+#[test]
+fn node_request_malformed_is_ignored_and_consumed() {
+    let env = node_env();
+    std::fs::create_dir_all(&env.paths.state_dir).unwrap();
+    let req = env.paths.state_dir.join(updater::NODE_REQUEST_FILE);
+    for bad in ["v0.2\n", "", "v0.2.0\nv0.3.0\n", &"v".repeat(100)] {
+        std::fs::write(&req, bad).unwrap();
+        let sys = node_mock(&env);
+        let r = updater::run(Mode::Request, &sys, &env.paths, &env.sources);
+        assert!(matches!(r, Err(UpdateError::Ignored(_))), "{bad:?} : {r:?}");
+        assert!(!req.exists(), "{bad:?} : demande laissee");
+        assert_eq!(sys.count("download"), 0);
+    }
+    std::fs::create_dir_all(&req).unwrap();
+    let sys = node_mock(&env);
+    let r = updater::run(Mode::Request, &sys, &env.paths, &env.sources);
+    assert!(matches!(r, Err(UpdateError::Ignored(_))), "{r:?}");
+    assert_node_binaries(&env, "v0.1.0");
+}
+
+/// La demande du noeud n'est jamais lue sur le plan de controle.
+#[test]
+fn control_plane_ignores_the_node_request() {
+    let env = env();
+    std::fs::create_dir_all(&env.paths.state_dir).unwrap();
+    let req = env.paths.state_dir.join(updater::NODE_REQUEST_FILE);
+    std::fs::write(&req, "v0.2.0\n").unwrap();
+    let sys = Mock::new(&env, true);
+    let r = updater::run(Mode::Request, &sys, &env.paths, &env.sources);
+    assert_eq!(r.unwrap(), Outcome::NoRequest);
+    assert_eq!(sys.count("download"), 0);
+}
+
 /// Serveur distant : pas de retour a une version anterieure (il exige une
 /// sauvegarde de la base, absente d'un noeud), refuse avant tout.
 #[test]

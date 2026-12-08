@@ -15,6 +15,10 @@
 #     marqueur root du noeud, chaine absente de la sortie, des journaux et du
 #     disque ; `ciphera admin list-servers` montre ensuite le noeud vu sur le
 #     lien (informations du noeud recues) ;
+#   - assistant root du noeud (vrai binaire, dans le bac a sable de
+#     ciphera-nodeop.service) : SetSshKeys sans cle fait, AgentUpdate vers la
+#     version installee transmis a ciphera-updater.service (demande deposee
+#     dans /var/lib/ciphera-updater, lue puis refusee par l'updater) ;
 #   - cas d'erreur : chaine malformee (refus avant tout telechargement, rien
 #     d'installe), chaine bien formee mais illisible (refus de
 #     `ciphera-agent join`, aucune unite ni version), --join sur le plan de
@@ -326,6 +330,49 @@ check "agent actif" wait_for 60 'test "$(systemctl is-active ciphera-agent)" = a
 check "ciphera-updater.path non active sur un noeud" sh -c '! systemctl is-enabled ciphera-updater.path >/dev/null 2>&1'
 check "assistant root du noeud surveille ses demandes" sh -c 'test "$(systemctl is-active ciphera-nodeop.path)" = active'
 check "/root/.ssh en 0700 root" sh -c 'test "$(stat -c %a:%U /root/.ssh)" = 700:root'
+check "dossier d'etat de l'updater en 0700 root" \
+	sh -c 'test "$(stat -c %a:%U:%G /var/lib/ciphera-updater)" = 700:root:root'
+
+# Vrai binaire de l'assistant root dans son bac a sable (ProtectSystem=strict,
+# ReadWritePaths, CapabilityBoundingSet) : demandes deposees comme l'agent
+# (compte ciphera-agent, renommage atomique, 0600), agent arrete pour qu'il
+# ne consomme pas les resultats.
+printf '== assistant root du noeud (vrai binaire, bac a sable de l unite)\n'
+systemctl stop ciphera-agent.service
+nodeop_requests=/var/lib/ciphera-agent/node-ops
+nodeop_results=/var/lib/ciphera-agent/node-op-results
+runuser -u ciphera-agent -- sh -c "umask 077 && mkdir -p $nodeop_requests"
+# node_op <op en JSON> : depose la demande, attend son resultat, l'affiche.
+node_op() {
+	local id
+	id=$(cat /proc/sys/kernel/random/uuid)
+	runuser -u ciphera-agent -- sh -c 'umask 077 && printf "%s" "$2" >"$1/.$3.tmp" && mv "$1/.$3.tmp" "$1/$3.json"' \
+		sh "$nodeop_requests" "{\"op_id\":\"$id\",\"op\":$1}" "$id"
+	if wait_for 90 "test -s $nodeop_results/$id.json && test \"\$(systemctl show -p ActiveState --value ciphera-nodeop.service)\" != activating"; then
+		cat "$nodeop_results/$id.json"
+	else
+		printf 'aucun resultat\n'
+		journalctl -u ciphera-nodeop -u ciphera-updater --no-pager -n 60 >&2 || true
+	fi
+}
+result=$(node_op '{"SetSshKeys":{"keys":[]}}')
+check "assistant : SetSshKeys (aucune cle) fait dans le bac a sable ($result)" \
+	sh -c 'printf "%s" "$1" | grep -qF "\"outcome\":\"Done\""' sh "$result"
+check "assistant : unite terminee avec succes" \
+	sh -c 'test "$(systemctl show -p Result --value ciphera-nodeop.service)" = success'
+# Mise a jour vers la version installee : l'assistant depose la demande dans
+# /var/lib/ciphera-updater (ReadWritePaths) et lance ciphera-updater.service
+# depuis son bac a sable ; l'updater la lit, la consomme et la refuse (pas
+# plus recente) : echec de l'updater, jamais d'erreur d'ecriture.
+result=$(node_op "{\"AgentUpdate\":{\"version\":\"$version\"}}")
+check "assistant : AgentUpdate transmis a l'updater, refuse par lui ($result)" \
+	sh -c 'printf "%s" "$1" | grep -qF "Mise à jour de l'"'"'agent en échec" &&
+		! printf "%s" "$1" | grep -qF "non écrite"' sh "$result"
+check "assistant : demande de l'updater consommee" test ! -e /var/lib/ciphera-updater/node-request
+check "updater : demande du noeud lue puis refusee (journal)" \
+	sh -c "journalctl -u ciphera-updater --no-pager -n 40 | grep -qF \"n'est pas superieure a la version installee\""
+rm -f "$nodeop_results"/*.json
+systemctl start ciphera-agent.service
 # Autre version d'install.sh sur un noeud : montee de version renvoyee vers
 # l'updater (role noeud), retour arriere refuse.
 printf '%s\n' v0.0.1 >/usr/local/share/ciphera/VERSION

@@ -577,8 +577,15 @@ fn nodeop_is_a_hardened_root_oneshot_triggered_by_agent_requests() {
         vec![
             "-/var/lib/ciphera-agent",
             "-/run/ciphera-agent",
-            "-/root/.ssh"
+            "-/root/.ssh",
+            "-/var/lib/ciphera-updater"
         ]
+    );
+    // Unites transitoires laissees par un arret de l'assistant (delai,
+    // systemctl stop) : arretees aussi.
+    assert_eq!(
+        values(&svc, "ExecStopPost"),
+        vec!["-/usr/bin/systemctl stop ciphera-nodeop-*.service"]
     );
     assert_eq!(values(&svc, "RestrictAddressFamilies"), vec!["AF_UNIX"]);
     assert_eq!(values(&svc, "SystemCallFilter"), vec!["@system-service"]);

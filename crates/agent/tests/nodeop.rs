@@ -237,22 +237,71 @@ fn agent_update_refuses_a_malformed_version() {
     assert!(nodeop::valid_version("v0.2.0"));
     assert!(nodeop::valid_version("v10.20.30"));
 
-    // Version valide : updater du noeud, dans une unite transitoire.
+    // Version valide : demande root pour l'updater du noeud, appliquee par
+    // ciphera-updater.service (son bac a sable), jamais en root complet.
     let t = Node::new();
+    let request = t.paths.updater_state.join(nodeop::NODE_UPDATE_REQUEST);
+    let seen = std::sync::Arc::new(Mutex::new(None));
+    let seen_in = seen.clone();
+    let req_in = request.clone();
+    // L'updater (simule) lit puis consomme la demande.
+    t.runner.on_run(move |_| {
+        *seen_in.lock().unwrap() = Some(std::fs::read_to_string(&req_in).ok());
+        let _ = std::fs::remove_file(&req_in);
+    });
     let id = t.submit(ServerOp::AgentUpdate {
         version: "v0.2.0".into(),
     });
     t.pass();
     assert_eq!(t.result(id), Some(ServerOpOutcome::Done));
     assert_eq!(
-        t.runner.inner(),
+        t.runner.calls(),
         vec![vec![
-            "/usr/local/bin/ciphera-cli".to_string(),
-            "updater".into(),
-            "--version".into(),
-            "v0.2.0".into()
+            "/usr/bin/systemctl".to_string(),
+            "start".into(),
+            "ciphera-updater.service".into()
         ]]
     );
+    assert_eq!(
+        seen.lock().unwrap().clone(),
+        Some(Some("v0.2.0\n".to_string())),
+        "demande deposee avant le demarrage de l'updater"
+    );
+    assert!(!request.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&t.paths.updater_state)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0, "dossier de l'updater ouvert");
+    }
+
+    // Demande non lue par l'updater (sortie 0 sans rien faire) : echec,
+    // demande retiree.
+    let t = Node::new();
+    let id = t.submit(ServerOp::AgentUpdate {
+        version: "v0.2.0".into(),
+    });
+    t.pass();
+    assert!(matches!(t.result(id), Some(ServerOpOutcome::Failed(_))));
+    assert!(
+        !t.paths
+            .updater_state
+            .join(nodeop::NODE_UPDATE_REQUEST)
+            .exists()
+    );
+
+    // Dossier d'etat de l'updater absent : rien n'est lance.
+    let t = Node::new();
+    std::fs::remove_dir_all(&t.paths.updater_state).unwrap();
+    let id = t.submit(ServerOp::AgentUpdate {
+        version: "v0.2.0".into(),
+    });
+    t.pass();
+    assert!(matches!(t.result(id), Some(ServerOpOutcome::Failed(_))));
+    assert!(t.runner.calls().is_empty());
 }
 
 #[test]
@@ -712,6 +761,310 @@ fn units_watch_the_requests_directory() {
     assert!(nodeop::SECRETS_DIR.starts_with("/run/ciphera-agent/"));
 }
 
+// --- tour de correction 1 --------------------------------------------------------
+
+/// I1 : seule la cible standard du lien `/etc/os-release` est suivie.
+#[test]
+fn only_the_standard_os_release_link_is_followed() {
+    for ok in ["../usr/lib/os-release", "/usr/lib/os-release"] {
+        assert!(nodeop::os_release_link_is_standard(Path::new(ok)), "{ok}");
+    }
+    for bad in [
+        "/tmp/os-release",
+        "../../usr/lib/os-release",
+        "/usr/lib/os-release/../../tmp/x",
+        "usr/lib/os-release",
+        "/var/lib/ciphera-agent/os-release",
+        "",
+    ] {
+        assert!(
+            !nodeop::os_release_link_is_standard(Path::new(bad)),
+            "{bad}"
+        );
+    }
+}
+
+/// I1 : `/etc/os-release` absent : `/usr/lib/os-release` (os-release(5)).
+#[test]
+fn missing_etc_os_release_falls_back_to_usr_lib() {
+    let t = Node::new();
+    std::fs::remove_file(&t.paths.os_release).unwrap();
+    std::fs::create_dir_all(t.paths.usr_os_release.parent().unwrap()).unwrap();
+    std::fs::write(&t.paths.usr_os_release, "ID=fedora\n").unwrap();
+    let id = t.submit(ServerOp::SystemUpdate);
+    t.pass();
+    assert_eq!(t.result(id), Some(ServerOpOutcome::Done));
+    assert_eq!(t.runner.inner(), vec![["/usr/bin/dnf", "-y", "upgrade"]]);
+}
+
+/// I1 : Debian, Ubuntu, Fedora : `/etc/os-release` -> `../usr/lib/os-release`.
+/// Tout autre lien est refuse (jamais suivi vers un fichier de l'agent).
+#[cfg(unix)]
+#[test]
+fn symlinked_os_release_is_read_from_usr_lib_only() {
+    let t = Node::new();
+    std::fs::remove_file(&t.paths.os_release).unwrap();
+    std::fs::create_dir_all(t.paths.usr_os_release.parent().unwrap()).unwrap();
+    std::fs::write(&t.paths.usr_os_release, "ID=debian\n").unwrap();
+    std::os::unix::fs::symlink("../usr/lib/os-release", &t.paths.os_release).unwrap();
+    let id = t.submit(ServerOp::SystemUpdate);
+    t.pass();
+    assert_eq!(t.result(id), Some(ServerOpOutcome::Done));
+    assert_eq!(t.runner.inner()[0], ["/usr/bin/apt-get", "update"]);
+
+    let t = Node::new();
+    std::fs::remove_file(&t.paths.os_release).unwrap();
+    let planted = t.root.join("planted-os-release");
+    std::fs::write(&planted, "ID=debian\n").unwrap();
+    std::os::unix::fs::symlink(&planted, &t.paths.os_release).unwrap();
+    let id = t.submit(ServerOp::SystemUpdate);
+    t.pass();
+    assert!(matches!(t.result(id), Some(ServerOpOutcome::Refused(_))));
+    assert!(t.runner.calls().is_empty());
+}
+
+/// I4 : demande a plusieurs liens durs : rejetee, l'autre lien intact.
+#[cfg(unix)]
+#[test]
+fn hardlinked_request_is_rejected() {
+    let t = Node::new();
+    let id = Uuid::new_v4();
+    let path = t.drop_request(
+        id,
+        format!(r#"{{"op_id":"{id}","op":"Reboot"}}"#).as_bytes(),
+    );
+    let other = t.root.join("autre-lien");
+    std::fs::hard_link(&path, &other).unwrap();
+    t.pass();
+    assert!(t.runner.calls().is_empty());
+    assert!(matches!(t.result(id), Some(ServerOpOutcome::Refused(_))));
+    assert!(std::fs::read_to_string(&other).unwrap().contains("Reboot"));
+}
+
+/// I4 : dossier des resultats remplace pendant une commande (apres son
+/// epinglage) : le resultat va dans le dossier epingle, jamais dans le
+/// remplacant.
+#[cfg(unix)]
+#[test]
+fn results_directory_replaced_after_pinning_is_not_followed() {
+    let t = Node::new();
+    let results = t.paths.results.clone();
+    let moved = t.root.join("resultats-deplaces");
+    let (r, m) = (results.clone(), moved.clone());
+    // Une seule fois (premiere commande de la mise a jour).
+    let done = std::sync::atomic::AtomicBool::new(false);
+    t.runner.on_run(move |_| {
+        if !done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            std::fs::rename(&r, &m).unwrap();
+            std::fs::create_dir(&r).unwrap();
+        }
+    });
+    let id = t.submit(ServerOp::SystemUpdate);
+    t.pass();
+    assert!(moved.join(format!("{id}.json")).is_file());
+    assert!(!results.join(format!("{id}.json")).exists());
+}
+
+/// M1 : remise du mot de passe impossible (dossier /run absent) : le mot
+/// de passe root n'est pas change.
+#[test]
+fn root_password_unchanged_when_it_cannot_be_handed_over() {
+    let t = Node::new();
+    std::fs::remove_dir_all(t.paths.secrets.parent().unwrap()).unwrap();
+    let id = t.submit(ServerOp::ResetRootPassword);
+    t.pass();
+    assert!(t.runner.calls().is_empty(), "chpasswd lance");
+    match t.result(id) {
+        Some(ServerOpOutcome::Failed(m)) => assert!(m.contains("inchangé"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// I4/M1 : dossier des secrets deja present et ouvert aux autres : refuse,
+/// mot de passe inchange.
+#[cfg(unix)]
+#[test]
+fn open_secrets_directory_is_refused_before_chpasswd() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = Node::new();
+    std::fs::create_dir_all(&t.paths.secrets).unwrap();
+    std::fs::set_permissions(&t.paths.secrets, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let id = t.submit(ServerOp::ResetRootPassword);
+    t.pass();
+    assert!(t.runner.calls().is_empty(), "chpasswd lance");
+    assert!(matches!(t.result(id), Some(ServerOpOutcome::Failed(_))));
+}
+
+/// M1 : chpasswd en echec : le fichier de remise prepare est retire.
+#[test]
+fn prepared_handoff_is_removed_when_chpasswd_fails() {
+    let t = Node::new();
+    t.runner.fail_with("chpasswd : code 1");
+    t.submit(ServerOp::ResetRootPassword);
+    t.pass();
+    let left = std::fs::read_dir(&t.paths.secrets)
+        .map(|d| d.count())
+        .unwrap_or(0);
+    assert_eq!(left, 0);
+}
+
+/// M5 : unites transitoires nommees d'apres l'action (arret par systemctl
+/// stop au delai), avec un delai d'arret.
+#[test]
+fn transient_units_are_named_after_the_op() {
+    let t = Node::new();
+    let id = t.submit(ServerOp::SystemUpdate);
+    t.pass();
+    let units = t.runner.units();
+    assert_eq!(
+        units,
+        vec![
+            Some(format!("ciphera-nodeop-{id}-1.service")),
+            Some(format!("ciphera-nodeop-{id}-2.service"))
+        ]
+    );
+    for (call, unit) in t.runner.calls().iter().zip(&units) {
+        let unit = unit.as_deref().unwrap();
+        assert!(call.contains(&format!("--unit={unit}")), "{call:?}");
+        assert!(
+            call.iter()
+                .any(|a| a.starts_with("--property=TimeoutStopSec=")),
+            "{call:?}"
+        );
+    }
+    let t = Node::new();
+    t.runner.fail_with("x");
+    let id = t.submit(ServerOp::ResetRootPassword);
+    t.pass();
+    assert_eq!(
+        t.runner.units(),
+        vec![Some(format!("ciphera-nodeop-{id}-pw.service"))]
+    );
+}
+
+/// M3 : noms invalides rejetes quelques-uns par passage (le .path relance
+/// le passage, 5 s plus tard).
+#[test]
+fn bad_names_are_rejected_a_few_per_pass() {
+    let t = Node::new();
+    std::fs::create_dir_all(&t.paths.requests).unwrap();
+    for n in 0..20 {
+        std::fs::write(t.paths.requests.join(format!("x{n}.json")), b"{}").unwrap();
+    }
+    let report = t.pass();
+    assert_eq!(report.rejected, nodeop::MAX_REJECTS_PER_PASS);
+    assert!(report.remaining);
+    assert_eq!(t.rejected(), nodeop::MAX_REJECTS_PER_PASS);
+    let left = std::fs::read_dir(&t.paths.requests).unwrap().count();
+    assert_eq!(left, 20 - nodeop::MAX_REJECTS_PER_PASS);
+}
+
+/// M3 : un dossier `x.json` part aux rejets, et les rejets (dossiers
+/// compris) sont purges par nombre et par age.
+#[test]
+fn rejects_are_purged_by_count_and_age_directories_included() {
+    let t = Node::new();
+    std::fs::create_dir_all(&t.paths.rejects).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // Tres ancien : retire meme sous la limite de nombre.
+    let ancient = t.paths.rejects.join("000000000001-ancien");
+    std::fs::create_dir_all(ancient.join("dedans")).unwrap();
+    std::fs::create_dir_all(t.paths.requests.join("dossier.json/sous")).unwrap();
+    t.pass();
+    assert!(!ancient.exists(), "rejet ancien garde");
+    assert!(!t.paths.requests.join("dossier.json").exists());
+    // Au-dela du nombre : les plus anciens partent, dossiers compris.
+    for n in 0..60u64 {
+        let p = t
+            .paths
+            .rejects
+            .join(format!("{:012}-{n:02}", now - 100 + n));
+        if n % 2 == 0 {
+            std::fs::create_dir_all(p.join("d")).unwrap();
+        } else {
+            std::fs::write(p, b"x").unwrap();
+        }
+    }
+    t.pass();
+    assert!(t.rejected() <= 50, "{}", t.rejected());
+}
+
+/// M3 : nom non UTF-8 en `.json` : rejete (sinon le .path tourne en boucle).
+#[cfg(unix)]
+#[test]
+fn non_utf8_request_name_is_rejected() {
+    use std::os::unix::ffi::OsStrExt;
+    let t = Node::new();
+    std::fs::create_dir_all(&t.paths.requests).unwrap();
+    let name = std::ffi::OsStr::from_bytes(b"\xff\xfe.json");
+    std::fs::write(t.paths.requests.join(name), b"{}").unwrap();
+    let report = t.pass();
+    assert_eq!(report.rejected, 1);
+    assert_eq!(std::fs::read_dir(&t.paths.requests).unwrap().count(), 0);
+}
+
+/// M4 : uninstall.sh retire le bloc exactement comme
+/// `authorized_keys_with_block(_, &[])` (meme fonction awk, memes cas).
+#[cfg(unix)]
+#[test]
+fn uninstall_strips_the_block_like_the_helper() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install/uninstall.sh");
+    let text = std::fs::read_to_string(&script).unwrap();
+    let start = text
+        .find("strip_ciphera_block() {")
+        .expect("fonction absente");
+    let end = start + text[start..].find("\n}\n").unwrap() + 3;
+    let function = &text[start..end];
+    let key = ed25519();
+    for case in ssh_block_cases(&key) {
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("{function}\nstrip_ciphera_block"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut c| {
+                use std::io::Write;
+                c.stdin.take().unwrap().write_all(case.as_bytes())?;
+                c.wait_with_output()
+            })
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            authorized_keys_with_block(&case, &[]),
+            "{case:?}"
+        );
+    }
+}
+
+/// Cas communs au helper et a uninstall.sh (aussi dans
+/// install/tests/ssh-block.sh).
+#[cfg(unix)]
+fn ssh_block_cases(key: &str) -> Vec<String> {
+    vec![
+        format!("a\n# BEGIN CIPHERA\n{key}\n# END CIPHERA\nb\n"),
+        // Fin avant le debut, puis debut jamais ferme : rien de
+        // l'administrateur n'est retire.
+        format!("# END CIPHERA\nadmin1\n# BEGIN CIPHERA\nadmin2\nadmin3\n"),
+        // CRLF.
+        format!("a\r\n# BEGIN CIPHERA\r\n{key}\r\n# END CIPHERA\r\nb\r\n"),
+        // Deux blocs, debut imbrique.
+        format!(
+            "# BEGIN CIPHERA\nk1\n# END CIPHERA\nx\n# BEGIN CIPHERA\n# BEGIN CIPHERA\nk2\n# END CIPHERA\ny\n"
+        ),
+        // Debut jamais ferme, second debut.
+        "x\n# BEGIN CIPHERA\ny\n# BEGIN CIPHERA\nz\n".into(),
+        // Marqueurs avec espaces : lignes ordinaires.
+        " # BEGIN CIPHERA\nk\n# END CIPHERA \n".into(),
+        "sans bloc\n".into(),
+        String::new(),
+    ]
+}
+
 // --- installation de test --------------------------------------------------------
 
 struct Node {
@@ -737,6 +1090,14 @@ impl Node {
         std::fs::create_dir_all(paths.os_release.parent().unwrap()).unwrap();
         std::fs::write(&paths.os_release, "ID=debian\n").unwrap();
         std::fs::create_dir_all(paths.secrets.parent().unwrap()).unwrap();
+        // Cree par install.sh --join (et par l'updater), root 0700.
+        std::fs::create_dir_all(&paths.updater_state).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&paths.updater_state, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
         Node {
             runner: FakeRunner::new(paths.results.clone()),
             root,
@@ -821,7 +1182,12 @@ struct FakeRunner {
     timeouts: Mutex<Vec<Duration>>,
     results_seen: Mutex<Vec<bool>>,
     fail: Mutex<Option<String>>,
+    units: Mutex<Vec<Option<String>>>,
+    /// Appele a chaque commande (etat observe, dossier remplace...).
+    hook: Mutex<Option<RunHook>>,
 }
+
+type RunHook = Box<dyn Fn(&Cmd) + Send>;
 
 impl FakeRunner {
     fn new(results: PathBuf) -> Self {
@@ -832,7 +1198,17 @@ impl FakeRunner {
             timeouts: Mutex::default(),
             results_seen: Mutex::default(),
             fail: Mutex::default(),
+            units: Mutex::default(),
+            hook: Mutex::default(),
         }
+    }
+
+    fn on_run(&self, hook: impl Fn(&Cmd) + Send + 'static) {
+        *self.hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    fn units(&self) -> Vec<Option<String>> {
+        self.units.lock().unwrap().clone()
     }
 
     fn calls(&self) -> Vec<Vec<String>> {
@@ -874,6 +1250,10 @@ impl Runner for FakeRunner {
         argv.extend(cmd.args.iter().cloned());
         self.calls.lock().unwrap().push(argv);
         self.timeouts.lock().unwrap().push(cmd.timeout);
+        self.units.lock().unwrap().push(cmd.unit.clone());
+        if let Some(hook) = self.hook.lock().unwrap().as_ref() {
+            hook(cmd);
+        }
         let seen = std::fs::read_dir(&self.results)
             .map(|d| {
                 d.filter_map(Result::ok)

@@ -274,6 +274,14 @@ fn install_section(text: &str) -> (bool, bool) {
 /// une par ligne), ecrit par `install.sh` et par l'updater.
 pub const UNITS_FILE: &str = "units.list";
 
+/// Serveur distant : demande de mise a jour deposee par l'assistant root
+/// (`ciphera-agent node-op`, meme nom que `nodeop::NODE_UPDATE_REQUEST`)
+/// dans [`Paths::state_dir`] (root 0700) : une version `vX.Y.Z` et un saut
+/// de ligne, lue puis retiree par l'updater ([`Mode::Request`]).
+pub const NODE_REQUEST_FILE: &str = "node-request";
+/// Taille maximale de cette demande.
+const MAX_NODE_REQUEST_BYTES: u64 = 64;
+
 /// Unites installees par Ciphera et presentes dans `unit_dir` : celles du
 /// registre, ou celles de [`UNITS`] sans registre. Une autre unite
 /// `ciphera-*` (ecrite par l'administrateur) n'est jamais touchee.
@@ -1029,8 +1037,8 @@ fn run_with(
         }
         // Serveur distant : aucune demande du panneau (pas de
         // /var/lib/ciphera) ; la mise a jour arrive par l'assistant root
-        // (`--version`). Reprise seule.
-        Mode::Request if role == Role::Node => (None, false, None),
+        // ([`NODE_REQUEST_FILE`]). Sans elle, reprise seule.
+        Mode::Request if role == Role::Node => (read_node_request(paths)?, false, None),
         Mode::Request => (read_request(sys, paths, progress)?, false, None),
         Mode::Recover => (None, false, None),
     };
@@ -1808,6 +1816,59 @@ fn read_request(
         .and_then(|req| req.verify(&*key, sys.now()))
         .map(Some)
         .map_err(|e| UpdateError::Ignored(e.to_string()))
+}
+
+/// Serveur distant : lit puis retire [`NODE_REQUEST_FILE`] ; `None` sans
+/// demande. Fichier ordinaire de root (jamais suivi s'il est un lien), non
+/// inscriptible par d'autres, une seule ligne `vX.Y.Z`. Pas de HMAC : le
+/// dossier d'etat (root 0700) n'est ecrit que par root (l'assistant du
+/// noeud, qui a deja valide la version).
+fn read_node_request(paths: &Paths) -> Result<Option<Version>, UpdateError> {
+    let path = paths.state_dir.join(NODE_REQUEST_FILE);
+    let mut file = match open_request(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            let _ = fs::remove_file(&path).or_else(|_| fs::remove_dir(&path));
+            return Err(UpdateError::Ignored(
+                "demande du noeud illisible (fichier ordinaire attendu)".into(),
+            ));
+        }
+    };
+    let mut buf = Vec::new();
+    let read = (&mut file)
+        .take(MAX_NODE_REQUEST_BYTES + 1)
+        .read_to_end(&mut buf);
+    let trusted = file_owned_by_root(&file, paths.root_uid);
+    drop(file);
+    let _ = fs::remove_file(&path);
+    if !trusted {
+        return Err(UpdateError::Ignored(
+            "demande du noeud refusee : fichier de root non inscriptible par d'autres attendu"
+                .into(),
+        ));
+    }
+    read.map_err(|_| UpdateError::Ignored("demande du noeud illisible".into()))?;
+    if buf.len() as u64 > MAX_NODE_REQUEST_BYTES {
+        return Err(UpdateError::Ignored("demande du noeud trop longue".into()));
+    }
+    std::str::from_utf8(&buf)
+        .ok()
+        .and_then(|t| t.strip_suffix('\n').unwrap_or(t).parse::<Version>().ok())
+        .map(Some)
+        .ok_or_else(|| UpdateError::Ignored("demande du noeud : version vX.Y.Z attendue".into()))
+}
+
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn file_owned_by_root(file: &File, root_uid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata()
+            .is_ok_and(|m| m.uid() == root_uid && m.mode() & 0o022 == 0)
+    }
+    #[cfg(not(unix))]
+    true
 }
 
 /// Ouvre la demande sans suivre de lien symbolique ni bloquer (une FIFO

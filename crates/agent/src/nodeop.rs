@@ -27,7 +27,10 @@
 //! Un passage traite une demande au plus ; `cli_main` le fait durer au moins
 //! [`MIN_PASS_INTERVAL`] : une demande toutes les 5 s au plus. Commandes a
 //! arguments fixes, chemins absolus, sans shell, environnement vide, delai de
-//! [`COMMAND_TIMEOUT`] puis arret du groupe de processus.
+//! [`COMMAND_TIMEOUT`] puis arret du groupe de processus et, pour une unite
+//! transitoire (`ciphera-nodeop-<op_id>-<etape>.service`), `systemctl stop`
+//! de cette unite ; `ExecStopPost` de `ciphera-nodeop.service` arrete aussi
+//! celles qu'un arret de l'assistant laisserait.
 //!
 //! Le role vient du marqueur root `/etc/ciphera-updater/role` (`node`, pose
 //! par `install.sh --join`), jamais d'`agent.env`, que le compte de l'agent
@@ -60,6 +63,14 @@ pub const SECRETS_DIR: &str = "/run/ciphera-agent/node-op-secrets";
 pub const ROLE_FILE: &str = "/etc/ciphera-updater/role";
 /// Compte de l'agent, seul proprietaire admis des demandes.
 pub const AGENT_ACCOUNT: &str = "ciphera-agent";
+/// Dossier d'etat de l'updater (root 0700).
+pub const UPDATER_STATE_DIR: &str = "/var/lib/ciphera-updater";
+/// Demande de mise a jour du noeud, ecrite par root dans
+/// [`UPDATER_STATE_DIR`] et lue par `ciphera-updater.service` (meme nom que
+/// `updater::NODE_REQUEST_FILE` du cli).
+pub const NODE_UPDATE_REQUEST: &str = "node-request";
+/// Rejets traites par passage au plus (le reste au passage suivant).
+pub const MAX_REJECTS_PER_PASS: usize = 8;
 
 /// Taille maximale d'une demande (64 cles de 1024 octets, echappements
 /// JSON compris).
@@ -83,6 +94,8 @@ pub const RESULT_TTL: Duration = Duration::from_secs(3600);
 pub const RESULT_POLL: Duration = Duration::from_secs(1);
 /// Rejets gardes pour examen.
 const MAX_REJECTS: usize = 50;
+/// Un rejet est retire apres ce delai.
+const REJECT_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Longueur du mot de passe root.
 pub const PASSWORD_LEN: usize = 24;
 /// 64 symboles : un octet de `SysRng` masque sur 6 bits, sans biais.
@@ -106,7 +119,8 @@ const SYSTEMCTL: &str = "/usr/bin/systemctl";
 const APT_GET: &str = "/usr/bin/apt-get";
 const DNF: &str = "/usr/bin/dnf";
 const CHPASSWD: &str = "/usr/sbin/chpasswd";
-const CIPHERA_CLI: &str = "/usr/local/bin/ciphera-cli";
+/// Updater de Ciphera (role noeud), avec son bac a sable.
+const UPDATER_SERVICE: &str = "ciphera-updater.service";
 /// PATH des commandes lancees (environnement vide sinon).
 #[cfg(unix)]
 const CHILD_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
@@ -153,7 +167,13 @@ pub struct NodePaths {
     pub secrets: PathBuf,
     /// `/root/.ssh`.
     pub ssh_dir: PathBuf,
+    /// `/etc/os-release`, et `/usr/lib/os-release` (repli, et cible du lien
+    /// standard des distributions).
     pub os_release: PathBuf,
+    pub usr_os_release: PathBuf,
+    /// Dossier d'etat de l'updater (`/var/lib/ciphera-updater`, root 0700) :
+    /// demande de mise a jour du noeud ([`NODE_UPDATE_REQUEST`]).
+    pub updater_state: PathBuf,
     pub role: PathBuf,
     /// Proprietaire exige des demandes et de leur dossier ; groupe des
     /// resultats et du mot de passe en transit.
@@ -177,6 +197,8 @@ impl NodePaths {
             secrets: SECRETS_DIR.into(),
             ssh_dir: "/root/.ssh".into(),
             os_release: "/etc/os-release".into(),
+            usr_os_release: "/usr/lib/os-release".into(),
+            updater_state: UPDATER_STATE_DIR.into(),
             role: ROLE_FILE.into(),
             agent_uid,
             agent_gid,
@@ -197,6 +219,8 @@ impl NodePaths {
             secrets: at(SECRETS_DIR),
             ssh_dir: at("/root/.ssh"),
             os_release: at("/etc/os-release"),
+            usr_os_release: at("/usr/lib/os-release"),
+            updater_state: at(UPDATER_STATE_DIR),
             role: at(ROLE_FILE),
             agent_uid: uid,
             agent_gid: gid,
@@ -345,6 +369,15 @@ pub struct Cmd {
     pub args: Vec<String>,
     pub stdin: Option<Zeroizing<Vec<u8>>>,
     pub timeout: Duration,
+    /// Unite transitoire nommee (`ciphera-nodeop-<op_id>-<etape>.service`),
+    /// arretee par `systemctl stop` si le delai est depasse.
+    pub unit: Option<String>,
+}
+
+/// `/etc/os-release` est un lien vers `../usr/lib/os-release` (ou
+/// `/usr/lib/os-release`) sur Debian, Ubuntu et Fedora : seule cible suivie.
+pub fn os_release_link_is_standard(target: &Path) -> bool {
+    target == Path::new("../usr/lib/os-release") || target == Path::new("/usr/lib/os-release")
 }
 
 /// Lance les commandes ([`SystemRunner`] en production, un executeur
@@ -373,6 +406,8 @@ pub struct Helper<'a> {
 #[derive(Debug, Default)]
 pub struct PassReport {
     pub handled: Option<Uuid>,
+    /// Entrees mises aux rejets pendant ce passage.
+    pub rejected: usize,
     pub remaining: bool,
     pub log: Vec<String>,
 }
@@ -381,7 +416,8 @@ impl Helper<'_> {
     /// Menage, puis une demande au plus.
     pub fn run_pass(&self) -> PassReport {
         let mut log = Vec::new();
-        let (handled, remaining) = match self.pass(&mut log) {
+        let mut rejected = 0;
+        let (handled, remaining) = match self.pass(&mut log, &mut rejected) {
             Ok(r) => r,
             Err(e) => {
                 log.push(e);
@@ -390,12 +426,17 @@ impl Helper<'_> {
         };
         PassReport {
             handled,
+            rejected,
             remaining,
             log,
         }
     }
 
-    fn pass(&self, log: &mut Vec<String>) -> Result<(Option<Uuid>, bool), String> {
+    fn pass(
+        &self,
+        log: &mut Vec<String>,
+        rejected: &mut usize,
+    ) -> Result<(Option<Uuid>, bool), String> {
         let p = self.paths;
         let requests = match Pinned::open(&p.requests, p.agent_uid, 0) {
             Ok(d) => d,
@@ -422,26 +463,43 @@ impl Helper<'_> {
         }
         prune_rejects(&rejects);
 
-        // Demandes : `<uuid>.json` seulement ; un autre nom en `.json`
-        // relancerait le .path sans fin, il part aux rejets.
+        // Demandes : `<uuid>.json` seulement ; un autre nom en `.json` (non
+        // UTF-8 compris) relancerait le .path sans fin, il part aux rejets,
+        // [`MAX_REJECTS_PER_PASS`] au plus par passage (le .path et
+        // l'intervalle minimal entre passages bornent le rythme).
         let mut valid = Vec::new();
-        for name in names(&requests.base) {
+        let mut bad_left = false;
+        for raw in raw_names(&requests.base) {
+            let Some(name) = raw.to_str() else {
+                if os_name_ends_with_json(&raw) {
+                    if *rejected < MAX_REJECTS_PER_PASS {
+                        log.push("demande au nom non UTF-8 : rejetee".into());
+                        reject(&requests, &raw, &rejects, log);
+                        *rejected += 1;
+                    } else {
+                        bad_left = true;
+                    }
+                }
+                continue;
+            };
             if name.starts_with('.') || !name.ends_with(".json") {
                 continue;
             }
-            match id_of(&name, ".json") {
+            match id_of(name, ".json") {
                 Some(id) => valid.push(id),
-                None => {
+                None if *rejected < MAX_REJECTS_PER_PASS => {
                     log.push("demande au nom invalide : rejetee".into());
-                    reject(&requests, &name, &rejects, log);
+                    reject(&requests, &raw, &rejects, log);
+                    *rejected += 1;
                 }
+                None => bad_left = true,
             }
         }
         valid.sort();
         let Some(&id) = valid.first() else {
-            return Ok((None, false));
+            return Ok((None, bad_left));
         };
-        let remaining = valid.len() > 1;
+        let remaining = valid.len() > 1 || bad_left;
         let name = request_name(id);
 
         let request = match read_request(&requests, &name, id, p) {
@@ -495,17 +553,18 @@ impl Helper<'_> {
                     args: vec!["reboot".into()],
                     stdin: None,
                     timeout: SHORT_TIMEOUT,
+                    unit: None,
                 };
                 if let Err(e) = self.runner.run(&cmd) {
                     log.push(format!("{id} : redemarrage en echec : {e}"));
                 }
             }
             ServerOp::SystemUpdate => {
-                let outcome = match read_os_release(&self.paths.os_release)
+                let outcome = match read_os_release(self.paths)
                     .and_then(|text| package_manager(&text))
                 {
                     Err(why) => Stored::Refused(why),
-                    Ok(pm) => match self.system_update(pm) {
+                    Ok(pm) => match self.system_update(id, pm) {
                         Ok(()) => Stored::Done,
                         Err(e) => Stored::Failed(format!("Mise à jour du système en échec : {e}.")),
                     },
@@ -516,21 +575,7 @@ impl Helper<'_> {
                 let outcome = if !valid_version(version) {
                     Stored::Refused("Version demandée invalide (vX.Y.Z attendu) : refusée.".into())
                 } else {
-                    let cmd = transient(
-                        "ciphera-cli updater",
-                        "mise a jour de Ciphera",
-                        COMMAND_TIMEOUT,
-                        false,
-                        &[],
-                        &[CIPHERA_CLI, "updater", "--version", version],
-                        None,
-                    );
-                    match self.runner.run(&cmd) {
-                        Ok(()) => Stored::Done,
-                        Err(e) => Stored::Failed(format!(
-                            "Mise à jour de l'agent en échec : {e} (voir journalctl -u ciphera-nodeop)."
-                        )),
-                    }
+                    self.agent_update(version, log)
                 };
                 self.finish(results, id, outcome, log);
             }
@@ -552,10 +597,72 @@ impl Helper<'_> {
         }
     }
 
+    /// Mise a jour de Ciphera sur ce noeud, par `ciphera-updater.service` et
+    /// son bac a sable (jamais en root complet) : root depose la version
+    /// (deja validee) dans [`NODE_UPDATE_REQUEST`] du dossier d'etat de
+    /// l'updater (root 0700, jamais cree ici), puis `systemctl start`
+    /// attend la fin de l'unite oneshot. L'updater consomme la demande ;
+    /// une demande restee (updater en echec avant lecture) est retiree.
+    fn agent_update(&self, version: &str, log: &mut Vec<String>) -> Stored {
+        let p = self.paths;
+        let state = match Pinned::open(&p.updater_state, p.root_uid, 0o077) {
+            Ok(d) => d,
+            Err(e) => {
+                log.push(format!(
+                    "dossier de l'updater {} refuse : {e}",
+                    p.updater_state.display()
+                ));
+                return Stored::Failed(format!(
+                    "Mise à jour de l'agent impossible : dossier de l'updater absent ou \
+                     invalide ({e})."
+                ));
+            }
+        };
+        let request = state.base.join(NODE_UPDATE_REQUEST);
+        let tmp = state.base.join(format!(".{NODE_UPDATE_REQUEST}.tmp"));
+        let _ = fs::remove_file(&tmp);
+        let written = create_new(&tmp, 0o600)
+            .and_then(|mut f| {
+                f.write_all(format!("{version}\n").as_bytes())?;
+                f.sync_all()
+            })
+            .and_then(|()| fs::rename(&tmp, &request))
+            .and_then(|()| state.sync());
+        if let Err(e) = written {
+            let _ = fs::remove_file(&tmp);
+            return Stored::Failed(format!(
+                "Mise à jour de l'agent impossible : demande non écrite ({e})."
+            ));
+        }
+        let cmd = Cmd {
+            label: "systemctl start ciphera-updater.service",
+            program: SYSTEMCTL,
+            args: vec!["start".into(), UPDATER_SERVICE.into()],
+            stdin: None,
+            timeout: COMMAND_TIMEOUT,
+            unit: None,
+        };
+        let ran = self.runner.run(&cmd);
+        // Demande encore la : l'updater ne l'a pas lue (autre mise a jour en
+        // cours, reprise seule...), rien n'a ete installe.
+        let unread = fs::remove_file(&request).is_ok();
+        match ran {
+            Ok(()) if unread => Stored::Failed(
+                "Mise à jour de l'agent non appliquée : demande non lue par l'updater \
+                 (voir journalctl -u ciphera-updater)."
+                    .into(),
+            ),
+            Ok(()) => Stored::Done,
+            Err(e) => Stored::Failed(format!(
+                "Mise à jour de l'agent en échec : {e} (voir journalctl -u ciphera-updater)."
+            )),
+        }
+    }
+
     /// `apt-get update` puis `apt-get -y upgrade`, ou `dnf -y upgrade`, dans
     /// des unites transitoires (le bac a sable de l'assistant interdit
     /// l'ecriture du systeme), [`COMMAND_TIMEOUT`] pour l'ensemble.
-    fn system_update(&self, pm: PackageManager) -> Result<(), String> {
+    fn system_update(&self, id: Uuid, pm: PackageManager) -> Result<(), String> {
         let deadline = Instant::now() + COMMAND_TIMEOUT;
         let left = || deadline.saturating_duration_since(Instant::now());
         let steps: Vec<(&'static str, Vec<&str>)> = match pm {
@@ -580,14 +687,14 @@ impl Helper<'_> {
             PackageManager::Apt => &["DEBIAN_FRONTEND=noninteractive"],
             PackageManager::Dnf => &[],
         };
-        for (label, argv) in steps {
+        for (n, (label, argv)) in steps.into_iter().enumerate() {
             let budget = left();
             if budget.is_zero() {
                 return Err(format!("{label} : délai de 30 min dépassé"));
             }
             let cmd = transient(
                 label,
-                "mise a jour du systeme",
+                &unit_name(id, &(n + 1).to_string()),
                 budget,
                 false,
                 env,
@@ -686,13 +793,37 @@ impl Helper<'_> {
                 return;
             }
         };
+        // Remise preparee AVANT chpasswd (dossier de root sur /run, fichier
+        // 0600 vide donne a l'agent) : si elle est impossible, le mot de
+        // passe root n'est pas change (jamais de console verrouillee par un
+        // mot de passe que personne ne connait).
+        let prepared =
+            ensure_root_dir(&p.secrets, 0o750, Some(p.agent_gid), p.root_uid).and_then(|dir| {
+                prepare_secret(&dir, id, p.agent_uid, p.agent_gid).map(|file| (dir, file))
+            });
+        let (secrets, mut handoff) = match prepared {
+            Ok(ready) => ready,
+            Err(e) => {
+                log.push(format!("{id} : remise du mot de passe impossible : {e}"));
+                self.finish(
+                    results,
+                    id,
+                    Stored::Failed(format!(
+                        "Mot de passe root inchangé : remise à l'agent impossible ({e})."
+                    )),
+                    log,
+                );
+                return;
+            }
+        };
+        let secret_path = secrets.base.join(id.to_string());
         let mut input = Zeroizing::new(Vec::with_capacity(PASSWORD_LEN + 6));
         input.extend_from_slice(b"root:");
         input.extend_from_slice(password.as_bytes());
         input.push(b'\n');
         let cmd = transient(
             "chpasswd",
-            "mot de passe root",
+            &unit_name(id, "pw"),
             SHORT_TIMEOUT,
             true,
             &[],
@@ -700,6 +831,8 @@ impl Helper<'_> {
             Some(input),
         );
         if let Err(e) = self.runner.run(&cmd) {
+            drop(handoff);
+            let _ = fs::remove_file(&secret_path);
             self.finish(
                 results,
                 id,
@@ -709,22 +842,20 @@ impl Helper<'_> {
             return;
         }
         log.push(format!("{id} : mot de passe root change"));
-        let handed =
-            ensure_root_dir(&p.secrets, 0o750, Some(p.agent_gid), p.root_uid).and_then(|dir| {
-                write_secret(&dir, id, &password, p.agent_uid, p.agent_gid).map(|()| dir)
-            });
+        let handed = handoff
+            .write_all(password.as_bytes())
+            .and_then(|()| handoff.sync_all());
+        drop(handoff);
         drop(password);
-        let secrets = match handed {
-            Ok(dir) => dir,
-            Err(e) => {
-                log.push(format!("{id} : mot de passe non remis : {e}"));
-                self.finish(results, id, Stored::Failed(PASSWORD_LOST.into()), log);
-                return;
-            }
-        };
+        if let Err(e) = handed {
+            let _ = fs::remove_file(&secret_path);
+            log.push(format!("{id} : mot de passe non remis : {e}"));
+            self.finish(results, id, Stored::Failed(PASSWORD_LOST.into()), log);
+            return;
+        }
         self.finish(results, id, Stored::RootPasswordInRun, log);
         let acked = wait_ack(requests, id, self.ack_wait);
-        let _ = fs::remove_file(secrets.base.join(id.to_string()));
+        let _ = fs::remove_file(&secret_path);
         if !acked {
             log.push(format!("{id} : mot de passe non lu par l'agent, efface"));
             self.finish(results, id, Stored::Failed(PASSWORD_LOST.into()), log);
@@ -743,13 +874,27 @@ fn op_kind(op: &ServerOp) -> &'static str {
     }
 }
 
-/// Commande dans une unite transitoire de systemd (`systemd-run --wait`) :
-/// lancee par PID 1, hors du bac a sable de l'assistant (ecriture du
-/// systeme), arretee par systemd apres `budget` (`RuntimeMaxSec=`), et par
-/// l'assistant (groupe de processus) s'il n'a pas rendu la main.
+/// Nom fixe de l'unite transitoire d'une etape d'une action :
+/// `ciphera-nodeop-<op_id>-<etape>.service` (op_id en forme canonique,
+/// etape choisie par l'assistant).
+fn unit_name(id: Uuid, step: &str) -> String {
+    format!("ciphera-nodeop-{id}-{step}.service")
+}
+
+/// Delai laisse a une unite transitoire pour s'arreter (SIGTERM, puis
+/// SIGKILL par systemd).
+const TRANSIENT_STOP_SECS: u64 = 90;
+
+/// Commande dans une unite transitoire de systemd (`systemd-run --wait`),
+/// nommee `unit` : lancee par PID 1, hors du bac a sable de l'assistant
+/// (ecriture du systeme), arretee par systemd apres `budget`
+/// (`RuntimeMaxSec=`) ; si le client `systemd-run` depasse ce delai,
+/// l'assistant arrete l'unite elle-meme (`systemctl stop`), et
+/// `ExecStopPost=` de ciphera-nodeop.service le fait si l'assistant est
+/// tue.
 fn transient(
     label: &'static str,
-    description: &str,
+    unit: &str,
     budget: Duration,
     pipe: bool,
     env: &[&str],
@@ -761,8 +906,10 @@ fn transient(
         "--quiet".to_string(),
         "--wait".into(),
         "--collect".into(),
-        format!("--description=Ciphera node-op : {description}"),
+        format!("--unit={unit}"),
+        format!("--description=Ciphera node-op : {label}"),
         format!("--property=RuntimeMaxSec={secs}"),
+        format!("--property=TimeoutStopSec={TRANSIENT_STOP_SECS}"),
     ];
     if pipe {
         args.push("--pipe".into());
@@ -776,6 +923,7 @@ fn transient(
         args,
         stdin,
         timeout: budget,
+        unit: Some(unit.to_string()),
     }
 }
 
@@ -793,12 +941,17 @@ fn generate_password() -> Result<Zeroizing<String>, String> {
     Ok(password)
 }
 
-fn write_secret(dir: &Pinned, id: Uuid, password: &str, uid: u32, gid: u32) -> io::Result<()> {
+/// Fichier de remise vide, 0600, donne a l'agent ; le mot de passe y est
+/// ecrit par le descripteur rendu, une fois `chpasswd` reussi.
+fn prepare_secret(dir: &Pinned, id: Uuid, uid: u32, gid: u32) -> io::Result<File> {
     let path = dir.base.join(id.to_string());
     let _ = fs::remove_file(&path);
-    let mut file = create_new(&path, 0o600)?;
-    chown_file(&file, Some(uid), Some(gid))?;
-    file.write_all(password.as_bytes())
+    let file = create_new(&path, 0o600)?;
+    if let Err(e) = chown_file(&file, Some(uid), Some(gid)) {
+        let _ = fs::remove_file(&path);
+        return Err(e);
+    }
+    Ok(file)
 }
 
 /// Marqueur root `node` : fichier ordinaire (jamais un lien) de root, dont
@@ -886,23 +1039,42 @@ pub fn valid_version(v: &str) -> bool {
             .all(|p| !p.is_empty() && p.len() <= 9 && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn read_os_release(path: &Path) -> Result<String, String> {
-    let read = |p: &Path| {
-        open_read(p)
-            .and_then(|f| read_capped(f, MAX_OS_RELEASE_BYTES))
-            .and_then(|b| String::from_utf8(b).map_err(|_| io::Error::other("pas du UTF-8")))
+/// `/etc/os-release`, ou `/usr/lib/os-release` s'il manque (os-release(5))
+/// ou s'il est le lien standard des distributions vers ce fichier
+/// ([`os_release_link_is_standard`]) ; aucun autre lien de `/etc` n'est
+/// suivi. `/usr/lib/os-release` peut lui-meme etre un lien (variantes de
+/// Fedora : `os.release.d/...`) : chemin entierement a root (`/usr`), il est
+/// suivi. Dans tous les cas, le fichier ouvert doit etre, sur son
+/// descripteur, un fichier ordinaire de root non modifiable par d'autres.
+fn read_os_release(p: &NodePaths) -> Result<String, String> {
+    let refused = |e: &dyn std::fmt::Display| {
+        format!("Distribution inconnue (os-release illisible : {e}) : refusé.")
     };
-    match read(path) {
-        Ok(t) => Ok(t),
-        Err(e) if e.kind() == io::ErrorKind::NotFound && path == Path::new("/etc/os-release") => {
-            read(Path::new("/usr/lib/os-release")).map_err(|e| {
-                format!("Distribution inconnue (os-release illisible : {e}) : refusé.")
-            })
+    let file = match fs::symlink_metadata(&p.os_release) {
+        Ok(m) if m.file_type().is_symlink() => {
+            let target = fs::read_link(&p.os_release).map_err(|e| refused(&e))?;
+            if !os_release_link_is_standard(&target) {
+                return Err(refused(
+                    &"lien vers un autre fichier que /usr/lib/os-release",
+                ));
+            }
+            open_read_following(&p.usr_os_release)
         }
-        Err(e) => Err(format!(
-            "Distribution inconnue (os-release illisible : {e}) : refusé."
-        )),
+        Ok(_) => open_read(&p.os_release),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => open_read_following(&p.usr_os_release),
+        Err(e) => return Err(refused(&e)),
     }
+    .map_err(|e| refused(&e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata().map_err(|e| refused(&e))?;
+        if meta.uid() != p.root_uid || meta.mode() & 0o022 != 0 {
+            return Err(refused(&"fichier hors de root ou modifiable par d'autres"));
+        }
+    }
+    let bytes = read_capped(file, MAX_OS_RELEASE_BYTES).map_err(|e| refused(&e))?;
+    String::from_utf8(bytes).map_err(|_| refused(&"pas du UTF-8"))
 }
 
 /// Gestionnaire de paquets d'apres `/etc/os-release`, lu strictement :
@@ -1148,6 +1320,26 @@ fn names(dir: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Noms bruts des entrees d'un dossier (non UTF-8 compris).
+fn raw_names(dir: &Path) -> Vec<std::ffi::OsString> {
+    fs::read_dir(dir)
+        .map(|rd| rd.filter_map(Result::ok).map(|e| e.file_name()).collect())
+        .unwrap_or_default()
+}
+
+/// Nom (non UTF-8) termine par `.json` : ce que voit le `PathExistsGlob`.
+fn os_name_ends_with_json(name: &std::ffi::OsStr) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        name.as_bytes().ends_with(b".json")
+    }
+    #[cfg(not(unix))]
+    {
+        name.to_string_lossy().ends_with(".json")
+    }
+}
+
 /// Dossier ouvert sans suivre de lien, proprietaire verifie sur le
 /// descripteur ; `base` (`/proc/self/fd/<n>` sous Unix) designe ce dossier
 /// meme s'il est ensuite deplace ou remplace.
@@ -1258,26 +1450,60 @@ fn sweep(requests: &Pinned, results: &Pinned, log: &mut Vec<String>) {
     }
 }
 
+/// Rejets : retire ceux de plus de [`REJECT_TTL`] (ou au nom illisible),
+/// puis les plus anciens au-dela de [`MAX_REJECTS`] ; dossiers compris.
 fn prune_rejects(rejects: &Pinned) {
-    let mut all = names(&rejects.base);
-    all.sort();
-    let excess = all.len().saturating_sub(MAX_REJECTS);
-    for name in all.into_iter().take(excess) {
-        let _ = fs::remove_file(rejects.base.join(name));
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut kept = Vec::new();
+    for raw in raw_names(&rejects.base) {
+        let secs = raw
+            .to_str()
+            .and_then(|n| n.get(..12))
+            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<u64>().ok());
+        match secs {
+            Some(s) if now.saturating_sub(s) <= REJECT_TTL.as_secs() => kept.push(raw),
+            _ => remove_entry(&rejects.base.join(&raw)),
+        }
+    }
+    kept.sort();
+    let excess = kept.len().saturating_sub(MAX_REJECTS);
+    for raw in kept.into_iter().take(excess) {
+        remove_entry(&rejects.base.join(raw));
+    }
+}
+
+/// Retire un fichier, un lien ou un dossier entier (sans suivre de lien).
+fn remove_entry(path: &Path) {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => {
+            let _ = fs::remove_dir_all(path);
+        }
+        Ok(_) => {
+            let _ = fs::remove_file(path);
+        }
+        Err(_) => {}
     }
 }
 
 /// Deplace une demande dans les rejets sous un nom choisi par root (sinon
 /// la retire) : le .path ne la revoit plus.
-fn reject(requests: &Pinned, name: &str, rejects: &Pinned, log: &mut Vec<String>) {
+fn reject(
+    requests: &Pinned,
+    name: impl AsRef<std::ffi::OsStr>,
+    rejects: &Pinned,
+    log: &mut Vec<String>,
+) {
     let secs = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let dest = rejects.base.join(format!("{secs:012}-{}", Uuid::new_v4()));
-    let from = requests.base.join(name);
+    let from = requests.base.join(name.as_ref());
     if let Err(e) = fs::rename(&from, &dest) {
         log.push(format!("rejet non deplace ({e}) : retire"));
-        let _ = fs::remove_file(&from);
+        remove_entry(&from);
     }
 }
 
@@ -1361,6 +1587,23 @@ fn open_read(path: &Path) -> io::Result<File> {
     }
 }
 
+/// Ouvre en lecture en suivant les liens (chemins entierement a root
+/// seulement), sans bloquer ; fichier ordinaire exige sur le descripteur.
+fn open_read_following(path: &Path) -> io::Result<File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("pas un fichier ordinaire"));
+    }
+    Ok(file)
+}
+
 fn read_capped(file: File, cap: u64) -> io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     file.take(cap + 1).read_to_end(&mut buf)?;
@@ -1381,7 +1624,9 @@ fn chown_file(file: &File, uid: Option<u32>, gid: Option<u32>) -> io::Result<()>
 
 /// Executeur de production : programme absolu, environnement vide (`PATH`
 /// fixe), dossier `/`, chef de son propre groupe de processus ; apres
-/// `timeout`, SIGKILL au groupe. Sorties vers le journal de l'unite.
+/// `timeout`, SIGKILL au groupe puis, si [`Cmd::unit`] est donne,
+/// `systemctl stop` de l'unite transitoire. Sorties vers le journal de
+/// l'unite.
 pub struct SystemRunner;
 
 impl Runner for SystemRunner {
@@ -1433,6 +1678,7 @@ fn run_system(cmd: &Cmd) -> Result<(), String> {
             Ok(None) if Instant::now() >= deadline => {
                 kill_group(&child);
                 let _ = child.wait();
+                stop_unit(cmd);
                 return Err(format!(
                     "{label} : delai de {} s depasse, arrete",
                     cmd.timeout.as_secs()
@@ -1442,9 +1688,28 @@ fn run_system(cmd: &Cmd) -> Result<(), String> {
             Err(e) => {
                 kill_group(&child);
                 let _ = child.wait();
+                stop_unit(cmd);
                 return Err(format!("{label} : {e}"));
             }
         }
+    }
+}
+
+/// Unite transitoire : tuer le client `systemd-run` ne l'arrete pas ; on
+/// l'arrete par son nom fixe (argv fixe, sans shell).
+#[cfg(unix)]
+fn stop_unit(cmd: &Cmd) {
+    use std::process::{Command, Stdio};
+    let Some(unit) = &cmd.unit else { return };
+    let stopped = Command::new(SYSTEMCTL)
+        .args(["stop", "--", unit.as_str()])
+        .env_clear()
+        .env("PATH", CHILD_PATH)
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .status();
+    if !stopped.is_ok_and(|s| s.success()) {
+        eprintln!("ciphera-agent node-op : arret de {unit} impossible");
     }
 }
 
@@ -1492,7 +1757,9 @@ pub fn cli_main(args: &[String]) -> Option<i32> {
     for line in &report.log {
         eprintln!("ciphera-agent node-op : {line}");
     }
-    if report.handled.is_some()
+    // Intervalle minimal aussi apres des rejets : un flot de noms invalides
+    // ne fait pas tourner le .path a pleine vitesse.
+    if (report.handled.is_some() || report.rejected > 0)
         && let Some(rest) = MIN_PASS_INTERVAL.checked_sub(started.elapsed())
     {
         std::thread::sleep(rest);

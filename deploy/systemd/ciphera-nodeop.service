@@ -3,7 +3,9 @@
 # demande de l'agent, une demande par passage (5 s au moins entre deux).
 # Seulement des actions typees, a arguments fixes : redemarrage, mise a jour
 # du systeme (apt ou dnf selon /etc/os-release), mise a jour de l'agent
-# (ciphera-cli updater, role noeud), cles SSH de secours (bloc Ciphera de
+# (demande /var/lib/ciphera-updater/node-request, puis systemctl start
+# ciphera-updater.service : la mise a jour tourne dans le bac a sable de
+# l'updater, jamais en root complet), cles SSH de secours (bloc Ciphera de
 # /root/.ssh/authorized_keys), mot de passe root (chpasswd). Rien d'autre
 # n'est execute ; refus de tout si le marqueur root /etc/ciphera-updater/role
 # n'est pas `node` (jamais d'apres agent.env, que l'agent peut ecrire).
@@ -27,6 +29,10 @@ ExecStart=/usr/local/bin/ciphera-agent node-op
 # l'accuse de l'agent.
 TimeoutStartSec=40min
 UMask=0077
+# Unites transitoires de l'assistant (ciphera-nodeop-<op_id>-<etape>.service,
+# lancees par PID 1) : un arret de l'assistant (delai depasse, systemctl
+# stop) les arrete aussi ; sinon elles survivraient a l'assistant.
+ExecStopPost=-/usr/bin/systemctl stop ciphera-nodeop-*.service
 
 # NoNewPrivileges garde : ni chpasswd ni le gestionnaire de paquets ne
 # tournent dans ce bac a sable. Ils sont lances avec arguments fixes dans
@@ -41,6 +47,9 @@ ReadWritePaths=-/var/lib/ciphera-agent
 ReadWritePaths=-/run/ciphera-agent
 # Cles SSH de secours de root (cree en 0700 par install.sh --join).
 ReadWritePaths=-/root/.ssh
+# Demande de mise a jour du noeud pour l'updater (dossier root 0700 cree par
+# install.sh --join et par StateDirectory= de ciphera-updater.service).
+ReadWritePaths=-/var/lib/ciphera-updater
 ProtectHome=read-only
 PrivateTmp=yes
 PrivateDevices=yes
