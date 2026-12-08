@@ -21,6 +21,16 @@
 //! `ciphera admin setup-token` : nouveau lien de l'assistant d'installation
 //! (24 heures) tant qu'aucun compte n'existe (premier lien expire ou perdu).
 //!
+//! `ciphera admin create-join-token --name <nom>` : jeton de jonction d'un
+//! serveur distant (1 h, usage unique), memes controles et meme jeton que
+//! la route du panneau (`agents::enroll`) ; seule la chaine `cj1_...` est
+//! rendue, pour `install.sh --join`. Audite `server.join_token.create.cli`,
+//! sans acteur ni jeton.
+//!
+//! `ciphera admin list-servers` : serveurs enregistres (local, distants,
+//! revoques) avec ce que la base sait de leur lien ; l'etat en ligne est
+//! dans la memoire du service, donc dans le panneau seulement.
+//!
 //! `ciphera admin revoke-agent <id>` : revoque un serveur (`revoked_at`,
 //! definitif). Le service ferme sa connexion en quelques secondes
 //! (`agents::transport::watch_revocations`, qui appelle
@@ -35,6 +45,7 @@ use shared::ids::ServerId;
 use sqlx::PgPool;
 use zeroize::Zeroizing;
 
+use crate::agents::enroll;
 use crate::connectors::github::{self, app::GithubClient};
 use crate::domain::domains::panel::{self, PanelSwitch};
 use crate::http::password_reset::{self, Origin, audit};
@@ -379,4 +390,180 @@ pub async fn revoke_agent(db: &PgPool, id: ServerId) -> Result<AgentRevoke, Admi
     .map_err(database)?;
     tx.commit().await.map_err(database)?;
     Ok(AgentRevoke::Revoked)
+}
+
+/// Jeton de jonction cree par `create-join-token`. `Debug` ne montre pas
+/// la chaine.
+pub struct CliJoinToken {
+    /// Chaine `cj1_...` a passer a `install.sh --join` (contient le jeton).
+    pub join: Zeroizing<String>,
+    pub server_id: ServerId,
+    /// Echeance, RFC 3339 (UTC).
+    pub expires_at: String,
+}
+
+impl fmt::Debug for CliJoinToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CliJoinToken")
+            .field("join", &"<masquee>")
+            .field("server_id", &self.server_id)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// Cree un jeton de jonction pour le serveur `raw_name`, comme la route
+/// `POST /api/servers/join-tokens` (nom, lien et IP annoncee, epingle du
+/// panneau, puis sous verrou : purge, nom libre, plafond, insertion,
+/// audit), sans compte ni confirmation : la commande est reservee a root
+/// sur la machine du plan de controle. `cfg` : configuration du service,
+/// IP publique comprise.
+pub async fn create_join_token(
+    db: &PgPool,
+    cfg: &Config,
+    raw_name: &str,
+) -> Result<CliJoinToken, AdminError> {
+    let name =
+        enroll::clean_server_name(raw_name).map_err(|e| AdminError(e.explanation().into()))?;
+    let public_ip = enroll::check_link(cfg).map_err(|r| AdminError(r.explanation().into()))?;
+    let pin = enroll::panel_pin(&cfg.config_dir)
+        .map_err(|e| AdminError(format!("certificat du panneau : {e}")))?;
+    let mut tx = db.begin().await.map_err(database)?;
+    enroll::lock(&mut tx).await.map_err(database)?;
+    enroll::purge(&mut tx).await.map_err(database)?;
+    if let Some(refusal) = enroll::creation_refusal(&mut tx, &name)
+        .await
+        .map_err(database)?
+    {
+        return Err(AdminError(refusal.explanation().into()));
+    }
+    let token =
+        enroll::generate().map_err(|e| AdminError(format!("generateur aleatoire : {e}")))?;
+    let created = enroll::insert(&mut tx, &name, &token, None)
+        .await
+        .map_err(database)?;
+    enroll::audit_creation(
+        &mut tx,
+        None,
+        "server.join_token.create.cli",
+        &name,
+        &created,
+    )
+    .await
+    .map_err(database)?;
+    tx.commit().await.map_err(database)?;
+    let join = Zeroizing::new(enroll::join_string(
+        &enroll::panel_url(public_ip, cfg.panel_port),
+        &pin,
+        &token,
+    ));
+    Ok(CliJoinToken {
+        join,
+        server_id: created.server_id,
+        expires_at: created.expires_at,
+    })
+}
+
+/// Serveur liste par `list-servers`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerRow {
+    pub id: uuid::Uuid,
+    pub name: String,
+    /// `local` ou `remote`.
+    pub kind: String,
+    /// `control` ou `node`.
+    pub role: String,
+    pub revoked: bool,
+    /// Adresse distante de la derniere connexion au lien.
+    pub address: Option<String>,
+    /// Version de l'agent (informations du noeud, donnee de l'agent).
+    pub agent_version: Option<String>,
+    /// Derniere connexion ou deconnexion observee, RFC 3339 (UTC).
+    pub last_seen_at: Option<String>,
+}
+
+/// Serveurs : local d'abord, puis par date d'ajout.
+pub async fn list_servers(db: &PgPool) -> Result<Vec<ServerRow>, AdminError> {
+    type Row = (
+        uuid::Uuid,
+        String,
+        String,
+        String,
+        bool,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT id, name, kind, role, revoked_at IS NOT NULL, address, agent_version, \
+                to_char(last_seen_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
+         FROM servers ORDER BY kind = 'local' DESC, created_at, name, id",
+    )
+    .fetch_all(db)
+    .await
+    .map_err(database)?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(id, name, kind, role, revoked, address, agent_version, last_seen_at)| ServerRow {
+                id,
+                name,
+                kind,
+                role,
+                revoked,
+                address,
+                agent_version,
+                last_seen_at,
+            },
+        )
+        .collect())
+}
+
+/// Tableau de `list-servers` : une ligne d'en-tete puis une ligne par
+/// serveur, colonnes separees par des tabulations (`ID NOM TYPE ROLE ETAT
+/// ADRESSE AGENT DERNIER_CONTACT`). ETAT : `revoque`, `en_attente` (jamais
+/// connecte au lien) ou `vu` (connecte au moins une fois). Champ vide :
+/// `-` ; caracteres de controle et espaces d'un champ (donnees de l'agent
+/// comprises) remplaces par `?`, pour qu'une valeur ne casse ni une ligne
+/// ni une colonne.
+pub fn render_servers(rows: &[ServerRow]) -> String {
+    fn cell(value: Option<&str>) -> String {
+        match value {
+            None | Some("") => "-".into(),
+            Some(v) => v
+                .chars()
+                .map(|c| {
+                    if c.is_control() || c.is_whitespace() {
+                        '?'
+                    } else {
+                        c
+                    }
+                })
+                .collect(),
+        }
+    }
+    let mut out = String::from("ID\tNOM\tTYPE\tROLE\tETAT\tADRESSE\tAGENT\tDERNIER_CONTACT\n");
+    for r in rows {
+        let state = if r.revoked {
+            "revoque"
+        } else if r.address.is_none() {
+            "en_attente"
+        } else {
+            "vu"
+        };
+        let id = r.id.to_string();
+        let fields = [
+            cell(Some(&id)),
+            cell(Some(&r.name)),
+            cell(Some(&r.kind)),
+            cell(Some(&r.role)),
+            state.to_string(),
+            cell(r.address.as_deref()),
+            cell(r.agent_version.as_deref()),
+            cell(r.last_seen_at.as_deref()),
+        ];
+        out.push_str(&fields.join("\t"));
+        out.push('\n');
+    }
+    out
 }

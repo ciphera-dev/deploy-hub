@@ -58,6 +58,26 @@ USERNS_RESTRICT=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
 # Comptes systeme : plan de controle, proxy, agent, conteneurs PostgreSQL
 # et BuildKit.
 USERS='ciphera ciphera-proxy ciphera-agent ciphera-postgres ciphera-build'
+# Serveur distant (noeud, `--join`) : agent, proxy et updater seulement ;
+# ni plan de controle (ciphera.service, `ciphera init`), ni signataire de la
+# CA (ciphera-certsign.*), ni compte ciphera ni ciphera-postgres. Dossiers
+# des sockets sans PostgreSQL (ciphera-node.tmpfiles.conf, installe sous le
+# meme nom que celui du plan de controle). Les unites ciphera-nodeop.*
+# (assistant root du noeud) s'ajouteront ici avec leur livraison.
+NODE_BINARIES='ciphera-agent ciphera-proxy ciphera-cli'
+NODE_UNITS='ciphera-proxy.socket ciphera-proxy.service ciphera-agent.service ciphera-updater.service ciphera-updater.path ciphera-updater-recover.service ciphera-egress-check.service ciphera-egress-check.timer'
+NODE_TMPFILES=ciphera-node.tmpfiles.conf
+NODE_USERS='ciphera-proxy ciphera-agent ciphera-build'
+# Identite de l'agent (cle, certificat, CA, agent.env ecrits par
+# `ciphera-agent join`) et son compte.
+AGENT_DIR=/etc/ciphera-agent
+AGENT_ACCOUNT=ciphera-agent
+# Role de la machine pour les composants root (updater, reparation par
+# install.sh) : `node` sur un serveur distant, absent sur le plan de
+# controle. Jamais lu dans agent.env, que le compte de l'agent peut ecrire.
+NODE_ROLE_FILE=$UPDATER_CONFIG_DIR/role
+# Longueur maximale d'une chaine de jonction (shared::join::MAX_JOIN_STRING_LEN).
+JOIN_MAX_LEN=512
 # Compte de buildkitd rootless et sa plage de sous-uids/sous-gids.
 BUILD_ACCOUNT=ciphera-build
 SUBID_MIN=100000
@@ -522,6 +542,10 @@ Usage : install.sh [options]
   --public-ip IP       adresse IP publique du serveur (defaut : detectee)
   --non-interactive    aucune question ; Docker n'est installe qu'avec --install-docker
   --install-docker     installe Docker Engine (paquet de la distribution) s'il manque
+  --join CHAINE        ajoute ce serveur a une instance existante (serveur distant) :
+                       chaine cj1_... affichee par le panneau (Serveurs > Ajouter) ou
+                       par `sudo ciphera admin create-join-token --name <nom>` ; usage
+                       unique, valable 1 h ; refuse si Ciphera est deja installe ici
   --tools-manifest CIBLE
                        affiche les outils tiers epingles pour CIBLE et s'arrete
                        (construction des releases, install/package.sh)
@@ -560,6 +584,8 @@ parse_args() {
 	interactive=yes
 	install_docker=no
 	manifest_target=
+	join_given=no
+	join_string=
 	while [ "$#" -gt 0 ]; do
 		case "$1" in
 		--version)
@@ -580,6 +606,14 @@ parse_args() {
 			install_docker=yes
 			shift
 			;;
+		--join)
+			# La chaine ne doit apparaitre dans aucune trace (sh -x).
+			case $- in *x*) set +x ;; esac
+			[ "$#" -ge 2 ] || die "--join attend une chaine de jonction (cj1_...)"
+			join_given=yes
+			join_string=$2
+			shift 2
+			;;
 		--tools-manifest)
 			[ "$#" -ge 2 ] || die "--tools-manifest attend une cible"
 			manifest_target=$2
@@ -596,10 +630,28 @@ parse_args() {
 	if [ -n "$public_ip" ]; then
 		check_ip "$public_ip"
 	fi
+	if [ "$join_given" = yes ]; then
+		[ -z "$public_ip" ] || die "--public-ip est sans objet avec --join (adresse du panneau dans la chaine)"
+		check_join_string
+	fi
 	case "${CIPHERA_APP_EGRESS_DENY_PRIVATE:-}" in
 	'' | 0 | 1) ;;
 	*) die "CIPHERA_APP_EGRESS_DENY_PRIVATE : 0 ou 1 attendu" ;;
 	esac
+}
+
+# Forme de la chaine de jonction (le contenu, jamais affiche, est verifie
+# par `ciphera-agent join`) : prefixe cj1_, base64 URL, longueur bornee.
+check_join_string() {
+	case "$join_string" in
+	cj1_?*) ;;
+	*) die "chaine de jonction invalide : attendu cj1_..., a recopier en entier depuis le panneau" ;;
+	esac
+	case "${join_string#cj1_}" in
+	*[!A-Za-z0-9_-]*) die "chaine de jonction invalide (caractere interdit) : la recopier en entier depuis le panneau" ;;
+	esac
+	[ "${#join_string}" -le "$JOIN_MAX_LEN" ] ||
+		die "chaine de jonction invalide (plus de $JOIN_MAX_LEN caracteres)"
 }
 
 # >>> mode-test
@@ -963,11 +1015,16 @@ setup_docker() {
 	warn "ciphera-agent est installe mais ne sera demarre qu'avec Docker."
 }
 
-install_files() {
+install_binaries() {
 	for b in $BINARIES; do
 		install -m 0755 -o root -g root "$pkg_dir/bin/$b" "$BIN_DIR/.$b.new"
 		mv -f "$BIN_DIR/.$b.new" "$BIN_DIR/$b"
 	done
+}
+
+# Tout sauf les binaires (install_binaries, avant) : outils, images
+# epinglees, version, unites, dossiers des sockets, reglages root.
+install_files() {
 	install -d -m 0755 "$SHARE_DIR/containers"
 	install -d -m 0755 "$TOOLS_DIR"
 	while read -r _name _version _sum _path _member dest; do
@@ -1043,6 +1100,59 @@ write_updater_config() {
 	fi
 	chown root:root "$UPDATER_CONFIG_DIR/updater.env"
 	chmod 0600 "$UPDATER_CONFIG_DIR/updater.env"
+}
+
+# Enrolement du serveur distant aupres du panneau (`ciphera-agent join`,
+# binaire verifie et deja installe, comptes deja crees). La chaine ne passe
+# ni en argument, ni dans l'environnement, ni dans le journal : elle est
+# ecrite (printf, commande interne du shell) dans un fichier 0600 d'un
+# dossier root 0700, lu par --join-file, puis efface aussitot, que
+# l'enrolement reussisse ou non ; le piege EXIT l'efface aussi si
+# l'installation est interrompue. L'identite doit ensuite appartenir au
+# compte de l'agent : `ciphera-agent join` ne fait qu'avertir s'il n'a pas
+# pu la lui donner, ici c'est un echec.
+join_node() {
+	join_dir=$(mktemp -d) || die "dossier temporaire impossible"
+	chmod 0700 "$join_dir"
+	if ! (umask 077 && printf '%s\n' "$join_string" >"$join_dir/join"); then
+		die "ecriture de la chaine de jonction impossible"
+	fi
+	join_string=
+	say "enrolement aupres du panneau (ciphera-agent join)"
+	join_rc=0
+	CIPHERA_AGENT_DIR=$AGENT_DIR "$BIN_DIR/ciphera-agent" join --join-file "$join_dir/join" || join_rc=$?
+	rm -rf "$join_dir"
+	join_dir=
+	[ "$join_rc" -eq 0 ] ||
+		die "enrolement impossible (ciphera-agent join, code $join_rc ; cause ci-dessus). Avec une chaine encore valable, relancer la meme commande ; sinon en creer une nouvelle dans le panneau"
+	# Enrole : marqueur pose d'abord, pour qu'une relance sans --join
+	# reprenne ce noeud (et non un plan de controle) si la suite echoue.
+	write_node_role
+	check_agent_identity
+}
+
+# Identite ecrite par `ciphera-agent join` : dossier et fichiers au compte
+# de l'agent (qui les lit sous ce compte), aucun lien symbolique, cle en 0600.
+check_agent_identity() {
+	for f in "$AGENT_DIR" "$AGENT_DIR/agent.key" "$AGENT_DIR/agent.crt" "$AGENT_DIR/ca.crt" "$AGENT_DIR/agent.env"; do
+		if [ -L "$f" ] || [ ! -e "$f" ]; then
+			die "$f absent ou lien symbolique apres ciphera-agent join : identite inutilisable"
+		fi
+		[ "$(stat -c %U "$f")" = "$AGENT_ACCOUNT" ] ||
+			die "$f n'appartient pas a $AGENT_ACCOUNT apres ciphera-agent join : l'agent ne pourrait pas le lire (chown -R $AGENT_ACCOUNT:$AGENT_ACCOUNT $AGENT_DIR, puis relancer install.sh)"
+	done
+	[ "$(stat -c %a "$AGENT_DIR/agent.key")" = 600 ] ||
+		die "$AGENT_DIR/agent.key n'est pas en 0600 apres ciphera-agent join"
+}
+
+# Marqueur de noeud (root 0644 dans le dossier root de l'updater), pose
+# par renommage une fois l'enrolement reussi.
+write_node_role() {
+	install -d -m 0755 -o root -g root "$UPDATER_CONFIG_DIR"
+	printf 'node\n' >"$UPDATER_CONFIG_DIR/.role.new"
+	chown root:root "$UPDATER_CONFIG_DIR/.role.new"
+	chmod 0644 "$UPDATER_CONFIG_DIR/.role.new"
+	mv -f "$UPDATER_CONFIG_DIR/.role.new" "$NODE_ROLE_FILE"
 }
 
 # Variante du profil de buildkitd pour l'apparmor_parser de la machine :
@@ -1237,6 +1347,57 @@ check_existing_install() {
 	say "Ciphera $installed deja installe : reparation (fichiers reinstalles, services relances)"
 }
 
+# Role de la machine : serveur distant (noeud) avec --join, ou quand le
+# marqueur root d'un noeud deja enrole est present (reparation, ou
+# reinstallation apres uninstall.sh sans --purge) ; plan de controle sinon.
+# En mode noeud, binaires, unites, dossiers des sockets et comptes sont ceux
+# du noeud.
+select_mode() {
+	node=no
+	if [ "$join_given" = yes ]; then
+		refuse_join_if_installed
+		node=yes
+	elif node_marker_present; then
+		if [ -e "$CONFIG_DIR" ] || [ -L "$CONFIG_DIR" ]; then
+			die "$NODE_ROLE_FILE (serveur distant) et $CONFIG_DIR (plan de controle) presents ensemble : installation incoherente, a examiner (sudo sh uninstall.sh --purge efface tout)"
+		fi
+		regular_file "$AGENT_DIR/agent.crt" ||
+			die "serveur distant sans identite ($AGENT_DIR/agent.crt absent) : sudo sh uninstall.sh --purge, puis install.sh --join avec une nouvelle chaine"
+		node=yes
+		say "serveur distant deja enrole : installation en mode noeud"
+	fi
+	if [ "$node" = yes ]; then
+		BINARIES=$NODE_BINARIES
+		UNITS=$NODE_UNITS
+		TMPFILES=$NODE_TMPFILES
+		USERS=$NODE_USERS
+	fi
+}
+
+# Marqueur de noeud present et valable (fichier ordinaire de root, contenu
+# `node`) ; un marqueur d'une autre forme arrete l'installation.
+node_marker_present() {
+	[ -e "$NODE_ROLE_FILE" ] || [ -L "$NODE_ROLE_FILE" ] || return 1
+	if regular_file "$NODE_ROLE_FILE" && [ "$(stat -c %u "$NODE_ROLE_FILE")" = 0 ] &&
+		[ "$(head -n 1 "$NODE_ROLE_FILE")" = node ]; then
+		return 0
+	fi
+	die "$NODE_ROLE_FILE inattendu (fichier de root contenant node attendu) : a corriger ou a retirer"
+}
+
+# --join seulement sur une machine sans Ciphera : ni installation (version,
+# marqueur de noeud), ni plan de controle (meme desinstalle sans --purge),
+# ni identite d'agent deja enrolee. Une cle gardee par un enrolement
+# interrompu (agent.key sans agent.crt) n'empeche pas de relancer avec la
+# meme chaine : `ciphera-agent join` la reprend.
+refuse_join_if_installed() {
+	for p in "$SHARE_DIR/VERSION" "$NODE_ROLE_FILE" "$CONFIG_DIR" "$AGENT_DIR/agent.crt"; do
+		if [ -e "$p" ] || [ -L "$p" ]; then
+			die "Ciphera est deja installe sur cette machine ($p present) : --join refuse. Pour en faire un serveur distant : sudo sh uninstall.sh --purge (efface tout, donnees comprises), puis relancer avec une nouvelle chaine"
+		fi
+	done
+}
+
 # Reparation : verrou de l'updater tenu jusqu'a la fin (aucune mise a jour
 # lancee par le panneau pendant le remplacement des fichiers). Puis version
 # et journal relus : une mise a jour a pu passer pendant les telechargements.
@@ -1271,7 +1432,9 @@ recheck_existing_install() {
 # telechargement des archives. Un compte absent est cree puis verifie de
 # meme pendant l'installation.
 preflight_checks() {
-	check_postgres_account
+	if [ "$node" = no ]; then
+		check_postgres_account
+	fi
 	if id -u "$BUILD_ACCOUNT" >/dev/null 2>&1; then
 		check_build_account
 		check_subids
@@ -1537,7 +1700,38 @@ start_services() {
 	fi
 }
 
+# Serveur distant : proxy et agent (sans Docker, active mais non demarre,
+# comme sur le plan de controle), reprise des mises a jour interrompues et
+# filtrage de sortie. ciphera-updater.path n'est pas active : aucune
+# demande de mise a jour n'est deposee sur un noeud (/var/lib/ciphera est
+# celui du plan de controle).
+start_node_services() {
+	systemctl enable --now ciphera-proxy.socket ||
+		die "creation du socket de pilotage du proxy impossible (journalctl -u ciphera-proxy.socket)"
+	systemctl enable --now ciphera-proxy.service ||
+		die "demarrage du proxy impossible (journalctl -u ciphera-proxy)"
+	if [ "$have_docker" = yes ]; then
+		systemctl enable --now ciphera-agent.service || die "demarrage de ciphera-agent impossible (journalctl -u ciphera-agent)"
+	else
+		systemctl enable ciphera-agent.service
+	fi
+	systemctl enable ciphera-updater-recover.service ||
+		die "activation de ciphera-updater-recover.service impossible"
+	systemctl enable --now ciphera-egress-check.timer ||
+		die "activation de ciphera-egress-check.timer impossible (journalctl -u ciphera-egress-check)"
+	if [ "$repair" = yes ]; then
+		if [ "$have_docker" = yes ]; then
+			systemctl restart ciphera-proxy.service ciphera-agent.service ||
+				die "relance des services impossible (journalctl -u ciphera-agent -u ciphera-proxy)"
+		else
+			systemctl restart ciphera-proxy.service ||
+				die "relance du proxy impossible (journalctl -u ciphera-proxy)"
+		fi
+	fi
+}
+
 main() {
+	join_dir=
 	parse_args "$@"
 	if [ -n "$manifest_target" ]; then
 		tools_manifest "$manifest_target"
@@ -1551,12 +1745,13 @@ main() {
 	ui_step_begin 1 'Vérification du système' 'Verification du systeme'
 	detect_platform
 	require_tools
+	select_mode
 	check_existing_install
 	preflight_checks
 	ui_step_end
 
 	tmp=$(mktemp -d)
-	trap 'ui_on_exit "$?"; rm -rf "$tmp"' EXIT
+	trap 'ui_on_exit "$?"; rm -rf "$tmp"; [ -z "$join_dir" ] || rm -rf "$join_dir"' EXIT
 	trap 'exit 1' HUP INT TERM
 
 	ui_step_begin 2 'Téléchargement et vérification des signatures' 'Telechargement et verification des signatures'
@@ -1571,7 +1766,9 @@ main() {
 	for u in $USERS; do
 		ensure_user "$u"
 	done
-	check_postgres_account
+	if [ "$node" = no ]; then
+		check_postgres_account
+	fi
 	check_build_account
 	ensure_subids
 	setup_docker
@@ -1585,15 +1782,33 @@ main() {
 	ui_step_end
 
 	ui_step_begin 4 'Installation de Ciphera' 'Installation de Ciphera'
+	install_binaries
+	if [ "$join_given" = yes ]; then
+		join_node
+	elif [ "$node" = yes ]; then
+		check_agent_identity
+	fi
 	install_files
-	init_instance
-	harden_config_dir
-	protect_env_file
+	if [ "$node" = no ]; then
+		init_instance
+		harden_config_dir
+		protect_env_file
+	fi
 	ui_step_end
 
 	ui_step_begin 5 'Démarrage des services' 'Demarrage des services'
-	start_services
+	if [ "$node" = yes ]; then
+		start_node_services
+	else
+		start_services
+	fi
 	ui_step_end
+
+	if [ "$node" = yes ]; then
+		ui_finish "$version" "" ""
+		say "serveur distant enrole : il apparait dans le panneau (Serveurs) des que l'agent est connecte"
+		return 0
+	fi
 
 	# Instance deja initialisee (pas de rapport) : adresse du panneau
 	# rappelee en mode riche.

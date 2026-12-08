@@ -9,6 +9,10 @@
 # (/var/lib/ciphera*, dont l'etat de BuildKit /var/lib/ciphera-buildkit,
 # volume Docker ciphera-postgres-data) et les comptes (avec la plage de
 # sous-uids/sous-gids de ciphera-build) sont conserves, sauf avec --purge.
+# Serveur distant (installe par install.sh --join, marqueur
+# /etc/ciphera-updater/role) : memes etapes ; son identite d'agent est
+# conservee sans --purge (install.sh sans --join le remet en service), et
+# rappel est fait de le revoquer dans le panneau s'il ne doit pas revenir.
 #
 #   sudo sh uninstall.sh [--purge]
 set -eu
@@ -22,6 +26,10 @@ BINARIES='ciphera ciphera-agent ciphera-proxy ciphera-cli'
 UNITS='ciphera-certsign.path ciphera-certsign.service ciphera-egress-check.timer ciphera-egress-check.service ciphera-updater.path ciphera-updater.service ciphera-updater-recover.service ciphera-agent.service ciphera-proxy.service ciphera-proxy.socket ciphera.service'
 USERS='ciphera ciphera-proxy ciphera-agent ciphera-postgres ciphera-build'
 TMPFILES_DEST=/etc/tmpfiles.d/ciphera.conf
+# Marqueur root d'un serveur distant (install.sh --join) et identite de
+# son agent.
+NODE_ROLE_FILE=/etc/ciphera-updater/role
+AGENT_CERT=/etc/ciphera-agent/agent.crt
 APPARMOR_DEST=/etc/apparmor.d/ciphera-buildkitd
 MANAGED=label=dev.ciphera.managed=true
 # Conteneurs d'infrastructure : PostgreSQL (nom fixe, sans etiquette de role)
@@ -40,6 +48,24 @@ say() {
 die() {
 	printf 'ciphera : erreur : %s\n' "$*" >&2
 	exit 1
+}
+
+# Serveur distant : marqueur de root, fichier ordinaire contenant `node`.
+is_node() {
+	[ -f "$NODE_ROLE_FILE" ] && [ ! -L "$NODE_ROLE_FILE" ] &&
+		[ "$(stat -c %u "$NODE_ROLE_FILE" 2>/dev/null)" = 0 ] &&
+		[ "$(head -n 1 "$NODE_ROLE_FILE" 2>/dev/null)" = node ]
+}
+
+# Identifiant du serveur (SAN urn:ciphera:agent:<id> du certificat de
+# l'agent), vide sans openssl ou sans certificat lisible.
+node_server_id() {
+	command -v openssl >/dev/null 2>&1 || return 0
+	if [ ! -f "$AGENT_CERT" ] || [ -L "$AGENT_CERT" ]; then
+		return 0
+	fi
+	openssl x509 -in "$AGENT_CERT" -noout -ext subjectAltName 2>/dev/null |
+		grep -o 'urn:ciphera:agent:[0-9a-f-]*' | head -n 1 | sed 's/^urn:ciphera:agent://' || true
 }
 
 # Conteneurs geres, services deja arretes (aucun n'est relance) : arret
@@ -102,6 +128,12 @@ main() {
 		shift
 	done
 	[ "$(id -u)" -eq 0 ] || die "droits root requis : sudo sh uninstall.sh"
+	node=no
+	server_id=
+	if is_node; then
+		node=yes
+		server_id=$(node_server_id)
+	fi
 
 	# Unites du registre (install.sh et ciphera-cli updater) en plus de la
 	# liste de cette version : celles ajoutees par une mise a jour.
@@ -200,6 +232,12 @@ main() {
 		say "secrets, donnees (volumes Docker et etat de BuildKit compris) et comptes (plages de ciphera-build comprises) supprimes"
 	else
 		say "conserves : /etc/ciphera et /etc/ciphera-agent (secrets), /etc/ciphera-updater, /etc/ciphera-egress, /var/lib/ciphera* (dont l'etat de BuildKit), sauvegardes /var/backups/ciphera, volume Docker de PostgreSQL, comptes, journal d'installation /var/log/ciphera (--purge pour tout supprimer)"
+	fi
+	if [ "$node" = yes ]; then
+		if [ "$purge" = no ]; then
+			say "serveur distant : identite de l'agent conservee (/etc/ciphera-agent) ; install.sh sans --join le remet en service"
+		fi
+		say "serveur distant${server_id:+ $server_id} : s'il ne doit pas revenir, le revoquer dans le panneau (Serveurs) ou sur le plan de controle : sudo ciphera admin revoke-agent ${server_id:-<id>}"
 	fi
 	# Desinstallation incomplete : code non nul.
 	[ "$leftover" = no ] || exit 1

@@ -81,6 +81,17 @@ enum AdminCommand {
         #[arg(long, default_value = "ciphera")]
         owner: String,
     },
+    /// Jeton de jonction d'un serveur distant (1 heure, usage unique), en
+    /// root : seule la chaine `cj1_...` est imprimee, a passer a
+    /// `install.sh --join` sur le serveur a ajouter.
+    CreateJoinToken {
+        /// Nom du serveur (lettres, chiffres, `-`, `_`, `.` ; 64 au plus).
+        #[arg(long)]
+        name: String,
+    },
+    /// Liste les serveurs (une ligne par serveur, colonnes separees par des
+    /// tabulations), en root.
+    ListServers,
     /// Revoque un serveur (definitif) : son agent est deconnecte par le
     /// service en quelques secondes et ne peut plus se reconnecter.
     RevokeAgent {
@@ -168,6 +179,12 @@ async fn main() {
         }
         Some(Command::Admin(AdminCommand::SetupToken { public_ip, owner })) => {
             std::process::exit(run_setup_token(public_ip, &owner).await)
+        }
+        Some(Command::Admin(AdminCommand::CreateJoinToken { name })) => {
+            std::process::exit(run_create_join_token(&name).await)
+        }
+        Some(Command::Admin(AdminCommand::ListServers)) => {
+            std::process::exit(run_list_servers().await)
         }
         Some(Command::Admin(AdminCommand::RevokeAgent { id })) => {
             std::process::exit(run_revoke_agent(&id).await)
@@ -689,6 +706,67 @@ async fn run_setup_token(public_ip: Option<IpAddr>, owner: &str) -> i32 {
                 eprintln!("empreinte SHA-256 du certificat du panneau : {fp}");
             }
             eprintln!("valable 24 heures, usage unique ; le lien precedent ne vaut plus rien");
+            0
+        }
+        Err(e) => {
+            eprintln!("erreur : {e}");
+            1
+        }
+    }
+}
+
+/// Configuration du service pour une commande sur les serveurs : IP
+/// publique completee depuis le certificat du panneau, comme au demarrage
+/// du service.
+fn servers_admin_config() -> Result<Config, Box<dyn std::error::Error>> {
+    let cfg = control_plane::cli::env::admin_config()?;
+    Ok(tls::with_panel_ip(cfg, false).0)
+}
+
+/// Jeton de jonction : la chaine seule sur la sortie standard (elle porte
+/// le jeton), le reste sur la sortie d'erreur, sans secret.
+async fn run_create_join_token(name: &str) -> i32 {
+    if !running_as_root() {
+        eprintln!("erreur : ciphera admin create-join-token se lance en root");
+        return 1;
+    }
+    let result = async {
+        let cfg = servers_admin_config()?;
+        let db = admin_db(&cfg).await?;
+        Ok::<_, Box<dyn std::error::Error>>(admin::create_join_token(&db, &cfg, name).await?)
+    }
+    .await;
+    match result {
+        Ok(created) => {
+            println!("{}", created.join.as_str());
+            eprintln!(
+                "serveur {} : chaine de jonction valable jusqu'a {} (usage unique) ; sur le serveur a ajouter : install.sh --join <chaine>",
+                created.server_id, created.expires_at
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("erreur : {e}");
+            1
+        }
+    }
+}
+
+/// Liste des serveurs sur la sortie standard.
+async fn run_list_servers() -> i32 {
+    if !running_as_root() {
+        eprintln!("erreur : ciphera admin list-servers se lance en root");
+        return 1;
+    }
+    let result = async {
+        let cfg = control_plane::cli::env::admin_config()?;
+        let db = admin_db(&cfg).await?;
+        Ok::<_, Box<dyn std::error::Error>>(admin::list_servers(&db).await?)
+    }
+    .await;
+    match result {
+        Ok(rows) => {
+            print!("{}", admin::render_servers(&rows));
             0
         }
         Err(e) => {

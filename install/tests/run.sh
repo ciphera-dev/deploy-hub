@@ -26,7 +26,7 @@
 #     ciphera-certsign.service passe a l'installation ;
 #   - unites activees : aucun cycle d'ordre (systemd-analyze verify), puis vrai
 #     redemarrage du conteneur (sockets.target et paths.target actifs) ;
-#   - (r) relance sur l'installation : meme version = reparation (services
+#   - (r) relance sur l'installation : --join refuse ; meme version = reparation (services
 #     relances), version superieure ou inferieure refusee ;
 #   - (d) --purge retire aussi ce compte et ses plages ; reinstallation.
 #
@@ -247,13 +247,18 @@ build_subids_ok() { # <fichier>
 		}'
 }
 
-# install <fichier de sortie> <env...> : lance install.sh comme `curl | sh`.
+# install <fichier de sortie> <env...> [-- <options d'install.sh...>] :
+# lance install.sh comme `curl | sh`.
 install() {
 	local out=$1
 	shift
 	local envs=()
-	for e in "$@"; do envs+=(-e "$e"); done
-	podman exec "${envs[@]}" "$cid" sh -c 'sh -s -- --non-interactive </test/install.sh' >"$out" 2>&1
+	while [ "$#" -gt 0 ] && [ "$1" != -- ]; do
+		envs+=(-e "$1")
+		shift
+	done
+	[ "$#" -eq 0 ] || shift
+	podman exec "${envs[@]}" "$cid" sh -c 'exec sh -s -- --non-interactive "$@" </test/install.sh' sh "$@" >"$out" 2>&1
 }
 
 test_env() { # <cas> [miroir des outils, defaut tools]
@@ -530,6 +535,15 @@ run_distro() {
 	fi
 	check "(r) meme version : plan de controle relance" \
 		in_ctr 'test "$(systemctl show -p MainPID --value ciphera)" != "'"$pid_before"'"'
+	# --join (serveur distant) refuse sur une installation existante, avant
+	# tout telechargement ; rien n'est modifie.
+	out="$work/$distro-r-join.log"
+	if install "$out" "${envs[@]}" -- --join cj1_AAAAAAAAAAAAAAAAAAAAAAAA; then
+		check "(r) --join sur une installation existante : refus" false
+	else
+		check "(r) --join sur une installation existante : refus" grep -q 'deja installe sur cette machine' "$out"
+	fi
+	check "(r) refus de --join : aucun marqueur de noeud" in_ctr 'test ! -e /etc/ciphera-updater/role'
 	in_ctr 'cp /usr/local/share/ciphera/VERSION /root/VERSION.saved && echo v99.0.0 >/usr/local/share/ciphera/VERSION'
 	out="$work/$distro-r-down.log"
 	if install "$out" "${envs[@]}"; then

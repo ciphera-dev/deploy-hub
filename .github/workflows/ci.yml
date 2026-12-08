@@ -196,10 +196,12 @@ jobs:
         run: docker logs pebble
 
   # install.sh sur le runner lui-meme (systemd + Docker) : chemin de
-  # production, PostgreSQL et buildkitd lances par l'agent. Machine jetable.
+  # production, PostgreSQL et buildkitd lances par l'agent. Puis
+  # install.sh --join : plan de controle dans un conteneur Podman, runner
+  # ajoute comme serveur distant. Machine jetable.
   install-docker:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       # Libere du disque du runner (outils preinstalles inutiles ici) : la
       # cible de compilation du workspace est volumineuse
@@ -232,6 +234,8 @@ jobs:
           cargo build --release --locked --target x86_64-unknown-linux-musl
           -p ciphera-agent --example buildkitd_up
       - run: sudo CIPHERA_DESTRUCTIVE_HOST_TEST=1 bash install/tests/run-docker-host.sh
+      # Apres la purge de run-docker-host.sh (machine de nouveau vierge).
+      - run: sudo CIPHERA_DESTRUCTIVE_HOST_TEST=1 bash install/tests/join.sh
       - if: failure()
         run: sudo journalctl -k --no-pager | grep -F 'apparmor="DENIED"' | tail -n 200 || true
 

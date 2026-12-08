@@ -108,7 +108,7 @@ impl Inst {
     async fn token(&self, name: &str) -> Token {
         let token = enroll::generate().unwrap();
         let mut conn = self.state.db.acquire().await.unwrap();
-        let ins = enroll::insert(&mut conn, name, &token, self.owner)
+        let ins = enroll::insert(&mut conn, name, &token, Some(self.owner))
             .await
             .unwrap();
         Token {

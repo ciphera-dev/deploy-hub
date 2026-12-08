@@ -17,6 +17,7 @@ use control_plane::agents::enroll::{
     parse_join_string,
 };
 use control_plane::auth::password;
+use control_plane::cli::admin;
 use control_plane::domain::domains::panel::Panel;
 use control_plane::state::AppState;
 use rcgen::PublicKeyData;
@@ -942,5 +943,241 @@ fn parse_join_string_refuses_hostile_input() {
         } else if let Some((u, p, t)) = parsed {
             assert!(u.starts_with("https://") && p.len() == 64 && t.starts_with(JOIN_TOKEN_PREFIX));
         }
+    }
+}
+
+// --- `ciphera admin create-join-token` et `ciphera admin list-servers` -----
+
+/// Jeton cree en ligne de commande (root) : memes controles et meme jeton
+/// que la route, aucun acteur, audit `server.join_token.create.cli` sans
+/// le jeton ; seule la chaine `cj1_...` est rendue.
+#[tokio::test]
+async fn cli_creates_an_audited_join_token() {
+    let inst = instance().await;
+    let state = &inst.state;
+    let created = admin::create_join_token(&state.db, &state.cfg, " noeud-1 ")
+        .await
+        .unwrap();
+    let join = created.join.as_str();
+    assert!(join.starts_with("cj1_"), "{join}");
+    assert!(
+        join.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+        "une seule ligne sans espace : {join:?}"
+    );
+    let (url, pin, token) = parse_join_string(join).expect("chaine lisible");
+    assert_eq!(url, format!("https://{PUBLIC_IP}:8443"));
+    assert_eq!(pin, inst.pin);
+    let row: (String, Option<Uuid>, Uuid, Vec<u8>) =
+        sqlx::query_as("SELECT server_name, created_by, server_id, token_hash FROM join_tokens")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(row.0, "noeud-1");
+    assert_eq!(row.1, None, "aucun compte : commande root");
+    assert_eq!(row.2, created.server_id.0);
+    assert_eq!(row.3, Sha256::digest(token.as_bytes()).to_vec());
+
+    let audit: Vec<(Option<Uuid>, String, Value)> = sqlx::query_as(
+        "SELECT actor_id, target, detail FROM audit_events \
+         WHERE action = 'server.join_token.create.cli'",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(audit.len(), 1);
+    let (actor, target, detail) = &audit[0];
+    assert_eq!(*actor, None);
+    assert_eq!(target, "join_token");
+    assert_eq!(detail["server_name"], "noeud-1");
+    assert_eq!(detail["server_id"], created.server_id.0.to_string());
+    assert_eq!(detail["expires_at"], created.expires_at.as_str());
+    let all = count(state, "SELECT count(*) FROM audit_events").await;
+    assert_eq!(all, 1, "un seul evenement");
+    let text = detail.to_string();
+    assert!(!text.contains(&token), "jeton dans l'audit : {text}");
+    assert!(!text.contains(join), "chaine dans l'audit : {text}");
+    assert_eq!(
+        count(
+            state,
+            "SELECT count(*) FROM audit_events WHERE action = 'server.join_token.create'"
+        )
+        .await,
+        0
+    );
+}
+
+/// Refus de la ligne de commande : nom, lien, IP, nom pris, plafond ; rien
+/// n'est cree ni audite, et le message dit quoi corriger.
+#[tokio::test]
+async fn cli_join_token_refusals_create_nothing() {
+    let mut inst = instance().await;
+    for bad in ["", "local", "web 1", "-x", "--join"] {
+        let e = admin::create_join_token(&inst.state.db, &inst.state.cfg, bad)
+            .await
+            .unwrap_err();
+        assert!(
+            e.to_string().contains("Nom du serveur") || e.to_string().contains("local"),
+            "{bad:?} : {e}"
+        );
+    }
+    reconfigure(&mut inst.state, "127.0.0.1", Some(PUBLIC_IP));
+    let e = admin::create_join_token(&inst.state.db, &inst.state.cfg, "web-1")
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("CIPHERA_AGENT_LINK_BIND"), "{e}");
+    reconfigure(&mut inst.state, "0.0.0.0", None);
+    let e = admin::create_join_token(&inst.state.db, &inst.state.cfg, "web-1")
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("CIPHERA_PUBLIC_IP"), "{e}");
+    reconfigure(&mut inst.state, "0.0.0.0", Some(PUBLIC_IP));
+
+    insert_server(&inst.state, "web-1").await;
+    let e = admin::create_join_token(&inst.state.db, &inst.state.cfg, "WEB-1")
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("déjà pris"), "{e}");
+    for n in 0..MAX_PENDING_JOIN_TOKENS {
+        insert_token(&inst.state, &format!("node-{n}"), "").await;
+    }
+    let e = admin::create_join_token(&inst.state.db, &inst.state.cfg, "web-2")
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("10 ajouts"), "{e}");
+    assert_eq!(
+        count(&inst.state, "SELECT count(*) FROM join_tokens").await,
+        MAX_PENDING_JOIN_TOKENS
+    );
+    assert_eq!(
+        count(&inst.state, "SELECT count(*) FROM audit_events").await,
+        0
+    );
+}
+
+/// `list-servers` : serveur local, noeud vu sur le lien, noeud jamais
+/// connecte, noeud revoque ; une ligne par serveur, colonnes separees par
+/// des tabulations, champs vides en `-`, caracteres de controle neutralises.
+#[tokio::test]
+async fn cli_lists_servers() {
+    let inst = instance().await;
+    let state = &inst.state;
+    let local = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO servers (id, name, kind, cert_fingerprint, address, agent_version, last_seen_at) \
+         VALUES ($1, 'local', 'local', $2, '127.0.0.1', '0.2.0', now())",
+    )
+    .bind(local)
+    .bind(local.to_string())
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let seen = insert_server(state, "noeud-1").await;
+    sqlx::query(
+        "UPDATE servers SET address = '198.51.100.20', agent_version = E'0.2.0\\t\\nx', \
+         last_seen_at = '2026-12-08T10:00:00Z', created_at = now() + interval '1 second' WHERE id = $1",
+    )
+    .bind(seen)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let never = insert_server(state, "noeud-2").await;
+    sqlx::query("UPDATE servers SET created_at = now() + interval '2 seconds' WHERE id = $1")
+        .bind(never)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let revoked = insert_server(state, "noeud-3").await;
+    sqlx::query(
+        "UPDATE servers SET revoked_at = now(), created_at = now() + interval '3 seconds' WHERE id = $1",
+    )
+    .bind(revoked)
+    .execute(&state.db)
+    .await
+    .unwrap();
+
+    let rows = admin::list_servers(&state.db).await.unwrap();
+    let text = admin::render_servers(&rows);
+    let lines: Vec<Vec<&str>> = text.lines().map(|l| l.split('\t').collect()).collect();
+    assert_eq!(
+        lines[0],
+        [
+            "ID",
+            "NOM",
+            "TYPE",
+            "ROLE",
+            "ETAT",
+            "ADRESSE",
+            "AGENT",
+            "DERNIER_CONTACT"
+        ]
+    );
+    assert_eq!(lines.len(), 5, "{text}");
+    for l in &lines {
+        assert_eq!(l.len(), 8, "{text}");
+    }
+    let local_s = local.to_string();
+    let seen_s = seen.to_string();
+    let never_s = never.to_string();
+    let revoked_s = revoked.to_string();
+    assert_eq!(
+        lines[1][..5],
+        [local_s.as_str(), "local", "local", "control", "vu"]
+    );
+    assert_eq!(
+        lines[2],
+        [
+            seen_s.as_str(),
+            "noeud-1",
+            "remote",
+            "node",
+            "vu",
+            "198.51.100.20",
+            "0.2.0??x",
+            "2026-12-08T10:00:00Z"
+        ]
+    );
+    assert_eq!(
+        lines[3],
+        [
+            never_s.as_str(),
+            "noeud-2",
+            "remote",
+            "node",
+            "en_attente",
+            "-",
+            "-",
+            "-"
+        ]
+    );
+    assert_eq!(
+        lines[4][..5],
+        [revoked_s.as_str(), "noeud-3", "remote", "node", "revoque"]
+    );
+}
+
+/// Les deux commandes se lancent en root : refus sans rien ecrire sur la
+/// sortie standard ni toucher a la base (avant meme de lire la
+/// configuration).
+#[cfg(unix)]
+#[test]
+fn cli_server_commands_require_root() {
+    if rustix::process::geteuid().is_root() {
+        eprintln!("test saute : lance en root");
+        return;
+    }
+    for args in [
+        &["admin", "create-join-token", "--name", "noeud-1"][..],
+        &["admin", "list-servers"][..],
+    ] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_ciphera"))
+            .args(args)
+            .env_clear()
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("se lance en root"), "{args:?} : {err}");
     }
 }

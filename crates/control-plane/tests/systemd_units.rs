@@ -597,6 +597,46 @@ fn tmpfiles_create_the_socket_directories() {
     );
 }
 
+/// Serveur distant (`install.sh --join`) : memes dossiers que le plan de
+/// controle, sans PostgreSQL ni compte du plan de controle (absents d'un
+/// noeud : systemd-tmpfiles echouerait sur un compte inconnu).
+#[test]
+fn node_tmpfiles_have_no_control_plane_account() {
+    let entries = |name: &str| -> Vec<Vec<String>> {
+        unit(name)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| l.split_whitespace().map(str::to_string).collect())
+            .collect()
+    };
+    let control = entries("ciphera.tmpfiles.conf");
+    let node = entries("ciphera-node.tmpfiles.conf");
+    for f in &node {
+        assert_eq!(f.len(), 7, "{f:?}");
+        for account in [&f[3], &f[4]] {
+            assert!(
+                !matches!(account.as_str(), "ciphera" | "ciphera-postgres"),
+                "{f:?}"
+            );
+        }
+    }
+    // Chaque ligne du plan de controle, hors PostgreSQL, existe sur le noeud
+    // avec le meme mode ; seul le groupe de /run/ciphera passe a root.
+    let expected: Vec<Vec<String>> = control
+        .iter()
+        .filter(|f| f[1] != "/run/ciphera/postgres")
+        .map(|f| {
+            let mut f = f.clone();
+            if f[1] == "/run/ciphera" {
+                f[4] = "root".into();
+            }
+            f
+        })
+        .collect();
+    assert_eq!(node, expected);
+}
+
 /// Renouvellement des certificats (agents::certs) : le plan de controle
 /// reecrit ses certificats du lien et du panneau, l'agent le sien ; rien
 /// d'autre sous /etc n'est ouvert en ecriture.

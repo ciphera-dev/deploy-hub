@@ -166,6 +166,18 @@ pub enum NameError {
     Reserved,
 }
 
+impl NameError {
+    /// Explication pour l'operateur (panneau et `ciphera admin`).
+    pub fn explanation(self) -> &'static str {
+        match self {
+            Self::Invalid => {
+                "Nom du serveur : 1 à 64 caractères parmi lettres, chiffres, « - », « _ » et « . »."
+            }
+            Self::Reserved => "Le nom « local » est réservé au serveur de cette instance.",
+        }
+    }
+}
+
 /// Nom de serveur : espaces de bord retires, 1 a 64 caracteres parmi les
 /// lettres ASCII, chiffres, `-`, `_` et `.`, le premier etant une lettre ou
 /// un chiffre (ni `.`, ni `..`, ni `-x` pris pour une option) ; `local`
@@ -199,6 +211,43 @@ pub enum LinkRefusal {
     PublicIpNotIpv4,
     /// Le lien n'ecoute pas en IPv4 (IPv6 precise).
     FamilyMismatch,
+}
+
+impl LinkRefusal {
+    /// Code d'erreur de l'API (409).
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Loopback => "link_not_reachable",
+            Self::PublicIpUnknown => "public_ip_unknown",
+            Self::PublicIpNotIpv4 => "public_ip_not_ipv4",
+            Self::FamilyMismatch => "link_family_mismatch",
+        }
+    }
+
+    /// Explication et correction (panneau et `ciphera admin`).
+    pub fn explanation(self) -> &'static str {
+        match self {
+            Self::Loopback => {
+                "Le lien des agents n'écoute que cette machine : un serveur distant ne pourrait pas \
+                 s'y connecter. Ouvrez-le avec CIPHERA_AGENT_LINK_BIND (par exemple 0.0.0.0), \
+                 autorisez le port UDP du lien dans le pare-feu, puis redémarrez Ciphera."
+            }
+            Self::PublicIpUnknown => {
+                "L'IP publique de cette instance est inconnue ou inutilisable (boucle locale, \
+                 adresse lien-local…) : définissez CIPHERA_PUBLIC_IP avec l'IPv4 publique du \
+                 serveur, puis redémarrez Ciphera."
+            }
+            Self::PublicIpNotIpv4 => {
+                "L'IP publique de cette instance est une IPv6, mais l'accès direct du panneau \
+                 n'écoute qu'en IPv4 : définissez CIPHERA_PUBLIC_IP avec l'IPv4 publique du \
+                 serveur, puis redémarrez Ciphera."
+            }
+            Self::FamilyMismatch => {
+                "Le lien des agents n'écoute pas en IPv4 : posez CIPHERA_AGENT_LINK_BIND à \
+                 0.0.0.0, à l'IPv4 du serveur ou à ::, puis redémarrez Ciphera."
+            }
+        }
+    }
 }
 
 /// IPv4 publique annoncee aux agents distants (voir l'en-tete du module).
@@ -313,6 +362,51 @@ pub async fn name_taken(conn: &mut PgConnection, name: &str) -> sqlx::Result<boo
     .await
 }
 
+/// Creation de jeton refusee par les controles en base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateRefusal {
+    /// Nom pris par un serveur distant actif ou un jeton encore utilisable.
+    NameTaken,
+    /// [`MAX_PENDING_JOIN_TOKENS`] jetons en attente.
+    TooManyPending,
+}
+
+impl CreateRefusal {
+    /// Code d'erreur de l'API (409).
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::NameTaken => "name_taken",
+            Self::TooManyPending => "too_many_pending",
+        }
+    }
+
+    /// Explication pour l'operateur (panneau et `ciphera admin`).
+    pub fn explanation(self) -> &'static str {
+        match self {
+            Self::NameTaken => "Ce nom est déjà pris par un serveur ou un ajout en cours.",
+            Self::TooManyPending => {
+                "10 ajouts de serveur en attente au plus : attendez qu'un jeton soit utilisé ou expire."
+            }
+        }
+    }
+}
+
+/// Controles en base d'une creation de jeton (route et `ciphera admin
+/// create-join-token`) : nom libre, nombre de jetons en attente. A refaire
+/// sous [`lock`] dans la transaction de l'insertion.
+pub async fn creation_refusal(
+    conn: &mut PgConnection,
+    name: &str,
+) -> sqlx::Result<Option<CreateRefusal>> {
+    if name_taken(&mut *conn, name).await? {
+        return Ok(Some(CreateRefusal::NameTaken));
+    }
+    if pending_count(&mut *conn).await? >= MAX_PENDING_JOIN_TOKENS {
+        return Ok(Some(CreateRefusal::TooManyPending));
+    }
+    Ok(None)
+}
+
 const TS: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'";
 
 /// Jeton cree.
@@ -325,12 +419,13 @@ pub struct Inserted {
 }
 
 /// Enregistre le hache de `token` pour le serveur `name` (nouvel
-/// identifiant de serveur), valable [`JOIN_TOKEN_TTL`].
+/// identifiant de serveur), valable [`JOIN_TOKEN_TTL`]. `created_by` :
+/// compte du proprietaire, `None` pour `ciphera admin` (root).
 pub async fn insert(
     conn: &mut PgConnection,
     name: &str,
     token: &str,
-    created_by: Uuid,
+    created_by: Option<Uuid>,
 ) -> sqlx::Result<Inserted> {
     let id = Uuid::new_v4();
     let server_id = ServerId::new();
@@ -352,6 +447,35 @@ pub async fn insert(
         server_id,
         expires_at,
     })
+}
+
+/// Audit d'une creation de jeton : `action` (`server.join_token.create`
+/// pour la route, `server.join_token.create.cli` pour `ciphera admin`),
+/// acteur (aucun en ligne de commande), nom, identifiants et echeance ;
+/// jamais le jeton.
+pub async fn audit_creation(
+    conn: &mut PgConnection,
+    actor: Option<Uuid>,
+    action: &str,
+    name: &str,
+    created: &Inserted,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO audit_events (id, actor_id, action, target, detail) \
+         VALUES ($1, $2, $3, 'join_token', $4)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(actor)
+    .bind(action)
+    .bind(json!({
+        "server_name": name,
+        "token_id": created.id,
+        "server_id": created.server_id.0,
+        "expires_at": created.expires_at,
+    }))
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Etat d'un jeton (voir `api_types::servers::JoinTokenState`).

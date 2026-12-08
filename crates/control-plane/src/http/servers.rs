@@ -23,7 +23,6 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde_json::json;
 use shared::error::ApiError;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -50,84 +49,19 @@ fn token_not_found() -> ApiError {
 }
 
 fn link_refused(refusal: LinkRefusal) -> ApiError {
-    match refusal {
-        LinkRefusal::Loopback => ApiError::new(
-            409,
-            "link_not_reachable",
-            "Le lien des agents n'écoute que cette machine : un serveur distant ne pourrait pas \
-             s'y connecter. Ouvrez-le avec CIPHERA_AGENT_LINK_BIND (par exemple 0.0.0.0), \
-             autorisez le port UDP du lien dans le pare-feu, puis redémarrez Ciphera.",
-        ),
-        LinkRefusal::PublicIpUnknown => ApiError::new(
-            409,
-            "public_ip_unknown",
-            "L'IP publique de cette instance est inconnue ou inutilisable (boucle locale, \
-             adresse lien-local…) : définissez CIPHERA_PUBLIC_IP avec l'IPv4 publique du \
-             serveur, puis redémarrez Ciphera.",
-        ),
-        LinkRefusal::PublicIpNotIpv4 => ApiError::new(
-            409,
-            "public_ip_not_ipv4",
-            "L'IP publique de cette instance est une IPv6, mais l'accès direct du panneau \
-             n'écoute qu'en IPv4 : définissez CIPHERA_PUBLIC_IP avec l'IPv4 publique du \
-             serveur, puis redémarrez Ciphera.",
-        ),
-        LinkRefusal::FamilyMismatch => ApiError::new(
-            409,
-            "link_family_mismatch",
-            "Le lien des agents n'écoute pas en IPv4 : posez CIPHERA_AGENT_LINK_BIND à \
-             0.0.0.0, à l'IPv4 du serveur ou à ::, puis redémarrez Ciphera.",
-        ),
-    }
+    ApiError::new(409, refusal.code(), refusal.explanation())
 }
 
-/// Controles en base : nom libre, nombre de jetons en attente.
+/// Controles en base : nom libre, nombre de jetons en attente
+/// (`enroll::creation_refusal`, communs avec `ciphera admin`).
 async fn create_checks(conn: &mut PgConnection, name: &str) -> Result<(), ApiError> {
-    if enroll::name_taken(&mut *conn, name)
+    match enroll::creation_refusal(conn, name)
         .await
-        .map_err(|e| internal("noms des serveurs", e))?
+        .map_err(|e| internal("controles des jetons de jonction", e))?
     {
-        return Err(ApiError::new(
-            409,
-            "name_taken",
-            "Ce nom est déjà pris par un serveur ou un ajout en cours.",
-        ));
+        Some(refusal) => Err(ApiError::new(409, refusal.code(), refusal.explanation())),
+        None => Ok(()),
     }
-    let pending = enroll::pending_count(&mut *conn)
-        .await
-        .map_err(|e| internal("compte des jetons de jonction", e))?;
-    if pending >= enroll::MAX_PENDING_JOIN_TOKENS {
-        return Err(ApiError::new(
-            409,
-            "too_many_pending",
-            "10 ajouts de serveur en attente au plus : attendez qu'un jeton soit utilisé ou expire.",
-        ));
-    }
-    Ok(())
-}
-
-async fn audit(
-    conn: &mut PgConnection,
-    actor: Uuid,
-    name: &str,
-    created: &enroll::Inserted,
-) -> Result<(), ApiError> {
-    sqlx::query(
-        "INSERT INTO audit_events (id, actor_id, action, target, detail) \
-         VALUES ($1, $2, 'server.join_token.create', 'join_token', $3)",
-    )
-    .bind(Uuid::new_v4())
-    .bind(actor)
-    .bind(json!({
-        "server_name": name,
-        "token_id": created.id,
-        "server_id": created.server_id.0,
-        "expires_at": created.expires_at,
-    }))
-    .execute(conn)
-    .await
-    .map_err(|e| internal("audit des jetons de jonction", e))?;
-    Ok(())
 }
 
 /// `POST /api/servers/join-tokens` : le jeton n'est renvoye qu'ici.
@@ -145,18 +79,8 @@ async fn create(
             "Nom du serveur et mot de passe requis.",
         )
     })?;
-    let name = enroll::clean_server_name(&input.name).map_err(|e| match e {
-        NameError::Invalid => ApiError::new(
-            422,
-            "validation_failed",
-            "Nom du serveur : 1 à 64 caractères parmi lettres, chiffres, « - », « _ » et « . ».",
-        ),
-        NameError::Reserved => ApiError::new(
-            422,
-            "validation_failed",
-            "Le nom « local » est réservé au serveur de cette instance.",
-        ),
-    })?;
+    let name = enroll::clean_server_name(&input.name)
+        .map_err(|e: NameError| ApiError::new(422, "validation_failed", e.explanation()))?;
     let public_ip = enroll::check_link(&state.cfg).map_err(link_refused)?;
     let pin = enroll::panel_pin(&state.cfg.config_dir)
         .map_err(|e| internal("certificat du panneau", e))?;
@@ -199,11 +123,19 @@ async fn create(
         .map_err(|e| internal("purge des jetons de jonction", e))?;
     create_checks(&mut tx, &name).await?;
     let token = enroll::generate().map_err(|e| internal("generateur aleatoire", e))?;
-    let created = enroll::insert(&mut tx, &name, &token, actor)
+    let created = enroll::insert(&mut tx, &name, &token, Some(actor))
         .await
         .map_err(|e| internal("creation du jeton de jonction", e))?;
     proof.commit(&mut tx).await?;
-    audit(&mut tx, actor, &name, &created).await?;
+    enroll::audit_creation(
+        &mut tx,
+        Some(actor),
+        "server.join_token.create",
+        &name,
+        &created,
+    )
+    .await
+    .map_err(|e| internal("audit des jetons de jonction", e))?;
     tx.commit()
         .await
         .map_err(|e| internal("transaction des jetons de jonction", e))?;
