@@ -17,6 +17,7 @@
 
 pub mod argv;
 pub mod build_args;
+mod cause;
 pub mod clone;
 pub mod compose;
 pub mod compose_policy;
@@ -297,6 +298,19 @@ impl ProgressSink {
             values,
             ..self.clone()
         }
+    }
+
+    /// Valeurs que ce journal masque (jeton Git, valeurs secretes des
+    /// arguments de build) : la cause d'un echec d'outil les retire aussi,
+    /// avant d'en choisir les lignes (`local::failure`).
+    pub(crate) fn masked_values(&self) -> Vec<EnvValue> {
+        let mut out = self.values.clone();
+        if let Some(t) = &self.secret
+            && !t.expose().is_empty()
+        {
+            out.push(EnvValue::new(t.expose().to_string()));
+        }
+        out
     }
 
     fn scrub(&self, text: &str) -> String {

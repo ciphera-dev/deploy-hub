@@ -1,0 +1,60 @@
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 214B done
+#1 DONE 0.0s
+
+#2 [internal] load metadata for docker.io/library/node:22-alpine
+#2 DONE 0.9s
+
+#3 [internal] load .dockerignore
+#3 transferring context: 2B done
+#3 DONE 0.0s
+
+#4 [1/5] FROM docker.io/library/node:22-alpine@sha256:b64ced2e7cd0a4816699fe308ce6e8a08ccba463c757c00c14cd372e3d2c763e
+#4 resolve docker.io/library/node:22-alpine@sha256:b64ced2e7cd0a4816699fe308ce6e8a08ccba463c757c00c14cd372e3d2c763e done
+#4 CACHED
+
+#5 [internal] load build context
+#5 transferring context: 1.20kB done
+#5 DONE 0.0s
+
+#6 [2/5] WORKDIR /app
+#6 CACHED
+
+#7 [3/5] COPY package.json package-lock.json ./
+#7 DONE 0.1s
+
+#8 [4/5] RUN npm ci
+#8 0.843 npm error code EUSAGE
+#8 0.844 npm error
+#8 0.844 npm error `npm ci` can only install packages when your package.json and package-lock.json or npm-shrinkwrap.json are in sync. Please update your lock file with `npm install` before continuing.
+#8 0.844 npm error
+#8 0.844 npm error Missing: zod@3.23.8 from lock file
+#8 0.844 npm error Invalid: lock file's express@4.18.2 does not satisfy express@4.21.1
+#8 0.844 npm error
+#8 0.845 npm error Clean install a project
+#8 0.845 npm error
+#8 0.845 npm error Usage:
+#8 0.845 npm error npm ci
+#8 0.845 npm error
+#8 0.845 npm error Options:
+#8 0.845 npm error [--install-strategy <hoisted|nested|shallow|linked>] [--legacy-bundling]
+#8 0.845 npm error [--global-style] [--omit <dev|optional|peer> [--omit <dev|optional|peer> ...]]
+#8 0.845 npm error [--include <prod|dev|optional|peer> [--include <prod|dev|optional|peer> ...]]
+#8 0.845 npm error [--strict-peer-deps] [--foreground-scripts] [--ignore-scripts] [--no-audit]
+#8 0.845 npm error [--no-bin-links] [--no-fund] [--dry-run]
+#8 0.845 npm error [-w|--workspace <workspace-name> [-w|--workspace <workspace-name> ...]]
+#8 0.845 npm error [-ws|--workspaces] [--include-workspace-root] [--install-links]
+#8 0.845 npm error
+#8 0.845 npm error aliases: clean-install, ic, install-clean, isntall-clean
+#8 0.845 npm error
+#8 0.845 npm error Run "npm help ci" for more info
+#8 0.847 npm error A complete log of this run can be found in: /root/.npm/_logs/2026-12-07T09_14_22_481Z-debug-0.log
+#8 ERROR: process "/bin/sh -c npm ci" did not complete successfully: exit code: 1
+------
+ > [4/5] RUN npm ci:
+0.845 npm error aliases: clean-install, ic, install-clean, isntall-clean
+0.845 npm error
+0.845 npm error Run "npm help ci" for more info
+0.847 npm error A complete log of this run can be found in: /root/.npm/_logs/2026-12-07T09_14_22_481Z-debug-0.log
+------
+error: failed to solve: process "/bin/sh -c npm ci" did not complete successfully: exit code: 1

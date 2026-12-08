@@ -1,0 +1,26 @@
+#9 [builder 4/6] COPY . .
+#9 DONE 0.2s
+
+#10 [builder 5/6] RUN cargo build --release --locked
+#10 0.412    Compiling proc-macro2 v1.0.89
+#10 0.413    Compiling unicode-ident v1.0.13
+#10 0.415    Compiling libc v0.2.161
+#10 6.902    Compiling tokio v1.41.0
+#10 21.73    Compiling app v0.1.0 (/app)
+#10 22.05 error[E0425]: cannot find value `config` in this scope
+#10 22.05   --> src/main.rs:12:20
+#10 22.05    |
+#10 22.05 12 |     let port = config.port;
+#10 22.05    |                ^^^^^^ not found in this scope
+#10 22.05
+#10 22.06 For more information about this error, try `rustc --explain E0425`.
+#10 22.07 error: could not compile `app` (bin "app") due to 1 previous error
+#10 ERROR: process "/bin/sh -c cargo build --release --locked" did not complete successfully: exit code: 101
+------
+ > [builder 5/6] RUN cargo build --release --locked:
+22.05    |                ^^^^^^ not found in this scope
+22.05
+22.06 For more information about this error, try `rustc --explain E0425`.
+22.07 error: could not compile `app` (bin "app") due to 1 previous error
+------
+error: failed to solve: process "/bin/sh -c cargo build --release --locked" did not complete successfully: exit code: 101

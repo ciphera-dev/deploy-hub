@@ -25,6 +25,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use shared::ids::ProjectId;
 
 use super::argv::AllowedBin;
+use super::cause::{self, OutputTail};
 use super::compose_policy;
 use super::sandbox::{self, PrepareContainer, PrepareOutput};
 use super::{BuildBackend, BuildError, MAX_LOG_LINE, ProgressSink};
@@ -167,6 +168,16 @@ fn env_secrets(cmd: &Command) -> Vec<EnvValue> {
     out
 }
 
+/// Valeurs retirees de la cause d'un echec de `cmd` : celles de son
+/// environnement (`env_secrets`) et celles que le journal masque (jeton Git,
+/// valeurs secretes des arguments de build, C6), absentes de
+/// l'environnement de `buildctl`. `scrub` masque leur reunion en une passe.
+fn failure_secrets(cmd: &Command, sink: &ProgressSink) -> Vec<EnvValue> {
+    let mut secrets = env_secrets(cmd);
+    secrets.extend(sink.masked_values());
+    secrets
+}
+
 /// Saute un parametre de CSI jusqu'a son octet final (0x40 a 0x7E).
 fn skip_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     for c in chars.by_ref() {
@@ -298,10 +309,15 @@ fn plain_line(text: &str) -> String {
 /// plus que `...`). Seuls les blancs comptent comme limite : une valeur
 /// secrete peut contenir `;`, `=`, `:`, `/`, `&`, `,` ou `"`.
 fn bound_cause(text: &str) -> String {
-    if text.len() <= MAX_CAUSE_BYTES {
+    bound_words(text, MAX_CAUSE_BYTES)
+}
+
+/// `text` borne a `max` octets (au moins 4), comme `bound_cause`.
+fn bound_words(text: &str, max: usize) -> String {
+    if text.len() <= max {
         return text.to_string();
     }
-    let mut cut = MAX_CAUSE_BYTES - 3;
+    let mut cut = max - 3;
     while !text.is_char_boundary(cut) {
         cut -= 1;
     }
@@ -322,20 +338,68 @@ fn bound_cause(text: &str) -> String {
 /// (`plain_line`), puis bornee large (`bound_cause`) : le plan de controle
 /// masque les valeurs qu'il connait puis coupe a sa longueur d'affichage.
 fn failure_cause(line: &str, secrets: &[EnvValue]) -> String {
+    bound_cause(clean_line(line, secrets).trim())
+}
+
+/// Ligne de sortie masquee puis nettoyee (`failure_cause` sans la borne) :
+/// valeurs secretes retirees avant tout, et encore apres chaque nettoyage.
+fn clean_line(line: &str, secrets: &[EnvValue]) -> String {
     let line = scrub(&strip_ansi(&scrub(line, secrets)), secrets);
-    let line = scrub(&plain_line(&line), secrets);
-    bound_cause(line.trim())
+    scrub(&plain_line(&line), secrets)
+}
+
+/// Cause d'un echec tiree de la fin de la sortie d'erreur (`tail`, lignes
+/// significatives, la derniere en dernier). Derniere ligne generique de
+/// BuildKit (`cause::is_wrapper`) : les lignes utiles de l'etape en echec,
+/// choisies sur les lignes deja masquees et nettoyees, puis la derniere
+/// ligne en contexte. Sinon, ou si aucune ligne utile : la derniere ligne
+/// seule (`failure_cause`).
+fn tool_cause(tail: &[String], secrets: &[EnvValue]) -> Option<String> {
+    let last = clean_line(tail.last()?, secrets);
+    let last = last.trim();
+    if cause::is_wrapper(last) {
+        let cleaned: Vec<String> = tail.iter().map(|l| clean_line(l, secrets)).collect();
+        let mut shown = String::new();
+        for line in cause::useful_lines(&cleaned) {
+            let room =
+                MAX_USEFUL_BYTES
+                    .saturating_sub(shown.len())
+                    .saturating_sub(if shown.is_empty() {
+                        0
+                    } else {
+                        USEFUL_SEP.len()
+                    });
+            if room < MIN_USEFUL_ROOM {
+                break;
+            }
+            let line = bound_words(line.trim(), room.min(MAX_USEFUL_LINE_BYTES));
+            if line == "..." {
+                continue;
+            }
+            if !shown.is_empty() {
+                shown.push_str(USEFUL_SEP);
+            }
+            shown.push_str(&line);
+        }
+        if !shown.is_empty() {
+            return Some(format!(
+                "{shown} (derniere ligne : {})",
+                bound_words(last, MAX_CONTEXT_BYTES)
+            ));
+        }
+    }
+    Some(bound_cause(last))
 }
 
 /// Echec de `step` (code `status`) : la cause est ajoutee si la sortie
-/// d'erreur avait une ligne significative.
+/// d'erreur avait une ligne significative (`tool_cause`).
 fn failure(
     step: Cow<'static, str>,
     status: impl std::fmt::Display,
-    last: Option<&str>,
+    tail: &[String],
     secrets: &[EnvValue],
 ) -> BuildError {
-    let message = match last.map(|l| failure_cause(l, secrets)) {
+    let message = match tool_cause(tail, secrets) {
         Some(cause) if !cause.is_empty() => format!("echec ({status}) : {cause}"),
         _ => format!("echec ({status})"),
     };
@@ -348,6 +412,16 @@ fn failure(
 /// Taille au plus (octets) de la cause d'un echec d'outil envoyee au plan
 /// de controle, qui la masque puis la coupe a sa longueur d'affichage.
 const MAX_CAUSE_BYTES: usize = 2048;
+/// Lignes utiles d'un echec de build (`tool_cause`) : octets au plus pour
+/// l'ensemble, pour une ligne, place minimale pour en ajouter une, octets
+/// au plus de la derniere ligne en contexte. Avec l'etape et le code, le
+/// message tient dans les 512 caracteres affiches par le plan de controle.
+const MAX_USEFUL_BYTES: usize = 340;
+const MAX_USEFUL_LINE_BYTES: usize = 200;
+const MIN_USEFUL_ROOM: usize = 40;
+const MAX_CONTEXT_BYTES: usize = 90;
+/// Separateur des lignes utiles dans la cause.
+const USEFUL_SEP: &str = " | ";
 
 /// Echec de `railpack prepare` (code `code`), avec la derniere ligne
 /// significative de ses journaux.
@@ -398,15 +472,17 @@ fn push_bounded(line: &mut Vec<u8>, bytes: &[u8]) {
 /// Envoie chaque ligne de `reader` au journal du build. Lit tout jusqu'a la
 /// fin (le processus n'est jamais bloque sur un tube plein) ; une ligne est
 /// coupee a `MAX_LOG_LINE` octets, les octets non UTF-8 remplaces. Renvoie
-/// la derniere ligne significative (`significant`), telle qu'envoyee.
+/// la fin bornee de la sortie : ses dernieres lignes significatives
+/// (`significant`), telles que lues (masquees au moment de construire la
+/// cause, `failure`).
 async fn forward_lines<R: AsyncRead + Unpin>(
     reader: R,
     stream: LogStream,
     sink: &ProgressSink,
-) -> Option<String> {
+) -> OutputTail {
     let mut reader = BufReader::new(reader);
     let mut line = Vec::new();
-    let mut last = None;
+    let mut last = OutputTail::default();
     loop {
         let (consumed, complete, eof) = match reader.fill_buf().await {
             Err(_) => break,
@@ -428,7 +504,7 @@ async fn forward_lines<R: AsyncRead + Unpin>(
             let text = text.trim_end_matches('\r');
             sink.log(stream, text).await;
             if significant(text) {
-                last = Some(text.to_string());
+                last.push(text.to_string());
             }
             line.clear();
         }
@@ -605,7 +681,7 @@ impl LocalBackend {
         want_stdout: bool,
     ) -> Result<Vec<u8>, BuildError> {
         let step = step_label(bin, &cmd);
-        let secrets = env_secrets(&cmd);
+        let secrets = failure_secrets(&cmd, sink);
         let (mut child, mut guard) = Self::spawn(bin, cmd)?;
         let stdout = child.stdout.take().expect("stdout pipe");
         let stderr = child.stderr.take().expect("stderr pipe");
@@ -624,7 +700,7 @@ impl LocalBackend {
         );
         let status = status.map_err(|e| tool(bin, e.to_string()))?;
         if !status.success() {
-            return Err(failure(step, status, last.as_deref(), &secrets));
+            return Err(failure(step, status, &last.into_lines(), &secrets));
         }
         guard.finished();
         out.map_err(|e| tool(bin, e))
@@ -638,7 +714,7 @@ impl LocalBackend {
     ) -> Result<(), BuildError> {
         let bin = AllowedBin::Buildctl;
         let step = step_label(bin, &cmd);
-        let secrets = env_secrets(&cmd);
+        let secrets = failure_secrets(&cmd, sink);
         let (mut child, mut guard) = Self::spawn(bin, cmd)?;
         let stdout = child.stdout.take().expect("stdout pipe");
         let stderr = child.stderr.take().expect("stderr pipe");
@@ -676,7 +752,7 @@ impl LocalBackend {
         }
         let status = status.map_err(|e| tool(bin, e.to_string()))?;
         if !status.success() {
-            return Err(failure(step, status, last.as_deref(), &secrets));
+            return Err(failure(step, status, &last.into_lines(), &secrets));
         }
         guard.finished();
         imported?;
@@ -1074,9 +1150,14 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         let sink = ProgressSink::new(shared::ids::DeploymentId::new(), tx);
         let input = b"debut\nerreur : cause\r\n   \n\x1b[2K\n";
-        let last = forward_lines(input.as_slice(), LogStream::Stderr, &sink).await;
+        let tail = forward_lines(input.as_slice(), LogStream::Stderr, &sink).await;
         drop(sink);
-        assert_eq!(last.as_deref(), Some("erreur : cause"));
+        assert_eq!(tail.last(), Some("erreur : cause"));
+        // Seules les lignes significatives sont gardees dans la fin.
+        assert_eq!(
+            tail.lines().collect::<Vec<_>>(),
+            ["debut", "erreur : cause"]
+        );
         // Toutes les lignes vont au journal, meme vides.
         let mut n = 0;
         while rx.recv().await.is_some() {
@@ -1260,7 +1341,7 @@ mod tests {
         let e = failure(
             "docker compose config".into(),
             "exit status: 1",
-            Some(&line),
+            &[line],
             &[],
         );
         assert!(!e.to_string().contains("Xy"));
@@ -1360,15 +1441,176 @@ mod tests {
         let e = failure(
             "docker compose config".into(),
             "exit status: 1",
-            Some("required variable POSTGRES_PASSWORD is missing a value"),
+            &["required variable POSTGRES_PASSWORD is missing a value".into()],
             &[],
         );
         assert_eq!(
             e.to_string(),
             "docker compose config : echec (exit status: 1) : required variable POSTGRES_PASSWORD is missing a value"
         );
-        let e = failure("git clone".into(), "exit status: 128", None, &[]);
+        let e = failure("git clone".into(), "exit status: 128", &[], &[]);
         assert_eq!(e.to_string(), "git clone : echec (exit status: 128)");
+    }
+
+    fn fixture(text: &str) -> Vec<String> {
+        text.lines().map(str::to_string).collect()
+    }
+
+    fn build_failure(lines: &[String], secrets: &[EnvValue]) -> String {
+        failure("buildctl build".into(), "exit status: 1", lines, secrets).to_string()
+    }
+
+    /// Longueur affichee au plus par le plan de controle
+    /// (`deployments::MAX_MESSAGE_CHARS`) : tout le message y tient.
+    const CONTROL_PLANE_MAX_CHARS: usize = 512;
+
+    /// C8 : derniere ligne generique de BuildKit : les lignes utiles de
+    /// l'etape en echec, puis la derniere ligne en contexte.
+    #[test]
+    fn build_failure_shows_the_real_cause() {
+        let npm = build_failure(
+            &fixture(include_str!(
+                "../../tests/fixtures/build-failures/npm-ci-lock.log"
+            )),
+            &[],
+        );
+        assert!(
+            npm.starts_with(
+                "buildctl build : echec (exit status: 1) : npm error `npm ci` can only install packages when your package.json and package-lock.json or npm-shrinkwrap.json are in sync."
+            ),
+            "{npm}"
+        );
+        assert!(
+            npm.contains(" | npm error Missing: zod@3.23.8 from lock file | npm error Invalid: lock file's express@4.18.2 does not satisfy express@4.21.1 (derniere ligne : error: failed to solve: process \"/bin/sh -c npm ci\""),
+            "{npm}"
+        );
+        assert!(npm.ends_with(")"), "{npm}");
+        assert!(!npm.contains("A complete log"), "{npm}");
+        for (file, want) in [
+            (
+                include_str!("../../tests/fixtures/build-failures/pip-install.log"),
+                "ERROR: Could not find a version that satisfies the requirement djangoo==5.1 (from versions: none) | ERROR: No matching distribution found for djangoo==5.1 (derniere ligne : ",
+            ),
+            (
+                include_str!("../../tests/fixtures/build-failures/cargo-build.log"),
+                "error[E0425]: cannot find value `config` in this scope | error: could not compile `app` (bin \"app\") due to 1 previous error (derniere ligne : ",
+            ),
+            (
+                include_str!("../../tests/fixtures/build-failures/copy-missing.log"),
+                "\"/config/settings.json\": not found (derniere ligne : ",
+            ),
+            (
+                include_str!("../../tests/fixtures/build-failures/apt-install.log"),
+                "echec (exit status: 1) : E: Unable to locate package postgresql-clientt (derniere ligne : ",
+            ),
+        ] {
+            let message = build_failure(&fixture(file), &[]);
+            assert!(message.contains(want), "{message}");
+            assert!(
+                message.chars().count() <= CONTROL_PLANE_MAX_CHARS,
+                "{message}"
+            );
+        }
+    }
+
+    /// Rien d'utile : le message est exactement celui d'avant (derniere
+    /// ligne seule).
+    #[test]
+    fn build_failure_without_useful_line_is_unchanged() {
+        let lines = fixture(include_str!(
+            "../../tests/fixtures/build-failures/no-useful-line.log"
+        ));
+        let last = lines.last().cloned().unwrap();
+        assert_eq!(build_failure(&lines, &[]), build_failure(&[last], &[]));
+        assert_eq!(
+            build_failure(&lines, &[]),
+            "buildctl build : echec (exit status: 1) : error: failed to solve: process \"/bin/sh -c /build.sh\" did not complete successfully: exit code: 3"
+        );
+        // Derniere ligne non generique : seule elle compte, meme si des
+        // lignes d'erreur la precedent.
+        let lines = fixture("error: premier\nrequired variable X is missing a value");
+        assert_eq!(
+            build_failure(&lines, &[]),
+            "buildctl build : echec (exit status: 1) : required variable X is missing a value"
+        );
+    }
+
+    /// Lignes utiles longues : chacune coupee sur un mot entier (jamais un
+    /// morceau de valeur que le plan de controle ne reconnaitrait plus), le
+    /// tout tient dans la longueur affichee par le plan de controle.
+    #[test]
+    fn useful_lines_are_cut_on_whole_words() {
+        const UNKNOWN: &str = "Xy;9-k2mq-77fa";
+        let mut lines = vec!["#5 [2/2] RUN make".to_string()];
+        for i in 0..3 {
+            lines.push(format!(
+                "#5 1.0 error: {i} {} {UNKNOWN}{}",
+                "mot ".repeat(48),
+                "z".repeat(300)
+            ));
+        }
+        lines.push(
+            "#5 ERROR: process \"/bin/sh -c make\" did not complete successfully: exit code: 2"
+                .into(),
+        );
+        lines.push(format!(
+            "error: failed to solve: process \"/bin/sh -c make {}\" did not complete successfully: exit code: 2",
+            "arg ".repeat(100)
+        ));
+        let message = build_failure(&lines, &[]);
+        assert!(
+            message.chars().count() <= CONTROL_PLANE_MAX_CHARS,
+            "{message}"
+        );
+        assert!(message.contains("error: 0 mot"), "{message}");
+        for n in 2..=UNKNOWN.len() {
+            assert!(!message.contains(&UNKNOWN[..n]), "{n} : {message}");
+        }
+        assert!(message.ends_with("...)"), "{message}");
+    }
+
+    /// Le masquage (valeurs des arguments de build secrets, C6, et de
+    /// l'environnement) se fait AVANT le choix des lignes : aucun secret ni
+    /// morceau de secret dans la cause.
+    #[test]
+    fn build_failure_cause_never_carries_a_secret() {
+        const SECRET: &str = "npm_tok-9f8e7d6c5b4a";
+        let raw = include_str!("../../tests/fixtures/build-failures/secret-in-output.log")
+            .replace("@@SECRET@@", SECRET);
+        let args = proto::BuildArgs {
+            vars: vec![proto::BuildVar {
+                key: "NPM_TOKEN".into(),
+                value: Some(EnvValue::new(SECRET.into())),
+                secret: true,
+            }],
+            confirmed: Vec::new(),
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let sink =
+            ProgressSink::new(shared::ids::DeploymentId::new(), tx).redacting(None, Some(&args));
+        let message = build_failure(&fixture(&raw), &sink.masked_values());
+        assert!(
+            message.contains("authentication token *** was rejected"),
+            "{message}"
+        );
+        for n in 4..=SECRET.len() {
+            for w in SECRET.as_bytes().windows(n) {
+                let w = std::str::from_utf8(w).unwrap();
+                assert!(!message.contains(w), "{w} : {message}");
+            }
+        }
+        // Secret entrecoupe de sequences de terminal : reconnu aussi.
+        let raw = raw.replace(SECRET, "npm_tok-9f8e\x1b[1m7d6c5b4a\x1b[0m");
+        let message = build_failure(&fixture(&raw), &sink.masked_values());
+        assert!(!message.contains("7d6c5b4a"), "{message}");
+        // Jeton Git aussi.
+        let token = proto::GitToken::new("ghs_jeton_de_test".into());
+        let sink = sink.redacting(Some(&token), None);
+        assert!(
+            sink.masked_values()
+                .iter()
+                .any(|v| v.expose() == "ghs_jeton_de_test")
+        );
     }
 
     /// Faux outil : ce binaire de test relance sur ce seul test, avec
@@ -1376,6 +1618,53 @@ mod tests {
     /// `FAKE_TOOL` (execution normale des tests) : ne fait rien.
     const FAKE_TOOL: &str = "CIPHERA_TEST_FAKE_TOOL";
     const FAKE_SECRET_ENV: &str = "CIPHERA_ENV_POSTGRES_PASSWORD";
+    const FAKE_HEX_ENV: &str = "CIPHERA_TEST_FAKE_HEX";
+
+    /// C8 de bout en bout : sortie d'erreur reelle d'un outil, valeur secrete
+    /// d'un argument de build (connue du seul masquage du journal) : la
+    /// cause montre la ligne utile, masquee.
+    #[tokio::test]
+    async fn failed_build_message_shows_the_masked_real_cause() {
+        const SECRET: &str = "npm_tok-9f8e7d6c5b4a";
+        let hex: String = SECRET.bytes().map(|b| format!("{b:02x}")).collect();
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "build::local::tests::fake_tool_child",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(FAKE_TOOL, "1")
+        .env(FAKE_HEX_ENV, &hex)
+        .stdin(Stdio::null());
+        let args = proto::BuildArgs {
+            vars: vec![proto::BuildVar {
+                key: "NPM_TOKEN".into(),
+                value: Some(EnvValue::new(SECRET.into())),
+                secret: true,
+            }],
+            confirmed: Vec::new(),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let sink =
+            ProgressSink::new(shared::ids::DeploymentId::new(), tx).redacting(None, Some(&args));
+        let result = LocalBackend::exec_inner(AllowedBin::Buildctl, cmd, &sink, false).await;
+        drop(sink);
+        let Err(BuildError::Tool { message, .. }) = result else {
+            panic!("echec attendu : {result:?}");
+        };
+        assert!(
+            message.contains(") : npm error 401 Unauthorized - GET https://npm.pkg.example/@acme%2fui - authentication token *** was rejected (derniere ligne : "),
+            "{message}"
+        );
+        assert!(!message.contains("9f8e7d6c"), "{message}");
+        // Le journal reste masque ligne a ligne, comme avant.
+        while let Some(m) = rx.recv().await {
+            if let proto::AgentToControl::LogLine(l) = m {
+                assert!(!l.line.contains(SECRET), "{}", l.line);
+            }
+        }
+    }
 
     #[test]
     fn fake_tool_child() {
@@ -1383,8 +1672,21 @@ mod tests {
         if std::env::var_os(FAKE_TOOL).is_none() {
             return;
         }
-        let secret = std::env::var(FAKE_SECRET_ENV).unwrap_or_default();
         let mut err = std::io::stderr();
+        // Sortie de buildctl avec une valeur que l'environnement ne donne
+        // qu'en hexadecimal (seul le masquage du journal la connait).
+        if let Ok(hex) = std::env::var(FAKE_HEX_ENV) {
+            let secret: String = (0..hex.len())
+                .step_by(2)
+                .map(|i| char::from(u8::from_str_radix(&hex[i..i + 2], 16).unwrap()))
+                .collect();
+            let out = include_str!("../../tests/fixtures/build-failures/secret-in-output.log")
+                .replace("@@SECRET@@", &secret);
+            let _ = err.write_all(out.as_bytes());
+            let _ = err.flush();
+            std::process::exit(1);
+        }
+        let secret = std::env::var(FAKE_SECRET_ENV).unwrap_or_default();
         let _ = write!(
             err,
             "\x1b[1m[+] Running 0/1\x1b[0m\n\

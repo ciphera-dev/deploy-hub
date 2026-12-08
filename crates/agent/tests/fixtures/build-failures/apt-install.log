@@ -1,0 +1,19 @@
+#6 [2/4] RUN apt-get update && apt-get install -y --no-install-recommends libpq-dev postgresql-clientt
+#6 0.301 Get:1 http://deb.debian.org/debian bookworm InRelease [151 kB]
+#6 0.402 Get:2 http://deb.debian.org/debian bookworm-updates InRelease [55.4 kB]
+#6 0.455 Get:3 http://deb.debian.org/debian-security bookworm-security InRelease [48.0 kB]
+#6 1.102 Get:4 http://deb.debian.org/debian bookworm/main amd64 Packages [8792 kB]
+#6 2.811 Fetched 9171 kB in 3s (3402 kB/s)
+#6 3.012 Reading package lists...
+#6 3.540 Reading package lists...
+#6 3.541 Building dependency tree...
+#6 3.541 Reading state information...
+#6 3.602 E: Unable to locate package postgresql-clientt
+#6 ERROR: process "/bin/sh -c apt-get update && apt-get install -y --no-install-recommends libpq-dev postgresql-clientt" did not complete successfully: exit code: 100
+------
+ > [2/4] RUN apt-get update && apt-get install -y --no-install-recommends libpq-dev postgresql-clientt:
+3.541 Building dependency tree...
+3.541 Reading state information...
+3.602 E: Unable to locate package postgresql-clientt
+------
+error: failed to solve: process "/bin/sh -c apt-get update && apt-get install -y --no-install-recommends libpq-dev postgresql-clientt" did not complete successfully: exit code: 100

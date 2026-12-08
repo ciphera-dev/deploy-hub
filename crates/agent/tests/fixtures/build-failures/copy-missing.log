@@ -1,0 +1,24 @@
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 161B done
+#1 DONE 0.0s
+
+#2 [internal] load metadata for docker.io/library/nginx:1.27-alpine
+#2 DONE 0.6s
+
+#3 [internal] load .dockerignore
+#3 transferring context: 2B done
+#3 DONE 0.0s
+
+#4 [internal] load build context
+#4 transferring context: 88B done
+#4 DONE 0.0s
+
+#5 [1/3] FROM docker.io/library/nginx:1.27-alpine@sha256:41523187cf7d7a2f2677a80609d9caa14388bf5c1fbca9c410ba3de602aaaab4
+#5 CACHED
+
+#6 [2/3] COPY config/settings.json /etc/app/settings.json
+#6 ERROR: failed to calculate checksum of ref 6f1c0e3a-5b8e-4f0e-9d1c-7a2b3c4d5e6f::q8wz3n2k1x0v9b8c7d6e5f4g3: "/config/settings.json": not found
+------
+ > [2/3] COPY config/settings.json /etc/app/settings.json:
+------
+error: failed to solve: failed to compute cache key: failed to calculate checksum of ref 6f1c0e3a-5b8e-4f0e-9d1c-7a2b3c4d5e6f::q8wz3n2k1x0v9b8c7d6e5f4g3: "/config/settings.json": not found

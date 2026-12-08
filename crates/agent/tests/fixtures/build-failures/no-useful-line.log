@@ -1,0 +1,13 @@
+#5 [2/3] COPY build.sh /build.sh
+#5 DONE 0.0s
+
+#6 [3/3] RUN /build.sh
+#6 0.120 building assets
+#6 0.410 done with status 3
+#6 ERROR: process "/bin/sh -c /build.sh" did not complete successfully: exit code: 3
+------
+ > [3/3] RUN /build.sh:
+0.120 building assets
+0.410 done with status 3
+------
+error: failed to solve: process "/bin/sh -c /build.sh" did not complete successfully: exit code: 3
