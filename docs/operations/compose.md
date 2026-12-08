@@ -56,7 +56,7 @@ L'ensemble enregistré ne désigne que cette copie (`ciphera-files/<n>`), monté
 
 ### Arguments de build (`build.args`)
 
-L'agent résout chaque argument avant tout appel à Compose et le passe à BuildKit (`--opt "build-arg:NOM=VALEUR"`), avant les options que Ciphera fixe lui-même (cache) : un argument ne peut donc pas les remplacer.
+L'agent résout chaque argument avant tout appel à Compose et le passe à BuildKit (`--opt build-arg:NOM=VALEUR`), avant les options que Ciphera fixe lui-même (cache) : un argument ne peut donc pas les remplacer.
 
 - Valeur littérale : telle quelle (`$$` donne `$`). `NOM` seul : la variable du projet de même nom, sinon l'argument n'est pas passé (défaut du Dockerfile).
 - `${VAR}`, `${VAR:-défaut}`, `${VAR-défaut}`, `${VAR:+x}` : la variable du projet (environnement du déploiement, variables globales comprises), sinon le défaut du fichier. Seules les variables du projet comptent : jamais l'environnement du nœud.
@@ -73,7 +73,7 @@ Le plan de contrôle ne déchiffre et n'envoie à l'agent que les variables secr
 
 **Agent et plan de contrôle d'âges différents.** Les valeurs voyagent dans un champ ajouté en fin de `BuildSpec` (protocole 8), omis quand il est vide. Un agent plus ancien ne reçoit jamais ce champ (le plan de contrôle ne l'envoie qu'à un agent qui annonce le protocole 8) : il refuse `build.args` comme avant. Un agent récent sous un plan de contrôle plus ancien ne reçoit aucune variable : les arguments prennent les défauts du fichier, et `${VAR:?}` est refusé.
 
-**Virgules et guillemets.** `buildctl` lit chaque `--opt` comme une ligne CSV (`encoding/csv` de Go), puis chaque champ comme une paire `clé=valeur` : sans précaution, une valeur `a,filename=x` ou `a,build-arg:BUILDKIT_SYNTAX=…` ajouterait une option. L'agent passe donc toujours l'option entière comme un seul champ entre guillemets (`"build-arg:NOM=a,b"`), chaque `"` de la valeur doublé : virgules, guillemets et `=` arrivent tels quels dans le Dockerfile. Les retours à la ligne et NUL, qu'une ligne CSV ne porte pas, sont refusés plus haut. Un test d'intégration Linux (`build_it.rs`, `--ignored`) le vérifie avec un vrai `buildctl`.
+**Virgules et guillemets.** `buildctl` coupe chaque `--opt` au premier `=`, sans lecture CSV (une option entre guillemets y perdait sa clé : l'argument n'arrivait pas). L'agent passe donc `build-arg:NOM=VALEUR` tel quel. Le nom, vérifié, ne contient ni `=` ni `,` : la clé est toujours `build-arg:NOM`, et virgules, guillemets ou `=` de la valeur arrivent tels quels dans le Dockerfile ; une valeur `1,build-arg:BUILDKIT_SYNTAX=…` reste une valeur. Les retours à la ligne et NUL sont refusés plus haut. Un test d'intégration Linux (`build_it.rs`, `--ignored`, job `agent-docker`) le vérifie avec le vrai `buildctl` de la version épinglée, et affiche les valeurs reçues : il protège aussi une future montée de version de BuildKit qui changerait cette lecture.
 
 ## Accepté mais neutralisé
 

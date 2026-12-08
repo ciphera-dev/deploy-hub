@@ -86,7 +86,7 @@ pub struct ValidatedArg {
 impl fmt::Debug for ValidatedArg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.masked {
-            f.write_str("\"build-arg:***\"")
+            f.write_str("build-arg:***")
         } else {
             write!(f, "{:?}", self.value)
         }
@@ -158,12 +158,14 @@ impl ValidatedArg {
     /// Option `build-arg:NOM=VALEUR` de BuildKit (`build.args` d'un service
     /// Compose) : nom d'argument valide et non reserve
     /// (`shared::compose_rules`), valeur d'une seule ligne, sans NUL, de
-    /// `MAX_BUILD_ARG_VALUE` octets au plus. `buildctl` lit chaque `--opt`
-    /// comme une ligne CSV (`encoding/csv` de Go) puis chaque champ comme
-    /// une paire `cle=valeur` : l'option entiere est donc toujours un champ
-    /// entre guillemets (chaque `"` double), sinon une virgule dans la valeur
-    /// ajouterait une option (`build-arg:BUILDKIT_SYNTAX=…`, `cmdline=…`,
-    /// `filename=…`). Masquee par `Debug`.
+    /// `MAX_BUILD_ARG_VALUE` octets au plus. `buildctl` coupe chaque `--opt`
+    /// au premier `=` (`build.ParseOpt`, sans lecture CSV : une option entre
+    /// guillemets y perdait sa cle, constate par le test d'integration de
+    /// `build_it.rs`) : l'option est donc `build-arg:NOM=VALEUR` telle quelle.
+    /// Le nom ne contient ni `=` ni `,` : la cle est toujours
+    /// `build-arg:NOM`, et virgules, guillemets ou `=` de la valeur restent
+    /// du texte (aucune autre option ne peut s'y glisser). Masquee par
+    /// `Debug`.
     pub fn build_arg(name: &str, value: &str) -> Result<Self, InvalidArg> {
         const KIND: &str = "argument de build";
         if !rules::valid_build_arg_name(name) {
@@ -178,9 +180,8 @@ impl ValidatedArg {
         if let Some(why) = rules::build_arg_value_problem(value) {
             return Err(invalid(KIND, why));
         }
-        let field = format!("build-arg:{name}={value}").replace('"', "\"\"");
         Ok(Self {
-            value: Cow::Owned(format!("\"{field}\"")),
+            value: Cow::Owned(format!("build-arg:{name}={value}")),
             masked: true,
         })
     }

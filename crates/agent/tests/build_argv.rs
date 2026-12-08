@@ -2002,69 +2002,15 @@ fn args_backend(compose: &'static str, json: &str) -> FakeBackend {
     }
 }
 
-/// Lit une option `--opt` comme `buildctl` (`attrMap` : une ligne
-/// `encoding/csv` de Go, reglages par defaut) : champs separes par des
-/// virgules ; un champ entre guillemets garde virgules et retours a la
-/// ligne, `""` y vaut `"` ; un guillemet dans un champ sans guillemets, ou
-/// apres le guillemet fermant, est une erreur. Seul le premier
-/// enregistrement est lu (comme `csv.Reader.Read`).
-fn go_csv_fields(line: &str) -> Result<Vec<String>, String> {
-    let mut fields = Vec::new();
-    let mut chars = line.chars().peekable();
-    loop {
-        let mut field = String::new();
-        if chars.peek() == Some(&'"') {
-            chars.next();
-            loop {
-                match chars.next() {
-                    None => return Err("guillemet non ferme".into()),
-                    Some('"') if chars.peek() == Some(&'"') => {
-                        chars.next();
-                        field.push('"');
-                    }
-                    Some('"') => break,
-                    Some(c) => field.push(c),
-                }
-            }
-            match chars.next() {
-                None | Some('\n') => {
-                    fields.push(field);
-                    return Ok(fields);
-                }
-                Some('\r') if matches!(chars.peek(), None | Some('\n')) => {
-                    fields.push(field);
-                    return Ok(fields);
-                }
-                Some(',') => fields.push(field),
-                Some(c) => return Err(format!("{c:?} apres le guillemet fermant")),
-            }
-        } else {
-            loop {
-                match chars.next() {
-                    None | Some('\n') => {
-                        fields.push(field.trim_end_matches('\r').to_string());
-                        return Ok(fields);
-                    }
-                    Some(',') => break,
-                    Some('"') => return Err("guillemet dans un champ sans guillemets".into()),
-                    Some(c) => field.push(c),
-                }
-            }
-            fields.push(field);
-        }
-    }
-}
-
-/// Paires `cle=valeur` qu'obtient `buildctl` d'une option `--opt`.
+/// Paire `cle=valeur` qu'obtient `buildctl` d'une option `--opt`
+/// (`build.ParseOpt` -> `attrMap` : coupe au premier `=`, sans lecture CSV ;
+/// constate par le test d'integration de `build_it.rs` sur buildctl
+/// v0.35.1 : une option entre guillemets y perdait son argument).
 fn buildctl_pairs(opt: &str) -> Vec<(String, String)> {
-    go_csv_fields(opt)
-        .unwrap_or_else(|e| panic!("option illisible par buildctl ({e}) : {opt:?}"))
-        .into_iter()
-        .map(|f| {
-            let (k, v) = f.split_once('=').expect("champ sans =");
-            (k.to_string(), v.to_string())
-        })
-        .collect()
+    let (k, v) = opt
+        .split_once('=')
+        .unwrap_or_else(|| panic!("option sans = : {opt:?}"));
+    vec![(k.to_string(), v.to_string())]
 }
 
 /// Arguments de build tels que `buildctl` les lit (`build-arg:NOM=VALEUR`).
@@ -2259,9 +2205,9 @@ async fn secret_build_arg_needs_a_confirmation() {
 fn build_arg_argument_is_validated() {
     assert_eq!(
         ValidatedArg::build_arg("A", "x=y, z").unwrap().as_str(),
-        "\"build-arg:A=x=y, z\""
+        "build-arg:A=x=y, z"
     );
-    // Retour a la ligne et NUL : refuses (une seule ligne CSV pour buildctl).
+    // Retour a la ligne et NUL : refuses.
     for value in ["nul\0", "a\nb", "a\r\nb", "a\rb"] {
         assert!(ValidatedArg::build_arg("A", value).is_err(), "{value:?}");
     }
@@ -2270,40 +2216,30 @@ fn build_arg_argument_is_validated() {
     assert!(ValidatedArg::build_arg("A", &"x".repeat(5000)).is_err());
 }
 
-/// L'option est toujours un seul champ CSV entre guillemets : `buildctl`
-/// n'en tire qu'une paire, quelle que soit la valeur (virgules, guillemets,
-/// `=`, tentative d'injection d'une autre option).
+/// `buildctl` coupe chaque `--opt` au premier `=` : l'option est
+/// `build-arg:NOM=VALEUR` telle quelle, sans guillemets (sinon la cle
+/// deviendrait `"build-arg:NOM` et l'argument serait perdu). Le nom ne
+/// contient ni `=` ni `,` : la cle est toujours `build-arg:NOM`, et la
+/// valeur (virgules, guillemets, `=`, tentative d'injection) reste du texte.
 #[test]
-fn build_arg_option_is_a_single_csv_field() {
-    let cases = [
-        ("a,b", "\"build-arg:A=a,b\""),
-        ("x\"y", "\"build-arg:A=x\"\"y\""),
-        ("\"", "\"build-arg:A=\"\"\""),
-        ("", "\"build-arg:A=\""),
-        (
-            "1,build-arg:BUILDKIT_SYNTAX=docker.io/x/frontend",
-            "\"build-arg:A=1,build-arg:BUILDKIT_SYNTAX=docker.io/x/frontend\"",
-        ),
-        (
-            "1\",cmdline=x,filename=y,\"",
-            "\"build-arg:A=1\"\",cmdline=x,filename=y,\"\"\"",
-        ),
-    ];
-    for (value, exact) in cases {
+fn build_arg_option_is_split_on_the_first_equals_only() {
+    for value in [
+        "a,b",
+        "x\"y",
+        "\"",
+        "",
+        "a=b=c",
+        "1,build-arg:BUILDKIT_SYNTAX=docker.io/x/frontend",
+        "1\",cmdline=x,filename=y,\"",
+    ] {
         let opt = ValidatedArg::build_arg("A", value).unwrap();
-        assert_eq!(opt.as_str(), exact);
+        assert_eq!(opt.as_str(), format!("build-arg:A={value}"), "{value:?}");
         assert_eq!(
             buildctl_pairs(opt.as_str()),
             [("build-arg:A".to_string(), value.to_string())],
             "{value:?}"
         );
     }
-    // Temoin : sans guillemets, buildctl aurait lu deux options.
-    assert_eq!(
-        buildctl_pairs("build-arg:A=1,build-arg:BUILDKIT_SYNTAX=x").len(),
-        2
-    );
-    assert!(go_csv_fields("build-arg:A=x\"y").is_err());
 }
 
 #[tokio::test]
@@ -2316,13 +2252,12 @@ async fn build_arg_value_with_comma_cannot_inject_an_option() {
     let raw = opts(&buildctl_calls(&backend)[0]);
     assert!(
         raw.contains(
-            &"\"build-arg:APP_VERSION=1,build-arg:BUILDKIT_SYNTAX=docker.io/x/frontend\""
-                .to_string()
+            &"build-arg:APP_VERSION=1,build-arg:BUILDKIT_SYNTAX=docker.io/x/frontend".to_string()
         ),
         "{raw:?}"
     );
     assert!(
-        raw.contains(&"\"build-arg:NOTE=a,b\"\"c=d\"".to_string()),
+        raw.contains(&"build-arg:NOTE=a,b\"c=d".to_string()),
         "{raw:?}"
     );
     // Ni BUILDKIT_SYNTAX ni cmdline pour buildctl ; seul le `filename` de
@@ -2344,6 +2279,7 @@ async fn build_arg_value_with_comma_cannot_inject_an_option() {
         "build-arg:APP_VERSION".into(),
         "1,build-arg:BUILDKIT_SYNTAX=docker.io/x/frontend".into()
     )));
+    assert!(pairs.contains(&("build-arg:NOTE".into(), "a,b\"c=d".into())));
 }
 
 #[tokio::test]

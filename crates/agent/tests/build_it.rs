@@ -1424,9 +1424,11 @@ async fn cache_marker_invisible_even_with_same_namespace() {
 }
 
 /// Argument de build avec virgule et guillemet (`build.args`, C6) : l'option
-/// produite par l'agent (`ValidatedArg::build_arg`, champ CSV entre
-/// guillemets) arrive intacte dans l'`ARG` du Dockerfile, et une tentative
-/// d'injection de `BUILDKIT_SYNTAX` par la valeur ne change pas le frontend.
+/// produite par l'agent (`ValidatedArg::build_arg`, `build-arg:NOM=VALEUR`
+/// sans guillemets) arrive intacte dans l'`ARG` du Dockerfile, et une
+/// tentative d'injection de `BUILDKIT_SYNTAX` par la valeur ne change pas le
+/// frontend. Les deux valeurs recues sont affichees entre crochets avant
+/// les assertions (diagnostic du journal de la CI ; aucune n'est secrete).
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "Docker reel, buildkitd et outils de build : job agent-docker de la CI"]
 async fn build_arg_with_comma_and_quote_reaches_the_dockerfile_intact() {
@@ -1444,7 +1446,8 @@ async fn build_arg_with_comma_and_quote_reaches_the_dockerfile_intact() {
         "FROM docker.io/library/busybox:1.37\n\
          ARG A\n\
          ARG V\n\
-         RUN test \"$A\" = 'a,b\"c=d' && test \"$V\" = '{injected}' && echo ARGS-\"\"OK\n"
+         RUN printf 'A=[%s]\\nV=[%s]\\n' \"$A\" \"$V\" \
+         && test \"$A\" = 'a,b\"c=d' && test \"$V\" = '{injected}' && echo ARGS-\"\"OK\n"
     );
     let dir = tmp.0.join(format!("raw-{}", DeploymentId::new()));
     std::fs::create_dir(&dir).unwrap();

@@ -131,8 +131,8 @@ pub fn config_placeholder_allowed(name: &str) -> bool {
 }
 
 /// Caractere refuse dans une valeur d'argument (texte du fichier ou valeur
-/// resolue) : `buildctl` lit chaque `--opt` comme une ligne CSV ; l'option
-/// est toujours guillemetee (virgules et guillemets y restent du texte),
+/// resolue) : `buildctl` coupe chaque `--opt` au premier `=` (virgules et
+/// guillemets de la valeur y restent du texte),
 /// mais un retour a la ligne ou un NUL n'y ont pas leur place.
 pub fn build_arg_value_problem(value: &str) -> Option<&'static str> {
     if value.contains('\0') {
@@ -706,7 +706,7 @@ mod tests {
         let f = build_args(&Value::Object(big), true);
         assert_eq!(suffixes(&f), [""], "{f:?}");
         // Retour a la ligne et NUL refuses (texte du fichier ou forme
-        // normalisee) ; virgule et guillemet acceptes (option guillemetee).
+        // normalisee) ; virgule et guillemet acceptes (du texte pour buildctl).
         for raw in [true, false] {
             let f = build_args(
                 &json!({"A": "a\nb", "B": "a\r\nb", "C": "a\u{0}b", "D": "1,build-arg:X=\"y\""}),
