@@ -620,3 +620,13 @@ Chaque entrée indique l'agent qui l'a écrite.
 - 2026-12-08 (claude) — v0.2 T11 intégrée (a5a9108..fb0f15b, PR #13 verte) : API des serveurs — `GET /api/servers` (local d'abord ; `?revoked=true` du plus récent au plus ancien, 500 au plus, `X-Truncated: true` au-delà), `GET /api/servers/{id}`, `PATCH` `{name?, draining?}` (admin/ops), `DELETE` = révocation (propriétaire + step-up, audit `server.revoke`, déconnexion après commit, ligne gardée). Révocation partagée CLI/HTTP (`agents::servers::revoke`) ; agent révoqué refusé par `authenticate` sur le lien (test sur le vrai lien QUIC) ; serveur local ni révocable, ni drainable, ni renommable (409 `local_server`) ; `pick_server`/`local_server` ignorent les serveurs drainés. Revue approuvée au premier tour, finitions faites.
 
 - 2026-12-08 (claude) — Compose C8 intégrée (e4ce7ce..c835915, PR #11 verte, test buildctl réel `failed_build_message_shows_the_real_cause` passé en CI) : quand un build échoue sur une ligne BuildKit générique (« failed to solve »), le message montre jusqu'à 3 lignes utiles de l'étape en échec (npm/yarn/pnpm, pip, cargo, go, apt/apk, COPY, traceback Python, `error:`), puis la ligne générique en contexte (code de sortie gardé). Fin de sortie bornée (64 Kio, 1000 lignes) ; secrets (env, jeton Git, build-args C6) masqués en une passe AVANT la sélection et la coupe ; sans ligne utile, message inchangé. Deux tours de revue (traitement mort des blocs `------`, tests hors chemin de production).
+
+- 2026-12-08 (claude) — v0.2 T12 intégrée (408568e..ccf0f96, PR #14, CI entièrement verte : 27 contrôles, dont `install-docker` avec le vrai `node-op`, `units-boot` et CodeQL). Ajouts :
+  - **assistant root du nœud** `ciphera-nodeop` : ordres typés (redémarrage, mise à jour système, mise à jour de l'agent, clés SSH, mot de passe root) reçus par l'agent et exécutés par l'assistant ;
+  - **ordres signés** Ed25519 par le panneau (`tls/ops-sign.key`), contenus dans `shared::opsig-types` (enveloppe sans cryptographie, pour que `proto` reste sans aws-lc) et `opsig` (signature). Le nœud vérifie :
+    - `ops.pub` et `server-id`, posés par `join` (root) dans `/etc/ciphera-nodeop/` ;
+    - le rejeu, avec un journal dans `/var/lib/ciphera-nodeop/seen` ;
+    - la validité : un ordre expire au bout de 10 min, avec 2 min de décalage d'horloge toléré ;
+  - **politique par serveur** `/etc/ciphera-nodeop/policy` : absente, tout est permis ; mal formée, tout est refusé. `install.sh --no-root-access-ops` la pose.
+
+  Trois tours de revue. Les deux derniers commits sont des correctifs de CI : le montage des tests sous Linux, et 6 alertes CodeQL corrigées en retirant les résultats des messages d'assertion.

@@ -330,3 +330,18 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - Secret à espaces connu seulement du plan de contrôle : avec les bornes courtes (200/90 octets), ses premiers mots peuvent rester (risque accepté).
 - `ProgressSink::scrub` masque le journal valeur par valeur : deux secrets qui se chevauchent peuvent laisser une partie lisible (réutiliser `local::scrub` en une passe).
 - Préfixe `#N` lu avant le retrait ANSI : s'il était coloré, repli sur l'ancien message (sans fuite).
+
+## 2026-12-08 — Suivis de v0.2 T12, non bloquants
+- **Confiance périmée après une nouvelle jonction sans `ops_public_key`.** L'ancien `ops.pub` et l'ancien `server-id` restent en place. Il faut les retirer ou refuser la jonction.
+- **Pas de rotation de la clé d'ordres.** Si elle est perdue ou compromise, chaque nœud doit être rejoint de nouveau (à documenter en T17).
+- **Résultats `Done`, `Failed` et `RootPassword` non authentifiés par root.** L'interface (T13/T16) les présente comme « rapportés par le serveur ».
+- **`AgentUpdate` au-delà de 30 min.** L'assistant répond `Failed` alors que l'updater peut finir. T13 doit réconcilier ce résultat avec `agent_version` à la reconnexion.
+- **Consignes de signature pour T13** (détail dans les consignes de l'orchestrateur) :
+  - signer au moment de l'envoi ;
+  - répondre 409 si le signataire manque ;
+  - dédupliquer par `op_id`.
+- **Points à documenter en T17 :**
+  - `tls/ops-sign.key` est lisible par le compte du service : un panneau compromis donne les actions root, dans les limites de la politique ;
+  - la clé ne doit pas entrer dans une sauvegarde exportée sans chiffrement ;
+  - sans politique, tout est permis ;
+  - un nœud en retard de plus de 2 min refuse les ordres.
