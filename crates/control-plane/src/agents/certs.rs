@@ -522,6 +522,18 @@ impl Renewals {
         self.submit(request, Some(leaf.to_vec()))
     }
 
+    /// Renouvellement demande depuis le panneau (`agents::ops`, action
+    /// `renew_cert`) : demande ecrite pour le certificat `leaf` de l'agent
+    /// `id` quelle que soit sa date. La reponse suit le meme chemin que le
+    /// renouvellement ordinaire (verifiee par [`Renewals::agent_responses`],
+    /// meme cle, puis envoyee a l'agent connecte). Faux si une demande est
+    /// deja en attente pour cet agent.
+    pub fn request_agent_forced(&self, id: ServerId, leaf: &[u8]) -> io::Result<bool> {
+        let request = CertRequest::agent(id, leaf)
+            .ok_or_else(|| io::Error::other("certificat de l'agent illisible"))?;
+        self.submit(request, Some(leaf.to_vec()))
+    }
+
     /// Certificats du lien et du panneau a renouveler : demandes ecrites.
     /// Renvoie les certificats demandes ; une erreur est journalisee et
     /// n'arrete rien.

@@ -866,10 +866,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let log_events = agents.subscribe();
     let log_lines = agents.subscribe_logs();
     let log_store_lines = agents.subscribe_logs();
+    // Resultats des actions serveur (agents::ops).
+    let op_events = agents.subscribe();
     let agent_link = start_agent_link(&cfg, &db, &agents, renewals.clone()).await?;
     tokio::spawn(renew_certs_periodically(
         cfg.clone(),
-        renewals,
+        renewals.clone(),
         agent_link.clone(),
         agents.clone(),
         tls_config.clone(),
@@ -918,6 +920,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         metrics: Default::default(),
         enrollments: Default::default(),
         ops_signer,
+        renewals: Some(renewals),
+        root_passwords: Default::default(),
     };
     let direct_open = state.panel.subscribe();
     let panel = state.panel.clone();
@@ -966,6 +970,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         log_store_lines,
         stop_rx.clone(),
     ));
+    // Actions serveur : resultats des agents, actions sans reponse apres
+    // OP_TIMEOUT, mots de passe root non lus effaces.
+    let server_ops = tokio::spawn(agents::ops::run(state.clone(), op_events, stop_rx.clone()));
     // Agregation horaire des metriques (sur la file de taches).
     let metrics_rollup = tokio::spawn(metrics::run(db.clone(), stop_rx.clone()));
     // Purge quotidienne des echecs de connexion anciens du journal d'audit.
@@ -1068,6 +1075,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let _ = log_hub.await;
     let _ = log_store.await;
     let _ = metrics_rollup.await;
+    let _ = server_ops.await;
     let _ = audit_purge.await;
     let _ = panel_expiry.await;
     let _ = enrollments.await;

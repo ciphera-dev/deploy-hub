@@ -38,10 +38,26 @@
 //!   renvoye qu'ici, dans `join` et `command` (`Cache-Control: no-store`).
 //! - `GET /api/servers/join-tokens/{id}` : etat `pending`, `connecting`,
 //!   `ready` (avec `server_id`) ou `expired` ; jamais le jeton ni son hache.
+//!
+//! - `POST /api/servers/{id}/ops { kind, version?, password, code? }` :
+//!   action serveur (`agents::ops`). `reboot`, `system_update`,
+//!   `agent_update` (version `vX.Y.Z`) et `renew_cert` : `Servers` admin ;
+//!   `reset_root_password` : proprietaire ; `ssh_keys` : refuse ici (route
+//!   des cles SSH). Controles (404, 409 `server_revoked`, `local_server`,
+//!   `agent_offline`, `agent_outdated`, `ops_signer_unavailable`,
+//!   `op_in_progress`…) avant le step-up (echec audite
+//!   `server.op.failure`) ; puis ligne `sent`, audit `server.op.<kind>`,
+//!   ordre signe et envoye. `202 { op_id }`.
+//! - `GET /api/servers/{id}/ops` (`Servers` lecture) : 50 dernieres
+//!   actions ; `GET /api/servers/{id}/ops/{opId}` : une action
+//!   (`Cache-Control: no-store`), avec le mot de passe root une seule fois
+//!   pour le compte qui l'a demande. Issues marquees
+//!   `reported_by_server` : rapportees par l'agent, non authentifiees.
 
 use api_types::servers::{
-    CreatedJoinToken, JoinTokenState, JoinTokenStatus, NewJoinToken, RevokeServer, Server,
-    ServerKind, ServerRole, ServerStatus, UpdateServer,
+    CreatedJoinToken, CreatedServerOp, JoinTokenState, JoinTokenStatus, NewJoinToken, NewServerOp,
+    RevokeServer, Server, ServerKind, ServerOpKind, ServerOpStatus, ServerOperation, ServerRole,
+    ServerStatus, UpdateServer,
 };
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -59,10 +75,11 @@ use zeroize::Zeroizing;
 use super::client_ip::ClientIp;
 use super::settings::{Admin, owner_only};
 use crate::agents::enroll::{self, LinkRefusal, NameError};
+use crate::agents::ops::{self, OpError, OpKind};
 use crate::agents::servers::{self, Changes, ManageError, Revocation};
 use crate::auth::internal;
 use crate::auth::step_up::{self, StepUp};
-use crate::authz::{Require, lvl, res};
+use crate::authz::{Require, Role, forbidden, lvl, res};
 use crate::state::AppState;
 
 const MAX_BODY: usize = 4 * 1024;
@@ -79,6 +96,8 @@ pub fn routes() -> Router<AppState> {
             "/api/servers/{id}",
             get(detail).patch(update).delete(revoke),
         )
+        .route("/api/servers/{id}/ops", get(list_ops).post(start_op))
+        .route("/api/servers/{id}/ops/{op_id}", get(get_op))
         .route("/api/servers/join-tokens", post(create))
         .route("/api/servers/join-tokens/{id}", get(status))
         .layer(DefaultBodyLimit::max(MAX_BODY))
@@ -388,6 +407,279 @@ async fn revoke(
         Ok(Revocation::AlreadyRevoked) => Err(manage_error(ManageError::Revoked)),
         Err(e) => Err(manage_error(e)),
     }
+}
+
+// --- Actions serveur ------------------------------------------------------
+
+/// Actions rendues au plus par l'historique.
+const MAX_OPS: i64 = 50;
+
+fn op_not_found() -> ApiError {
+    ApiError::new(404, "not_found", "Action introuvable.")
+}
+
+fn op_error(e: OpError) -> ApiError {
+    let conflict = |code, message: &str| ApiError::new(409, code, message);
+    match e {
+        OpError::NotFound => server_not_found(),
+        OpError::Revoked => manage_error(ManageError::Revoked),
+        OpError::LocalServer => conflict(
+            "local_server",
+            "Le serveur local fait tourner le panneau : il n'a pas d'assistant root, ces actions \
+             ne s'y font pas depuis le panneau.",
+        ),
+        OpError::Offline => conflict(
+            "agent_offline",
+            "L'agent de ce serveur n'est pas connecté : réessayez quand le serveur est en ligne.",
+        ),
+        OpError::Outdated => conflict(
+            "agent_outdated",
+            "L'agent de ce serveur est trop ancien pour recevoir des actions signées : mettez \
+             Ciphera à jour sur ce serveur.",
+        ),
+        OpError::InProgress => conflict(
+            "op_in_progress",
+            "Une action est déjà en cours sur ce serveur : attendez son issue.",
+        ),
+        OpError::SignerUnavailable => conflict(
+            "ops_signer_unavailable",
+            "La clé de signature des actions du panneau est indisponible (voir le journal du \
+             service) : aucune action n'est envoyée aux serveurs.",
+        ),
+        OpError::RenewalUnavailable => conflict(
+            "renewal_unavailable",
+            "Le renouvellement des certificats n'est pas disponible sur cette instance (lien \
+             agents non démarré).",
+        ),
+        OpError::CertificateUnknown => conflict(
+            "agent_certificate_unknown",
+            "Le certificat présenté par cet agent n'est pas connu du panneau : reconnectez \
+             l'agent puis réessayez.",
+        ),
+        OpError::Busy => conflict(
+            "agent_busy",
+            "L'agent de ce serveur est occupé : réessayez dans un instant.",
+        ),
+        OpError::Db(e) => internal("actions serveur", e),
+        OpError::Sign(e) => internal("signature d'une action serveur", e),
+    }
+}
+
+fn op_kind(kind: ServerOpKind) -> OpKind {
+    match kind {
+        ServerOpKind::Reboot => OpKind::Reboot,
+        ServerOpKind::SystemUpdate => OpKind::SystemUpdate,
+        ServerOpKind::AgentUpdate => OpKind::AgentUpdate,
+        ServerOpKind::SshKeys => OpKind::SshKeys,
+        ServerOpKind::ResetRootPassword => OpKind::ResetRootPassword,
+        ServerOpKind::RenewCert => OpKind::RenewCert,
+    }
+}
+
+/// Action demandee : ordre pour le noeud, ou renouvellement du certificat
+/// (`None`).
+fn requested(input: &NewServerOp) -> Result<Option<proto::ServerOp>, ApiError> {
+    let invalid = |message: &str| ApiError::new(422, "validation_failed", message);
+    if input.kind != ServerOpKind::AgentUpdate && input.version.is_some() {
+        return Err(invalid(
+            "La version ne se donne que pour la mise à jour de l'agent.",
+        ));
+    }
+    Ok(Some(match input.kind {
+        ServerOpKind::Reboot => proto::ServerOp::Reboot,
+        ServerOpKind::SystemUpdate => proto::ServerOp::SystemUpdate,
+        ServerOpKind::ResetRootPassword => proto::ServerOp::ResetRootPassword,
+        ServerOpKind::AgentUpdate => {
+            let version = input
+                .version
+                .as_deref()
+                .filter(|v| ops::valid_version(v))
+                .ok_or_else(|| {
+                    invalid("Version attendue au format vX.Y.Z (par exemple v0.3.0).")
+                })?;
+            proto::ServerOp::AgentUpdate {
+                version: version.to_string(),
+            }
+        }
+        ServerOpKind::RenewCert => return Ok(None),
+        ServerOpKind::SshKeys => {
+            return Err(invalid(
+                "Les clés SSH se déposent depuis l'onglet Clés SSH du serveur.",
+            ));
+        }
+    }))
+}
+
+/// `POST /api/servers/{id}/ops`
+async fn start_op(
+    State(state): State<AppState>,
+    auth: Require<res::Servers, lvl::Admin>,
+    ClientIp(ip): ClientIp,
+    Path(id): Path<String>,
+    body: Result<Json<NewServerOp>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(input) = body
+        .map_err(|_| ApiError::new(422, "validation_failed", "Action et mot de passe requis."))?;
+    // Mot de passe root : proprietaire seulement.
+    if input.kind == ServerOpKind::ResetRootPassword && auth.role != Role::Owner {
+        return Err(forbidden());
+    }
+    let order = requested(&input)?;
+    let kind = op_kind(input.kind);
+    let server = ServerId(parse_id(&id)?);
+    // Controles avant le step-up : une demande refusee ne coute aucun essai.
+    ops::check(&state, server, kind).await.map_err(op_error)?;
+    let proof = match step_up::verify(
+        &state,
+        &auth.user,
+        ip,
+        input.password,
+        input.code,
+        "server.op.failure",
+    )
+    .await?
+    {
+        StepUp::Verified(proof) => proof,
+        StepUp::Limited(response) => return Ok(response),
+    };
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| internal("transaction d'action serveur", e))?;
+    proof.commit(&mut tx).await?;
+    tx.commit()
+        .await
+        .map_err(|e| internal("transaction d'action serveur", e))?;
+    let op_id = match order {
+        Some(op) => ops::start(&state, server, auth.user.id, op).await,
+        None => ops::renew_cert(&state, server, auth.user.id).await,
+    }
+    .map_err(op_error)?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(CreatedServerOp {
+            op_id: op_id.to_string(),
+        }),
+    )
+        .into_response())
+}
+
+/// Ligne `server_ops` rendue par l'API.
+#[derive(sqlx::FromRow)]
+struct OpRow {
+    id: Uuid,
+    server_id: Uuid,
+    kind: String,
+    status: String,
+    detail: Option<String>,
+    version: Option<String>,
+    actor_id: Option<Uuid>,
+    created_at: String,
+    finished_at: Option<String>,
+    reported_by_server: bool,
+}
+
+fn op_select(filter: &str) -> String {
+    format!(
+        "SELECT id, server_id, kind, status, detail, version, actor_id, \
+                to_char(created_at AT TIME ZONE 'UTC', {TS}) AS created_at, \
+                to_char(finished_at AT TIME ZONE 'UTC', {TS}) AS finished_at, \
+                reported_by_server \
+         FROM server_ops WHERE {filter}"
+    )
+}
+
+fn to_operation(r: OpRow) -> ServerOperation {
+    let kind = match OpKind::parse(&r.kind) {
+        Some(OpKind::Reboot) => ServerOpKind::Reboot,
+        Some(OpKind::SystemUpdate) => ServerOpKind::SystemUpdate,
+        Some(OpKind::AgentUpdate) => ServerOpKind::AgentUpdate,
+        Some(OpKind::SshKeys) => ServerOpKind::SshKeys,
+        Some(OpKind::ResetRootPassword) => ServerOpKind::ResetRootPassword,
+        // Contrainte CHECK de la table : aucun autre genre.
+        Some(OpKind::RenewCert) | None => ServerOpKind::RenewCert,
+    };
+    let status = match r.status.as_str() {
+        "sent" => ServerOpStatus::Sent,
+        "done" => ServerOpStatus::Done,
+        "refused" => ServerOpStatus::Refused,
+        "failed" => ServerOpStatus::Failed,
+        _ => ServerOpStatus::NoReply,
+    };
+    ServerOperation {
+        id: r.id.to_string(),
+        server_id: r.server_id.to_string(),
+        kind,
+        status,
+        detail: r.detail,
+        version: r.version,
+        actor_id: r.actor_id.map(|a| a.to_string()),
+        created_at: r.created_at,
+        finished_at: r.finished_at,
+        reported_by_server: r.reported_by_server,
+        root_password: None,
+    }
+}
+
+async fn server_exists(state: &AppState, id: Uuid) -> Result<(), ApiError> {
+    let found: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM servers WHERE id = $1)")
+        .bind(id)
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| internal("lecture du serveur", e))?;
+    if found {
+        Ok(())
+    } else {
+        Err(server_not_found())
+    }
+}
+
+/// `GET /api/servers/{id}/ops`
+async fn list_ops(
+    State(state): State<AppState>,
+    _auth: Require<res::Servers, lvl::Read>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let id = parse_id(&id)?;
+    server_exists(&state, id).await?;
+    let sql = op_select("server_id = $1 ORDER BY created_at DESC, id LIMIT $2");
+    let found = sqlx::query_as::<_, OpRow>(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(MAX_OPS)
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| internal("historique des actions serveur", e))?;
+    let list: Vec<ServerOperation> = found.into_iter().map(to_operation).collect();
+    Ok(Json(list).into_response())
+}
+
+/// `GET /api/servers/{id}/ops/{opId}`
+async fn get_op(
+    State(state): State<AppState>,
+    auth: Require<res::Servers, lvl::Read>,
+    Path((id, op_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let id = parse_id(&id)?;
+    let op_id = Uuid::parse_str(&op_id).map_err(|_| op_not_found())?;
+    let sql = op_select("id = $1 AND server_id = $2");
+    let found = sqlx::query_as::<_, OpRow>(sqlx::AssertSqlSafe(sql))
+        .bind(op_id)
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| internal("lecture d'une action serveur", e))?
+        .ok_or_else(op_not_found)?;
+    let mut operation = to_operation(found);
+    if operation.kind == ServerOpKind::ResetRootPassword && operation.status == ServerOpStatus::Done
+    {
+        // Une seule fois, au seul compte qui l'a demande ; efface ensuite.
+        operation.root_password = state.root_passwords.take(op_id, auth.user.id);
+    }
+    let mut res = Json(operation).into_response();
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(res)
 }
 
 // --- Jetons de jonction ---------------------------------------------------

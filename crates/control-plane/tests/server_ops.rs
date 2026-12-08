@@ -1,0 +1,645 @@
+//! Actions serveur cote panneau (`/api/servers/{id}/ops…`, agents::ops) :
+//! ordre signe au moment de l'envoi, une action a la fois par serveur,
+//! agents hors ligne ou trop anciens refuses, resultats dedoublonnes et
+//! presentes comme rapportes par le serveur, action sans reponse apres
+//! `OP_TIMEOUT`, mot de passe root rendu une seule fois au demandeur et
+//! jamais en base, renouvellement force du certificat de l'agent.
+
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::api::{Reply, Req, call};
+use control_plane::agents::certs::{self, Renewals};
+use control_plane::agents::ops;
+use control_plane::agents::signer;
+use control_plane::agents::transport;
+use control_plane::auth::password;
+use control_plane::state::AppState;
+use proto::{AgentToControl, ControlToAgent, ServerOp, ServerOpOutcome};
+use serde_json::{Value, json};
+use shared::ids::ServerId;
+use tokio::sync::mpsc;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+const PASSWORD: &str = "correct horse battery staple";
+
+type Session = (String, String);
+
+async fn login(state: &AppState, role: &str) -> Session {
+    let email = format!("{role}-{}@example.com", Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO users (id, email, password_hash, role, name, email_verified_at) VALUES ($1, $2, $3, $4, 'Test', now())",
+    )
+    .bind(Uuid::new_v4())
+    .bind(&email)
+    .bind(password::hash(PASSWORD).unwrap())
+    .bind(role)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let r = call(
+        state,
+        "POST",
+        "/api/auth/login",
+        Req {
+            body: Some(json!({ "email": email, "password": PASSWORD })),
+            ..Req::default()
+        },
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    (r.token(), r.csrf())
+}
+
+async fn send(
+    state: &AppState,
+    s: &Session,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> Reply {
+    call(
+        state,
+        method,
+        path,
+        Req {
+            cookie: Some(&s.0),
+            csrf: Some(&s.1),
+            body,
+            ..Req::default()
+        },
+    )
+    .await
+}
+
+/// Serveur distant (role `node`) enregistre en base.
+async fn node(state: &AppState) -> ServerId {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO servers (id, name, kind, role, cert_fingerprint) \
+         VALUES ($1, $2, 'remote', 'node', $3)",
+    )
+    .bind(id)
+    .bind(format!("noeud-{}", &id.simple().to_string()[..8]))
+    .bind(id.to_string())
+    .execute(&state.db)
+    .await
+    .unwrap();
+    ServerId(id)
+}
+
+/// Demande une action ; rend la reponse.
+async fn start(state: &AppState, s: &Session, server: ServerId, body: Value) -> Reply {
+    send(
+        state,
+        s,
+        "POST",
+        &format!("/api/servers/{}/ops", server.0),
+        Some(body),
+    )
+    .await
+}
+
+fn op_body(kind: &str) -> Value {
+    json!({ "kind": kind, "password": PASSWORD })
+}
+
+/// `op_id` d'une reponse 202.
+fn op_id(r: &Reply) -> Uuid {
+    assert_eq!(r.status, 202, "{}", r.raw);
+    Uuid::parse_str(r.json()["op_id"].as_str().expect("op_id")).unwrap()
+}
+
+async fn view(state: &AppState, s: &Session, server: ServerId, op: Uuid) -> Value {
+    let r = send(
+        state,
+        s,
+        "GET",
+        &format!("/api/servers/{}/ops/{op}", server.0),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(r.cache_control.as_deref(), Some("no-store"));
+    r.json()
+}
+
+/// Ordre recu par le faux agent : verifie (signature du panneau, serveur
+/// vise, echeance de 10 min) et decode.
+fn received(
+    state: &AppState,
+    rx: &mut mpsc::Receiver<ControlToAgent>,
+    server: ServerId,
+) -> (Uuid, ServerOp) {
+    let msg = rx.try_recv().expect("ordre envoye a l'agent");
+    let ControlToAgent::SignedServerOp { signed } = msg else {
+        panic!("ordre signe attendu, recu {msg:?}");
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(
+        signed.not_after > now + 9 * 60 && signed.not_after <= now + 10 * 60 + 5,
+        "echeance de 10 min"
+    );
+    let signer = state.ops_signer.as_ref().unwrap();
+    let bytes = shared::opsig::verify(&signer.public_key(), server.0, now, &signed)
+        .expect("ordre signe par le panneau, pour ce serveur");
+    (signed.op_id, proto::decode_server_op(bytes).unwrap())
+}
+
+/// Suivi des resultats lance (comme `main`) ; arrete avec la garde.
+fn tracker(state: &AppState) -> tokio::sync::watch::Sender<bool> {
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(ops::run(state.clone(), state.agents.subscribe(), stop_rx));
+    stop_tx
+}
+
+/// Attend que l'action quitte `sent`.
+async fn settled(state: &AppState, s: &Session, server: ServerId, op: Uuid) -> Value {
+    for _ in 0..100 {
+        let v = view(state, s, server, op).await;
+        if v["status"] != "sent" {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("action restee en cours");
+}
+
+async fn status_of(state: &AppState, op: Uuid) -> (String, Option<String>) {
+    sqlx::query_as("SELECT status, detail FROM server_ops WHERE id = $1")
+        .bind(op)
+        .fetch_one(&state.db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn reboot_is_sent_and_marked_done() {
+    let (state, _pg) = common::state().await;
+    let _stop = tracker(&state);
+    let owner = login(&state, "owner").await;
+    let sid = node(&state).await;
+    let mut rx = state.agents.attach_channel(sid);
+
+    let r = start(&state, &owner, sid, op_body("reboot")).await;
+    let op = op_id(&r);
+    let (sent_id, sent_op) = received(&state, &mut rx, sid);
+    assert_eq!(sent_id, op, "ordre porte l'op_id de l'action");
+    assert_eq!(sent_op, ServerOp::Reboot);
+    assert_ne!(op.get_version_num(), 0);
+    assert_eq!(op.get_version_num(), 4, "op_id v4 neuf");
+
+    let v = view(&state, &owner, sid, op).await;
+    assert_eq!(v["status"], "sent");
+    assert_eq!(v["kind"], "reboot");
+    assert_eq!(v["reported_by_server"], false);
+
+    state.agents.publish(
+        sid,
+        AgentToControl::ServerOpResult {
+            op_id: op,
+            outcome: ServerOpOutcome::Done,
+        },
+    );
+    let v = settled(&state, &owner, sid, op).await;
+    assert_eq!(v["status"], "done");
+    assert_eq!(
+        v["reported_by_server"], true,
+        "issue rapportee par le serveur"
+    );
+    assert!(v["finished_at"].is_string());
+
+    // Audit `server.op.reboot`.
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE action = 'server.op.reboot' \
+         AND detail->>'op_id' = $1 AND detail->>'server_id' = $2",
+    )
+    .bind(op.to_string())
+    .bind(sid.0.to_string())
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(audited, 1);
+
+    // Historique.
+    let r = send(
+        &state,
+        &owner,
+        "GET",
+        &format!("/api/servers/{}/ops", sid.0),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let list = r.json();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["id"], op.to_string());
+}
+
+#[tokio::test]
+async fn op_to_v6_agent_is_refused_as_outdated() {
+    let (state, _pg) = common::state().await;
+    let owner = login(&state, "owner").await;
+    // v6 : aucune action ; v7 : actions non signees, jamais envoyees.
+    for version in [6u16, 7] {
+        let sid = node(&state).await;
+        let mut rx = state.agents.attach_channel_as(sid, version, None);
+        let r = start(&state, &owner, sid, op_body("system_update")).await;
+        assert_eq!(r.status, 409, "v{version} : {}", r.raw);
+        assert_eq!(r.code(), "agent_outdated");
+        assert!(rx.try_recv().is_err(), "rien envoye a l'agent v{version}");
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM server_ops WHERE server_id = $1")
+            .bind(sid)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+    // Hors ligne.
+    let offline = node(&state).await;
+    let r = start(&state, &owner, offline, op_body("reboot")).await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.code(), "agent_offline");
+}
+
+#[tokio::test]
+async fn second_op_is_refused_while_one_runs() {
+    let (state, _pg) = common::state().await;
+    let owner = login(&state, "owner").await;
+    let sid = node(&state).await;
+    let _rx = state.agents.attach_channel(sid);
+    let first = op_id(&start(&state, &owner, sid, op_body("reboot")).await);
+    let r = start(&state, &owner, sid, op_body("system_update")).await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.code(), "op_in_progress");
+    // Filet en base : l'index partiel de la migration 0046.
+    let dup = sqlx::query(
+        "INSERT INTO server_ops (id, server_id, kind, status) VALUES ($1, $2, 'reboot', 'sent')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(sid)
+    .execute(&state.db)
+    .await;
+    assert!(dup.is_err(), "une seule action sent par serveur");
+    // Un autre serveur n'est pas bloque.
+    let other = node(&state).await;
+    let _rx2 = state.agents.attach_channel(other);
+    op_id(&start(&state, &owner, other, op_body("reboot")).await);
+    assert_eq!(status_of(&state, first).await.0, "sent");
+}
+
+#[tokio::test]
+async fn stale_op_becomes_no_reply() {
+    let (state, _pg) = common::state().await;
+    let owner = login(&state, "owner").await;
+    let sid = node(&state).await;
+    let _rx = state.agents.attach_channel(sid);
+    let op = op_id(&start(&state, &owner, sid, op_body("reboot")).await);
+    assert_eq!(
+        ops::expire_stale(&state.db).await.unwrap(),
+        0,
+        "trop recente"
+    );
+    sqlx::query("UPDATE server_ops SET created_at = now() - $2::interval WHERE id = $1")
+        .bind(op)
+        .bind(format!("{} seconds", ops::OP_TIMEOUT.as_secs() + 1))
+        .execute(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(ops::expire_stale(&state.db).await.unwrap(), 1);
+    let v = view(&state, &owner, sid, op).await;
+    assert_eq!(v["status"], "no_reply");
+    assert!(v["finished_at"].is_string());
+    // Une nouvelle action est de nouveau possible.
+    op_id(&start(&state, &owner, sid, op_body("system_update")).await);
+    // Un resultat tardif ne change plus l'issue finale.
+    ops::record_result(&state, sid, op, ServerOpOutcome::Done)
+        .await
+        .unwrap();
+    assert_eq!(status_of(&state, op).await.0, "no_reply");
+}
+
+#[tokio::test]
+async fn root_password_is_shown_once_to_the_requester_only() {
+    let (state, _pg) = common::state().await;
+    let _stop = tracker(&state);
+    let owner = login(&state, "owner").await;
+    let admin = login(&state, "admin").await;
+    let sid = node(&state).await;
+    let mut rx = state.agents.attach_channel(sid);
+    let op = op_id(&start(&state, &owner, sid, op_body("reset_root_password")).await);
+    assert_eq!(
+        received(&state, &mut rx, sid).1,
+        ServerOp::ResetRootPassword
+    );
+
+    const SECRET: &str = "Mot-De-Passe-Root-Tres-Secret-24";
+    state.agents.publish(
+        sid,
+        AgentToControl::ServerOpResult {
+            op_id: op,
+            outcome: ServerOpOutcome::RootPassword(Zeroizing::new(SECRET.into())),
+        },
+    );
+    // Un autre compte (admin, lecture des serveurs) ne le voit jamais, et
+    // sa lecture ne le consomme pas.
+    let mut seen_by_admin = settled(&state, &admin, sid, op).await;
+    assert_eq!(seen_by_admin["status"], "done");
+    assert!(seen_by_admin["root_password"].is_null());
+    seen_by_admin = view(&state, &admin, sid, op).await;
+    assert!(seen_by_admin["root_password"].is_null());
+
+    let first = view(&state, &owner, sid, op).await;
+    assert_eq!(first["root_password"], SECRET, "rendu au demandeur");
+    let again = view(&state, &owner, sid, op).await;
+    assert!(again["root_password"].is_null(), "une seule fois");
+    assert_eq!(again["status"], "done");
+
+    // Jamais en base : ni l'action, ni l'audit.
+    let leaks: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM server_ops WHERE coalesce(detail, '') LIKE $1) \
+              + (SELECT count(*) FROM audit_events WHERE detail::text LIKE $1)",
+    )
+    .bind(format!("%{SECRET}%"))
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(leaks, 0);
+    // Ni dans l'historique.
+    let r = send(
+        &state,
+        &owner,
+        "GET",
+        &format!("/api/servers/{}/ops", sid.0),
+        None,
+    )
+    .await;
+    assert!(!r.raw.contains(SECRET));
+}
+
+#[tokio::test]
+async fn ops_role_cannot_reset_root_password() {
+    let (state, _pg) = common::state().await;
+    let sid = node(&state).await;
+    let mut rx = state.agents.attach_channel(sid);
+    for role in ["ops", "admin"] {
+        let s = login(&state, role).await;
+        let r = start(&state, &s, sid, op_body("reset_root_password")).await;
+        assert_eq!(r.status, 403, "{role} : {}", r.raw);
+        assert_eq!(r.code(), "forbidden");
+    }
+    assert!(rx.try_recv().is_err());
+    // Le role ops peut redemarrer (Servers admin).
+    let ops_session = login(&state, "ops").await;
+    op_id(&start(&state, &ops_session, sid, op_body("reboot")).await);
+    // Le developpeur, non (lecture seule des serveurs).
+    let dev = login(&state, "developer").await;
+    let r = start(&state, &dev, sid, op_body("reboot")).await;
+    assert_eq!(r.status, 403, "{}", r.raw);
+}
+
+/// Dossier de configuration avec la CA de l'instance (`ca/ca.crt` et sa
+/// cle, comme apres `ciphera init`).
+fn config_dir(ca: &pki::Ca) -> common::TempDir {
+    let tmp = common::TempDir::new();
+    for sub in ["ca", "tls", "agents"] {
+        std::fs::create_dir_all(tmp.0.join(sub)).unwrap();
+    }
+    std::fs::write(tmp.0.join(transport::CA_CRT), ca.cert_pem()).unwrap();
+    let key = tmp.0.join(certs::CA_KEY);
+    std::fs::write(&key, ca.key_pem().as_bytes()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    tmp
+}
+
+#[tokio::test]
+async fn renew_cert_forces_a_signing_request() {
+    let (mut state, _pg) = common::state().await;
+    let ca = pki::Ca::generate("Ciphera CA").unwrap();
+    let dir = config_dir(&ca);
+    let data = common::TempDir::new();
+    let id = ServerId::new();
+    let key = pki::AgentKey::generate().unwrap();
+    let cert = ca.issue_agent_cert(id, key.public_key_der()).unwrap();
+    let leaf = pki::der_from_pem(&cert.cert_pem).unwrap();
+    sqlx::query(
+        "INSERT INTO servers (id, name, kind, role, cert_fingerprint) \
+         VALUES ($1, 'noeud-cert', 'remote', 'node', $2)",
+    )
+    .bind(id)
+    .bind(pki::fingerprint_sha256(&leaf))
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let renewals = Arc::new(Renewals::new(&dir.0, &data.0));
+    state.renewals = Some(renewals.clone());
+    let owner = login(&state, "owner").await;
+
+    // Sans certificat connu de la connexion : rien a renouveler.
+    let _rx = state.agents.attach_channel(id);
+    let r = start(&state, &owner, id, op_body("renew_cert")).await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.code(), "agent_certificate_unknown");
+
+    let _rx = state
+        .agents
+        .attach_channel_as(id, proto::PROTO_VERSION, Some(leaf.clone()));
+    // Certificat neuf : le renouvellement ordinaire ne le demanderait pas.
+    let now = certs::now_unix();
+    assert!(pki::renewal_due(&leaf, now) == Some(false));
+    let op = op_id(&start(&state, &owner, id, op_body("renew_cert")).await);
+    let v = view(&state, &owner, id, op).await;
+    assert_eq!(v["status"], "done", "{v}");
+    assert_eq!(v["reported_by_server"], false, "issue du panneau");
+
+    // La demande est au signataire : il signe la meme cle, et la reponse
+    // est envoyee a l'agent connecte.
+    let report = signer::sign_requests(&state.db, &dir.0, &data.0)
+        .await
+        .unwrap();
+    assert_eq!(report.refused, vec![]);
+    assert_eq!(report.signed.len(), 1);
+    let sent = renewals.agent_responses(now, &[id]);
+    assert_eq!(sent.len(), 1);
+    let new = pki::der_from_pem(&sent[0].1).unwrap();
+    assert_eq!(pki::public_key_der(&new), pki::public_key_der(&leaf));
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE action = 'server.op.renew_cert'",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(audited, 1);
+}
+
+/// Resultats en double, d'un autre serveur, ou apres une issue finale :
+/// ignores. Refus de la politique du noeud : `refused`, message garde.
+#[tokio::test]
+async fn results_are_deduplicated_and_final_outcomes_kept() {
+    let (state, _pg) = common::state().await;
+    let owner = login(&state, "owner").await;
+    let sid = node(&state).await;
+    let other = node(&state).await;
+    let _rx = state.agents.attach_channel(sid);
+    let op = op_id(&start(&state, &owner, sid, op_body("system_update")).await);
+
+    // Un autre serveur ne peut pas conclure l'action de celui-ci.
+    ops::record_result(&state, other, op, ServerOpOutcome::Done)
+        .await
+        .unwrap();
+    assert_eq!(status_of(&state, op).await.0, "sent");
+
+    let refusal = "Action refusée par la politique de ce serveur.";
+    ops::record_result(
+        &state,
+        sid,
+        op,
+        ServerOpOutcome::Refused(refusal.to_string()),
+    )
+    .await
+    .unwrap();
+    // Rejeu apres l'issue finale.
+    ops::record_result(&state, sid, op, ServerOpOutcome::Done)
+        .await
+        .unwrap();
+    ops::record_result(
+        &state,
+        sid,
+        op,
+        ServerOpOutcome::Failed("Ordre déjà reçu (rejeu)".into()),
+    )
+    .await
+    .unwrap();
+    let v = view(&state, &owner, sid, op).await;
+    assert_eq!(v["status"], "refused");
+    assert_eq!(v["detail"], refusal);
+    assert_eq!(v["reported_by_server"], true);
+}
+
+/// `AgentUpdate` en echec apres 30 min alors que l'updater a fini : la
+/// version rapportee par l'agent a sa reconnexion conclut l'action.
+#[tokio::test]
+async fn agent_update_is_reconciled_with_the_reported_version() {
+    let (state, _pg) = common::state().await;
+    let owner = login(&state, "owner").await;
+    let sid = node(&state).await;
+    let mut rx = state.agents.attach_channel(sid);
+
+    // Version malformee : refusee avant tout envoi.
+    let r = start(
+        &state,
+        &owner,
+        sid,
+        json!({ "kind": "agent_update", "version": "0.3.0; reboot", "password": PASSWORD }),
+    )
+    .await;
+    assert_eq!(r.status, 422, "{}", r.raw);
+    let r = start(&state, &owner, sid, op_body("agent_update")).await;
+    assert_eq!(r.status, 422, "version requise : {}", r.raw);
+
+    let op = op_id(
+        &start(
+            &state,
+            &owner,
+            sid,
+            json!({ "kind": "agent_update", "version": "v0.3.0", "password": PASSWORD }),
+        )
+        .await,
+    );
+    assert_eq!(
+        received(&state, &mut rx, sid).1,
+        ServerOp::AgentUpdate {
+            version: "v0.3.0".into()
+        }
+    );
+    ops::record_result(
+        &state,
+        sid,
+        op,
+        ServerOpOutcome::Failed("Délai dépassé".into()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status_of(&state, op).await.0, "failed");
+    // Autre version : rien.
+    assert!(
+        !ops::reconcile_agent_update(&state.db, sid, "0.2.9")
+            .await
+            .unwrap()
+    );
+    assert_eq!(status_of(&state, op).await.0, "failed");
+    // Version demandee rapportee a la reconnexion : terminee.
+    assert!(
+        ops::reconcile_agent_update(&state.db, sid, "0.3.0")
+            .await
+            .unwrap()
+    );
+    let v = view(&state, &owner, sid, op).await;
+    assert_eq!(v["status"], "done");
+    assert_eq!(v["version"], "v0.3.0");
+}
+
+/// Sans cle de signature : aucune action envoyee (409 explicite) ; serveur
+/// local : pas d'assistant root ; serveur revoque : refuse.
+#[tokio::test]
+async fn unsigned_local_and_revoked_are_refused() {
+    let (mut state, _pg) = common::state().await;
+    let owner = login(&state, "owner").await;
+    let sid = node(&state).await;
+    let mut rx = state.agents.attach_channel(sid);
+    let signer = state.ops_signer.take();
+    let r = start(&state, &owner, sid, op_body("reboot")).await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.code(), "ops_signer_unavailable");
+    assert!(rx.try_recv().is_err());
+    state.ops_signer = signer;
+
+    let local = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO servers (id, name, kind, cert_fingerprint) VALUES ($1, 'local', 'local', $2)",
+    )
+    .bind(local)
+    .bind(local.to_string())
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let _local_rx = state.agents.attach_channel(ServerId(local));
+    let r = start(&state, &owner, ServerId(local), op_body("reboot")).await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.code(), "local_server");
+
+    sqlx::query("UPDATE servers SET revoked_at = now() WHERE id = $1")
+        .bind(sid)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let r = start(&state, &owner, sid, op_body("reboot")).await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.code(), "server_revoked");
+
+    // Mauvais mot de passe : rien d'envoye ni d'enregistre.
+    let ok = node(&state).await;
+    let mut ok_rx = state.agents.attach_channel(ok);
+    let r = start(
+        &state,
+        &owner,
+        ok,
+        json!({ "kind": "reboot", "password": "pas le bon" }),
+    )
+    .await;
+    assert_eq!(r.status, 401, "{}", r.raw);
+    assert!(ok_rx.try_recv().is_err());
+    // Cles SSH : par leur propre route.
+    let r = start(&state, &owner, ok, op_body("ssh_keys")).await;
+    assert_eq!(r.status, 422, "{}", r.raw);
+}

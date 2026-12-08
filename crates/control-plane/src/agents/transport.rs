@@ -65,6 +65,7 @@ use sqlx::PgPool;
 use zeroize::Zeroizing;
 
 use super::certs;
+use super::ops;
 use super::registry::AgentRegistry;
 use super::servers;
 
@@ -695,8 +696,7 @@ async fn handle(
         return;
     }
 
-    let cert_not_after = pki::validity_unix(&leaf).map(|(_, not_after)| not_after);
-    let (generation, mut outbox) = registry.attach(id, conn.clone(), negotiated, cert_not_after);
+    let (generation, mut outbox) = registry.attach(id, conn.clone(), negotiated, leaf.to_vec());
     // Relecture apres l'inscription : ferme la course controle -> inscription
     // avec une revocation (UPDATE puis `disconnect`) arrivee entre les deux.
     match servers::is_authorized(db, id, &fingerprint).await {
@@ -808,12 +808,23 @@ async fn handle(
                     // Seulement si cette connexion est toujours la courante
                     // (voir `record_connection`) : une connexion remplacee ne
                     // ressuscite pas des informations sur la vivante.
-                    if registry.is_current(id, generation)
-                        && let Err(e) = servers::record_node_info(db, id, info).await
-                    {
-                        tracing::error!(
-                            "lien agents : informations du noeud de {id} non enregistrees : {e}"
-                        );
+                    if registry.is_current(id, generation) {
+                        if let Err(e) = servers::record_node_info(db, id, info).await {
+                            tracing::error!(
+                                "lien agents : informations du noeud de {id} non enregistrees : {e}"
+                            );
+                        }
+                        // Mise a jour de l'agent conclue par la version
+                        // rapportee a la reconnexion (agents::ops).
+                        match ops::reconcile_agent_update(db, id, &info.agent_version).await {
+                            Ok(true) => tracing::info!(
+                                "lien agents : {id} revenu dans la version demandee, mise a jour de l'agent terminee"
+                            ),
+                            Ok(false) => {}
+                            Err(e) => tracing::error!(
+                                "lien agents : mise a jour de l'agent de {id} non rapprochee : {e}"
+                            ),
+                        }
                     }
                     continue;
                 }

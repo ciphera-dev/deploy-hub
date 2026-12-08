@@ -57,6 +57,9 @@ struct Slot {
     /// Fin de validite (secondes Unix) du certificat presente sur cette
     /// connexion.
     cert_not_after: Option<i64>,
+    /// Certificat (DER) presente sur cette connexion : renouvellement force
+    /// (`agents::ops`, `Renewals::request_agent_forced`).
+    leaf: Option<Vec<u8>>,
 }
 
 impl Slot {
@@ -170,6 +173,14 @@ impl AgentRegistry {
             .and_then(|slot| slot.cert_not_after)
     }
 
+    /// Certificat (DER) que l'agent connecte de `server` a presente ;
+    /// `None` hors ligne ou agent sans connexion QUIC.
+    pub fn leaf(&self, server: ServerId) -> Option<Vec<u8>> {
+        self.agents()
+            .get(&server)
+            .and_then(|slot| slot.leaf.clone())
+    }
+
     /// Vrai si la connexion courante de `server` est bien `generation`
     /// (celle renvoyee par `attach`) : une connexion remplacee par une plus
     /// recente ne doit plus ecrire l'etat du serveur (adresse, version,
@@ -212,17 +223,17 @@ impl AgentRegistry {
     }
 
     /// Inscrit la connexion authentifiee de `server`, en version negociee
-    /// `version`, avec la fin de validite du certificat presente ; une
-    /// connexion precedente du meme serveur est fermee. Renvoie la
-    /// generation (pour `detach`) et la file des ordres a ecrire.
+    /// `version`, avec le certificat presente (`leaf`, DER) ; une connexion
+    /// precedente du meme serveur est fermee. Renvoie la generation (pour
+    /// `detach`) et la file des ordres a ecrire.
     pub(crate) fn attach(
         &self,
         server: ServerId,
         conn: Connection,
         version: u16,
-        cert_not_after: Option<i64>,
+        leaf: Vec<u8>,
     ) -> (u64, mpsc::Receiver<ControlToAgent>) {
-        self.attach_slot(server, Some(conn), version, cert_not_after)
+        self.attach_slot(server, Some(conn), version, Some(leaf))
     }
 
     /// Inscrit un agent sans connexion QUIC (agent dans le meme processus,
@@ -233,13 +244,29 @@ impl AgentRegistry {
         self.attach_slot(server, None, proto::PROTO_VERSION, None).1
     }
 
+    /// Comme [`attach_channel`](Self::attach_channel), en version negociee
+    /// `version` et avec le certificat presente `leaf` (DER), comme une
+    /// connexion QUIC (tests).
+    pub fn attach_channel_as(
+        &self,
+        server: ServerId,
+        version: u16,
+        leaf: Option<Vec<u8>>,
+    ) -> mpsc::Receiver<ControlToAgent> {
+        self.attach_slot(server, None, version, leaf).1
+    }
+
     fn attach_slot(
         &self,
         server: ServerId,
         conn: Option<Connection>,
         version: u16,
-        cert_not_after: Option<i64>,
+        leaf: Option<Vec<u8>>,
     ) -> (u64, mpsc::Receiver<ControlToAgent>) {
+        let cert_not_after = leaf
+            .as_deref()
+            .and_then(pki::validity_unix)
+            .map(|(_, not_after)| not_after);
         let generation = self.inner.next_generation.fetch_add(1, Ordering::Relaxed);
         self.link_errors().remove(&server);
         let (outbox, rx) = mpsc::channel(OUTBOX_CAPACITY);
@@ -251,6 +278,7 @@ impl AgentRegistry {
                 outbox,
                 conn,
                 cert_not_after,
+                leaf,
             },
         );
         if let Some(old) = previous {

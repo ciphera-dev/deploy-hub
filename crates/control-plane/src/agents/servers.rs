@@ -403,7 +403,7 @@ pub async fn record_node_info(
 /// U+202E, qui inverserait le sens de lecture dans le panneau — puis coupe
 /// les espaces de bord ; `None` s'il ne reste rien. La longueur est deja
 /// bornee par `validate`.
-fn clean(text: &str) -> Option<String> {
+pub(crate) fn clean(text: &str) -> Option<String> {
     let out: String = text
         .chars()
         .filter(|c| !c.is_control() && !is_format_or_separator(*c))

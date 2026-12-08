@@ -224,6 +224,8 @@ pub async fn state() -> (AppState, TestDb) {
             metrics: Default::default(),
             enrollments: Default::default(),
             ops_signer: Some(Arc::new(control_plane::agents::opsign::OpSigner::generate())),
+            renewals: None,
+            root_passwords: Default::default(),
         },
         container,
     )

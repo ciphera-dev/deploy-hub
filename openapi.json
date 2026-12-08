@@ -5062,6 +5062,180 @@
         ]
       }
     },
+    "/api/servers/{id}/ops": {
+      "get": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Historique des actions d'un serveur (50 dernieres, la plus recente\nd'abord ; jamais de mot de passe).",
+        "operationId": "list_server_ops",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant du serveur",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Actions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ServerOperation"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role insuffisant"
+          },
+          "404": {
+            "description": "Serveur introuvable"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Demande une action serveur (confirmation renforcee ; audite\n`server.op.<kind>`). Ordre signe par le panneau au moment de l'envoi ;\nune seule action en cours par serveur.",
+        "operationId": "start_server_op",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant du serveur",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Jeton CSRF de la session (obligatoire)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewServerOp"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Action envoyee (suivre `GET …/ops/{opId}`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatedServerOp"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`invalid_credentials`, `second_factor_required` ou `invalid_code`"
+          },
+          "403": {
+            "description": "Role insuffisant (`reset_root_password` : proprietaire seulement), ou jeton CSRF absent ou invalide"
+          },
+          "404": {
+            "description": "Serveur introuvable"
+          },
+          "409": {
+            "description": "`agent_offline`, `agent_outdated` (agent a mettre a jour), `op_in_progress` (une action a la fois par serveur), `local_server` (pas d'actions root sur le serveur du panneau), `server_revoked`, `ops_signer_unavailable` (cle de signature des ordres indisponible), `renewal_unavailable`, `agent_certificate_unknown`, `agent_busy`, `second_factor_unavailable`"
+          },
+          "422": {
+            "description": "Corps invalide, genre inconnu ou `ssh_keys`, version absente ou malformee"
+          },
+          "429": {
+            "description": "Trop de tentatives de mot de passe"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/api/servers/{id}/ops/{opId}": {
+      "get": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Une action et son issue (`Cache-Control: no-store`) ; le mot de passe\nroot n'est rendu qu'ici, une fois, au compte qui l'a demande.",
+        "operationId": "get_server_op",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant du serveur",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "opId",
+            "in": "path",
+            "description": "Identifiant de l'action",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerOperation"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role insuffisant"
+          },
+          "404": {
+            "description": "Serveur ou action introuvable"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/api/settings/danger": {
       "get": {
         "tags": [
@@ -8309,6 +8483,18 @@
           }
         }
       },
+      "CreatedServerOp": {
+        "type": "object",
+        "description": "Reponse 202 : action enregistree et envoyee.",
+        "required": [
+          "op_id"
+        ],
+        "properties": {
+          "op_id": {
+            "type": "string"
+          }
+        }
+      },
       "DangerZone": {
         "type": "object",
         "description": "Parametres › Zone de danger (proprietaire seulement).",
@@ -10159,6 +10345,45 @@
         },
         "additionalProperties": false
       },
+      "NewServerOp": {
+        "type": "object",
+        "description": "Corps de `POST /api/servers/{id}/ops` (confirmation renforcee).",
+        "required": [
+          "kind",
+          "password"
+        ],
+        "properties": {
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "password",
+            "description": "Code du second facteur : exige si le compte en a un.",
+            "maxLength": 64
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ServerOpKind",
+            "description": "`reboot`, `system_update`, `agent_update` ou `renew_cert` (role\nAdmin sur les serveurs) ; `reset_root_password` (proprietaire).\n`ssh_keys` est refuse ici (route des cles SSH)."
+          },
+          "password": {
+            "type": "string",
+            "format": "password",
+            "description": "Mot de passe du compte (re-authentification).",
+            "maxLength": 1024
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Version visee, exigee par `agent_update` seulement : `vX.Y.Z`.",
+            "maxLength": 32,
+            "pattern": "^v[0-9]{1,9}\\.[0-9]{1,9}\\.[0-9]{1,9}$"
+          }
+        },
+        "additionalProperties": false
+      },
       "NotificationPrefs": {
         "type": "object",
         "description": "Preferences de notification du compte : canal e-mail seulement (v0.1).",
@@ -11491,6 +11716,99 @@
             "type": "integer",
             "format": "int64",
             "description": "Largeur d'un point, en secondes."
+          }
+        }
+      },
+      "ServerOpKind": {
+        "type": "string",
+        "description": "Genre d'action serveur.",
+        "enum": [
+          "reboot",
+          "system_update",
+          "agent_update",
+          "ssh_keys",
+          "reset_root_password",
+          "renew_cert"
+        ]
+      },
+      "ServerOpStatus": {
+        "type": "string",
+        "description": "Etat d'une action serveur.",
+        "enum": [
+          "sent",
+          "done",
+          "refused",
+          "failed",
+          "no_reply"
+        ]
+      },
+      "ServerOperation": {
+        "type": "object",
+        "description": "Action serveur et son issue.",
+        "required": [
+          "id",
+          "server_id",
+          "kind",
+          "status",
+          "created_at",
+          "reported_by_server"
+        ],
+        "properties": {
+          "actor_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Compte qui a demande l'action (`null` s'il a ete supprime)."
+          },
+          "created_at": {
+            "type": "string",
+            "description": "RFC 3339."
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Motif d'un refus ou d'un echec, ou precision sur l'issue (texte du\nserveur ou du panneau, a afficher comme du texte ; jamais de mot de\npasse)."
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "RFC 3339, une fois l'action conclue."
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ServerOpKind"
+          },
+          "reported_by_server": {
+            "type": "boolean",
+            "description": "`true` : issue **rapportee par le serveur** (son agent), sans preuve\nque l'assistant root l'a produite ; a presenter comme telle. `false` :\naction en cours, sans reponse, ou conclue par le panneau\n(`renew_cert`, ordre non transmis)."
+          },
+          "root_password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "password",
+            "description": "Nouveau mot de passe root : rendu une seule fois, au seul compte qui\na demande l'action, par `GET /api/servers/{id}/ops/{opId}` ; `null`\nensuite et pour tout autre compte. Jamais garde en base."
+          },
+          "server_id": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ServerOpStatus"
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Version visee (`agent_update`)."
           }
         }
       },

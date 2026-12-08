@@ -1446,6 +1446,51 @@ export interface paths {
         patch: operations["update_server"];
         trace?: never;
     };
+    "/api/servers/{id}/ops": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Historique des actions d'un serveur (50 dernieres, la plus recente
+         *     d'abord ; jamais de mot de passe).
+         */
+        get: operations["list_server_ops"];
+        put?: never;
+        /**
+         * Demande une action serveur (confirmation renforcee ; audite
+         *     `server.op.<kind>`). Ordre signe par le panneau au moment de l'envoi ;
+         *     une seule action en cours par serveur.
+         */
+        post: operations["start_server_op"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/servers/{id}/ops/{opId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Une action et son issue (`Cache-Control: no-store`) ; le mot de passe
+         *     root n'est rendu qu'ici, une fois, au compte qui l'a demande.
+         */
+        get: operations["get_server_op"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/settings/danger": {
         parameters: {
             query?: never;
@@ -2544,6 +2589,10 @@ export interface components {
              */
             join: string;
         };
+        /** @description Reponse 202 : action enregistree et envoyee. */
+        CreatedServerOp: {
+            op_id: string;
+        };
         /** @description Parametres › Zone de danger (proprietaire seulement). */
         DangerZone: {
             /** @description Nom de la GitHub App connectee. */
@@ -3382,6 +3431,27 @@ export interface components {
              */
             value?: string;
         };
+        /** @description Corps de `POST /api/servers/{id}/ops` (confirmation renforcee). */
+        NewServerOp: {
+            /**
+             * Format: password
+             * @description Code du second facteur : exige si le compte en a un.
+             */
+            code?: string | null;
+            /**
+             * @description `reboot`, `system_update`, `agent_update` ou `renew_cert` (role
+             *     Admin sur les serveurs) ; `reset_root_password` (proprietaire).
+             *     `ssh_keys` est refuse ici (route des cles SSH).
+             */
+            kind: components["schemas"]["ServerOpKind"];
+            /**
+             * Format: password
+             * @description Mot de passe du compte (re-authentification).
+             */
+            password: string;
+            /** @description Version visee, exigee par `agent_update` seulement : `vX.Y.Z`. */
+            version?: string | null;
+        };
         /** @description Preferences de notification du compte : canal e-mail seulement (v0.1). */
         NotificationPrefs: {
             /** @description Certificats (expiration, renouvellement). */
@@ -3961,6 +4031,51 @@ export interface components {
              * @description Largeur d'un point, en secondes.
              */
             step_secs: number;
+        };
+        /**
+         * @description Genre d'action serveur.
+         * @enum {string}
+         */
+        ServerOpKind: "reboot" | "system_update" | "agent_update" | "ssh_keys" | "reset_root_password" | "renew_cert";
+        /**
+         * @description Etat d'une action serveur.
+         * @enum {string}
+         */
+        ServerOpStatus: "sent" | "done" | "refused" | "failed" | "no_reply";
+        /** @description Action serveur et son issue. */
+        ServerOperation: {
+            /** @description Compte qui a demande l'action (`null` s'il a ete supprime). */
+            actor_id?: string | null;
+            /** @description RFC 3339. */
+            created_at: string;
+            /**
+             * @description Motif d'un refus ou d'un echec, ou precision sur l'issue (texte du
+             *     serveur ou du panneau, a afficher comme du texte ; jamais de mot de
+             *     passe).
+             */
+            detail?: string | null;
+            /** @description RFC 3339, une fois l'action conclue. */
+            finished_at?: string | null;
+            id: string;
+            kind: components["schemas"]["ServerOpKind"];
+            /**
+             * @description `true` : issue **rapportee par le serveur** (son agent), sans preuve
+             *     que l'assistant root l'a produite ; a presenter comme telle. `false` :
+             *     action en cours, sans reponse, ou conclue par le panneau
+             *     (`renew_cert`, ordre non transmis).
+             */
+            reported_by_server: boolean;
+            /**
+             * Format: password
+             * @description Nouveau mot de passe root : rendu une seule fois, au seul compte qui
+             *     a demande l'action, par `GET /api/servers/{id}/ops/{opId}` ; `null`
+             *     ensuite et pour tout autre compte. Jamais garde en base.
+             */
+            root_password?: string | null;
+            server_id: string;
+            status: components["schemas"]["ServerOpStatus"];
+            /** @description Version visee (`agent_update`). */
+            version?: string | null;
         };
         /**
          * @description Role du serveur, fixe a l'enregistrement (jamais declare par l'agent).
@@ -8997,6 +9112,154 @@ export interface operations {
             };
             /** @description Corps invalide ou vide, nom invalide ou reserve */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    list_server_ops: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant du serveur */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Actions */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerOperation"][];
+                };
+            };
+            /** @description Role insuffisant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Serveur introuvable */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    start_server_op: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Jeton CSRF de la session (obligatoire) */
+                "X-CSRF-Token"?: string | null;
+            };
+            path: {
+                /** @description Identifiant du serveur */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewServerOp"];
+            };
+        };
+        responses: {
+            /** @description Action envoyee (suivre `GET …/ops/{opId}`) */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreatedServerOp"];
+                };
+            };
+            /** @description `invalid_credentials`, `second_factor_required` ou `invalid_code` */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Role insuffisant (`reset_root_password` : proprietaire seulement), ou jeton CSRF absent ou invalide */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Serveur introuvable */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `agent_offline`, `agent_outdated` (agent a mettre a jour), `op_in_progress` (une action a la fois par serveur), `local_server` (pas d'actions root sur le serveur du panneau), `server_revoked`, `ops_signer_unavailable` (cle de signature des ordres indisponible), `renewal_unavailable`, `agent_certificate_unknown`, `agent_busy`, `second_factor_unavailable` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Corps invalide, genre inconnu ou `ssh_keys`, version absente ou malformee */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Trop de tentatives de mot de passe */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_server_op: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant du serveur */
+                id: string;
+                /** @description Identifiant de l'action */
+                opId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Action */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerOperation"];
+                };
+            };
+            /** @description Role insuffisant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Serveur ou action introuvable */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -63,6 +63,12 @@ pub struct AppState {
     /// `None` si la cle est illisible : aucune action serveur n'est alors
     /// envoyee, et l'enrolement ne rend pas de cle publique.
     pub ops_signer: Option<std::sync::Arc<crate::agents::opsign::OpSigner>>,
+    /// Demandes de certificats au signataire root (celles du lien agents) :
+    /// renouvellement force d'un agent depuis le panneau. `None` sans lien.
+    pub renewals: Option<Arc<crate::agents::certs::Renewals>>,
+    /// Mots de passe root rendus par les noeuds, en memoire seulement,
+    /// jusqu'a la premiere lecture par le demandeur (`agents::ops`).
+    pub root_passwords: crate::agents::ops::RootPasswords,
 }
 
 impl AppState {

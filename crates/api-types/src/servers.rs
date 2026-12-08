@@ -335,6 +335,182 @@ pub fn create_join_token() {}
 #[allow(dead_code)]
 pub fn get_join_token() {}
 
+/// Genre d'action serveur.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerOpKind {
+    /// Redemarrage du serveur.
+    Reboot,
+    /// Mise a jour du systeme (apt ou dnf).
+    SystemUpdate,
+    /// Mise a jour de l'agent vers `version`.
+    AgentUpdate,
+    /// Cles SSH deposees (route `/api/servers/{id}/ssh-keys`, pas ici).
+    SshKeys,
+    /// Nouveau mot de passe root (proprietaire).
+    ResetRootPassword,
+    /// Renouvellement du certificat de l'agent (fait par le panneau).
+    RenewCert,
+}
+
+/// Etat d'une action serveur.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerOpStatus {
+    /// Envoyee, en attente de l'issue.
+    Sent,
+    Done,
+    /// Refusee par le serveur (politique du noeud, action non prise en
+    /// charge).
+    Refused,
+    Failed,
+    /// Aucune reponse du serveur dans le delai (35 min).
+    NoReply,
+}
+
+/// Corps de `POST /api/servers/{id}/ops` (confirmation renforcee).
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewServerOp {
+    /// `reboot`, `system_update`, `agent_update` ou `renew_cert` (role
+    /// Admin sur les serveurs) ; `reset_root_password` (proprietaire).
+    /// `ssh_keys` est refuse ici (route des cles SSH).
+    pub kind: ServerOpKind,
+    /// Version visee, exigee par `agent_update` seulement : `vX.Y.Z`.
+    #[serde(default)]
+    #[schema(max_length = 32, pattern = r"^v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$")]
+    pub version: Option<String>,
+    /// Mot de passe du compte (re-authentification).
+    #[schema(value_type = String, format = Password, max_length = 1024)]
+    pub password: Zeroizing<String>,
+    /// Code du second facteur : exige si le compte en a un.
+    #[serde(default)]
+    #[schema(value_type = Option<String>, format = Password, max_length = 64)]
+    pub code: Option<Zeroizing<String>>,
+}
+
+impl fmt::Debug for NewServerOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewServerOp")
+            .field("kind", &self.kind)
+            .field("version", &self.version)
+            .field("password", &"<masque>")
+            .field("code", &self.code.as_ref().map(|_| "<masque>"))
+            .finish()
+    }
+}
+
+/// Reponse 202 : action enregistree et envoyee.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CreatedServerOp {
+    pub op_id: String,
+}
+
+/// Action serveur et son issue.
+#[derive(Serialize, ToSchema)]
+pub struct ServerOperation {
+    pub id: String,
+    pub server_id: String,
+    pub kind: ServerOpKind,
+    pub status: ServerOpStatus,
+    /// Motif d'un refus ou d'un echec, ou precision sur l'issue (texte du
+    /// serveur ou du panneau, a afficher comme du texte ; jamais de mot de
+    /// passe).
+    pub detail: Option<String>,
+    /// Version visee (`agent_update`).
+    pub version: Option<String>,
+    /// Compte qui a demande l'action (`null` s'il a ete supprime).
+    pub actor_id: Option<String>,
+    /// RFC 3339.
+    pub created_at: String,
+    /// RFC 3339, une fois l'action conclue.
+    pub finished_at: Option<String>,
+    /// `true` : issue **rapportee par le serveur** (son agent), sans preuve
+    /// que l'assistant root l'a produite ; a presenter comme telle. `false` :
+    /// action en cours, sans reponse, ou conclue par le panneau
+    /// (`renew_cert`, ordre non transmis).
+    pub reported_by_server: bool,
+    /// Nouveau mot de passe root : rendu une seule fois, au seul compte qui
+    /// a demande l'action, par `GET /api/servers/{id}/ops/{opId}` ; `null`
+    /// ensuite et pour tout autre compte. Jamais garde en base.
+    #[schema(value_type = Option<String>, format = Password)]
+    pub root_password: Option<Zeroizing<String>>,
+}
+
+impl fmt::Debug for ServerOperation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerOperation")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("status", &self.status)
+            .field(
+                "root_password",
+                &self.root_password.as_ref().map(|_| "<masque>"),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+/// Demande une action serveur (confirmation renforcee ; audite
+/// `server.op.<kind>`). Ordre signe par le panneau au moment de l'envoi ;
+/// une seule action en cours par serveur.
+#[utoipa::path(
+    post,
+    path = "/api/servers/{id}/ops",
+    tag = "servers",
+    request_body = NewServerOp,
+    params(
+        ("id" = String, Path, description = "Identifiant du serveur"),
+        ("X-CSRF-Token" = Option<String>, Header, description = "Jeton CSRF de la session (obligatoire)"),
+    ),
+    responses(
+        (status = 202, description = "Action envoyee (suivre `GET …/ops/{opId}`)", body = CreatedServerOp),
+        (status = 401, description = "`invalid_credentials`, `second_factor_required` ou `invalid_code`"),
+        (status = 403, description = "Role insuffisant (`reset_root_password` : proprietaire seulement), ou jeton CSRF absent ou invalide"),
+        (status = 404, description = "Serveur introuvable"),
+        (status = 409, description = "`agent_offline`, `agent_outdated` (agent a mettre a jour), `op_in_progress` (une action a la fois par serveur), `local_server` (pas d'actions root sur le serveur du panneau), `server_revoked`, `ops_signer_unavailable` (cle de signature des ordres indisponible), `renewal_unavailable`, `agent_certificate_unknown`, `agent_busy`, `second_factor_unavailable`"),
+        (status = 422, description = "Corps invalide, genre inconnu ou `ssh_keys`, version absente ou malformee"),
+        (status = 429, description = "Trop de tentatives de mot de passe"),
+    )
+)]
+#[allow(dead_code)]
+pub fn start_server_op() {}
+
+/// Historique des actions d'un serveur (50 dernieres, la plus recente
+/// d'abord ; jamais de mot de passe).
+#[utoipa::path(
+    get,
+    path = "/api/servers/{id}/ops",
+    tag = "servers",
+    params(("id" = String, Path, description = "Identifiant du serveur")),
+    responses(
+        (status = 200, description = "Actions", body = Vec<ServerOperation>),
+        (status = 403, description = "Role insuffisant"),
+        (status = 404, description = "Serveur introuvable"),
+    )
+)]
+#[allow(dead_code)]
+pub fn list_server_ops() {}
+
+/// Une action et son issue (`Cache-Control: no-store`) ; le mot de passe
+/// root n'est rendu qu'ici, une fois, au compte qui l'a demande.
+#[utoipa::path(
+    get,
+    path = "/api/servers/{id}/ops/{opId}",
+    tag = "servers",
+    params(
+        ("id" = String, Path, description = "Identifiant du serveur"),
+        ("opId" = String, Path, description = "Identifiant de l'action"),
+    ),
+    responses(
+        (status = 200, description = "Action", body = ServerOperation),
+        (status = 403, description = "Role insuffisant"),
+        (status = 404, description = "Serveur ou action introuvable"),
+    )
+)]
+#[allow(dead_code)]
+pub fn get_server_op() {}
+
 /// Corps de `POST /v1/agents/enroll` (agent distant, sans session).
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -464,6 +640,39 @@ mod tests {
             serde_json::to_string(&ServerStatus::Draining).unwrap(),
             "\"draining\""
         );
+    }
+
+    #[test]
+    fn server_op_bodies_hide_secrets() {
+        let body: NewServerOp = serde_json::from_str(
+            r#"{"kind":"reset_root_password","password":"test-password-value","code":"123456"}"#,
+        )
+        .unwrap();
+        assert_eq!(body.kind, ServerOpKind::ResetRootPassword);
+        let dbg = format!("{body:?}");
+        assert!(!dbg.contains("test-password-value") && !dbg.contains("123456"));
+        assert!(
+            serde_json::from_str::<NewServerOp>(r#"{"kind":"reboot","password":"p","cmd":"x"}"#)
+                .is_err()
+        );
+        assert!(serde_json::from_str::<NewServerOp>(r#"{"kind":"shell","password":"p"}"#).is_err());
+        let op = ServerOperation {
+            id: "i".into(),
+            server_id: "s".into(),
+            kind: ServerOpKind::ResetRootPassword,
+            status: ServerOpStatus::NoReply,
+            detail: None,
+            version: None,
+            actor_id: None,
+            created_at: "t".into(),
+            finished_at: None,
+            reported_by_server: false,
+            root_password: Some(Zeroizing::new("ROOTSECRET".into())),
+        };
+        assert!(!format!("{op:?}").contains("ROOTSECRET"));
+        let json = serde_json::to_value(&op).unwrap();
+        assert_eq!(json["status"], "no_reply");
+        assert_eq!(json["kind"], "reset_root_password");
     }
 
     #[test]

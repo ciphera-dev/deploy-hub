@@ -138,6 +138,11 @@ const MATRIX: &[(&str, &str, Guard)] = &[
     ("GET", "/api/servers", R(Servers, Rd)),
     ("GET", "/api/servers/{id}", R(Servers, Rd)),
     ("PATCH", "/api/servers/{id}", R(Servers, A)),
+    // Actions serveur : `reset_root_password` reserve en plus au
+    // proprietaire par le gestionnaire (tests/server_ops.rs).
+    ("POST", "/api/servers/{id}/ops", R(Servers, A)),
+    ("GET", "/api/servers/{id}/ops", R(Servers, Rd)),
+    ("GET", "/api/servers/{id}/ops/{opId}", R(Servers, Rd)),
     ("GET", "/api/projects", R(Projects, Rd)),
     ("POST", "/api/projects", R(Projects, W)),
     ("GET", "/api/projects/{id}", R(Projects, Rd)),
