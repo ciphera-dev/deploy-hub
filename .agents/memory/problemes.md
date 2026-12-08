@@ -286,3 +286,9 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 ## 2026-12-07 — Disque C plein par les compilations des worktrees — Résolu
 - 25 dossiers `target` (un par worktree, plus des `target-R*`) occupaient environ 145 Go dans `Documents\Projets\ciphera-wt` : disque C à 0 Go libre, fichier d'échange bloqué, mémoire virtuelle libre sous 2,5 Go, compilations impossibles.
 - Correction : caches des tâches terminées supprimés (135 Go libres) ; désormais un seul `CARGO_TARGET_DIR` partagé (`ciphera-wt\_target`) et suppression des worktrees intégrés. Restent : `ciphera-deploy\target` (36 Go) et le disque de la machine Podman (78 Go, images de test).
+
+## 2026-12-08 — Suivis de Compose C6, non bloquants
+- Ajouter au test buildctl réel une valeur qui commence par `=` et une valeur vide.
+- Message de refus d'un secret vide non confirmé : il invite à « figer » une valeur vide (formulation à revoir).
+- Masquage ligne par ligne : une ligne courte et banale d'un secret multi-ligne (ex. `true`) est masquée partout.
+- `security-kit verify` : ❌ préexistant, `.agents/hooks.lock.json` absent alors que le hook mémoire est déclaré (à régénérer avec design-to-dev, accord utilisateur demandé).
