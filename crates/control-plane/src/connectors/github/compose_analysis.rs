@@ -965,8 +965,8 @@ fn environment_keys(doc: &Value) -> (HashSet<String>, HashSet<String>) {
 /// reaffichee). C'est le cas quand le fichier la lit sans defaut
 /// (`${X}`, `${X:?}`, `${X:-}`), la passe sans valeur (`- X`, `X:` vide), ou
 /// quand `.env.example` la nomme (`env_file`), tant qu'aucun service ne la
-/// fixe avec une valeur : une adresse ecrite dans le fichier avec
-/// `${POSTGRES_PASSWORD}` dedans n'empeche pas la generation.
+/// fixe avec une valeur. Une adresse fixee dans le fichier releve de
+/// [`literal_address`].
 fn address_to_provide(
     doc: &Value,
     vars: &BTreeMap<String, VarAcc>,
@@ -993,6 +993,34 @@ fn address_to_provide(
         .any(|n| secret_gen::data_address(n) && !valued.contains(n))
 }
 
+/// Un service recoit une adresse de base ou de service de donnees
+/// (`DATABASE_URL`, `REDIS_URL`…) fixee dans le fichier, en valeur ou par un
+/// defaut non vide, sans reference a une variable de mot de passe
+/// (`postgresql://postgres:postgres@db/app`,
+/// `${DATABASE_URL:-postgresql://postgres:postgres@db/app}`) : l'application
+/// se connecte avec le mot de passe ecrit dedans, celui du service ne peut
+/// donc pas etre tire. Seule une adresse qui reprend `${POSTGRES_PASSWORD}`
+/// (ou une autre variable de mot de passe) reste coherente avec un tirage.
+fn literal_address(doc: &Value) -> bool {
+    // Une adresse lue seulement par variable (`${DATABASE_URL}`) est aussi
+    // retenue ici, mais `address_to_provide` passe avant (adresse a saisir).
+    let literal = |v: &str| {
+        !v.trim().is_empty() && !refs(v).iter().any(|r| secret_gen::password_name(&r.name))
+    };
+    services_of(doc)
+        .into_iter()
+        .any(|(_, service)| match service.get("environment") {
+            Some(Value::Object(env)) => env
+                .iter()
+                .any(|(k, v)| secret_gen::data_address(k) && v.as_str().is_some_and(literal)),
+            Some(Value::Array(list)) => list.iter().filter_map(Value::as_str).any(|e| {
+                e.split_once('=')
+                    .is_some_and(|(k, v)| secret_gen::data_address(k.trim()) && literal(v))
+            }),
+            _ => false,
+        })
+}
+
 /// Ce que le fichier sait de toutes les variables (classement).
 struct ClassCtx<'a> {
     /// Le fichier definit un service qui garde des donnees.
@@ -1000,6 +1028,9 @@ struct ClassCtx<'a> {
     /// Le fichier lit l'adresse d'une base (`${DATABASE_URL}`, `${REDIS_URL}`…)
     /// : elle sera saisie, avec le mot de passe dedans.
     address_to_provide: bool,
+    /// Une adresse de donnees fixee dans le fichier ne reprend aucune
+    /// variable de mot de passe.
+    literal_address: bool,
     hints: &'a [FileHints],
     /// Port propose pour le service expose (valeur proposee de `PORT`).
     port: Option<u16>,
@@ -1021,6 +1052,7 @@ fn classified(name: &str, used_by_infra: bool, ctx: &ClassCtx<'_>) -> Classified
         used_by_infra,
         infra_in_file: ctx.infra_in_file,
         address_to_provide: ctx.address_to_provide,
+        literal_address: ctx.literal_address,
     };
     let mut out = Classified {
         class: ComposeVarClass::Ordinary,
@@ -2544,6 +2576,7 @@ pub fn analyze(
     let class_ctx = ClassCtx {
         infra_in_file: !data.is_empty(),
         address_to_provide: address_to_provide(doc, &vars, &ctx.env_example),
+        literal_address: literal_address(doc),
         hints: &ctx.hints,
         port: recommended.and_then(|c| c.port),
     };
@@ -3479,14 +3512,90 @@ mod tests {
         // Les autres secrets restent generes.
         assert_eq!(var(&a, "JWT_SECRET").class, ComposeVarClass::Generate);
 
-        // Adresse avec un defaut (dans le fichier) : rien a saisir, mot de
-        // passe genere.
-        let text = text.replace("${DATABASE_URL:?}", "${DATABASE_URL:-postgres://db/app_a}");
+        // Adresse avec un defaut qui reprend le mot de passe : rien a
+        // saisir, mot de passe genere.
+        let text = text.replace(
+            "${DATABASE_URL:?}",
+            "${DATABASE_URL:-postgres://app_a:${POSTGRES_PASSWORD}@db/app_a}",
+        );
         let a = analyze_text(&text, "compose.yaml", &Context::default()).unwrap();
         assert_eq!(
             var(&a, "POSTGRES_PASSWORD").class,
             ComposeVarClass::Generate
         );
+    }
+
+    /// C9 (I-A) : une adresse de base fixee dans le fichier (valeur ou
+    /// defaut non vide) sans `${…PASSWORD…}` garde son propre mot de passe :
+    /// celui du service ne peut pas etre tire a part.
+    #[test]
+    fn literal_database_address_blocks_generation() {
+        for (address, generated) in [
+            // Mot de passe litteral dans le defaut.
+            (
+                "${DATABASE_URL:-postgresql://postgres:postgres@db:5432/app_a}",
+                false,
+            ),
+            // Adresse litterale, sans variable.
+            ("postgresql://postgres:postgres@db/app_a", false),
+            // Adresse sans mot de passe.
+            ("${DATABASE_URL:-postgres://db/app_a}", false),
+            // Adresse construite avec le mot de passe : coherente.
+            ("postgresql://postgres:${POSTGRES_PASSWORD}@db/app_a", true),
+            (
+                "${DATABASE_URL:-postgresql://postgres:${POSTGRES_PASSWORD:-postgres}@db/app_a}",
+                true,
+            ),
+        ] {
+            for list in [false, true] {
+                let app_env = if list {
+                    format!("      - DATABASE_URL={address}\n")
+                } else {
+                    format!("      DATABASE_URL: {address}\n")
+                };
+                let text = format!(
+                    "services:
+  app:
+    image: example.com/app_a:1
+    environment:
+{app_env}  db:
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: ${{POSTGRES_PASSWORD:-postgres}}
+"
+                );
+                let a = analyze_text(&text, "compose.yaml", &Context::default()).unwrap();
+                let pw = var(&a, "POSTGRES_PASSWORD");
+                if generated {
+                    assert_eq!(pw.class, ComposeVarClass::Generate, "{address}");
+                } else {
+                    assert_eq!(pw.class, ComposeVarClass::Provide, "{address}");
+                    assert_eq!(pw.generate, None, "{address}");
+                    assert!(
+                        pw.purpose
+                            .as_deref()
+                            .is_some_and(|p| p.contains("identique")),
+                        "{address} : {:?}",
+                        pw.purpose
+                    );
+                }
+            }
+        }
+        // Redis : meme regle ; les autres secrets restent generes.
+        let text = "services:
+  app:
+    image: example.com/app_a:1
+    environment:
+      REDIS_URL: redis://:xxxxxxxx@cache:6379
+      JWT_SECRET: ${JWT_SECRET:?}
+  cache:
+    image: redis:7
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?}
+";
+        let a = analyze_text(text, "compose.yaml", &Context::default()).unwrap();
+        assert_eq!(var(&a, "REDIS_PASSWORD").class, ComposeVarClass::Provide);
+        assert_eq!(var(&a, "JWT_SECRET").class, ComposeVarClass::Generate);
     }
 
     /// C9 : adresse de la base donnee par `env_file` / `.env.example`

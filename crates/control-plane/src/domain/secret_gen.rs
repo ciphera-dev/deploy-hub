@@ -65,6 +65,11 @@ pub struct Facts {
     /// (`DATABASE_URL`, `REDIS_URL`…) depuis une variable a saisir : elle
     /// doit contenir le mot de passe, qu'il faut donc connaitre.
     pub address_to_provide: bool,
+    /// Une adresse de base ou de service de donnees fixee dans le fichier
+    /// (valeur ou defaut non vide) ne reprend aucune variable de mot de
+    /// passe (`postgres://postgres:postgres@db/app`) : elle garde son propre
+    /// mot de passe, que celui du service doit egaler.
+    pub literal_address: bool,
 }
 
 /// Prefixes des variables publiques d'un frontal (lues par le navigateur).
@@ -433,6 +438,37 @@ const SECRET_LAST_WORDS: &[&str] = &[
     "SECRET", "SECRETS", "KEY", "KEYS", "SALT", "PEPPER", "TOKEN", "PASSWORD",
 ];
 
+/// Mots qui nomment un service de donnees (`SESSION_REDIS_PASSWORD`,
+/// `SESSION_DB_PASSWORD`) : son mot de passe suit la regle des services de
+/// donnees, meme apres un prefixe `SESSION_` ou `COOKIE_`.
+const DATA_WORDS: &[&str] = &[
+    "DB",
+    "DATABASE",
+    "POSTGRES",
+    "POSTGRESQL",
+    "PG",
+    "MYSQL",
+    "MARIADB",
+    "MONGO",
+    "MONGODB",
+    "REDIS",
+    "VALKEY",
+    "KEYDB",
+    "RABBITMQ",
+    "AMQP",
+    "MINIO",
+    "ELASTIC",
+    "ELASTICSEARCH",
+    "OPENSEARCH",
+    "MEILI",
+    "CLICKHOUSE",
+];
+
+/// Le nom designe un mot de passe (`POSTGRES_PASSWORD`, `DB_PASS`…).
+pub fn password_name(name: &str) -> bool {
+    has(&words(&name.to_ascii_uppercase()), PASSWORD_WORDS)
+}
+
 /// Classe la variable `name`.
 pub fn classify(name: &str, facts: Facts) -> Class {
     let upper = name.to_ascii_uppercase();
@@ -457,9 +493,13 @@ pub fn classify(name: &str, facts: Facts) -> Class {
     }
     // `JWT_*`, `SESSION_*`… : seulement le secret lui-meme (`JWT_SECRET`,
     // `SESSION_KEY`), jamais un reglage (`JWT_EXPIRATION_TIME`,
-    // `CSRF_TRUSTED_ORIGINS`, `SESSION_ENGINE`).
+    // `CSRF_TRUSTED_ORIGINS`, `SESSION_ENGINE`). Le mot de passe d'un service
+    // de donnees nomme (`SESSION_REDIS_PASSWORD`) n'en est pas : il doit
+    // egaler celui du service.
+    let names_data_service = has(&w, DATA_WORDS);
     let prefixed_secret = matches!(first, "JWT" | "SESSION" | "COOKIE" | "CSRF" | "XSRF")
-        && SECRET_LAST_WORDS.contains(&last);
+        && SECRET_LAST_WORDS.contains(&last)
+        && !(names_data_service && PASSWORD_WORDS.contains(&last));
     if has(&w, &["SECRET", "SECRETS", "SALT", "PEPPER"])
         || prefixed_secret
         || (matches!(last, "KEY" | "KEYS") && has(&w, INTERNAL_KEY_WORDS))
@@ -467,7 +507,7 @@ pub fn classify(name: &str, facts: Facts) -> Class {
         return Class::Generate;
     }
     if has(&w, PASSWORD_WORDS) {
-        let data = data_family(&upper) || upper == "PASSWORD";
+        let data = data_family(&upper) || upper == "PASSWORD" || names_data_service;
         // Genere seulement quand un service de donnees du fichier le lit : il
         // fixe alors le mot de passe, et l'application lit la meme variable.
         // Lu par l'application seule, il doit egaler celui du service
@@ -483,6 +523,11 @@ pub fn classify(name: &str, facts: Facts) -> Class {
         // que l'utilisateur doit donc connaitre.
         if facts.address_to_provide && data {
             return Class::Provide(Some(PASSWORD_IN_ADDRESS));
+        }
+        // Une adresse fixee dans le fichier garde son propre mot de passe :
+        // un tirage a part la casserait.
+        if facts.literal_address && data {
+            return Class::Provide(Some(SAME_AS_DATABASE));
         }
         return Class::Generate;
     }
@@ -506,6 +551,7 @@ pub fn third_party(name: &str) -> Option<Option<&'static str>> {
         used_by_infra: true,
         infra_in_file: true,
         address_to_provide: false,
+        literal_address: false,
     };
     match classify(name, any_file) {
         Class::Provide(usage) => Some(usage),
@@ -644,11 +690,13 @@ mod tests {
         used_by_infra: false,
         infra_in_file: false,
         address_to_provide: false,
+        literal_address: false,
     };
     const DB: Facts = Facts {
         used_by_infra: true,
         infra_in_file: true,
         address_to_provide: false,
+        literal_address: false,
     };
 
     #[test]
@@ -839,7 +887,7 @@ mod tests {
         let app_side = Facts {
             used_by_infra: false,
             infra_in_file: true,
-            address_to_provide: false,
+            ..NONE
         };
         for name in ["DB_PASSWORD", "DATABASE_PASSWORD", "REDIS_PASSWORD"] {
             assert_eq!(
@@ -873,6 +921,77 @@ mod tests {
         // fichier).
         assert!(third_party("POSTGRES_PASSWORD").is_none());
         assert!(third_party("JWT_SECRET").is_none());
+    }
+
+    /// M-A : le mot de passe du magasin de sessions (Redis, base) est celui
+    /// du service de donnees, pas un secret interne.
+    #[test]
+    fn session_store_passwords_follow_the_data_service() {
+        let app_side = Facts {
+            used_by_infra: false,
+            infra_in_file: true,
+            ..NONE
+        };
+        for name in [
+            "SESSION_REDIS_PASSWORD",
+            "SESSION_DB_PASSWORD",
+            "SESSION_DATABASE_PASSWORD",
+            "SESSION_POSTGRES_PASSWORD",
+            "SESSION_MYSQL_PASSWORD",
+            "SESSION_MONGO_PASSWORD",
+            "COOKIE_REDIS_PASSWORD",
+            "SESSION_VALKEY_PASSWORD",
+        ] {
+            assert_eq!(
+                classify(name, app_side),
+                Class::Provide(Some(SAME_AS_DATABASE)),
+                "{name}"
+            );
+            // Lu par le service de donnees du fichier : genere.
+            assert_eq!(classify(name, DB), Class::Generate, "{name}");
+            assert!(matches!(classify(name, NONE), Class::Provide(_)), "{name}");
+        }
+        // Sans service de donnees nomme : secret interne.
+        assert_eq!(classify("SESSION_PASSWORD", app_side), Class::Generate);
+        assert_eq!(classify("SESSION_SECRET", app_side), Class::Generate);
+        assert_eq!(classify("SESSION_REDIS_SECRET", app_side), Class::Generate);
+    }
+
+    /// I-A : une adresse de base fixee sans le mot de passe du service.
+    #[test]
+    fn literal_address_blocks_database_passwords() {
+        let literal = Facts {
+            literal_address: true,
+            ..DB
+        };
+        for name in [
+            "POSTGRES_PASSWORD",
+            "DB_PASSWORD",
+            "REDIS_PASSWORD",
+            "PASSWORD",
+        ] {
+            assert_eq!(
+                classify(name, literal),
+                Class::Provide(Some(SAME_AS_DATABASE)),
+                "{name}"
+            );
+        }
+        // L'adresse a saisir garde son message.
+        assert_eq!(
+            classify(
+                "POSTGRES_PASSWORD",
+                Facts {
+                    address_to_provide: true,
+                    ..literal
+                }
+            ),
+            Class::Provide(Some(PASSWORD_IN_ADDRESS))
+        );
+        // Les autres secrets ne changent pas.
+        assert_eq!(classify("JWT_SECRET", literal), Class::Generate);
+        assert!(password_name("POSTGRES_PASSWORD"));
+        assert!(password_name("db_pass"));
+        assert!(!password_name("POSTGRES_USER"));
     }
 
     #[test]
