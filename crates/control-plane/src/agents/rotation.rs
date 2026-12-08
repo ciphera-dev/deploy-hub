@@ -161,6 +161,8 @@ fn time_label(at: i64) -> Option<String> {
 pub struct Pending {
     pub id: ServerId,
     pub name: String,
+    /// Serveur local (plan de controle) : il ne se revoque pas.
+    pub local: bool,
 }
 
 /// Etat de la rotation ([`status`]).
@@ -177,8 +179,8 @@ pub struct Status {
 /// Serveurs non revoques dont le certificat presente n'est pas emis par la
 /// CA de SHA-256 `issuer` (jamais connectes depuis : compris).
 async fn remaining(db: &PgPool, issuer: &[u8]) -> Result<Vec<Pending>, RotationError> {
-    let rows: Vec<(ServerId, String)> = sqlx::query_as(
-        "SELECT id, name FROM servers WHERE revoked_at IS NULL \
+    let rows: Vec<(ServerId, String, bool)> = sqlx::query_as(
+        "SELECT id, name, kind = 'local' FROM servers WHERE revoked_at IS NULL \
          AND cert_issuer_fingerprint IS DISTINCT FROM $1 ORDER BY name, id",
     )
     .bind(issuer)
@@ -187,7 +189,7 @@ async fn remaining(db: &PgPool, issuer: &[u8]) -> Result<Vec<Pending>, RotationE
     .map_err(|e| err("base de donnees", e))?;
     Ok(rows
         .into_iter()
-        .map(|(id, name)| Pending { id, name })
+        .map(|(id, name, local)| Pending { id, name, local })
         .collect())
 }
 
@@ -221,8 +223,9 @@ pub struct Finished {
 
 /// Fin de rotation (voir le module). Refusee sans rotation en cours, ou
 /// tant qu'un serveur non revoque presente un certificat d'une autre CA
-/// que la suivante (a reconnecter, ou a revoquer : `ciphera admin
-/// revoke-agent`), ou si la cle ou les SAN du lien ou du panneau ont change
+/// que la suivante (un distant : a reconnecter, ou a revoquer, `ciphera
+/// admin revoke-agent` ; le local, qui ne se revoque pas : `ciphera admin
+/// renew-certs`), ou si la cle ou les SAN du lien ou du panneau ont change
 /// depuis le debut. Relancee apres une interruption, elle reprend.
 pub async fn finish(db: &PgPool, config_dir: &Path) -> Result<Finished, RotationError> {
     let (cas, resumed) = prepare(config_dir)?;
@@ -245,16 +248,35 @@ pub async fn finish(db: &PgPool, config_dir: &Path) -> Result<Finished, Rotation
     };
     let left = remaining(db, &ca_sha256(next)).await?;
     if !left.is_empty() {
-        let names: Vec<String> = left
-            .iter()
-            .map(|p| format!("{} ({})", p.name, p.id))
-            .collect();
+        let names = |local: bool| -> Vec<String> {
+            left.iter()
+                .filter(|p| p.local == local)
+                .map(|p| format!("{} ({})", p.name, p.id))
+                .collect()
+        };
+        let mut advice = Vec::new();
+        let local = names(true);
+        if !local.is_empty() {
+            // Le serveur local ne se revoque pas (`servers::revoke`).
+            advice.push(format!(
+                "serveur local {} : sudo ciphera admin renew-certs puis \
+                 systemctl restart ciphera ciphera-agent",
+                local.join(", ")
+            ));
+        }
+        let remote = names(false);
+        if !remote.is_empty() {
+            advice.push(format!(
+                "serveur(s) distant(s) {} : attendre leur reconnexion (ciphera admin \
+                 rotate-ca --status) ou les revoquer (ciphera admin revoke-agent <id>, ou \
+                 Serveurs dans le panneau)",
+                remote.join(", ")
+            ));
+        }
         return Err(RotationError(format!(
-            "{} serveur(s) presentent encore un certificat de l'ancienne CA : {} ; attendre \
-             leur reconnexion (ciphera admin rotate-ca --status) ou les revoquer \
-             (ciphera admin revoke-agent <id>)",
+            "{} serveur(s) presentent encore un certificat de l'ancienne CA ; {}",
             left.len(),
-            names.join(", ")
+            advice.join(" ; ")
         )));
     }
     // Lien et panneau inchanges depuis le debut (meme cle, memes SAN) : root

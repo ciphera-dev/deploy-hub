@@ -84,7 +84,8 @@ pub struct Server {
     /// Revocation (RFC 3339), pour un serveur revoque.
     pub revoked_at: Option<String>,
     /// Fin de validite du certificat presente par l'agent sur sa connexion
-    /// en cours (RFC 3339) ; `null` hors ligne.
+    /// en cours (RFC 3339, millisecondes, comme les autres dates) ; `null`
+    /// hors ligne.
     pub cert_expires_at: Option<String>,
     /// Cause du dernier refus de la connexion (version du protocole
     /// incompatible), tant que l'agent n'est pas en ligne.
@@ -133,16 +134,19 @@ impl fmt::Debug for RevokeServer {
 }
 
 /// Serveurs non revoques (le local d'abord, puis par date d'ajout), ou
-/// seulement les revoques avec `?revoked=true`.
+/// seulement les revoques avec `?revoked=true` (du plus recent au plus
+/// ancien). 500 au plus : au-dela, la liste est coupee et la reponse porte
+/// `X-Truncated: true`.
 #[utoipa::path(
     get,
     path = "/api/servers",
     tag = "servers",
     params(
-        ("revoked" = Option<bool>, Query, description = "`true` : seulement les serveurs revoques"),
+        ("revoked" = Option<bool>, Query, description = "`true` : seulement les serveurs revoques, du plus recent au plus ancien"),
     ),
     responses(
-        (status = 200, description = "Serveurs", body = Vec<Server>),
+        (status = 200, description = "Serveurs (500 au plus)", body = Vec<Server>,
+            headers(("X-Truncated" = String, description = "`true` si la liste a ete coupee a 500 serveurs ; absent sinon"))),
         (status = 403, description = "Role insuffisant"),
         (status = 422, description = "Parametre invalide"),
     )

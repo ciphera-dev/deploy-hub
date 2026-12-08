@@ -119,7 +119,7 @@ Sur le serveur, avec la configuration du service (`sudo ciphera admin <commande>
 | `renew-certs` | renouvelle tout de suite les certificats de l'instance, même expirés |
 | `create-join-token --name <nom>` | crée un jeton de jonction (1 heure, usage unique) et n'imprime que la chaîne `cj1_…` à passer à `install.sh --join` ; audité `server.join_token.create.cli` |
 | `list-servers` | liste les serveurs (une ligne par serveur, colonnes séparées par des tabulations) : état `vu` (déjà connecté au lien), `en_attente` ou `revoque`, adresse, version de l'agent, dernier contact ; l'état en ligne se lit dans le panneau |
-| `revoke-agent <id>` | révoque définitivement un serveur |
+| `revoke-agent <id>` | révoque définitivement un serveur distant (le serveur local est refusé : pour lui, `renew-certs`) |
 | `rotate-ca [--status \| --finish]` | rotation de l'autorité de certification de l'instance |
 
 Mises à jour : `sudo ciphera-cli updater --latest` (dernière version publiée, signature vérifiée) ou `--version vX.Y.Z` ; le retour à une version antérieure exige `--allow-downgrade --restore-db <sauvegarde.sql.zst>`.

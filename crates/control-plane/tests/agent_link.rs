@@ -1316,7 +1316,7 @@ async fn revoked_agent_handshake_refused() {
 async fn register_remote(db: &PgPool, id: ServerId, cert_pem: &str) {
     let fingerprint = pki::fingerprint_sha256(&pki::der_from_pem(cert_pem).unwrap());
     sqlx::query(
-        "INSERT INTO servers (id, name, kind, role, cert_fingerprint)          VALUES ($1, $2, 'remote', 'node', $3)",
+        "INSERT INTO servers (id, name, kind, role, cert_fingerprint) VALUES ($1, $2, 'remote', 'node', $3)",
     )
     .bind(id)
     .bind(format!("noeud-{}", id.0.simple()))

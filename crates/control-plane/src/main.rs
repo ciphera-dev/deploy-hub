@@ -372,6 +372,9 @@ async fn run_rotate_ca(finish: bool, status: bool) -> i32 {
                     ));
                     for p in &st.remaining {
                         out.push_str(&format!("\n  {} ({})", p.name, p.id));
+                        if p.local {
+                            out.push_str(" : serveur local, ciphera admin renew-certs");
+                        }
                     }
                     if st.remaining.is_empty() {
                         out.push_str("\npret : ciphera admin rotate-ca --finish");

@@ -462,3 +462,37 @@ async fn finish_refuses_a_changed_link() {
     assert_eq!(read(&dir.0, transport::CA_NEXT_CRT), next_pem);
     assert_eq!(read(&dir.0, transport::LINK_CRT), other.cert_pem);
 }
+
+/// Le refus de `--finish` separe le serveur local (qui ne se revoque pas :
+/// `renew-certs`) des serveurs distants (`revoke-agent`).
+#[tokio::test]
+async fn finish_advice_separates_the_local_server() {
+    let (db, _guard) = common::database().await;
+    let ca = Ca::generate("Ciphera CA").unwrap();
+    let dir = config_dir(&ca);
+    rotation::start(&dir.0).unwrap();
+    let (remote, _, _) = agent(&db, &ca).await;
+    let local = ServerId::new();
+    sqlx::query(
+        "INSERT INTO servers (id, name, kind, cert_fingerprint) VALUES ($1, 'local', 'local', $2)",
+    )
+    .bind(local)
+    .bind(local.to_string())
+    .execute(&db)
+    .await
+    .unwrap();
+
+    let status = rotation::status(&db, &dir.0).await.unwrap();
+    let flags: Vec<(ServerId, bool)> = status.remaining.iter().map(|p| (p.id, p.local)).collect();
+    assert!(
+        flags.contains(&(local, true)) && flags.contains(&(remote, false)),
+        "{flags:?}"
+    );
+    let err = rotation::finish(&db, &dir.0).await.unwrap_err().to_string();
+    let (local_part, remote_part) = err.split_once("distant").expect("conseil des distants");
+    assert!(local_part.contains(&local.to_string()), "{err}");
+    assert!(local_part.contains("renew-certs"), "{err}");
+    assert!(!local_part.contains("revoke-agent"), "{err}");
+    assert!(remote_part.contains(&remote.to_string()), "{err}");
+    assert!(remote_part.contains("revoke-agent"), "{err}");
+}

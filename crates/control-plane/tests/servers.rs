@@ -1683,6 +1683,40 @@ async fn draining_server_is_not_picked() {
     let mut conn = state.db.acquire().await.unwrap();
     assert_eq!(pick_server(&mut conn).await.unwrap(), Some(second));
     assert_eq!(local_server(&mut conn).await.unwrap(), Some(second));
+    // Un environnement deja deploye sur le serveur draine y reste.
+    let (project, env) = (Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO projects (id, name, source_kind, image_ref) \
+         VALUES ($1, 'p-draine', 'image', 'ghcr.io/acme/app:1')",
+    )
+    .bind(project)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO environments (id, project_id, name) VALUES ($1, $2, 'production')")
+        .bind(env)
+        .bind(project)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO deployments (id, project_id, environment_id, server_id, status, trigger, \
+         image, created_at, started_at, finished_at) \
+         VALUES ($1, $2, $3, $4, 'success', 'manual', 'ghcr.io/acme/app:1', now(), now(), now())",
+    )
+    .bind(Uuid::new_v4())
+    .bind(project)
+    .bind(env)
+    .bind(first)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        control_plane::domain::domains::server_of(&mut conn, env)
+            .await
+            .unwrap(),
+        Some(first)
+    );
     sqlx::query("UPDATE servers SET draining_at = now() WHERE id = $1")
         .bind(second)
         .execute(&mut *conn)
@@ -1834,9 +1868,28 @@ async fn revoked_agent_cannot_reconnect() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 
+    // En ligne : fin de validite du certificat presente (RFC 3339 avec
+    // millisecondes, comme les autres dates), aucune erreur de lien.
+    let owner = login(state, "owner").await;
+    let (_, not_after) = pki::validity_unix(&pki::der_from_pem(&cert.cert_pem).unwrap()).unwrap();
+    let expected = jiff::Timestamp::from_second(not_after)
+        .unwrap()
+        .strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        .to_string();
+    state
+        .agents
+        .set_link_error(id, "erreur d'une connexion precedente".into());
+    let r = send(state, &owner, "GET", &format!("{SERVERS}/{id}"), None).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let s = r.json();
+    assert_eq!(s["online"], true);
+    assert_eq!(s["cert_expires_at"], expected.as_str());
+    assert_eq!(s["link_error"], Value::Null, "erreur masquee en ligne");
+    let created = s["created_at"].as_str().unwrap();
+    assert_eq!(created.len(), expected.len(), "{created} / {expected}");
+
     // Revocation par le panneau : fermee tout de suite (sans relecture
     // periodique des revocations).
-    let owner = login(state, "owner").await;
     let r = send(
         state,
         &owner,
@@ -1885,4 +1938,77 @@ async fn revoked_agent_cannot_reconnect() {
     }
     assert!(!state.agents.is_connected(id));
     endpoint.close(0u32.into(), b"fin du test");
+}
+
+/// Hors ligne : la cause du dernier refus du lien est rendue, sans
+/// certificat ; une connexion reussie l'efface.
+#[tokio::test]
+async fn link_error_is_shown_while_offline() {
+    let inst = instance().await;
+    let state = &inst.state;
+    let id = insert_server(state, "noeud-1").await;
+    let sid = shared::ids::ServerId(id);
+    state
+        .agents
+        .set_link_error(sid, "Version du protocole incompatible".into());
+    let viewer = login(state, "viewer").await;
+    let path = format!("{SERVERS}/{id}");
+    let s = send(state, &viewer, "GET", &path, None).await.json();
+    assert_eq!(s["online"], false);
+    assert_eq!(s["link_error"], "Version du protocole incompatible");
+    assert_eq!(s["cert_expires_at"], Value::Null);
+    let _rx = state.agents.attach_channel(sid);
+    let s = send(state, &viewer, "GET", &path, None).await.json();
+    assert_eq!(s["online"], true);
+    assert_eq!(s["link_error"], Value::Null);
+    // Agent sans connexion QUIC : aucun certificat presente.
+    assert_eq!(s["cert_expires_at"], Value::Null);
+}
+
+/// Revoques : du plus recent au plus ancien ; au-dela de 500, la liste est
+/// coupee (les plus anciens) et signalee par `X-Truncated`.
+#[tokio::test]
+async fn revoked_list_is_newest_first_and_flags_truncation() {
+    use control_plane::http::servers::{MAX_SERVERS, TRUNCATED_HEADER};
+    let inst = instance().await;
+    let state = &inst.state;
+    // Revoque il y a 1 s (le plus recent) ... MAX + 1 s (le plus ancien).
+    sqlx::query(
+        "INSERT INTO servers (id, name, kind, role, cert_fingerprint, revoked_at) \
+         SELECT gen_random_uuid(), 'r-' || i, 'remote', 'node', 'fp-' || i, \
+                now() - make_interval(secs => i) \
+         FROM generate_series(1, $1) AS i",
+    )
+    .bind(i32::try_from(MAX_SERVERS + 1).unwrap())
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let viewer = login(state, "viewer").await;
+    let r = send(
+        state,
+        &viewer,
+        "GET",
+        &format!("{SERVERS}?revoked=true"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(
+        r.headers.get(TRUNCATED_HEADER).map(|v| v.to_str().unwrap()),
+        Some("true")
+    );
+    let list = r.json();
+    let names: Vec<&str> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names.len(), usize::try_from(MAX_SERVERS).unwrap());
+    assert_eq!(&names[..3], ["r-1", "r-2", "r-3"]);
+    assert!(!names.contains(&format!("r-{}", MAX_SERVERS + 1).as_str()));
+    // Liste active, courte : pas d'en-tete.
+    let r = send(state, &viewer, "GET", SERVERS, None).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert!(r.headers.get(TRUNCATED_HEADER).is_none());
 }

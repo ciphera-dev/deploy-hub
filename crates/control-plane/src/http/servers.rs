@@ -2,7 +2,8 @@
 //! jonction des serveurs distants (proprietaire seulement).
 //!
 //! - `GET /api/servers` (`Servers` lecture) : serveurs non revoques, le
-//!   local d'abord ; `?revoked=true` : seulement les revoques. `GET
+//!   local d'abord ; `?revoked=true` : seulement les revoques, du plus
+//!   recent au plus ancien. Au plus 500, `X-Truncated: true` au-dela. `GET
 //!   /api/servers/{id}` : un serveur, revoque compris. Etat en ligne :
 //!   registre des agents (`is_connected`), jamais `last_seen_at`. Les champs
 //!   venus de `NodeInfo` (`hostname`, `os`, `kernel`, `arch`,
@@ -65,8 +66,11 @@ use crate::authz::{Require, lvl, res};
 use crate::state::AppState;
 
 const MAX_BODY: usize = 4 * 1024;
-/// Serveurs rendus au plus par la liste.
-const MAX_SERVERS: i64 = 500;
+/// Serveurs rendus au plus par la liste ; au-dela, la reponse porte
+/// [`TRUNCATED_HEADER`].
+pub const MAX_SERVERS: i64 = 500;
+/// En-tete `X-Truncated: true` : la liste a ete coupee a [`MAX_SERVERS`].
+pub const TRUNCATED_HEADER: &str = "x-truncated";
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -139,11 +143,18 @@ enum Which {
     One(Uuid),
 }
 
-async fn rows(state: &AppState, which: Which) -> Result<Vec<Row>, ApiError> {
-    let filter = match which {
-        Which::Active => "revoked_at IS NULL",
-        Which::Revoked => "revoked_at IS NOT NULL",
-        Which::One(_) => "id = $2",
+/// Lignes choisies, au plus [`MAX_SERVERS`] ; vrai en second si la liste a
+/// ete coupee. Les revoques, du plus recent au plus ancien (les plus
+/// recents ne sont jamais coupes) ; les autres, le local d'abord, puis par
+/// date d'ajout.
+async fn rows(state: &AppState, which: Which) -> Result<(Vec<Row>, bool), ApiError> {
+    let (filter, order) = match which {
+        Which::Active => (
+            "revoked_at IS NULL",
+            "(kind = 'local') DESC, created_at, name, id",
+        ),
+        Which::Revoked => ("revoked_at IS NOT NULL", "revoked_at DESC, id"),
+        Which::One(_) => ("id = $2", "id"),
     };
     let sql = format!(
         "SELECT id, name, kind, role, address, hostname, os, kernel, arch, agent_version, \
@@ -153,22 +164,28 @@ async fn rows(state: &AppState, which: Which) -> Result<Vec<Row>, ApiError> {
                 draining_at IS NOT NULL AS draining, \
                 to_char(revoked_at AT TIME ZONE 'UTC', {TS}) AS revoked_at \
          FROM servers WHERE {filter} \
-         ORDER BY (kind = 'local') DESC, created_at, name, id LIMIT $1"
+         ORDER BY {order} LIMIT $1"
     );
-    let mut query = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(sql)).bind(MAX_SERVERS);
+    // Une ligne de plus que le plafond : savoir si la liste est coupee.
+    let mut query = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(sql)).bind(MAX_SERVERS + 1);
     if let Which::One(id) = which {
         query = query.bind(id);
     }
-    query
+    let mut found = query
         .fetch_all(&state.db)
         .await
-        .map_err(|e| internal("liste des serveurs", e))
+        .map_err(|e| internal("liste des serveurs", e))?;
+    let max = MAX_SERVERS as usize;
+    let truncated = found.len() > max;
+    found.truncate(max);
+    Ok((found, truncated))
 }
 
+/// Instant Unix en RFC 3339 (UTC, millisecondes : meme forme que [`TS`]).
 fn rfc3339(unix: i64) -> Option<String> {
     jiff::Timestamp::from_second(unix)
         .ok()
-        .map(|t| t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .map(|t| t.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
 }
 
 /// Serveur de l'API : etat en ligne, version de l'agent et certificat
@@ -226,6 +243,7 @@ fn parse_id(raw: &str) -> Result<Uuid, ApiError> {
 async fn one(state: &AppState, id: Uuid) -> Result<Server, ApiError> {
     rows(state, Which::One(id))
         .await?
+        .0
         .into_iter()
         .next()
         .map(|r| to_server(state, r))
@@ -252,12 +270,14 @@ async fn list(
     } else {
         Which::Active
     };
-    let list: Vec<Server> = rows(&state, which)
-        .await?
-        .into_iter()
-        .map(|r| to_server(&state, r))
-        .collect();
-    Ok(Json(list).into_response())
+    let (found, truncated) = rows(&state, which).await?;
+    let list: Vec<Server> = found.into_iter().map(|r| to_server(&state, r)).collect();
+    let mut res = Json(list).into_response();
+    if truncated {
+        res.headers_mut()
+            .insert(TRUNCATED_HEADER, HeaderValue::from_static("true"));
+    }
+    Ok(res)
 }
 
 /// `GET /api/servers/{id}`

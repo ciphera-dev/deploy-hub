@@ -1370,7 +1370,9 @@ export interface paths {
         };
         /**
          * Serveurs non revoques (le local d'abord, puis par date d'ajout), ou
-         *     seulement les revoques avec `?revoked=true`.
+         *     seulement les revoques avec `?revoked=true` (du plus recent au plus
+         *     ancien). 500 au plus : au-dela, la liste est coupee et la reponse porte
+         *     `X-Truncated: true`.
          */
         get: operations["list_servers"];
         put?: never;
@@ -3844,7 +3846,8 @@ export interface components {
             arch?: string | null;
             /**
              * @description Fin de validite du certificat presente par l'agent sur sa connexion
-             *     en cours (RFC 3339) ; `null` hors ligne.
+             *     en cours (RFC 3339, millisecondes, comme les autres dates) ; `null`
+             *     hors ligne.
              */
             cert_expires_at?: string | null;
             /** @description Enregistrement (RFC 3339). */
@@ -8692,7 +8695,7 @@ export interface operations {
     list_servers: {
         parameters: {
             query?: {
-                /** @description `true` : seulement les serveurs revoques */
+                /** @description `true` : seulement les serveurs revoques, du plus recent au plus ancien */
                 revoked?: boolean;
             };
             header?: never;
@@ -8701,9 +8704,11 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Serveurs */
+            /** @description Serveurs (500 au plus) */
             200: {
                 headers: {
+                    /** @description `true` si la liste a ete coupee a 500 serveurs ; absent sinon */
+                    "X-Truncated"?: string;
                     [name: string]: unknown;
                 };
                 content: {

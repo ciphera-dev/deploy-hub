@@ -204,7 +204,10 @@ sudo ciphera admin rotate-ca --finish   # 3. ancienne CA retiree
 2. `rotate-ca --status` affiche les deux CA et les serveurs non revoques
    dont l'agent ne presente pas encore un certificat de la nouvelle CA (y
    compris un serveur jamais reconnecte depuis la mise a jour). Un serveur
-   qui ne reviendra pas se revoque : `sudo ciphera admin revoke-agent <id>`.
+   **distant** qui ne reviendra pas se revoque : `sudo ciphera admin
+   revoke-agent <id>` (ou page Serveurs du panneau). Le serveur local ne se
+   revoque pas : s'il reste sur l'ancienne CA, `sudo ciphera admin
+   renew-certs` puis `systemctl restart ciphera ciphera-agent`.
 3. `rotate-ca --finish` est refuse tant que cette liste n'est pas vide, ou
    si la cle ou les SAN du lien ou du panneau ont change depuis le debut
    (releve `ca-next.own`) : rien n'est change. Sinon : certificats du lien
@@ -273,7 +276,15 @@ La commande pose `servers.revoked_at` (definitif, auditee
 refuse ses poignees de main suivantes (`journalctl -u ciphera` : `agent ...
 revoque, deconnecte`, puis `inconnu ou revoque`). Un serveur revoque n'est
 plus jamais renouvele ; il n'existe pas de commande pour annuler une
-revocation.
+revocation. La ligne du serveur est gardee (historique), et son nom redevient
+libre.
+
+Seul un serveur **distant** se revoque : le serveur local (plan de
+controle) est refuse, sans rien changer. Pour lui, `sudo ciphera admin
+renew-certs` remplace ses certificats. Le proprietaire peut aussi revoquer un
+serveur distant dans le panneau (page Serveurs, confirmation par mot de
+passe et second facteur, auditee `server.revoke`) : l'agent y est deconnecte
+immediatement.
 
 L'agent refuse aussi de demarrer si `agent.key` est lisible par le groupe ou
 les autres (`ciphera init` l'ecrit en 0600).

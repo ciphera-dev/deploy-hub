@@ -4722,13 +4722,13 @@
         "tags": [
           "servers"
         ],
-        "summary": "Serveurs non revoques (le local d'abord, puis par date d'ajout), ou\nseulement les revoques avec `?revoked=true`.",
+        "summary": "Serveurs non revoques (le local d'abord, puis par date d'ajout), ou\nseulement les revoques avec `?revoked=true` (du plus recent au plus\nancien). 500 au plus : au-dela, la liste est coupee et la reponse porte\n`X-Truncated: true`.",
         "operationId": "list_servers",
         "parameters": [
           {
             "name": "revoked",
             "in": "query",
-            "description": "`true` : seulement les serveurs revoques",
+            "description": "`true` : seulement les serveurs revoques, du plus recent au plus ancien",
             "required": false,
             "schema": {
               "type": "boolean"
@@ -4737,7 +4737,15 @@
         ],
         "responses": {
           "200": {
-            "description": "Serveurs",
+            "description": "Serveurs (500 au plus)",
+            "headers": {
+              "X-Truncated": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "`true` si la liste a ete coupee a 500 serveurs ; absent sinon"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -11251,7 +11259,7 @@
               "string",
               "null"
             ],
-            "description": "Fin de validite du certificat presente par l'agent sur sa connexion\nen cours (RFC 3339) ; `null` hors ligne."
+            "description": "Fin de validite du certificat presente par l'agent sur sa connexion\nen cours (RFC 3339, millisecondes, comme les autres dates) ; `null`\nhors ligne."
           },
           "created_at": {
             "type": "string",
