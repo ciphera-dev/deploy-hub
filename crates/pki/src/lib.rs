@@ -165,6 +165,20 @@ impl AgentKey {
         })
     }
 
+    /// Relit une cle d'agent (PEM PKCS#8 ECDSA P-256, `agent.key`) : reprise
+    /// d'un enrolement interrompu avec la meme cle. Toute autre cle est
+    /// refusee.
+    pub fn from_pem(key_pem: &str) -> Result<AgentKey> {
+        let key = KeyPair::from_pem(key_pem)?;
+        if !key.is_compatible(&rcgen::PKCS_ECDSA_P256_SHA256) {
+            return Err(Error("cle d'agent : ECDSA P-256 attendue".into()));
+        }
+        Ok(AgentKey {
+            key_pem: Zeroizing::new(key.serialize_pem()),
+            public_key_der: key.subject_public_key_info(),
+        })
+    }
+
     /// Cle privee PEM (PKCS#8) : a ecrire en 0600 chez l'agent seulement.
     pub fn key_pem(&self) -> &str {
         &self.key_pem

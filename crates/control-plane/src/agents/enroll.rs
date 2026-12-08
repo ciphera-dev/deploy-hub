@@ -35,7 +35,7 @@
 //! en IPv6.
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::path::Path;
 use std::time::Duration;
 
@@ -57,18 +57,19 @@ use crate::agents::transport::{LINK_CRT, TrustedCas};
 use crate::auth::session::hash_token;
 use crate::state::AppState;
 
-/// Duree de validite d'un jeton de jonction (decision du 2026-12-03).
-pub const JOIN_TOKEN_TTL: Duration = Duration::from_secs(3600);
-/// Prefixe des jetons de jonction (suivi de 32 octets en base64 URL).
-pub const JOIN_TOKEN_PREFIX: &str = "cj_";
-/// Prefixe des chaines de jonction (version 1 du format).
-pub const JOIN_STRING_PREFIX: &str = "cj1_";
+// Chaine de jonction, durees de vie du jeton : `shared::join`, commun avec
+// l'agent (`ciphera-agent join`), qui lit la chaine et borne son attente
+// avec les memes valeurs.
+use shared::join::TOKEN_BYTES;
+pub use shared::join::{
+    ENROLL_GRACE, JOIN_STRING_PREFIX, JOIN_TOKEN_PREFIX, JOIN_TOKEN_TTL, MAX_JOIN_STRING_LEN,
+    join_string, parse_join_string,
+};
+#[cfg(test)]
+use shared::join::{TOKEN_B64_LEN, valid_panel_url, valid_token};
+
 /// Jetons non utilises et non expires au plus.
 pub const MAX_PENDING_JOIN_TOKENS: i64 = 10;
-/// Delai, apres l'expiration, pendant lequel un jeton deja utilise peut
-/// encore aboutir et son certificat etre rendu (seule source de ces 10
-/// minutes : signataire, enrolement, etat, purge).
-pub const ENROLL_GRACE: Duration = Duration::from_secs(600);
 /// Un jeton expire depuis plus longtemps est supprime.
 pub const PURGE_AFTER: Duration = Duration::from_secs(24 * 3600);
 /// Longueur maximale d'un nom de serveur.
@@ -79,16 +80,6 @@ pub const RESERVED_SERVER_NAME: &str = "local";
 /// origine de releases choisie par l'operateur (`CIPHERA_RELEASE_BASE_URL`)
 /// la remplace si elle passe [`installer_origin_ok`].
 pub const DEFAULT_INSTALLER_ORIGIN: &str = Config::DEFAULT_RELEASE_BASE_URL;
-/// Longueur maximale d'une chaine de jonction (largement au-dessus d'une
-/// chaine valide : environ 200 caracteres en IPv6).
-pub const MAX_JOIN_STRING_LEN: usize = 512;
-
-/// Octets aleatoires d'un jeton.
-const TOKEN_BYTES: usize = 32;
-/// Caracteres base64 URL sans remplissage de 32 octets.
-const TOKEN_B64_LEN: usize = 43;
-/// Longueur d'une epingle : SHA-256 en hexadecimal.
-const PIN_LEN: usize = 64;
 
 /// Nouveau jeton `cj_` + 32 octets aleatoires (43 caracteres base64 URL).
 pub fn generate() -> Result<Zeroizing<String>, rand::rngs::SysError> {
@@ -98,67 +89,6 @@ pub fn generate() -> Result<Zeroizing<String>, rand::rngs::SysError> {
         "{JOIN_TOKEN_PREFIX}{}",
         URL_SAFE_NO_PAD.encode(bytes.as_ref())
     )))
-}
-
-/// Chaine de jonction : `cj1_` + base64url(`url\npin\ntoken`).
-pub fn join_string(panel_url: &str, pin_sha256_hex: &str, token: &str) -> String {
-    let inner = Zeroizing::new(format!("{panel_url}\n{pin_sha256_hex}\n{token}"));
-    format!(
-        "{JOIN_STRING_PREFIX}{}",
-        URL_SAFE_NO_PAD.encode(inner.as_bytes())
-    )
-}
-
-/// Lit une chaine de jonction ; `None` si elle n'est pas exactement de la
-/// forme produite par [`join_string`] : prefixe `cj1_`, base64 URL sans
-/// remplissage, trois lignes separees par `\n`, URL `https://<IP>:<port>`
-/// sous forme canonique (IP litterale, port non nul, ni chemin, ni nom,
-/// ni zone), epingle de 64 caracteres hexadecimaux minuscules, jeton
-/// `cj_` + 43 caracteres base64 URL. Longueur bornee ; aucune panique.
-pub fn parse_join_string(s: &str) -> Option<(String, String, String)> {
-    if s.len() > MAX_JOIN_STRING_LEN {
-        return None;
-    }
-    let encoded = s.strip_prefix(JOIN_STRING_PREFIX)?;
-    let decoded = Zeroizing::new(URL_SAFE_NO_PAD.decode(encoded).ok()?);
-    let text = std::str::from_utf8(&decoded).ok()?;
-    let mut lines = text.split('\n');
-    let (url, pin, token) = (lines.next()?, lines.next()?, lines.next()?);
-    if lines.next().is_some() {
-        return None;
-    }
-    if !(valid_panel_url(url) && valid_pin(pin) && valid_token(token)) {
-        return None;
-    }
-    Some((url.to_string(), pin.to_string(), token.to_string()))
-}
-
-/// `https://` + `ip:port` (ou `[ipv6]:port`) sous la forme exacte de
-/// `SocketAddr::to_string`, port non nul.
-fn valid_panel_url(url: &str) -> bool {
-    let Some(authority) = url.strip_prefix("https://") else {
-        return false;
-    };
-    match authority.parse::<SocketAddr>() {
-        Ok(addr) => {
-            addr.port() != 0 && !addr.ip().is_unspecified() && addr.to_string() == authority
-        }
-        Err(_) => false,
-    }
-}
-
-fn valid_pin(pin: &str) -> bool {
-    pin.len() == PIN_LEN && pin.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn valid_token(token: &str) -> bool {
-    let Some(body) = token.strip_prefix(JOIN_TOKEN_PREFIX) else {
-        return false;
-    };
-    body.len() == TOKEN_B64_LEN
-        && URL_SAFE_NO_PAD
-            .decode(body)
-            .is_ok_and(|b| b.len() == TOKEN_BYTES)
 }
 
 /// URL d'acces direct du panneau : `https://<ip>:<port>`.

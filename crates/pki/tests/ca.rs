@@ -818,3 +818,19 @@ fn csr_p256_with_other_signature_algorithm_is_refused() {
         );
     }
 }
+
+/// Reprise d'un enrolement interrompu (`ciphera-agent join`) : la cle relue
+/// depuis `agent.key` donne la meme cle publique et des CSR de cette cle ;
+/// un PEM qui n'est pas une cle P-256 est refuse.
+#[test]
+fn agent_key_reloads_from_its_pem() {
+    let key = pki::AgentKey::generate().unwrap();
+    let again = pki::AgentKey::from_pem(key.key_pem()).unwrap();
+    assert_eq!(again.public_key_der(), key.public_key_der());
+    assert_eq!(again.key_pem(), key.key_pem());
+    let csr = again.csr_pem().unwrap();
+    assert_eq!(pki::csr_public_key(&csr).unwrap(), key.public_key_der());
+    assert!(pki::AgentKey::from_pem("pas une cle").is_err());
+    let ca = Ca::generate("t").unwrap();
+    assert!(pki::AgentKey::from_pem(ca.cert_pem()).is_err());
+}

@@ -115,6 +115,7 @@ use std::time::Duration;
 
 pub use crate::docker::{BUILD_NETWORK, INFRA_NETWORK};
 use crate::docker::{ContainerSpec, DockerError, DockerOps, MANAGED_LABEL, MountSpec, ROLE_LABEL};
+use proto::NodeRole;
 use shared::ids::ProjectId;
 
 pub const POSTGRES_CONTAINER: &str = "ciphera-postgres";
@@ -200,8 +201,9 @@ pub struct InfraConfig {
     pub postgres_secret_dir: PathBuf,
     /// Dossier de l'hote ou PostgreSQL cree son socket.
     pub postgres_socket_dir: PathBuf,
-    /// `(uid, gid)` du compte `ciphera-postgres`.
-    pub postgres_user: (u32, u32),
+    /// `(uid, gid)` du compte `ciphera-postgres` ; `None` sur un noeud
+    /// distant (`NodeRole::Node`) : pas de PostgreSQL du plan de controle.
+    pub postgres_user: Option<(u32, u32)>,
     /// Dossier de l'hote ou buildkitd cree son socket.
     pub buildkit_socket_dir: PathBuf,
     /// Profil AppArmor de buildkitd ; `None` : `apparmor=unconfined`.
@@ -446,20 +448,33 @@ pub fn resolve_buildkit_account(etc: &Path) -> Result<BuildkitAccount, InfraErro
 }
 
 impl InfraConfig {
-    /// Chemins par defaut ; compte de PostgreSQL lu dans `etc/passwd` (`etc` :
-    /// `/etc`), obligatoire, uid et gid 0 refuses ; compte et plages de buildkitd
+    /// Plan de controle : chemins par defaut ; compte de PostgreSQL lu dans
+    /// `etc/passwd` (`etc` : `/etc`), obligatoire, uid et gid 0 refuses ; compte et plages de buildkitd
     /// (`resolve_buildkit_account`) facultatifs : s'ils manquent, l'erreur est
     /// journalisee et seuls les builds sont indisponibles (le plan de controle
     /// a besoin de PostgreSQL pour demarrer) ; profil AppArmor de buildkitd
     /// s'il est installe.
     pub fn resolve(etc: &Path) -> Result<Self, InfraError> {
-        let passwd = read_etc(etc, "passwd")?;
-        let postgres_user = lookup_account(&passwd, POSTGRES_ACCOUNT)
-            .ok_or(InfraError::MissingAccount(POSTGRES_ACCOUNT))?;
-        // Jamais la base en root (uid ou gid 0 d'un compte detourne).
-        if postgres_user.0 == 0 || postgres_user.1 == 0 {
-            return Err(InfraError::RootAccount(POSTGRES_ACCOUNT));
-        }
+        Self::resolve_for(etc, NodeRole::Control)
+    }
+
+    /// [`Self::resolve`] selon le role de l'agent : sur un noeud distant
+    /// (`NodeRole::Node`), ni PostgreSQL du plan de controle ni compte
+    /// `ciphera-postgres` (ignore s'il existe) ; buildkitd comme ailleurs.
+    pub fn resolve_for(etc: &Path, role: NodeRole) -> Result<Self, InfraError> {
+        let postgres_user = match role {
+            NodeRole::Control => {
+                let passwd = read_etc(etc, "passwd")?;
+                let user = lookup_account(&passwd, POSTGRES_ACCOUNT)
+                    .ok_or(InfraError::MissingAccount(POSTGRES_ACCOUNT))?;
+                // Jamais la base en root (uid ou gid 0 d'un compte detourne).
+                if user.0 == 0 || user.1 == 0 {
+                    return Err(InfraError::RootAccount(POSTGRES_ACCOUNT));
+                }
+                Some(user)
+            }
+            NodeRole::Node => None,
+        };
         let buildkit_account = match resolve_buildkit_account(etc) {
             Ok(account) => Some(account),
             Err(e) => {
@@ -612,10 +627,12 @@ fn kv(k: &str, v: &str) -> (String, String) {
     (k.to_string(), v.to_string())
 }
 
-/// Specs de `ciphera-postgres` puis, si son compte existe,
-/// `ciphera-buildkitd`.
+/// Conteneurs d'infrastructure permanents : `ciphera-postgres` sur le plan
+/// de controle, aucun sur un noeud distant (`postgres_user` absent).
 pub fn infra_specs(cfg: &InfraConfig) -> Result<Vec<ContainerSpec>, InfraError> {
-    let (uid, gid) = cfg.postgres_user;
+    let Some((uid, gid)) = cfg.postgres_user else {
+        return Ok(Vec::new());
+    };
     let postgres = ContainerSpec {
         name: POSTGRES_CONTAINER.to_string(),
         image: pinned_image(POSTGRES_IMAGE_FILE, "postgres")?,
@@ -804,7 +821,7 @@ pub async fn remove_legacy_buildkitd<D: DockerOps>(docker: &D) -> Result<bool, I
 
 /// Cree `ciphera-internal` et `ciphera-build`, ecrit les fichiers d'identite
 /// de buildkitd, retire le buildkitd partage d'avant, puis fait tourner
-/// PostgreSQL. Les buildkitd des projets demarrent a la demande
+/// PostgreSQL (plan de controle seulement, voir [`infra_specs`]). Les buildkitd des projets demarrent a la demande
 /// (`buildkit::BuildkitManager`). Sans compte `ciphera-build` : PostgreSQL
 /// seul, erreur journalisee (builds indisponibles).
 pub async fn ensure_infra<D: DockerOps>(docker: &D, cfg: &InfraConfig) -> Result<(), InfraError> {
@@ -872,7 +889,7 @@ mod tests {
         InfraConfig {
             postgres_secret_dir: PathBuf::from("/etc/ciphera/postgres"),
             postgres_socket_dir: PathBuf::from("/run/ciphera/postgres"),
-            postgres_user: (991, 991),
+            postgres_user: Some((991, 991)),
             buildkit_socket_dir: PathBuf::from("/run/ciphera-agent/buildkit"),
             buildkit_apparmor_profile: None,
             buildkit_account: Some(BuildkitAccount {

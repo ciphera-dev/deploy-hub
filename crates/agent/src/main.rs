@@ -53,6 +53,11 @@ fn main() {
     if let Some(code) = ciphera_agent::egress::cli_main(&args) {
         std::process::exit(code);
     }
+    // Mode `join --join-file <chemin> | --join-stdin` (root, install.sh
+    // --join) : enrolement d'un serveur distant aupres du panneau, puis sortie.
+    if let Some(code) = ciphera_agent::join::cli_main(&args) {
+        std::process::exit(code);
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -82,7 +87,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Infrastructure d'abord, sans attendre le lien : le plan de controle a
     // besoin de sa base pour demarrer. Sans configuration (compte manquant),
     // arret en erreur : systemd l'affiche et relance l'agent.
-    let infra_cfg = InfraConfig::resolve(Path::new("/etc"))
+    // Noeud distant (`CIPHERA_AGENT_ROLE=node`, agent.env) : pas de
+    // PostgreSQL du plan de controle, ni de compte `ciphera-postgres`.
+    let infra_cfg = InfraConfig::resolve_for(Path::new("/etc"), cfg.role)
         .map_err(|e| format!("conteneurs d'infrastructure : {e}"))?;
     // Bac a sable de `railpack prepare` : image epinglee de buildkitd, compte
     // ciphera-build ; sans ce compte, les builds Railpack echouent.
@@ -122,8 +129,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let db =
         StateDb::open(&cfg.state_db).map_err(|e| format!("{e} ({})", cfg.state_db.display()))?;
+    let first = match cfg.role {
+        proto::NodeRole::Control => "ciphera init",
+        proto::NodeRole::Node => "ciphera-agent join",
+    };
     let identity =
-        Identity::load(&cfg.dir).map_err(|e| format!("{e} (lancer `ciphera init` d'abord ?)"))?;
+        Identity::load(&cfg.dir).map_err(|e| format!("{e} (lancer `{first}` d'abord ?)"))?;
     tracing::info!(
         "agent {} : plan de controle {}",
         identity.agent_id,

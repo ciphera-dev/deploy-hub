@@ -15,6 +15,21 @@ use shared::ids::ServerId;
 pub const KEY_FILE: &str = "agent.key";
 pub const CERT_FILE: &str = "agent.crt";
 pub const CA_FILE: &str = "ca.crt";
+/// Variables d'un noeud distant ecrites par `ciphera-agent join`
+/// ([`ENV_FILE_KEYS`]), lues par l'agent lui-meme ([`AgentConfig::from_env`]).
+/// Pas par systemd : `EnvironmentFile=` s'appliquerait aussi a
+/// `ExecStartPre=+… egress load`, lance en root, et le compte de l'agent
+/// peut remplacer ce fichier (son dossier lui est ouvert pour le
+/// renouvellement de `agent.crt`).
+pub const ENV_FILE: &str = "agent.env";
+/// Seules variables admises dans [`ENV_FILE`].
+pub const ENV_FILE_KEYS: [&str; 3] = [
+    "CIPHERA_AGENT_ROLE",
+    "CIPHERA_AGENT_CONTROL_ADDR",
+    "CIPHERA_AGENT_SERVER_NAME",
+];
+/// Taille maximale de [`ENV_FILE`].
+const MAX_ENV_FILE: u64 = 4096;
 /// Nombre maximal de CA dans un jeu `TrustedCas` : la courante et, pendant
 /// une rotation, la suivante. Aucune racine de plus ne peut s'y glisser a
 /// cote de deux CA valides.
@@ -35,6 +50,9 @@ pub struct AgentConfig {
     /// Ecoute locale du panneau (HTTP en boucle locale) : seul amont admis
     /// pour la route `panel` envoyee par le plan de controle.
     pub panel_upstream: SocketAddr,
+    /// `CIPHERA_AGENT_ROLE` : `control` (defaut, agent du serveur du plan de
+    /// controle) ou `node` (serveur distant enrole par `ciphera-agent join`).
+    pub role: NodeRole,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -59,8 +77,16 @@ impl AgentConfig {
     /// `CIPHERA_PANEL_LOCAL_PORT` du plan de controle (8444 par defaut).
     pub const DEFAULT_PANEL_UPSTREAM: &'static str = "127.0.0.1:8444";
 
+    /// Variables de l'environnement, puis celles de `<dossier>/agent.env`
+    /// (noeud distant) : l'environnement l'emporte.
     pub fn from_env() -> Result<Self, ConfigError> {
-        Self::from_lookup(|name| std::env::var(name).ok())
+        let env = |name: &str| std::env::var(name).ok();
+        let dir = env("CIPHERA_AGENT_DIR")
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| Self::DEFAULT_DIR.to_string());
+        let file = read_env_file(&Path::new(&dir).join(ENV_FILE))?;
+        Self::from_lookup(with_env_file(env, &file))
     }
 
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
@@ -72,6 +98,7 @@ impl AgentConfig {
         };
         const ADDR: &str = "CIPHERA_AGENT_CONTROL_ADDR";
         const PANEL: &str = "CIPHERA_AGENT_PANEL_UPSTREAM";
+        const ROLE: &str = "CIPHERA_AGENT_ROLE";
         Ok(Self {
             dir: PathBuf::from(text("CIPHERA_AGENT_DIR", Self::DEFAULT_DIR)),
             control_addr: text(ADDR, Self::DEFAULT_CONTROL_ADDR)
@@ -89,8 +116,58 @@ impl AgentConfig {
                 .ok()
                 .filter(|a| a.ip().is_loopback() && a.port() != 0)
                 .ok_or(ConfigError(PANEL))?,
+            role: match text(ROLE, "control").as_str() {
+                "control" => NodeRole::Control,
+                "node" => NodeRole::Node,
+                _ => return Err(ConfigError(ROLE)),
+            },
         })
     }
+}
+
+/// Lit [`ENV_FILE`] : absent, aucune variable ; illisible, trop long ou
+/// invalide ([`parse_env_file`]) : erreur, l'agent ne demarre pas.
+pub fn read_env_file(path: &Path) -> Result<Vec<(String, String)>, ConfigError> {
+    use std::io::Read;
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(ConfigError(ENV_FILE)),
+    };
+    let mut text = String::new();
+    file.take(MAX_ENV_FILE + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| ConfigError(ENV_FILE))?;
+    if text.len() as u64 > MAX_ENV_FILE {
+        return Err(ConfigError(ENV_FILE));
+    }
+    parse_env_file(&text)
+}
+
+/// Lignes `CLE=valeur` de [`ENV_FILE`] (lignes vides et `#` ignorees) :
+/// cles de [`ENV_FILE_KEYS`] seulement, chacune une fois au plus.
+pub fn parse_env_file(text: &str) -> Result<Vec<(String, String)>, ConfigError> {
+    let mut vars: Vec<(String, String)> = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (key, value) = line.split_once('=').ok_or(ConfigError(ENV_FILE))?;
+        let key = key.trim();
+        if !ENV_FILE_KEYS.contains(&key) || vars.iter().any(|(k, _)| k == key) {
+            return Err(ConfigError(ENV_FILE));
+        }
+        vars.push((key.to_string(), value.trim().to_string()));
+    }
+    Ok(vars)
+}
+
+/// `get`, complete par les variables de [`ENV_FILE`].
+pub fn with_env_file<'a>(
+    get: impl Fn(&str) -> Option<String> + 'a,
+    file: &'a [(String, String)],
+) -> impl Fn(&str) -> Option<String> + 'a {
+    move |name| get(name).or_else(|| file.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()))
 }
 
 /// Identite mTLS de l'agent.
@@ -144,7 +221,7 @@ pub fn key_mode_ok(mode: u32) -> bool {
 
 /// Lit `agent.key` ; sous Unix, refusee si son mode donne un acces au
 /// groupe ou aux autres (mode lu sur le fichier ouvert).
-fn read_key(path: &Path) -> Result<Vec<u8>, IdentityError> {
+pub(crate) fn read_key(path: &Path) -> Result<Vec<u8>, IdentityError> {
     use std::io::Read;
     let mut file = std::fs::File::open(path).map_err(|e| IdentityError::Read(KEY_FILE, e))?;
     #[cfg(unix)]
@@ -519,6 +596,61 @@ mod tests {
             AgentConfig::from_lookup(lookup(&[("CIPHERA_AGENT_CONTROL_ADDR", "nope")])),
             Err(ConfigError("CIPHERA_AGENT_CONTROL_ADDR"))
         );
+    }
+
+    /// `CIPHERA_AGENT_ROLE` (ecrit dans `agent.env` par `ciphera-agent
+    /// join`) : `control` par defaut, `node` pour un serveur distant ; toute
+    /// autre valeur est refusee.
+    #[test]
+    fn role_defaults_to_control_and_node_is_read() {
+        let role = |v: &str| {
+            AgentConfig::from_lookup(lookup(&[("CIPHERA_AGENT_ROLE", v)])).map(|c| c.role)
+        };
+        assert_eq!(
+            AgentConfig::from_lookup(lookup(&[])).unwrap().role,
+            NodeRole::Control
+        );
+        assert_eq!(role("control"), Ok(NodeRole::Control));
+        assert_eq!(role(" node\n"), Ok(NodeRole::Node));
+        assert_eq!(role(""), Ok(NodeRole::Control));
+        for bad in ["Node", "nodes", "root", "control,node"] {
+            assert_eq!(role(bad), Err(ConfigError("CIPHERA_AGENT_ROLE")), "{bad}");
+        }
+        assert_eq!(ENV_FILE, "agent.env");
+    }
+
+    /// `agent.env` est lu par l'agent lui-meme (pas par systemd, qui
+    /// l'appliquerait aussi a `egress load`, lance en root) : seules les
+    /// trois variables ecrites par `join` sont admises ; une variable de
+    /// l'environnement du service l'emporte ; fichier absent : rien.
+    #[test]
+    fn env_file_holds_only_the_join_variables() {
+        let text = "CIPHERA_AGENT_ROLE=node\n\
+                    # commentaire\n\
+                    \n\
+                    CIPHERA_AGENT_CONTROL_ADDR=203.0.113.7:7443\n\
+                    CIPHERA_AGENT_SERVER_NAME=localhost\n";
+        let file = parse_env_file(text).unwrap();
+        let c = AgentConfig::from_lookup(with_env_file(lookup(&[]), &file)).unwrap();
+        assert_eq!(c.role, NodeRole::Node);
+        assert_eq!(c.control_addr, "203.0.113.7:7443".parse().unwrap());
+        assert_eq!(c.server_name, "localhost");
+        let c = AgentConfig::from_lookup(with_env_file(
+            lookup(&[("CIPHERA_AGENT_SERVER_NAME", "cp.example.com")]),
+            &file,
+        ))
+        .unwrap();
+        assert_eq!(c.server_name, "cp.example.com");
+        for bad in [
+            "LD_PRELOAD=/tmp/x.so\n",
+            "CIPHERA_AGENT_DIR=/tmp\n",
+            "CIPHERA_AGENT_ROLE\n",
+            "CIPHERA_AGENT_ROLE=node\nCIPHERA_AGENT_ROLE=control\n",
+        ] {
+            assert_eq!(parse_env_file(bad), Err(ConfigError(ENV_FILE)), "{bad:?}");
+        }
+        let missing = std::env::temp_dir().join(format!("ciphera-no-env-{}", ServerId::new()));
+        assert_eq!(read_env_file(&missing), Ok(Vec::new()));
     }
 
     #[test]

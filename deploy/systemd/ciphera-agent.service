@@ -32,6 +32,11 @@ Group=ciphera-agent
 # Un rejet y est definitif quel que soit le pare-feu de Docker. Sans nft,
 # l'agent ne demarre pas (aucun conteneur sans filtre) : install.sh installe
 # nftables. ciphera-egress-check.timer recharge la table toutes les 5 min.
+# Noeud distant : role, adresse et nom du lien ecrits par `ciphera-agent
+# join` dans /etc/ciphera-agent/agent.env, lus par l'agent lui-meme (trois
+# variables admises), jamais par EnvironmentFile= : systemd l'appliquerait
+# aussi a la commande root ci-dessous, et le compte de l'agent peut
+# remplacer les fichiers de ce dossier.
 ExecStartPre=+/usr/local/bin/ciphera-agent egress load
 ExecStart=/usr/local/bin/ciphera-agent
 Restart=on-failure

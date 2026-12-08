@@ -198,6 +198,16 @@ fn root_units_load_no_environment_file() {
     }
 }
 
+/// L'agent lance `egress load` en root (`ExecStartPre=+`) : aucun fichier
+/// d'environnement, que systemd appliquerait aussi a cette commande.
+/// `agent.env` (noeud distant) est lu par l'agent lui-meme.
+#[test]
+fn agent_unit_loads_no_environment_file() {
+    let text = unit("ciphera-agent.service");
+    assert!(values(&text, "EnvironmentFile").is_empty());
+    assert!(values(&text, "Environment").is_empty());
+}
+
 /// Reprise au demarrage : journal d'une mise a jour interrompue rejoue
 /// avant les services de Ciphera.
 #[test]

@@ -204,7 +204,7 @@ fn infra_config(tmp: &TempDir) -> InfraConfig {
     InfraConfig {
         postgres_secret_dir: secret_dir,
         postgres_socket_dir: tmp.subdir("pg", 0o777),
-        postgres_user: (10001, 10001),
+        postgres_user: Some((10001, 10001)),
         buildkit_socket_dir: tmp.subdir("buildkit", 0o2777),
         buildkit_apparmor_profile: infra::buildkit_apparmor_profile(),
         buildkit_account: Some(BuildkitAccount {

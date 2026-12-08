@@ -5,6 +5,8 @@ pub mod config;
 pub mod error;
 pub mod ids;
 pub mod images;
+#[cfg(feature = "join")]
+pub mod join;
 #[cfg(feature = "latest")]
 pub mod latest;
 #[cfg(feature = "age")]

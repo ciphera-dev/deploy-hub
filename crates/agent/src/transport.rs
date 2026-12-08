@@ -212,9 +212,7 @@ impl Agent {
             metrics: None,
             retry: DEFAULT_RETRY,
             version: AtomicU16::new(0),
-            // Seul l'agent du plan de controle existe pour l'instant ; la
-            // tache 9 (`ciphera-agent join`, mode noeud) passera `Node`.
-            role: NodeRole::Control,
+            role: cfg.role,
         })
     }
 

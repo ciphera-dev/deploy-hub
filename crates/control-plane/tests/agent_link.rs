@@ -92,6 +92,7 @@ fn agent_config(addr: SocketAddr) -> AgentConfig {
         state_db: std::env::temp_dir().join("unused-state.db"),
         proxy_socket: std::env::temp_dir().join("unused-proxy.sock"),
         panel_upstream: SocketAddr::from(([127, 0, 0, 1], 8444)),
+        role: proto::NodeRole::Control,
     }
 }
 

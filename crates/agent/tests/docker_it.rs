@@ -336,7 +336,7 @@ async fn app_container_cannot_reach_infra_network() {
     let cfg = InfraConfig {
         postgres_secret_dir: secret_dir,
         postgres_socket_dir: tmp.open_subdir("pg"),
-        postgres_user: (10001, 10001),
+        postgres_user: Some((10001, 10001)),
         // Setgid (comme /run/ciphera-agent/buildkit) : le dossier d'un projet
         // et son socket heritent du groupe du test.
         buildkit_socket_dir: tmp.subdir("buildkit", 0o2777),

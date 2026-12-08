@@ -42,7 +42,7 @@ fn cfg(root: &std::path::Path) -> InfraConfig {
     InfraConfig {
         postgres_secret_dir: root.join("secret"),
         postgres_socket_dir: root.join("pg"),
-        postgres_user: (991, 991),
+        postgres_user: Some((991, 991)),
         buildkit_socket_dir: root.join("sock"),
         buildkit_apparmor_profile: None,
         buildkit_account: Some(BuildkitAccount {

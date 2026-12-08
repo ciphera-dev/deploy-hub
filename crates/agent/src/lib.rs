@@ -9,6 +9,7 @@ pub mod deploy;
 pub mod docker;
 pub mod egress;
 pub mod infra;
+pub mod join;
 pub mod logs;
 pub mod metrics;
 pub mod ops;

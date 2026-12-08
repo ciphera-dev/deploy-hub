@@ -14,14 +14,14 @@ use ciphera_agent::docker::DockerError;
 use ciphera_agent::docker::{self, ContainerSpec};
 use ciphera_agent::infra::{self, BuildkitAccount, InfraConfig, InfraError, SubIds};
 use common::FakeDocker;
-use proto::ImageRef;
+use proto::{ImageRef, NodeRole};
 use shared::ids::{DeploymentId, ProjectId};
 
 fn cfg() -> InfraConfig {
     InfraConfig {
         postgres_secret_dir: PathBuf::from("/etc/ciphera/postgres"),
         postgres_socket_dir: PathBuf::from("/run/ciphera/postgres"),
-        postgres_user: (991, 991),
+        postgres_user: Some((991, 991)),
         buildkit_socket_dir: PathBuf::from("/run/ciphera-agent/buildkit"),
         buildkit_apparmor_profile: None,
         buildkit_account: Some(account()),
@@ -509,7 +509,7 @@ fn resolve_reads_the_build_account_and_its_subid_ranges() {
         "runner:100000:65536\nciphera-build:231072:65536\n",
     );
     let c = InfraConfig::resolve(&etc.0).unwrap();
-    assert_eq!(c.postgres_user, (991, 990));
+    assert_eq!(c.postgres_user, Some((991, 990)));
     assert!(c.builds_available());
     let a = c.buildkit_account.unwrap();
     assert_eq!(a.user, (995, 994));
@@ -539,7 +539,7 @@ fn resolve_reads_the_build_account_and_its_subid_ranges() {
         Err(InfraError::MissingAccount("ciphera-build"))
     ));
     let c = InfraConfig::resolve(&etc.0).unwrap();
-    assert_eq!(c.postgres_user, (991, 990));
+    assert_eq!(c.postgres_user, Some((991, 990)));
     assert!(c.buildkit_account.is_none());
     assert!(!c.builds_available());
     write_etc(
@@ -594,8 +594,50 @@ fn postgres_uid0_refused() {
     write_etc(&etc.0, "ciphera-postgres:x:991:990::/:/x\n", "", "");
     assert_eq!(
         InfraConfig::resolve(&etc.0).unwrap().postgres_user,
-        (991, 990)
+        Some((991, 990))
     );
+}
+
+/// Noeud distant (`CIPHERA_AGENT_ROLE=node`) : pas de PostgreSQL du plan de
+/// controle, et le compte `ciphera-postgres` n'est ni exige ni utilise ; les
+/// builds restent disponibles. Le plan de controle garde l'exigence.
+#[tokio::test]
+async fn node_role_skips_control_postgres() {
+    let etc = Scratch::new("etc-node");
+    write_etc(
+        &etc.0,
+        "ciphera-build:x:995:994::/nonexistent:/usr/sbin/nologin\n",
+        "ciphera-build:165536:65536\n",
+        "ciphera-build:231072:65536\n",
+    );
+    assert!(matches!(
+        InfraConfig::resolve_for(&etc.0, NodeRole::Control),
+        Err(InfraError::MissingAccount("ciphera-postgres"))
+    ));
+    let c = InfraConfig::resolve_for(&etc.0, NodeRole::Node).unwrap();
+    assert_eq!(c.postgres_user, None);
+    assert!(c.builds_available());
+    assert!(infra::infra_specs(&c).unwrap().is_empty());
+
+    let scratch = Scratch::new("node-identity");
+    let mut c = c;
+    c.buildkit_identity_dir = scratch.0.join("identity");
+    let docker = FakeDocker::default();
+    infra::ensure_infra(&docker, &c).await.unwrap();
+    let calls = docker.calls.lock().unwrap().clone();
+    assert!(
+        !calls.iter().any(|c| c.contains("postgres")),
+        "aucun conteneur PostgreSQL : {calls:?}"
+    );
+    assert!(docker.runs.lock().unwrap().is_empty());
+
+    // Compte present (ancienne installation) : ignore en mode noeud.
+    write_etc(&etc.0, "ciphera-postgres:x:991:990::/:/x\n", "", "");
+    let node = InfraConfig::resolve_for(&etc.0, NodeRole::Node).unwrap();
+    assert_eq!(node.postgres_user, None);
+    let control = InfraConfig::resolve_for(&etc.0, NodeRole::Control).unwrap();
+    assert_eq!(control.postgres_user, Some((991, 990)));
+    assert_eq!(InfraConfig::resolve(&etc.0).unwrap(), control);
 }
 
 #[tokio::test]
@@ -868,7 +910,7 @@ fn fingerprint_is_a_stable_sha256_that_ignores_app_env_values() {
     );
     // Infrastructure : configuration publique, comprise dans l'empreinte.
     let mut other_cfg = cfg();
-    other_cfg.postgres_user = (992, 992);
+    other_cfg.postgres_user = Some((992, 992));
     assert_ne!(
         spec_named("ciphera-postgres").fingerprint(),
         infra::infra_specs(&other_cfg).unwrap()[0].fingerprint()
