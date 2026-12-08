@@ -4,12 +4,13 @@
 Exécuter la v0.2 tranche par tranche (spec : docs/superpowers/specs/2026-11-21-ciphera-v0.2-design.md) par sous-agents (subagent-driven-development) ; tranche 1 : docs/superpowers/plans/2026-12-03-ciphera-v0.2-tranche-1-serveurs.md (17 tâches)
 
 ## Tâche en cours
-v0.2 tranche 1 (serveurs distants) — statut : EN COURS (intégrées : T01 à T09, plus C1 Compose, U1 mise à jour depuis le panneau, R71 durcissement release ; C2 Compose ; v0.1.4 publiée le 2026-12-06 ; T07 intégrée ; Compose C6 build.args intégrée ; essai post-quantique PQ0 concluant ; PQ1 fournisseur TLS aws-lc-rs intégrée ; Compose C9 secrets générés intégrée ; T09 agent en mode nœud et join intégrée)
+v0.2 tranche 1 (serveurs distants) — statut : EN COURS (intégrées : T01 à T10, plus C1 Compose, U1 mise à jour depuis le panneau, R71 durcissement release ; C2 Compose ; v0.1.4 publiée le 2026-12-06 ; T07 intégrée ; Compose C6 build.args intégrée ; essai post-quantique PQ0 concluant ; PQ1 fournisseur TLS aws-lc-rs intégrée ; Compose C9 secrets générés intégrée ; T09 agent en mode nœud et join intégrée ; T10 install.sh --join intégrée)
 
 ## Tâche précédente
 Task 35b : Domaine get.ciphera.ch, clé de production, tri CodeQL, SECURITY.md et CONTRIBUTING.md — statut : TERMINÉ (relectures propres ; CI à confirmer sur le dernier commit)
 
 ## Fait récemment
+- v0.2 T10 : installation d'un nœud avec --join (2026-12-08)
 - v0.2 T09 : agent en mode nœud et ciphera-agent join (2026-12-08)
 - Compose C9 : secrets générés à partir des variables détectées (2026-12-08)
 - PQ1 : fournisseur TLS commun aws-lc-rs, X25519MLKEM768 en tête (2026-12-08)
@@ -34,7 +35,7 @@ Task 35b : Domaine get.ciphera.ch, clé de production, tri CodeQL, SECURITY.md e
 - Task bump011 : Version 0.1.1
 
 ## Prochaine étape exacte
-Lancer T10 (install.sh --join ; voir les suivis T09 dans problemes.md) puis T11–T17 ; C8 (cause d'échec de build) approuvée, en attente de push (PR #11). Registre : .superpowers/sdd/v0.2/progress.md (non versionné)
+Lancer T11 (API des serveurs) puis T12–T17 (voir les suivis T09/T10 dans problemes.md) ; C8 (cause d'échec de build) approuvée, en attente de push (PR #11). Registre : .superpowers/sdd/v0.2/progress.md (non versionné)
 
 ## Action en cours au moment de l'arrêt (si applicable)
 - Commande / modification : aucune

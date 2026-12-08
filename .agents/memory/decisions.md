@@ -1538,3 +1538,9 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 - Aucun composant root (updater, nodeop T12) ne doit tirer le rôle ou une adresse de `agent.env`.
 - Dépendances : reqwest 0.13.5 (`rustls-no-provider`, config rustls préconstruite sur `shared::tls::provider()`), `zeroize` 1.9.2 (agent), `base64` 0.23.1 optionnel (shared, feature `join`) ; déjà dans le lockfile. `rustls-platform-verifier` est compilé par reqwest mais jamais utilisé. Nouvelles features de `shared` : `join`, `owner`.
 - Le corps de la requête (avec le jeton) est un `Zeroizing<Vec<u8>>` remis à `Bytes::from_owner` ; hyper et rustls en font des copies transitoires non effacées (limite acceptée).
+
+## 2026-12-08 — v0.2 T10 : nœud installé par --join
+- Le rôle d'une machine vient du marqueur root `/etc/ciphera-updater/role` (fichier ordinaire, uid 0, première ligne `node`, jamais suivi s'il est un lien), jamais d'un fichier écrit par le compte de l'agent.
+- Tant que T12 n'existe pas, l'updater refuse tous ses modes sur un nœud (sinon il installerait et démarrerait le panneau et certsign) ; `install.sh` d'une autre version refuse aussi sur un nœud.
+- tmpfiles propre au nœud (`deploy/systemd/ciphera-node.tmpfiles.conf`) ; `ciphera-updater.path` installé mais pas activé sur un nœud ; les unités `ciphera-nodeop.*` viendront avec T12.
+- Test de bout en bout : plan de contrôle dans un conteneur Podman, nœud = le runner CI (l'agent a besoin de Docker).

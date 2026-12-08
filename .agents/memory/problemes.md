@@ -313,3 +313,10 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - Tests faibles : le test du proxy hérite de `NO_PROXY` ; la limite de taille du corps n'est pas prouvée par un JSON valide de plus de 64 Kio.
 - T10 : créer le compte `ciphera-agent` avant `join` ; un chown sauté ne donne qu'un avertissement (code 0) : l'installeur doit le traiter comme un échec et effacer le `--join-file`.
 - T17 : documenter dans le modèle de menaces la lecture de `agent.env` par l'agent, la vérification du nom du lien, et que l'empreinte du jeton n'est pas un secret utilisable.
+
+## 2026-12-08 — Suivis de v0.2 T10, non bloquants
+- La chaîne de jonction reste dans l'argv d'install.sh et le journal de sudo pendant l'installation (interface du plan `curl … | sh -s -- --join <chaîne>`) : ajouter `--join-prompt` (lecture sur /dev/tty sans écho) et `--join-file` (T13 ou T17).
+- Garde `set +x` : `--join=cj1_…` (syntaxe invalide) n'est pas reconnu, la ligne `+ main --join=…` s'affiche sous `sh -x` ; motif `*" --join"*`.
+- `updater::Paths::under` est public : le réserver aux tests.
+- T12 : rôle nœud réel dans l'updater (REQUIRED_UNITS, tmpfiles du nœud, `ReadWritePaths=/etc/ciphera` facultatif, reprise `Recover`), unités `ciphera-nodeop.*` dans `NODE_UNITS`.
+- Proxy d'un nœud : redirige encore les hôtes IP vers 8443 où il n'y a pas de panneau (T17 ou tâche du proxy de nœud).
