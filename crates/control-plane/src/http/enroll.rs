@@ -140,6 +140,7 @@ async fn enroll_agent(
                 ca_pem: cert.ca_pem,
                 link_addr: cert.link_addr.to_string(),
                 link_server_name: cert.link_server_name,
+                ops_public_key: cert.ops_public_key,
             })
             .into_response();
             res.headers_mut()

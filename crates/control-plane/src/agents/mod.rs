@@ -4,6 +4,7 @@
 pub mod admission;
 pub mod certs;
 pub mod enroll;
+pub mod opsign;
 pub mod registry;
 pub mod rotation;
 pub mod servers;

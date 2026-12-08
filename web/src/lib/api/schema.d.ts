@@ -2788,6 +2788,15 @@ export interface components {
             link_addr: string;
             /** @description Nom a verifier dans le certificat du lien. */
             link_server_name: string;
+            /**
+             * @description Cle publique de verification des actions serveur signees par le
+             *     plan de controle (`ed25519 <base64 de 32 octets>`). `ciphera-agent
+             *     join` l'ecrit en root dans `/etc/ciphera-nodeop/ops.pub` ; l'assistant
+             *     root du noeud refuse toute action sans elle. Champ ajoute (v0.2),
+             *     omis si la cle du plan de controle est indisponible ; un agent
+             *     anterieur l'ignore.
+             */
+            ops_public_key?: string | null;
             /** @description Identifiant du serveur (celui du jeton). */
             server_id: string;
         };

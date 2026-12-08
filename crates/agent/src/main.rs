@@ -386,17 +386,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             .await;
                     });
                 }
-                // Action serveur valide sur un serveur distant : deposee pour
-                // l'assistant root (`nodeop::submit`) ; son resultat revient
-                // par `node_op_results`. Le contenu (cles SSH, version)
-                // n'est pas journalise.
-                ControlToAgent::ServerOp { op_id, op }
-                    if role == proto::NodeRole::Node && op.validate().is_ok() =>
+                // Action serveur signee et valide sur un serveur distant :
+                // deposee telle quelle pour l'assistant root
+                // (`nodeop::submit`), seul a verifier la signature ; son
+                // resultat revient par `node_op_results`. Le contenu (cles
+                // SSH, version) n'est pas journalise.
+                msg @ ControlToAgent::SignedServerOp { .. }
+                    if role == proto::NodeRole::Node && msg.validate().is_ok() =>
                 {
+                    let ControlToAgent::SignedServerOp { signed } = msg else {
+                        continue;
+                    };
+                    let op_id = signed.op_id;
                     let outbox = outbox_tx.clone();
                     tokio::spawn(async move {
                         let submitted = tokio::task::spawn_blocking(move || {
-                            ciphera_agent::nodeop::submit(op_id, &op)
+                            ciphera_agent::nodeop::submit(&signed)
                         })
                         .await;
                         match submitted {
@@ -422,11 +427,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     });
                 }
-                // Plan de controle (agent local, pas d'assistant root) ou
-                // ordre hors limites : refus explicite (`server_op::reply`)
-                // pour que le plan de controle ne l'attende pas.
-                msg @ ControlToAgent::ServerOp { .. } => {
-                    if let Some(answer) = ciphera_agent::server_op::reply(&msg) {
+                // Plan de controle (agent local, pas d'assistant root),
+                // action non signee ou ordre hors limites : refus explicite
+                // (`server_op::reply`) pour que le plan de controle ne
+                // l'attende pas.
+                msg @ (ControlToAgent::ServerOp { .. } | ControlToAgent::SignedServerOp { .. }) => {
+                    let node = role == proto::NodeRole::Node;
+                    if let Some(answer) = ciphera_agent::server_op::reply(&msg, node) {
                         if let AgentToControl::ServerOpResult { op_id, .. } = &answer {
                             tracing::info!("action serveur {op_id} refusee");
                         }
@@ -493,5 +500,6 @@ fn kind(msg: &ControlToAgent) -> &'static str {
         ControlToAgent::RemoveProject { .. } => "remove-project",
         ControlToAgent::TrustedCas { .. } => "trusted-cas",
         ControlToAgent::ServerOp { .. } => "server-op",
+        ControlToAgent::SignedServerOp { .. } => "signed-server-op",
     }
 }

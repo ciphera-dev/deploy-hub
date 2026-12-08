@@ -9,6 +9,10 @@
 # /root/.ssh/authorized_keys), mot de passe root (chpasswd). Rien d'autre
 # n'est execute ; refus de tout si le marqueur root /etc/ciphera-updater/role
 # n'est pas `node` (jamais d'apres agent.env, que l'agent peut ecrire).
+# Seulement des ordres signes par le plan de controle (cle publique
+# /etc/ciphera-nodeop/ops.pub ecrite en root par ciphera-agent join), pour ce
+# serveur, avant leur echeance, une seule fois, et permis par la politique
+# /etc/ciphera-nodeop/policy si elle existe.
 # Demandes lues sans suivre de lien, du seul compte ciphera-agent, bornees
 # en taille, champs inconnus refuses ; rejets dans
 # /var/lib/ciphera-agent/node-op-rejects (root). Resultats dans
@@ -50,6 +54,11 @@ ReadWritePaths=-/root/.ssh
 # Demande de mise a jour du noeud pour l'updater (dossier root 0700 cree par
 # install.sh --join et par StateDirectory= de ciphera-updater.service).
 ReadWritePaths=-/var/lib/ciphera-updater
+# Journal des ordres signes deja recus (une execution par op_id) : root 0700.
+# La confiance (/etc/ciphera-nodeop : cle publique des ordres, serveur vise,
+# politique) reste en lecture seule (ProtectSystem=strict).
+StateDirectory=ciphera-nodeop
+StateDirectoryMode=0700
 ProtectHome=read-only
 PrivateTmp=yes
 PrivateDevices=yes

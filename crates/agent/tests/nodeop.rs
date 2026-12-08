@@ -14,6 +14,7 @@ use ciphera_agent::nodeop::{
     validate_ssh_key,
 };
 use proto::{ServerOp, ServerOpOutcome};
+use shared::opsig::{OP_TTL, SignedOp, SigningKey};
 use uuid::Uuid;
 
 // --- cles SSH de test ---------------------------------------------------------
@@ -184,21 +185,28 @@ fn empty_key_list_removes_the_block() {
 
 #[test]
 fn unknown_field_in_request_is_rejected() {
+    let t = Node::new();
     let id = Uuid::new_v4();
-    let good = format!(r#"{{"op_id":"{id}","op":"Reboot"}}"#);
+    let signed = t.sign_as(id, &ServerOp::Reboot);
+    let good = serde_json::to_vec(&OpRequest {
+        op_id: id,
+        signed: signed.clone(),
+    })
+    .unwrap();
     assert_eq!(
-        nodeop::parse_request(good.as_bytes()).unwrap(),
-        OpRequest {
-            op_id: id,
-            op: ServerOp::Reboot
-        }
+        nodeop::parse_request(&good).unwrap(),
+        OpRequest { op_id: id, signed }
     );
-    let bad = format!(r#"{{"op_id":"{id}","op":"Reboot","command":"sh"}}"#);
-    assert!(nodeop::parse_request(bad.as_bytes()).is_err());
+    let mut value: serde_json::Value = serde_json::from_slice(&good).unwrap();
+    value["command"] = "sh".into();
+    let bad = serde_json::to_vec(&value).unwrap();
+    assert!(nodeop::parse_request(&bad).is_err());
+    let mut value: serde_json::Value = serde_json::from_slice(&good).unwrap();
+    value["signed"]["extra"] = 1.into();
+    assert!(nodeop::parse_request(&serde_json::to_vec(&value).unwrap()).is_err());
 
     // Par le dossier des demandes : rejetee, refus rendu, rien lance.
-    let t = Node::new();
-    t.drop_request(id, bad.as_bytes());
+    t.drop_request(id, &bad);
     let report = t.pass();
     assert_eq!(report.handled, Some(id));
     assert_eq!(t.runner.calls(), Vec::<Vec<String>>::new());
@@ -363,14 +371,21 @@ fn request_for_another_op_id_is_rejected() {
     let t = Node::new();
     let id = Uuid::new_v4();
     let other = Uuid::new_v4();
-    t.drop_request(
-        id,
-        format!(r#"{{"op_id":"{other}","op":"Reboot"}}"#).as_bytes(),
-    );
+    t.drop_request(id, &t.request_json(other));
     t.pass();
     assert!(t.runner.calls().is_empty());
     assert!(matches!(t.result(id), Some(ServerOpOutcome::Refused(_))));
     assert_eq!(t.result(other), None);
+    // Enveloppe d'un autre ordre sous le bon `op_id` de la demande.
+    let id = Uuid::new_v4();
+    let request = OpRequest {
+        op_id: id,
+        signed: t.sign_as(Uuid::new_v4(), &ServerOp::Reboot),
+    };
+    t.drop_request(id, &serde_json::to_vec(&request).unwrap());
+    t.pass();
+    assert!(t.runner.calls().is_empty());
+    assert!(matches!(t.result(id), Some(ServerOpOutcome::Refused(_))));
     // Nom qui n'est pas un identifiant : retire du dossier (le .path ne
     // tourne pas en boucle), sans resultat.
     std::fs::write(t.paths.requests.join("../../etc.json"), b"{}").ok();
@@ -384,7 +399,7 @@ fn request_for_another_op_id_is_rejected() {
 fn oversized_request_is_rejected() {
     let t = Node::new();
     let id = Uuid::new_v4();
-    let mut big = format!(r#"{{"op_id":"{id}","op":"Reboot"}}"#).into_bytes();
+    let mut big = t.request_json(id);
     big.resize(nodeop::MAX_REQUEST_BYTES as usize + 1, b' ');
     t.drop_request(id, &big);
     t.pass();
@@ -649,7 +664,7 @@ fn symlinked_request_is_rejected() {
     let t = Node::new();
     let id = Uuid::new_v4();
     let target = t.root.join("ailleurs.json");
-    std::fs::write(&target, format!(r#"{{"op_id":"{id}","op":"Reboot"}}"#)).unwrap();
+    std::fs::write(&target, t.request_json(id)).unwrap();
     std::os::unix::fs::symlink(&target, t.paths.requests.join(format!("{id}.json"))).unwrap();
     t.pass();
     assert!(t.runner.calls().is_empty());
@@ -667,10 +682,7 @@ fn request_of_another_owner_or_mode_is_rejected() {
     // Dossier des demandes au proprietaire attendu exige aussi : rien n'est
     // traite.
     let id = Uuid::new_v4();
-    t.drop_request(
-        id,
-        format!(r#"{{"op_id":"{id}","op":"Reboot"}}"#).as_bytes(),
-    );
+    t.drop_request(id, &t.request_json(id));
     let report = t.pass();
     assert!(t.runner.calls().is_empty());
     assert!(
@@ -683,10 +695,7 @@ fn request_of_another_owner_or_mode_is_rejected() {
     use std::os::unix::fs::PermissionsExt;
     let t = Node::new();
     let id = Uuid::new_v4();
-    let path = t.drop_request(
-        id,
-        format!(r#"{{"op_id":"{id}","op":"Reboot"}}"#).as_bytes(),
-    );
+    let path = t.drop_request(id, &t.request_json(id));
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660)).unwrap();
     t.pass();
     assert!(t.runner.calls().is_empty());
@@ -829,16 +838,14 @@ fn symlinked_os_release_is_read_from_usr_lib_only() {
 fn hardlinked_request_is_rejected() {
     let t = Node::new();
     let id = Uuid::new_v4();
-    let path = t.drop_request(
-        id,
-        format!(r#"{{"op_id":"{id}","op":"Reboot"}}"#).as_bytes(),
-    );
+    let json = t.request_json(id);
+    let path = t.drop_request(id, &json);
     let other = t.root.join("autre-lien");
     std::fs::hard_link(&path, &other).unwrap();
     t.pass();
     assert!(t.runner.calls().is_empty());
     assert!(matches!(t.result(id), Some(ServerOpOutcome::Refused(_))));
-    assert!(std::fs::read_to_string(&other).unwrap().contains("Reboot"));
+    assert_eq!(std::fs::read(&other).unwrap(), json);
 }
 
 /// I4 : dossier des resultats remplace pendant une commande (apres son
@@ -1065,12 +1072,318 @@ fn ssh_block_cases(key: &str) -> Vec<String> {
     ]
 }
 
+// --- tour de correction 2 : ordres signes (I2) -----------------------------------
+
+/// Echec avec ce texte, et rien n'a ete lance.
+fn assert_failed_without_run(t: &Node, id: Uuid, needle: &str) {
+    match t.result(id) {
+        Some(ServerOpOutcome::Failed(m)) => assert!(m.contains(needle), "{needle:?} : {m}"),
+        other => panic!("{needle:?} : {other:?}"),
+    }
+    assert!(t.runner.calls().is_empty(), "{needle:?} : commande lancee");
+}
+
+/// Ordres forges : non signe, autre cle, autre serveur, expire, echeance
+/// trop lointaine, modifie apres signature. Aucun n'est execute.
+#[test]
+fn forged_orders_are_refused_and_never_run() {
+    let t = Node::new();
+    let op = ServerOp::Reboot;
+    let (other_key, _) = SigningKey::generate().unwrap();
+    let mut cases: Vec<(SignedOp, &str)> = Vec::new();
+    // Non signe.
+    let mut unsigned = t.sign_as(Uuid::new_v4(), &op);
+    unsigned.signature.clear();
+    cases.push((unsigned, "signature invalide"));
+    // Autre cle.
+    cases.push((
+        sign_with(&other_key, Uuid::new_v4(), t.server, now() + 60, &op),
+        "signature invalide",
+    ));
+    // Autre serveur (bonne cle).
+    cases.push((
+        sign_with(&t.key, Uuid::new_v4(), Uuid::new_v4(), now() + 60, &op),
+        "autre serveur",
+    ));
+    // Expire.
+    cases.push((
+        sign_with(&t.key, Uuid::new_v4(), t.server, now() - 60, &op),
+        "expiré",
+    ));
+    // Echeance trop lointaine.
+    cases.push((
+        sign_with(&t.key, Uuid::new_v4(), t.server, now() + 24 * 3600, &op),
+        "trop lointaine",
+    ));
+    // Modifie apres signature : action remplacee (cles SSH -> redemarrage).
+    let mut modified = t.sign_as(
+        Uuid::new_v4(),
+        &ServerOp::SetSshKeys {
+            keys: vec![ed25519()],
+        },
+    );
+    modified.op = proto::encode_server_op(&ServerOp::Reboot).unwrap();
+    cases.push((modified, "signature invalide"));
+    // Echeance repoussee apres signature.
+    let mut extended = t.sign_as(Uuid::new_v4(), &op);
+    extended.not_after += 1;
+    cases.push((extended, "signature invalide"));
+    for (signed, needle) in cases {
+        let id = signed.op_id;
+        t.submit_signed(&signed);
+        t.pass();
+        assert_failed_without_run(&t, id, needle);
+    }
+}
+
+/// Rejeu : un ordre n'est execute qu'une fois. Rejoue pendant que son
+/// resultat attend l'agent, ce resultat reste ; rejoue ensuite : echec.
+#[test]
+fn replayed_order_is_refused_and_runs_once() {
+    let t = Node::new();
+    let signed = t.sign_as(Uuid::new_v4(), &ServerOp::Reboot);
+    let id = signed.op_id;
+    t.submit_signed(&signed);
+    t.pass();
+    assert_eq!(t.runner.calls().len(), 1);
+    // Rejoue avant lecture du resultat : rien de relance, resultat garde.
+    t.submit_signed(&signed);
+    t.pass();
+    assert_eq!(t.runner.calls().len(), 1, "ordre rejoue execute");
+    assert_eq!(t.take(id), Some(ServerOpOutcome::Done));
+    // Rejoue apres : echec explicite, toujours rien de relance.
+    t.pass();
+    t.submit_signed(&signed);
+    t.pass();
+    match t.result(id) {
+        Some(ServerOpOutcome::Failed(m)) => assert!(m.contains("rejeu"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(t.runner.calls().len(), 1, "ordre rejoue execute");
+}
+
+/// Noeud enrole sans cle (panneau anterieur) : tout est refuse, message
+/// clair.
+#[test]
+fn node_without_ops_key_refuses_every_op() {
+    let t = Node::new();
+    std::fs::remove_file(t.paths.trust.join(nodeop::OPS_PUB_FILE)).unwrap();
+    let id = t.submit(ServerOp::Reboot);
+    t.pass();
+    assert_failed_without_run(&t, id, "sans clé de signature");
+
+    let t = Node::new();
+    std::fs::remove_dir_all(&t.paths.trust).unwrap();
+    let id = t.submit(ServerOp::Reboot);
+    t.pass();
+    assert_failed_without_run(&t, id, "sans clé de signature");
+}
+
+/// Cle ou identifiant malformes : refus.
+#[test]
+fn malformed_trust_files_refuse_every_op() {
+    let t = Node::new();
+    std::fs::write(t.paths.trust.join(nodeop::OPS_PUB_FILE), "ed25519 AAAA\n").unwrap();
+    let id = t.submit(ServerOp::Reboot);
+    t.pass();
+    assert_failed_without_run(&t, id, "malformé");
+
+    let t = Node::new();
+    std::fs::write(t.paths.trust.join(nodeop::SERVER_ID_FILE), "pas-un-uuid\n").unwrap();
+    let id = t.submit(ServerOp::Reboot);
+    t.pass();
+    assert_failed_without_run(&t, id, "malformé");
+}
+
+/// Fichier de confiance a un autre compte que root, ou modifiable par
+/// d'autres : refuse.
+#[test]
+fn trust_files_must_be_root_owned_and_not_writable_by_others() {
+    assert_eq!(nodeop::check_root_file(0, 0o100644, 0), Ok(()));
+    assert_eq!(nodeop::check_root_file(0, 0o100600, 0), Ok(()));
+    assert!(nodeop::check_root_file(1000, 0o100644, 0).is_err());
+    assert!(nodeop::check_root_file(0, 0o100664, 0).is_err());
+    assert!(nodeop::check_root_file(0, 0o100646, 0).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn writable_or_symlinked_ops_key_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = Node::new();
+    let file = t.paths.trust.join(nodeop::OPS_PUB_FILE);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let id = t.submit(ServerOp::Reboot);
+    t.pass();
+    assert_failed_without_run(&t, id, "modifiable par d'autres");
+
+    // Lien vers une cle « de l'agent » : jamais suivi.
+    let t = Node::new();
+    let file = t.paths.trust.join(nodeop::OPS_PUB_FILE);
+    let planted = t.root.join("cle-de-l-agent.pub");
+    std::fs::rename(&file, &planted).unwrap();
+    std::os::unix::fs::symlink(&planted, &file).unwrap();
+    let id = t.submit(ServerOp::Reboot);
+    t.pass();
+    assert_failed_without_run(&t, id, "lien symbolique");
+
+    // Dossier de confiance remplace par un lien : refuse.
+    let t = Node::new();
+    let moved = t.root.join("confiance-deplacee");
+    std::fs::rename(&t.paths.trust, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &t.paths.trust).unwrap();
+    let id = t.submit(ServerOp::Reboot);
+    t.pass();
+    assert_failed_without_run(&t, id, "refusé");
+}
+
+/// Dossier de confiance ecrit par `join` : 0755, fichiers 0644, sans
+/// suivre de lien.
+#[cfg(unix)]
+#[test]
+fn trust_is_written_root_only_without_following_links() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = Node::new();
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode(&t.paths.trust), 0o755);
+    assert_eq!(mode(&t.paths.trust.join(nodeop::OPS_PUB_FILE)), 0o644);
+    assert_eq!(mode(&t.paths.trust.join(nodeop::SERVER_ID_FILE)), 0o644);
+    let target = t.root.join("cible");
+    std::fs::create_dir_all(&target).unwrap();
+    let link = t.root.join("lien");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert!(nodeop::write_trust(&link, &t.key.public_key(), t.server).is_err());
+    assert!(std::fs::read_dir(&target).unwrap().next().is_none());
+}
+
+/// Format des ordres signes par install/tests/join.sh (Python, cle de
+/// test de la RFC 8032, 7.1) : demande, octets signes et encodage de
+/// l'action identiques a ceux du plan de controle.
+#[test]
+fn shell_test_orders_match_the_rust_format() {
+    let json = r#"{"op_id": "11111111-2222-3333-4444-555555555555", "signed": {"alg": "Ed25519", "op_id": "11111111-2222-3333-4444-555555555555", "server_id": "66666666-7777-8888-9999-000000000000", "not_after": 1796731126, "op": "AgZ2MC4yLjA=", "signature": "jIqsb7TIW6aNRyDGbprfcsVWu84Ppx++3Ew9TErRcmsGyeCi3Z/RxvCs5ufPOO8oboNKLdVlPCIrUhFAU7ACBQ=="}}"#;
+    let request = nodeop::parse_request(json.as_bytes()).unwrap();
+    let key =
+        shared::opsig::PublicKey::parse("ed25519 11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=")
+            .unwrap();
+    let server = Uuid::parse_str("66666666-7777-8888-9999-000000000000").unwrap();
+    let bytes = shared::opsig::verify(&key, server, 1796731126 - 60, &request.signed).unwrap();
+    assert_eq!(
+        proto::decode_server_op(bytes).unwrap(),
+        ServerOp::AgentUpdate {
+            version: "v0.2.0".into()
+        }
+    );
+    assert_eq!(
+        proto::encode_server_op(&ServerOp::SetSshKeys { keys: vec![] }).unwrap(),
+        [3, 0]
+    );
+}
+
+// --- tour de correction 2 : politique du serveur (I3) ----------------------------
+
+#[test]
+fn policy_is_parsed_strictly() {
+    assert_eq!(
+        nodeop::parse_policy("# commentaire\nreboot\n\nsystem_update\nagent_update\n"),
+        Ok(vec!["reboot", "system_update", "agent_update"])
+    );
+    assert_eq!(nodeop::parse_policy(""), Ok(vec![]));
+    assert_eq!(nodeop::parse_policy("# rien\n"), Ok(vec![]));
+    for bad in [
+        "reboot\nreboot\n",
+        "Reboot\n",
+        " reboot\n",
+        "reboot \n",
+        "reboot\r\n",
+        "tout\n",
+        "reboot,system_update\n",
+    ] {
+        assert!(nodeop::parse_policy(bad).is_err(), "{bad:?}");
+    }
+    for (op, name) in [
+        (ServerOp::Reboot, "reboot"),
+        (ServerOp::SystemUpdate, "system_update"),
+        (
+            ServerOp::AgentUpdate {
+                version: "v0.2.0".into(),
+            },
+            "agent_update",
+        ),
+        (ServerOp::SetSshKeys { keys: vec![] }, "set_ssh_keys"),
+        (ServerOp::ResetRootPassword, "reset_root_password"),
+    ] {
+        assert_eq!(nodeop::policy_name(&op), name);
+    }
+}
+
+/// Action absente de la politique : echec explicite, jamais executee ;
+/// action listee : executee.
+#[test]
+fn policy_refuses_unlisted_actions() {
+    let t = Node::new();
+    t.policy("reboot\nsystem_update\nagent_update\n");
+    let id = t.submit(ServerOp::ResetRootPassword);
+    t.pass();
+    assert_failed_without_run(&t, id, "refusé par la politique de ce serveur");
+    let id = t.submit(ServerOp::SetSshKeys {
+        keys: vec![ed25519()],
+    });
+    t.pass();
+    assert_failed_without_run(&t, id, "refusé par la politique de ce serveur");
+    assert!(!t.paths.ssh_dir.join("authorized_keys").exists());
+    let id = t.submit(ServerOp::Reboot);
+    t.pass();
+    assert_eq!(t.take(id), Some(ServerOpOutcome::Done));
+    assert_eq!(t.runner.calls().len(), 1);
+}
+
+/// Politique malformee ou vide : tout est refuse (fail closed).
+#[test]
+fn malformed_policy_refuses_everything() {
+    for text in ["reboot\nn'importe quoi\n", "reboot\nreboot\n", "", "\u{ff}"] {
+        let t = Node::new();
+        t.policy(text);
+        let id = t.submit(ServerOp::Reboot);
+        t.pass();
+        assert_failed_without_run(&t, id, "");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_or_writable_policy_refuses_everything() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = Node::new();
+    let planted = t.root.join("politique-de-l-agent");
+    std::fs::write(&planted, "reboot\n").unwrap();
+    std::os::unix::fs::symlink(&planted, t.paths.trust.join(nodeop::POLICY_FILE)).unwrap();
+    let id = t.submit(ServerOp::Reboot);
+    t.pass();
+    assert_failed_without_run(&t, id, "lien symbolique");
+
+    let t = Node::new();
+    t.policy("reboot\n");
+    std::fs::set_permissions(
+        t.paths.trust.join(nodeop::POLICY_FILE),
+        std::fs::Permissions::from_mode(0o666),
+    )
+    .unwrap();
+    let id = t.submit(ServerOp::Reboot);
+    t.pass();
+    assert_failed_without_run(&t, id, "modifiable par d'autres");
+}
+
 // --- installation de test --------------------------------------------------------
 
 struct Node {
     root: PathBuf,
     paths: NodePaths,
     runner: FakeRunner,
+    /// Cle du plan de controle simule, et serveur vise (ecrits dans le
+    /// dossier de confiance comme par `ciphera-agent join`).
+    key: SigningKey,
+    server: Uuid,
 }
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -1098,17 +1411,53 @@ impl Node {
             std::fs::set_permissions(&paths.updater_state, std::fs::Permissions::from_mode(0o700))
                 .unwrap();
         }
+        let (key, _) = SigningKey::generate().unwrap();
+        let server = Uuid::new_v4();
+        nodeop::write_trust(&paths.trust, &key.public_key(), server).unwrap();
         Node {
             runner: FakeRunner::new(paths.results.clone()),
             root,
             paths,
+            key,
+            server,
         }
+    }
+
+    /// Ordre signe par le plan de controle simule, valable [`OP_TTL`].
+    fn sign_as(&self, id: Uuid, op: &ServerOp) -> SignedOp {
+        sign_with(&self.key, id, self.server, now() + OP_TTL.as_secs(), op)
+    }
+
+    /// Demande valide (JSON) pour un redemarrage signe d'identifiant `id`.
+    fn request_json(&self, id: Uuid) -> Vec<u8> {
+        serde_json::to_vec(&OpRequest {
+            op_id: id,
+            signed: self.sign_as(id, &ServerOp::Reboot),
+        })
+        .unwrap()
     }
 
     fn submit(&self, op: ServerOp) -> Uuid {
         let id = Uuid::new_v4();
-        nodeop::submit_in(&self.paths, id, &op).unwrap();
+        self.submit_signed(&self.sign_as(id, &op));
         id
+    }
+
+    fn submit_signed(&self, signed: &SignedOp) {
+        nodeop::submit_in(&self.paths, signed).unwrap();
+    }
+
+    fn policy(&self, text: &str) {
+        std::fs::write(self.paths.trust.join(nodeop::POLICY_FILE), text).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                self.paths.trust.join(nodeop::POLICY_FILE),
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+        }
     }
 
     /// Demande deposee telle quelle (contenu choisi par le test).
@@ -1153,6 +1502,19 @@ impl Drop for Node {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
     }
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// Ordre signe par `key` (action encodee comme le plan de controle).
+fn sign_with(key: &SigningKey, id: Uuid, server: Uuid, not_after: u64, op: &ServerOp) -> SignedOp {
+    let bytes = proto::encode_server_op(op).unwrap();
+    shared::opsig::sign(key, id, server, not_after, bytes).unwrap()
 }
 
 fn tree_contains(dir: &Path, needle: &[u8]) -> bool {

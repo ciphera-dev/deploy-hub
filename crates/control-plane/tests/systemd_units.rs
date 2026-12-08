@@ -589,6 +589,16 @@ fn nodeop_is_a_hardened_root_oneshot_triggered_by_agent_requests() {
     );
     assert_eq!(values(&svc, "RestrictAddressFamilies"), vec!["AF_UNIX"]);
     assert_eq!(values(&svc, "SystemCallFilter"), vec!["@system-service"]);
+    // Journal des ordres signes deja recus (revue T12, I2) : root 0700 ;
+    // la confiance (/etc/ciphera-nodeop) reste en lecture seule.
+    assert_eq!(values(&svc, "StateDirectory"), vec!["ciphera-nodeop"]);
+    assert_eq!(values(&svc, "StateDirectoryMode"), vec!["0700"]);
+    assert!(
+        !values(&svc, "ReadWritePaths")
+            .iter()
+            .any(|p| p.contains("/etc/ciphera-nodeop")),
+        "confiance du noeud modifiable par l'assistant"
+    );
     // Lance par l'unite .path seulement, jamais au demarrage.
     assert!(values(&svc, "WantedBy").is_empty());
 }

@@ -135,7 +135,27 @@ fn control_messages() -> Vec<ControlToAgent> {
             op_id: Uuid::new_v4(),
             op: ServerOp::ResetRootPassword,
         },
+        signed_order(&ServerOp::SetSshKeys {
+            keys: vec!["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA admin@poste".into()],
+        }),
     ]
+}
+
+/// Ordre signe (v8) par une cle jetable.
+fn signed_order(op: &ServerOp) -> ControlToAgent {
+    use shared::opsig::{SigningKey, sign};
+    let (key, _) = SigningKey::generate().unwrap();
+    ControlToAgent::SignedServerOp {
+        signed: sign(
+            &key,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            1_800_000_000,
+            // Sans validation : un ordre hors limites peut etre signe ici.
+            postcard::to_stdvec(op).unwrap(),
+        )
+        .unwrap(),
+    }
 }
 
 fn node_info() -> NodeInfo {
@@ -884,6 +904,7 @@ fn min_version_gates_server_op() {
     for msg in control_messages() {
         match &msg {
             ControlToAgent::ServerOp { .. } => {}
+            ControlToAgent::SignedServerOp { .. } => assert_eq!(min_version(&msg), 8),
             ControlToAgent::Build(spec) if spec.build_args.is_some() => {
                 assert_eq!(min_version(&msg), 8, "{msg:?}")
             }
@@ -1401,4 +1422,49 @@ fn route_wire_encoding_is_pinned() {
         postcard::from_bytes::<ControlToAgent>(&bytes).unwrap(),
         table
     );
+}
+
+/// Ordre signe (v8, revue T12 I2) : apres `ServerOp` (rang 20), version 8,
+/// aller-retour, action relue strictement.
+#[test]
+fn signed_server_op_is_v8_and_decodes_strictly() {
+    let op = ServerOp::AgentUpdate {
+        version: "v0.2.0".into(),
+    };
+    let msg = signed_order(&op);
+    assert_eq!(min_version(&msg), 8);
+    let frame = codec::encode(&msg).unwrap();
+    assert_eq!(frame[4], 20, "rang de SignedServerOp");
+    assert_eq!(codec::decode::<ControlToAgent>(&frame).unwrap(), msg);
+    let ControlToAgent::SignedServerOp { signed } = &msg else {
+        unreachable!()
+    };
+    assert_eq!(decode_server_op(&signed.op), Ok(op));
+    assert_eq!(msg.validate(), Ok(()));
+
+    // Octets en trop, illisibles, ou action hors limites : refuses.
+    let mut trailing = signed.clone();
+    trailing.op.push(0);
+    assert!(decode_server_op(&trailing.op).is_err());
+    assert!(
+        ControlToAgent::SignedServerOp { signed: trailing }
+            .validate()
+            .is_err()
+    );
+    assert!(decode_server_op(&[0xff, 0xff]).is_err());
+    let long = signed_order(&ServerOp::SetSshKeys {
+        keys: vec!["k".repeat(MAX_SSH_KEY_LEN + 1)],
+    });
+    assert!(long.validate().is_err());
+    let mut huge = signed.clone();
+    huge.op = vec![0; shared::opsig::MAX_OP_BYTES + 1];
+    assert!(
+        ControlToAgent::SignedServerOp { signed: huge }
+            .validate()
+            .is_err()
+    );
+    // Chaque action s'encode.
+    for op in every_server_op() {
+        assert_eq!(decode_server_op(&encode_server_op(&op).unwrap()), Ok(op));
+    }
 }

@@ -38,12 +38,19 @@ join = ["dep:base64", "dep:zeroize"]
 # suivre de lien : plan de controle (`ciphera init`) et agent
 # (`ciphera-agent join`).
 owner = ["dep:rustix"]
+# Ordres signes des actions root des noeuds (Ed25519 par aws-lc-rs) : plan
+# de controle (signature), protocole (enveloppe) et assistant root de
+# l'agent (verification).
+opsig = ["dep:aws-lc-rs", "dep:base64", "dep:zeroize"]
 
 [dependencies]
 # aws-lc-rs (decision D1) : seul fournisseur rustls qui offre l'echange de
 # cles hybride post-quantique X25519MLKEM768.
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std"], optional = true }
 age = { version = "0.11", optional = true }
+# Meme version et memes options que le plan de controle (deja dans le
+# Cargo.lock, decision PQ1) : aucune nouvelle crate.
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"], optional = true }
 # Meme version que le plan de controle (chaine de jonction).
 base64 = { version = "0.23.1", optional = true }
 zeroize = { version = "1.9.2", optional = true }

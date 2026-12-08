@@ -885,6 +885,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     // Masquage des journaux : valeurs secretes des variables du projet.
     let redaction = Arc::new(VariableSecrets::new(db.clone(), secrets.clone()));
+    // Cle de signature des actions serveur des noeuds, creee au premier
+    // demarrage (0600, compte du service).
+    let ops_signer = match agents::opsign::OpSigner::load_or_create(&cfg.config_dir) {
+        Ok(signer) => Some(Arc::new(signer)),
+        Err(e) => {
+            tracing::error!(
+                "cle de signature des ordres ({}) indisponible : {e} ; aucune action serveur \
+                 ne sera envoyee aux noeuds",
+                cfg.config_dir.join(agents::opsign::OPS_KEY_FILE).display()
+            );
+            None
+        }
+    };
     let state = AppState {
         db: db.clone(),
         cfg: cfg.clone(),
@@ -904,6 +917,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         login_flights: Default::default(),
         metrics: Default::default(),
         enrollments: Default::default(),
+        ops_signer,
     };
     let direct_open = state.panel.subscribe();
     let panel = state.panel.clone();

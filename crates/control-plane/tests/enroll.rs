@@ -263,6 +263,11 @@ async fn enroll_then_poll_returns_the_certificate() {
     assert_eq!(pki::agent_id_from_cert(&der), Some(t.server));
     assert_eq!(pki::public_key_der(&der).unwrap(), key.public_key_der());
     assert_eq!(pki::fingerprint_sha256(&der), fingerprint);
+    // Cle publique des ordres signes (revue T12, I2) : celle du signataire
+    // du plan de controle, ecrite en root par `ciphera-agent join`.
+    let signer = inst.state.ops_signer.as_ref().unwrap();
+    assert_eq!(body["ops_public_key"], signer.public_key_text());
+    assert!(shared::opsig::PublicKey::parse(body["ops_public_key"].as_str().unwrap()).is_some());
 
     let enrolled = inst.audits("server.enroll").await;
     assert_eq!(enrolled.len(), 1);

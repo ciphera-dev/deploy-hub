@@ -618,6 +618,10 @@ pub struct Certificate {
     /// IPv4 publique de l'instance et port du lien.
     pub link_addr: SocketAddrV4,
     pub link_server_name: String,
+    /// Cle publique des ordres signes (`ed25519 <base64>`), ecrite en root
+    /// par `ciphera-agent join` ; `None` si la cle du plan de controle est
+    /// illisible.
+    pub ops_public_key: Option<String>,
 }
 
 /// Issue d'un appel d'enrolement.
@@ -888,6 +892,7 @@ pub async fn enroll(state: &AppState, token: &str, csr_pem: &str) -> Result<Enro
             ca_pem: cas.pem(),
             link_addr: SocketAddrV4::new(ip, cfg.agent_link_port),
             link_server_name,
+            ops_public_key: state.ops_signer.as_ref().map(|s| s.public_key_text()),
         }));
     }
     tx.commit().await?;

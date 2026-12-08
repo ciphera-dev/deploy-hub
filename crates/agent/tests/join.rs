@@ -12,6 +12,7 @@ use ciphera_agent::config::{CA_FILE, CERT_FILE, ENV_FILE, Identity, KEY_FILE};
 use ciphera_agent::join::{
     self, Clock, GIVE_UP_AFTER, JoinError, MAX_POLL_WAIT, MIN_POLL_WAIT, TOKEN_MARKER_FILE,
 };
+use ciphera_agent::nodeop;
 use rustls::NamedGroup;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -225,6 +226,9 @@ fn pin_of(der: &[u8]) -> String {
 struct Signer {
     ca: pki::Ca,
     id: ServerId,
+    /// Cle publique des ordres signes rendue (`ops_public_key`), ou rien
+    /// (panneau anterieur aux ordres signes).
+    ops_key: Option<serde_json::Value>,
 }
 
 impl Signer {
@@ -232,6 +236,15 @@ impl Signer {
         Self {
             ca: pki::Ca::generate("Ciphera CA").unwrap(),
             id: ServerId::new(),
+            ops_key: None,
+        }
+    }
+
+    /// Panneau qui rend la cle publique de ses ordres signes.
+    fn with_ops_key(value: serde_json::Value) -> Self {
+        Self {
+            ops_key: Some(value),
+            ..Self::new()
         }
     }
 
@@ -240,17 +253,17 @@ impl Signer {
         let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
         let spki = pki::csr_public_key(body["csr_pem"].as_str().unwrap()).unwrap();
         let cert = self.ca.issue_agent_cert(self.id, &spki).unwrap();
-        Answer::new(
-            200,
-            &serde_json::json!({
-                "server_id": self.id.to_string(),
-                "cert_pem": cert.cert_pem,
-                "ca_pem": self.ca.cert_pem(),
-                "link_addr": "203.0.113.7:7443",
-                "link_server_name": "localhost",
-            })
-            .to_string(),
-        )
+        let mut answer = serde_json::json!({
+            "server_id": self.id.to_string(),
+            "cert_pem": cert.cert_pem,
+            "ca_pem": self.ca.cert_pem(),
+            "link_addr": "203.0.113.7:7443",
+            "link_server_name": "localhost",
+        });
+        if let Some(key) = &self.ops_key {
+            answer["ops_public_key"] = key.clone();
+        }
+        Answer::new(200, &answer.to_string())
     }
 }
 
@@ -305,9 +318,13 @@ impl Drop for Dir {
     }
 }
 
+/// Enrolement ; confiance des ordres (si le panneau en rend une) dans
+/// `dir/nodeop`.
 async fn run(dir: &Path, join_str: &str) -> (Result<ServerId, JoinError>, FakeClock) {
     let mut clock = FakeClock::default();
-    let result = join::join_with(dir, join_str, &mut clock).await;
+    let result = join::join_into(dir, &dir.join("nodeop"), join_str, &mut clock)
+        .await
+        .map(|j| j.server_id);
     (result, clock)
 }
 
@@ -888,4 +905,109 @@ async fn join_stops_when_the_panel_is_unreachable() {
     assert_eq!(clock.waits, [s(6), s(12), s(24), s(48)]);
     assert!(dir.files().is_empty());
     assert_secret_free(&format!("{err} {err:?}"), &join_str);
+}
+
+// --- ordres signes (revue T12, I2) -------------------------------------------
+
+/// Le panneau rend la cle publique de ses ordres signes : `join` (root)
+/// l'ecrit avec l'identifiant du serveur dans le dossier de confiance du
+/// noeud (0755, fichiers 0644), avant `agent.crt`.
+#[tokio::test]
+async fn join_writes_the_ops_public_key_for_the_root_helper() {
+    let (key, _) = shared::opsig::SigningKey::generate().unwrap();
+    let text = key.public_key().to_text();
+    let signer = Signer::with_ops_key(text.clone().into());
+    let id = signer.id;
+    let panel = Panel::start(Box::new(move |r| signer.issue(r)));
+    let dir = Dir::new("ops-key");
+    let trust = Dir::new("ops-trust");
+    let trust_dir = trust.0.join("ciphera-nodeop");
+    let mut clock = FakeClock::default();
+    let joined = join::join_into(&dir.0, &trust_dir, &panel.join(), &mut clock)
+        .await
+        .unwrap();
+    assert_eq!(joined.server_id, id);
+    assert!(joined.ops_key);
+    assert_eq!(
+        std::fs::read_to_string(trust_dir.join(nodeop::OPS_PUB_FILE)).unwrap(),
+        format!("{text}\n")
+    );
+    assert_eq!(
+        std::fs::read_to_string(trust_dir.join(nodeop::SERVER_ID_FILE)).unwrap(),
+        format!("{id}\n")
+    );
+    // Rien de plus dans le dossier de l'identite (celui du compte de l'agent).
+    assert_eq!(dir.files(), [CERT_FILE, ENV_FILE, KEY_FILE, CA_FILE]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&trust_dir), 0o755);
+        assert_eq!(mode(&trust_dir.join(nodeop::OPS_PUB_FILE)), 0o644);
+        assert_eq!(mode(&trust_dir.join(nodeop::SERVER_ID_FILE)), 0o644);
+    }
+}
+
+/// Panneau anterieur (pas de cle) : enrole, sans confiance ecrite ;
+/// l'assistant root refusera toute action (message clair).
+#[tokio::test]
+async fn join_without_ops_key_enrolls_but_writes_no_trust() {
+    let signer = Signer::new();
+    let panel = Panel::start(Box::new(move |r| signer.issue(r)));
+    let dir = Dir::new("no-ops-key");
+    let trust = Dir::new("no-ops-trust");
+    let trust_dir = trust.0.join("ciphera-nodeop");
+    let mut clock = FakeClock::default();
+    let joined = join::join_into(&dir.0, &trust_dir, &panel.join(), &mut clock)
+        .await
+        .unwrap();
+    assert!(!joined.ops_key);
+    assert!(!trust_dir.exists());
+}
+
+/// Cle malformee : reponse refusee, rien d'ecrit (ni identite ni confiance).
+#[tokio::test]
+async fn join_refuses_a_malformed_ops_key() {
+    for bad in [
+        serde_json::json!("ed25519 AAAA"),
+        serde_json::json!("rsa AAAA"),
+        serde_json::json!(42),
+        serde_json::json!(""),
+    ] {
+        let signer = Signer::with_ops_key(bad.clone());
+        let panel = Panel::start(Box::new(move |r| signer.issue(r)));
+        let dir = Dir::new("bad-ops-key");
+        let trust = Dir::new("bad-ops-trust");
+        let trust_dir = trust.0.join("ciphera-nodeop");
+        let mut clock = FakeClock::default();
+        let err = join::join_into(&dir.0, &trust_dir, &panel.join(), &mut clock)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, JoinError::BadAnswer(_)), "{bad} : {err:?}");
+        assert!(!dir.0.join(CERT_FILE).exists(), "{bad}");
+        assert!(!trust_dir.exists(), "{bad}");
+    }
+}
+
+/// Dossier de confiance remplace par un lien : jamais suivi, enrolement
+/// interrompu avant `agent.crt`.
+#[cfg(unix)]
+#[tokio::test]
+async fn join_refuses_a_symlinked_trust_directory() {
+    let (key, _) = shared::opsig::SigningKey::generate().unwrap();
+    let signer = Signer::with_ops_key(key.public_key().to_text().into());
+    let panel = Panel::start(Box::new(move |r| signer.issue(r)));
+    let dir = Dir::new("ops-link");
+    let trust = Dir::new("ops-link-trust");
+    let elsewhere = trust.0.join("ailleurs");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let trust_dir = trust.0.join("ciphera-nodeop");
+    std::os::unix::fs::symlink(&elsewhere, &trust_dir).unwrap();
+    let mut clock = FakeClock::default();
+    let err = join::join_into(&dir.0, &trust_dir, &panel.join(), &mut clock)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, JoinError::Io(..)), "{err:?}");
+    assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none());
+    assert!(!dir.0.join(CERT_FILE).exists());
 }

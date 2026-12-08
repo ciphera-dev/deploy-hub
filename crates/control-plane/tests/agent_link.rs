@@ -568,6 +568,50 @@ async fn server_op_is_sent_to_a_v7_agent() {
     assert_eq!(next_order(&mut recv).await, Some(op));
 }
 
+/// Ordre signe par le plan de controle (revue T12, I2) pour l'agent `id`
+/// qui annonce `version` ; rend ce que l'agent a recu (s'il l'a recu).
+async fn send_signed_order(
+    version: u16,
+) -> (
+    Result<(), SendError>,
+    Option<ControlToAgent>,
+    ControlToAgent,
+) {
+    let (db, _guard) = common::database().await;
+    let ca = Ca::generate("instance").unwrap();
+    let link = start(&db, &ca);
+    let id = ServerId::new();
+    let (identity, cert_pem) = identity(&ca, &ca, id);
+    servers::register_local(&db, &cert_pem).await.unwrap();
+    let (_conn, _send, mut recv, _) = connect_as(&link, &identity, id, version).await;
+    wait_until("connexion", || link.registry.is_connected(id)).await;
+    let signer = control_plane::agents::opsign::OpSigner::generate();
+    let order = signer
+        .order(id.0, uuid::Uuid::new_v4(), &ServerOp::Reboot, 1_800_000_000)
+        .unwrap();
+    let sent = link.registry.send(id, order.clone());
+    // Marqueur v6 derriere : seul lui arrive si l'ordre n'est pas parti.
+    link.registry
+        .send(id, ControlToAgent::RequestMetrics)
+        .unwrap();
+    let first = next_order(&mut recv).await;
+    (sent, first, order)
+}
+
+#[tokio::test]
+async fn signed_server_op_is_not_sent_to_a_v7_agent() {
+    let (sent, first, _) = send_signed_order(7).await;
+    assert_eq!(sent, Err(SendError::Unsupported));
+    assert_eq!(first, Some(ControlToAgent::RequestMetrics));
+}
+
+#[tokio::test]
+async fn signed_server_op_reaches_a_v8_agent_unchanged() {
+    let (sent, first, order) = send_signed_order(8).await;
+    assert_eq!(sent, Ok(()));
+    assert_eq!(first, Some(order));
+}
+
 fn sample_node_info() -> NodeInfo {
     NodeInfo {
         agent_version: "0.2.0".into(),

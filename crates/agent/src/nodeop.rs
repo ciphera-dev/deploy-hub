@@ -35,6 +35,21 @@
 //! Le role vient du marqueur root `/etc/ciphera-updater/role` (`node`, pose
 //! par `install.sh --join`), jamais d'`agent.env`, que le compte de l'agent
 //! peut ecrire : sans ce marqueur, chaque demande est refusee.
+//!
+//! Ordres signes (decision « Actions root des noeuds », I2) : une demande
+//! porte l'enveloppe [`SignedOp`] du plan de controle, passee telle quelle
+//! par l'agent. Avant toute execution, l'assistant verifie, dans
+//! [`TRUST_DIR`] (root 0755, ecrit par `ciphera-agent join`, jamais par le
+//! compte de l'agent) : la cle publique [`OPS_PUB_FILE`], le serveur vise
+//! ([`SERVER_ID_FILE`], identifiant du certificat rendu a l'enrolement),
+//! l'echeance, puis l'`op_id` dans le journal des ordres deja recus
+//! ([`JOURNAL_DIR`], root 0700) : un ordre n'est execute qu'une fois. Tout
+//! echec donne `Failed`, sans rien lancer.
+//!
+//! Politique du serveur (I3) : [`POLICY_FILE`] dans [`TRUST_DIR`] liste les
+//! actions permises (une par ligne, [`POLICY_ACTIONS`]) ; absent : toutes.
+//! Lu sans suivre de lien, a root et non modifiable par d'autres, strict :
+//! illisible ou malforme, il refuse tout.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -47,6 +62,7 @@ use proto::{MAX_OUTCOME_TEXT, MAX_SSH_KEY_LEN, ServerOp, ServerOpOutcome};
 use rand::TryRng;
 use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
+use shared::opsig::{MAX_CLOCK_SKEW, PublicKey, SignedOp};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -71,6 +87,30 @@ pub const UPDATER_STATE_DIR: &str = "/var/lib/ciphera-updater";
 pub const NODE_UPDATE_REQUEST: &str = "node-request";
 /// Rejets traites par passage au plus (le reste au passage suivant).
 pub const MAX_REJECTS_PER_PASS: usize = 8;
+/// Confiance du noeud (root 0755) : cle publique des ordres, serveur vise,
+/// politique. Ecrit par `ciphera-agent join` et `install.sh` (root).
+pub const TRUST_DIR: &str = "/etc/ciphera-nodeop";
+/// Cle publique de verification des ordres (`ed25519 <base64>`, root 0644).
+pub const OPS_PUB_FILE: &str = "ops.pub";
+/// Identifiant du serveur (`<uuid>`, root 0644), celui du certificat rendu a
+/// l'enrolement.
+pub const SERVER_ID_FILE: &str = "server-id";
+/// Actions permises sur ce serveur (root 0644, facultatif).
+pub const POLICY_FILE: &str = "policy";
+/// Noms des actions dans [`POLICY_FILE`].
+pub const POLICY_ACTIONS: [&str; 5] = [
+    "reboot",
+    "system_update",
+    "agent_update",
+    "set_ssh_keys",
+    "reset_root_password",
+];
+/// Journal des ordres deja recus (root 0700, `StateDirectory=` de
+/// `ciphera-nodeop.service`).
+pub const JOURNAL_DIR: &str = "/var/lib/ciphera-nodeop";
+const JOURNAL_FILE: &str = "seen";
+const MAX_TRUST_FILE_BYTES: u64 = 4096;
+const MAX_JOURNAL_BYTES: u64 = 256 * 1024;
 
 /// Taille maximale d'une demande (64 cles de 1024 octets, echappements
 /// JSON compris).
@@ -131,13 +171,18 @@ const NOT_A_NODE: &str = "Action réservée à un serveur distant (marqueur root
 /// Mot de passe change mais jamais remis a l'agent.
 const PASSWORD_LOST: &str = "Mot de passe root changé mais non transmis à temps \
                              (effacé) : relancer l'action.";
+/// Noeud enrole avant les ordres signes : aucune cle de verification.
+const NO_OPS_KEY: &str = "Nœud enrôlé sans clé de signature des ordres \
+                          (/etc/ciphera-nodeop/ops.pub absent) : toute action est refusée ; \
+                          réenrôler ce serveur (ciphera-agent join) avec ce panneau.";
 
 /// Demande deposee par l'agent : `<op_id>.json` dans [`REQUESTS_DIR`].
+/// L'ordre signe est passe tel quel ; `op_id` doit etre celui de l'ordre.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpRequest {
     pub op_id: Uuid,
-    pub op: ServerOp,
+    pub signed: SignedOp,
 }
 
 /// Resultat ecrit par root. Le mot de passe root n'y figure jamais :
@@ -175,6 +220,10 @@ pub struct NodePaths {
     /// demande de mise a jour du noeud ([`NODE_UPDATE_REQUEST`]).
     pub updater_state: PathBuf,
     pub role: PathBuf,
+    /// [`TRUST_DIR`] : cle des ordres, serveur, politique.
+    pub trust: PathBuf,
+    /// [`JOURNAL_DIR`] : ordres deja recus.
+    pub journal: PathBuf,
     /// Proprietaire exige des demandes et de leur dossier ; groupe des
     /// resultats et du mot de passe en transit.
     pub agent_uid: u32,
@@ -200,6 +249,8 @@ impl NodePaths {
             usr_os_release: "/usr/lib/os-release".into(),
             updater_state: UPDATER_STATE_DIR.into(),
             role: ROLE_FILE.into(),
+            trust: TRUST_DIR.into(),
+            journal: JOURNAL_DIR.into(),
             agent_uid,
             agent_gid,
             root_uid: 0,
@@ -222,6 +273,8 @@ impl NodePaths {
             usr_os_release: at("/usr/lib/os-release"),
             updater_state: at(UPDATER_STATE_DIR),
             role: at(ROLE_FILE),
+            trust: at(TRUST_DIR),
+            journal: at(JOURNAL_DIR),
             agent_uid: uid,
             agent_gid: gid,
             root_uid: uid,
@@ -245,18 +298,22 @@ fn current_ids() -> (u32, u32) {
 
 // --- cote agent --------------------------------------------------------------
 
-/// Depose une demande pour l'assistant root ([`REQUESTS_DIR`]).
-pub fn submit(op_id: Uuid, op: &ServerOp) -> io::Result<()> {
-    submit_in(&NodePaths::system(), op_id, op)
+/// Depose un ordre signe pour l'assistant root ([`REQUESTS_DIR`]), tel
+/// quel : seul l'assistant le verifie.
+pub fn submit(signed: &SignedOp) -> io::Result<()> {
+    submit_in(&NodePaths::system(), signed)
 }
 
 /// [`submit`] dans `paths` : `<op_id>.json` en 0640, ecrit a cote puis
 /// renomme (jamais lu a moitie ecrit).
-pub fn submit_in(paths: &NodePaths, op_id: Uuid, op: &ServerOp) -> io::Result<()> {
-    op.validate().map_err(|e| io::Error::other(e.to_string()))?;
+pub fn submit_in(paths: &NodePaths, signed: &SignedOp) -> io::Result<()> {
+    if !signed.within_bounds() {
+        return Err(io::Error::other("ordre trop long"));
+    }
+    let op_id = signed.op_id;
     let json = serde_json::to_vec(&OpRequest {
         op_id,
-        op: op.clone(),
+        signed: signed.clone(),
     })
     .map_err(io::Error::other)?;
     if json.len() as u64 > MAX_REQUEST_BYTES {
@@ -518,15 +575,89 @@ impl Helper<'_> {
         // Consommee avant toute execution : jamais rejouee.
         fs::remove_file(requests.base.join(&name))
             .map_err(|e| format!("demande {id} non retiree, non executee : {e}"))?;
-        log.push(format!("demande {id} : {}", op_kind(&request.op)));
 
         if !is_node(p) {
             log.push(format!("demande {id} refusee : marqueur de noeud absent"));
             self.finish(&results, id, Stored::Refused(NOT_A_NODE.into()), log);
             return Ok((Some(id), remaining));
         }
-        self.execute(&request, &requests, &results, log);
+        match self.authorize(&request, &results, log) {
+            Ok(op) => {
+                log.push(format!("demande {id} : {}", op_kind(&op)));
+                self.execute(id, &op, &requests, &results, log);
+            }
+            Err(Some(outcome)) => self.finish(&results, id, outcome, log),
+            // Rejeu d'un ordre dont le resultat attend l'agent : garde.
+            Err(None) => {}
+        }
         Ok((Some(id), remaining))
+    }
+
+    /// Ordre verifie avant toute execution : cle et serveur de
+    /// [`TRUST_DIR`], signature, echeance, journal des ordres recus (une
+    /// seule execution par `op_id`), action decodee, politique du serveur.
+    /// `Err(None)` : rejeu d'un ordre dont le resultat est encore la (rien
+    /// n'est reecrit).
+    fn authorize(
+        &self,
+        req: &OpRequest,
+        results: &Pinned,
+        log: &mut Vec<String>,
+    ) -> Result<ServerOp, Option<Stored>> {
+        let p = self.paths;
+        let id = req.op_id;
+        let refuse = |log: &mut Vec<String>, why: String| {
+            log.push(format!("demande {id} refusee : {why}"));
+            Some(Stored::Failed(why))
+        };
+        let (trust_dir, trust) = load_trust(p).map_err(|why| refuse(log, why))?;
+        let now = unix_now();
+        let bytes = shared::opsig::verify(&trust.key, trust.server_id, now, &req.signed)
+            .map_err(|e| refuse(log, format!("Ordre refusé par l'assistant root : {e}.")))?;
+        match record_op(p, id, req.signed.not_after, now) {
+            Ok(true) => {}
+            Ok(false) => {
+                if fs::symlink_metadata(results.base.join(request_name(id))).is_ok() {
+                    log.push(format!("demande {id} : rejeu, resultat deja en attente"));
+                    return Err(None);
+                }
+                return Err(refuse(
+                    log,
+                    "Ordre déjà reçu (rejeu) : refusé, non exécuté.".into(),
+                ));
+            }
+            Err(e) => {
+                return Err(refuse(
+                    log,
+                    format!("Journal des ordres reçus illisible ({e}) : ordre non exécuté."),
+                ));
+            }
+        }
+        let op = proto::decode_server_op(bytes)
+            .map_err(|e| refuse(log, format!("Ordre signé illisible : {e}.")))?;
+        let allowed = read_policy(&trust_dir, p).map_err(|why| {
+            refuse(
+                log,
+                format!(
+                    "Politique de ce serveur ({}) illisible : {why} ; toutes les actions sont \
+                     refusées.",
+                    p.trust.join(POLICY_FILE).display()
+                ),
+            )
+        })?;
+        let action = policy_name(&op);
+        if let Some(allowed) = allowed
+            && !allowed.contains(&action)
+        {
+            return Err(refuse(
+                log,
+                format!(
+                    "{action} : refusé par la politique de ce serveur ({}).",
+                    p.trust.join(POLICY_FILE).display()
+                ),
+            ));
+        }
+        Ok(op)
     }
 
     fn finish(&self, results: &Pinned, id: Uuid, outcome: Stored, log: &mut Vec<String>) {
@@ -535,9 +666,15 @@ impl Helper<'_> {
         }
     }
 
-    fn execute(&self, req: &OpRequest, requests: &Pinned, results: &Pinned, log: &mut Vec<String>) {
-        let id = req.op_id;
-        match &req.op {
+    fn execute(
+        &self,
+        id: Uuid,
+        op: &ServerOp,
+        requests: &Pinned,
+        results: &Pinned,
+        log: &mut Vec<String>,
+    ) {
+        match op {
             ServerOp::Reboot => {
                 // `Done` d'abord : apres le redemarrage, plus personne ne
                 // repondrait. Le redemarrage attend que l'agent l'ait lu.
@@ -874,6 +1011,220 @@ fn op_kind(op: &ServerOp) -> &'static str {
     }
 }
 
+// --- ordres signes et politique -------------------------------------------------
+
+/// Nom d'une action dans [`POLICY_FILE`].
+pub fn policy_name(op: &ServerOp) -> &'static str {
+    match op {
+        ServerOp::Reboot => POLICY_ACTIONS[0],
+        ServerOp::SystemUpdate => POLICY_ACTIONS[1],
+        ServerOp::AgentUpdate { .. } => POLICY_ACTIONS[2],
+        ServerOp::SetSshKeys { .. } => POLICY_ACTIONS[3],
+        ServerOp::ResetRootPassword => POLICY_ACTIONS[4],
+    }
+}
+
+/// Politique lue strictement : une action de [`POLICY_ACTIONS`] par ligne,
+/// lignes vides et commentaires `#` admis ; tout autre contenu (nom
+/// inconnu, blanc autour d'un nom, doublon) est une erreur. Vide : aucune
+/// action permise.
+pub fn parse_policy(text: &str) -> Result<Vec<&'static str>, String> {
+    let mut allowed = Vec::new();
+    for (n, line) in text.split('\n').enumerate() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(&action) = POLICY_ACTIONS.iter().find(|a| **a == line) else {
+            return Err(format!("ligne {} : action inconnue", n + 1));
+        };
+        if allowed.contains(&action) {
+            return Err(format!("ligne {} : action en double", n + 1));
+        }
+        allowed.push(action);
+    }
+    Ok(allowed)
+}
+
+/// Politique de [`TRUST_DIR`] : `None` (fichier absent) permet tout.
+fn read_policy(trust: &Pinned, p: &NodePaths) -> Result<Option<Vec<&'static str>>, String> {
+    let Some(bytes) = read_root_file(trust, POLICY_FILE, p.root_uid)? else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(bytes).map_err(|_| "pas du texte UTF-8".to_string())?;
+    parse_policy(&text).map(Some)
+}
+
+/// Fichier de root d'un dossier de confiance epingle : `None` s'il est
+/// absent ; refuse s'il est un lien, n'est pas un fichier ordinaire, n'est
+/// pas a root, est modifiable par d'autres ou trop long.
+fn read_root_file(dir: &Pinned, name: &str, root_uid: u32) -> Result<Option<Vec<u8>>, String> {
+    let path = dir.base.join(name);
+    match fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_symlink() => return Err(format!("{name} : lien symbolique")),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{name} : {e}")),
+    }
+    let file = open_read(&path).map_err(|e| format!("{name} : {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata().map_err(|e| format!("{name} : {e}"))?;
+        check_root_file(meta.uid(), meta.mode(), root_uid).map_err(|e| format!("{name} : {e}"))?;
+    }
+    #[cfg(not(unix))]
+    let _ = root_uid;
+    read_capped(file, MAX_TRUST_FILE_BYTES)
+        .map(Some)
+        .map_err(|e| format!("{name} : {e}"))
+}
+
+/// Fichier de confiance : a root (`root_uid`), non modifiable par le
+/// groupe ni par les autres.
+pub fn check_root_file(uid: u32, mode: u32, root_uid: u32) -> Result<(), &'static str> {
+    if uid != root_uid {
+        return Err("propriétaire autre que root");
+    }
+    if mode & 0o022 != 0 {
+        return Err("modifiable par d'autres que root");
+    }
+    Ok(())
+}
+
+/// Cle de verification et serveur vise, lus dans [`TRUST_DIR`].
+struct Trust {
+    key: PublicKey,
+    server_id: Uuid,
+}
+
+fn load_trust(p: &NodePaths) -> Result<(Pinned, Trust), String> {
+    let dir = match Pinned::open(&p.trust, p.root_uid, 0o022) {
+        Ok(d) => d,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(NO_OPS_KEY.into()),
+        Err(e) => {
+            return Err(format!(
+                "Dossier de confiance {} refusé ({e}) : ordre non exécuté.",
+                p.trust.display()
+            ));
+        }
+    };
+    let refused =
+        |why: String| format!("Clé de signature des ordres refusée ({why}) : ordre non exécuté.");
+    let key = read_root_file(&dir, OPS_PUB_FILE, p.root_uid)
+        .map_err(refused)?
+        .ok_or_else(|| NO_OPS_KEY.to_string())?;
+    let key = std::str::from_utf8(&key)
+        .ok()
+        .and_then(PublicKey::parse)
+        .ok_or_else(|| refused(format!("{OPS_PUB_FILE} malformé")))?;
+    let server = read_root_file(&dir, SERVER_ID_FILE, p.root_uid)
+        .map_err(refused)?
+        .ok_or_else(|| refused(format!("{SERVER_ID_FILE} absent")))?;
+    let server_id = std::str::from_utf8(&server)
+        .ok()
+        .and_then(|t| t.strip_suffix('\n'))
+        .and_then(|t| id_of(t, ""))
+        .ok_or_else(|| refused(format!("{SERVER_ID_FILE} malformé")))?;
+    Ok((dir, Trust { key, server_id }))
+}
+
+/// Secondes Unix.
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Note `op_id` dans le journal avant son execution : `Ok(false)` s'il y
+/// est deja (rejeu). Les entrees echues depuis plus de [`MAX_CLOCK_SKEW`]
+/// sont retirees (l'ordre est alors refuse comme expire). Journal reecrit
+/// a cote puis renomme ; illisible, il refuse tout.
+fn record_op(p: &NodePaths, id: Uuid, not_after: u64, now: u64) -> io::Result<bool> {
+    let dir = ensure_root_dir(&p.journal, 0o700, None, p.root_uid)?;
+    let path = dir.base.join(JOURNAL_FILE);
+    let text = match open_read(&path) {
+        Ok(file) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let meta = file.metadata()?;
+                check_root_file(meta.uid(), meta.mode(), p.root_uid).map_err(io::Error::other)?;
+            }
+            String::from_utf8(read_capped(file, MAX_JOURNAL_BYTES)?)
+                .map_err(|_| io::Error::other("journal non UTF-8"))?
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let mut entries = parse_journal(&text).ok_or_else(|| io::Error::other("journal malformé"))?;
+    if entries.iter().any(|(seen, _)| *seen == id) {
+        return Ok(false);
+    }
+    entries.retain(|(_, until)| until.saturating_add(MAX_CLOCK_SKEW.as_secs()) >= now);
+    entries.push((id, not_after));
+    let mut out = String::with_capacity(entries.len() * 56);
+    for (seen, until) in &entries {
+        out.push_str(&format!("{seen} {until}\n"));
+    }
+    let tmp = dir.base.join(format!(".{JOURNAL_FILE}.tmp"));
+    let _ = fs::remove_file(&tmp);
+    let written = create_new(&tmp, 0o600)
+        .and_then(|mut f| {
+            f.write_all(out.as_bytes())?;
+            f.sync_all()
+        })
+        .and_then(|()| fs::rename(&tmp, &path))
+        .and_then(|()| dir.sync());
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written.map(|()| true)
+}
+
+/// Lignes `<uuid> <echeance>` ; `None` au moindre ecart.
+fn parse_journal(text: &str) -> Option<Vec<(Uuid, u64)>> {
+    text.lines()
+        .map(|line| {
+            let (id, until) = line.split_once(' ')?;
+            if until.is_empty() || !until.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some((id_of(id, "")?, until.parse().ok()?))
+        })
+        .collect()
+}
+
+/// Ecrit la confiance du noeud (`ciphera-agent join`, root) : dossier `dir`
+/// (0755, cree sans suivre de lien, au compte courant), cle publique des
+/// ordres et identifiant du serveur (0644), chacun ecrit a cote puis
+/// renomme. Jamais donne au compte de l'agent.
+pub fn write_trust(dir: &Path, key: &PublicKey, server_id: Uuid) -> io::Result<()> {
+    let (uid, _) = current_ids();
+    let pinned = ensure_root_dir(dir, 0o755, None, uid)?;
+    write_root_file(
+        &pinned,
+        OPS_PUB_FILE,
+        format!("{}\n", key.to_text()).as_bytes(),
+    )?;
+    write_root_file(&pinned, SERVER_ID_FILE, format!("{server_id}\n").as_bytes())
+}
+
+fn write_root_file(dir: &Pinned, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let tmp = dir.base.join(format!(".{name}.tmp"));
+    let _ = fs::remove_file(&tmp);
+    let written = create_new(&tmp, 0o644)
+        .and_then(|mut f| {
+            f.write_all(bytes)?;
+            f.sync_all()
+        })
+        .and_then(|()| fs::rename(&tmp, dir.base.join(name)))
+        .and_then(|()| dir.sync());
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
+}
+
 /// Nom fixe de l'unite transitoire d'une etape d'une action :
 /// `ciphera-nodeop-<op_id>-<etape>.service` (op_id en forme canonique,
 /// etape choisie par l'assistant).
@@ -988,10 +1339,12 @@ fn read_request(
     check_request_file(&meta, p)?;
     let bytes = read_capped(file, MAX_REQUEST_BYTES).map_err(|e| e.to_string())?;
     let request = parse_request(&bytes)?;
-    if request.op_id != id {
+    if request.op_id != id || request.signed.op_id != id {
         return Err("identifiant different du nom du fichier".into());
     }
-    request.op.validate().map_err(|e| e.to_string())?;
+    if !request.signed.within_bounds() {
+        return Err("ordre trop long".into());
+    }
     Ok(request)
 }
 
@@ -1412,7 +1765,16 @@ fn ensure_root_dir(
     group: Option<u32>,
     root_uid: u32,
 ) -> io::Result<Pinned> {
-    match fs::create_dir(path) {
+    // Cree directement avec ses droits (le umask ne peut qu'en retirer) ;
+    // un lien deja la donne `AlreadyExists`, puis un refus a l'ouverture.
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(mode);
+    }
+    match builder.create(path) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e),

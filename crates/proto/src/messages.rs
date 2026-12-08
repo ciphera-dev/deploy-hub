@@ -1225,6 +1225,7 @@ pub fn min_version(msg: &ControlToAgent) -> u16 {
             | ServerOp::ResetRootPassword => 7,
         },
         ControlToAgent::Build(spec) if spec.build_args.is_some() => 8,
+        ControlToAgent::SignedServerOp { .. } => 8,
         ControlToAgent::Hello { .. }
         | ControlToAgent::Deploy(_)
         | ControlToAgent::Stop { .. }
@@ -1253,9 +1254,37 @@ impl ControlToAgent {
     pub fn validate(&self) -> Result<(), Invalid> {
         match self {
             Self::ServerOp { op, .. } => op.validate(),
+            Self::SignedServerOp { signed } => {
+                if !signed.within_bounds() {
+                    return Err(Invalid("ordre signe trop long"));
+                }
+                decode_server_op(&signed.op).map(|_| ())
+            }
             _ => Ok(()),
         }
     }
+}
+
+/// Action encodee pour un ordre signe (`SignedServerOp`) : postcard de
+/// `op`, octets signes tels quels.
+pub fn encode_server_op(op: &ServerOp) -> Result<Vec<u8>, Invalid> {
+    op.validate()?;
+    postcard::to_stdvec(op).map_err(|_| Invalid("action non encodable"))
+}
+
+/// Action d'un ordre signe : postcard exact (aucun octet en trop), bornee
+/// comme `ServerOp::validate`.
+pub fn decode_server_op(bytes: &[u8]) -> Result<ServerOp, Invalid> {
+    if bytes.len() > shared::opsig::MAX_OP_BYTES {
+        return Err(Invalid("ordre signe trop long"));
+    }
+    let (op, rest) = postcard::take_from_bytes::<ServerOp>(bytes)
+        .map_err(|_| Invalid("action signee illisible"))?;
+    if !rest.is_empty() {
+        return Err(Invalid("action signee suivie d'octets en trop"));
+    }
+    op.validate()?;
+    Ok(op)
 }
 
 impl AgentToControl {
@@ -1391,6 +1420,17 @@ pub enum ControlToAgent {
     ServerOp {
         op_id: Uuid,
         op: ServerOp,
+    },
+    /// Action serveur signee par le plan de controle (revue T12, I2) :
+    /// enveloppe [`shared::opsig::SignedOp`] (algorithme, `op_id`, serveur
+    /// vise, echeance, action encodee par [`encode_server_op`], signature),
+    /// passee telle quelle par l'agent a l'assistant root, qui la verifie
+    /// avec la cle publique remise a la jonction. Reponse
+    /// `AgentToControl::ServerOpResult` du meme `op_id`. Seule forme executee
+    /// par un agent v8 : `ServerOp` (non signe) y est refuse. Ajoute apres
+    /// `ServerOp`, en dernier (v8).
+    SignedServerOp {
+        signed: shared::opsig::SignedOp,
     },
 }
 

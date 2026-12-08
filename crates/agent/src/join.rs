@@ -22,7 +22,10 @@
 //!    jeton + delai de grace, les constantes du panneau) ;
 //! 5. verifie la reponse (certificat de sa cle, emis par la CA rendue, pour
 //!    le serveur annonce ; adresse et nom du lien), puis ecrit `ca.crt`,
-//!    `agent.env` et enfin `agent.crt` (sa presence vaut « enrole ») ;
+//!    `agent.env`, la cle publique des ordres signes et l'identifiant du
+//!    serveur dans `/etc/ciphera-nodeop` (root, jamais donnes a l'agent :
+//!    [`crate::nodeop::write_trust`]) et enfin `agent.crt` (sa presence
+//!    vaut « enrole ») ;
 //! 6. en root ([`cli_main`]), donne ces fichiers et leur dossier au compte
 //!    [`AGENT_ACCOUNT`], par descripteur et sans suivre de lien
 //!    ([`shared::owner`], comme `ciphera init`).
@@ -341,17 +344,29 @@ pub fn pinned_client(pin_sha256_hex: &str) -> Result<reqwest::Client, JoinError>
     build_client(pin_sha256_hex).map(|(client, _)| client)
 }
 
-/// Enrole ce serveur : identite ecrite dans `dir`, identifiant rendu.
-pub async fn join(dir: &Path, join: &str) -> Result<ServerId, JoinError> {
-    join_with(dir, join, &mut SystemClock::start()).await
+/// Serveur enrole.
+#[derive(Debug)]
+pub struct Joined {
+    pub server_id: ServerId,
+    /// Cle publique des ordres signes rendue par le panneau et ecrite dans
+    /// le dossier de confiance du noeud (`nodeop::TRUST_DIR`). Faux avec un
+    /// panneau anterieur : l'assistant root refusera alors toute action.
+    pub ops_key: bool,
+}
+
+/// Enrole ce serveur : identite ecrite dans `dir`, confiance des ordres
+/// signes dans `trust_dir` (root, voir [`crate::nodeop::write_trust`]).
+pub async fn join(dir: &Path, trust_dir: &Path, join: &str) -> Result<Joined, JoinError> {
+    join_into(dir, trust_dir, join, &mut SystemClock::start()).await
 }
 
 /// [`join`] avec une horloge donnee.
-pub async fn join_with<C: Clock>(
+pub async fn join_into<C: Clock>(
     dir: &Path,
+    trust_dir: &Path,
     join: &str,
     clock: &mut C,
-) -> Result<ServerId, JoinError> {
+) -> Result<Joined, JoinError> {
     let join = JoinString::parse(join)?;
     if std::fs::symlink_metadata(dir.join(CERT_FILE)).is_ok() {
         return Err(JoinError::AlreadyEnrolled);
@@ -399,10 +414,10 @@ pub async fn join_with<C: Clock>(
                         if !key_kept {
                             keep_key(dir, &key, &marker)?;
                         }
-                        let id = finish(dir, &key, &bytes)?;
+                        let joined = finish(dir, trust_dir, &key, &bytes)?;
                         // Enrole : l'empreinte ne sert plus.
                         let _ = std::fs::remove_file(dir.join(TOKEN_MARKER_FILE));
-                        return Ok(id);
+                        return Ok(joined);
                     }
                     // Demande deposee : la cle est liee au jeton, a garder
                     // (avec l'empreinte du jeton) pour reprendre apres une
@@ -606,8 +621,14 @@ fn link_addr(text: &str) -> Option<SocketAddr> {
     (addr.port() != 0 && !addr.ip().is_unspecified() && addr.to_string() == text).then_some(addr)
 }
 
-/// Reponse 200 : verifiee, puis `ca.crt`, `agent.env` et `agent.crt`.
-fn finish(dir: &Path, key: &pki::AgentKey, body: &[u8]) -> Result<ServerId, JoinError> {
+/// Reponse 200 : verifiee, puis `ca.crt`, `agent.env`, la confiance des
+/// ordres signes (`trust_dir`, si le panneau rend sa cle) et `agent.crt`.
+fn finish(
+    dir: &Path,
+    trust_dir: &Path,
+    key: &pki::AgentKey,
+    body: &[u8],
+) -> Result<Joined, JoinError> {
     let v: serde_json::Value =
         serde_json::from_slice(body).map_err(|_| JoinError::BadAnswer("JSON illisible"))?;
     let field = |name: &'static str| {
@@ -650,6 +671,17 @@ fn finish(dir: &Path, key: &pki::AgentKey, body: &[u8]) -> Result<ServerId, Join
     if pki::public_key_der(&identity.cert).as_deref() != Some(key.public_key_der()) {
         return Err(JoinError::BadAnswer("certificat d'une autre clé"));
     }
+    // Champ ajoute avec les ordres signes : absent d'un panneau anterieur
+    // (avertissement), refuse s'il est malforme.
+    let ops_key = match v.get("ops_public_key") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .and_then(shared::opsig::PublicKey::parse)
+                .ok_or(JoinError::BadAnswer("clé de signature des ordres invalide"))?,
+        ),
+    };
     ensure_dir(dir)?;
     let write = |file: &'static str, data: &[u8]| {
         config::replace_file(dir, file, data).map_err(|e| JoinError::Io(file, e))
@@ -664,9 +696,16 @@ fn finish(dir: &Path, key: &pki::AgentKey, body: &[u8]) -> Result<ServerId, Join
         )
         .as_bytes(),
     )?;
+    if let Some(ops_key) = &ops_key {
+        crate::nodeop::write_trust(trust_dir, ops_key, server_id.0)
+            .map_err(|e| JoinError::Io("dossier de confiance des ordres", e))?;
+    }
     // En dernier : sa presence vaut « enrole ».
     write(CERT_FILE, cert_pem.as_bytes())?;
-    Ok(server_id)
+    Ok(Joined {
+        server_id,
+        ops_key: ops_key.is_some(),
+    })
 }
 
 /// Refus des arguments (le contenu n'est jamais repris).
@@ -735,15 +774,28 @@ fn cli(args: &[String]) -> Result<(ServerId, Option<String>), CliError> {
         .build()
         .map_err(|e| CliError::Join(JoinError::Client(e.to_string())))?;
     let dir = Path::new(&dir);
-    let id = runtime
-        .block_on(join(dir, &input))
+    // Confiance des ordres signes : chemin fixe, celui que lit l'assistant
+    // root ; reste a root (jamais donne au compte de l'agent).
+    let joined = runtime
+        .block_on(join(dir, Path::new(crate::nodeop::TRUST_DIR), &input))
         .map_err(CliError::Join)?;
     // Lance en root : l'identite revient au compte de l'agent, qui doit la
     // lire au demarrage.
-    Ok((
-        id,
-        shared::owner::chown_all(&ownership_targets(dir), AGENT_ACCOUNT),
-    ))
+    let mut warning = shared::owner::chown_all(&ownership_targets(dir), AGENT_ACCOUNT);
+    if !joined.ops_key {
+        let w = format!(
+            "le panneau n'a pas rendu de clé de signature des ordres ({}/{} absent) : les \
+             actions serveur (redémarrage, mises à jour, clés SSH, mot de passe root) seront \
+             toutes refusées sur ce nœud",
+            crate::nodeop::TRUST_DIR,
+            crate::nodeop::OPS_PUB_FILE
+        );
+        warning = Some(match warning {
+            Some(prev) => format!("{prev} ; {w}"),
+            None => w,
+        });
+    }
+    Ok((joined.server_id, warning))
 }
 
 /// Lit la chaine (bornee), en memoire effacee apres usage.

@@ -249,9 +249,9 @@ main() {
 			done
 			docker network ls -q --filter "$MANAGED" | xargs -r docker network rm >/dev/null 2>&1 || true
 		fi
-		rm -rf /etc/ciphera /etc/ciphera-agent /etc/ciphera-updater /etc/ciphera-egress /var/lib/ciphera /var/lib/ciphera-proxy /var/lib/ciphera-agent \
-			/var/lib/ciphera-buildkit /var/lib/ciphera-updater /var/backups/ciphera /run/ciphera /run/ciphera-agent \
-			/var/log/ciphera
+		rm -rf /etc/ciphera /etc/ciphera-agent /etc/ciphera-updater /etc/ciphera-egress /etc/ciphera-nodeop /var/lib/ciphera /var/lib/ciphera-proxy \
+			/var/lib/ciphera-agent /var/lib/ciphera-buildkit /var/lib/ciphera-updater /var/lib/ciphera-nodeop /var/backups/ciphera /run/ciphera \
+			/run/ciphera-agent /var/log/ciphera
 		# Plages de ciphera-build retirees par usermod (verrou de shadow) avant
 		# la suppression du compte.
 		if id -u ciphera-build >/dev/null 2>&1; then
@@ -272,7 +272,7 @@ main() {
 		fi
 		say "secrets, donnees (volumes Docker et etat de BuildKit compris) et comptes (plages de ciphera-build comprises) supprimes"
 	else
-		say "conserves : /etc/ciphera et /etc/ciphera-agent (secrets), /etc/ciphera-updater, /etc/ciphera-egress, /var/lib/ciphera* (dont l'etat de BuildKit), sauvegardes /var/backups/ciphera, volume Docker de PostgreSQL, comptes, journal d'installation /var/log/ciphera (--purge pour tout supprimer)"
+		say "conserves : /etc/ciphera et /etc/ciphera-agent (secrets), /etc/ciphera-updater, /etc/ciphera-egress, /etc/ciphera-nodeop, /var/lib/ciphera* (dont l'etat de BuildKit), sauvegardes /var/backups/ciphera, volume Docker de PostgreSQL, comptes, journal d'installation /var/log/ciphera (--purge pour tout supprimer)"
 	fi
 	if [ "$node" = yes ]; then
 		if [ "$purge" = no ]; then

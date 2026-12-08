@@ -13,7 +13,8 @@ name = "proto"
 bytes = "1.12.2"
 postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
 serde = { workspace = true }
-shared = { path = "../shared" }
+# Enveloppe des ordres signes (`SignedServerOp`, v8).
+shared = { path = "../shared", features = ["opsig"] }
 tokio = { workspace = true, features = ["io-util"] }
 # Identifiant des actions serveur (`ServerOp`) ; deja dans le workspace.
 uuid = { workspace = true }

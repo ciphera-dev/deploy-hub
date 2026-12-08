@@ -82,6 +82,10 @@ AGENT_ACCOUNT=ciphera-agent
 # install.sh) : `node` sur un serveur distant, absent sur le plan de
 # controle. Jamais lu dans agent.env, que le compte de l'agent peut ecrire.
 NODE_ROLE_FILE=$UPDATER_CONFIG_DIR/role
+# Confiance de l'assistant root d'un noeud (root 0755) : cle publique des
+# ordres signes et identifiant du serveur (ecrits par ciphera-agent join),
+# politique des actions permises (--no-root-access-ops).
+NODEOP_TRUST_DIR=/etc/ciphera-nodeop
 # Longueur maximale d'une chaine de jonction (shared::join::MAX_JOIN_STRING_LEN).
 JOIN_MAX_LEN=512
 DOCKER_FOR_JOIN="Docker Engine absent : --join refuse avant l'enrolement (chaine non consommee), l'agent d'un serveur distant ne demarre qu'avec Docker. Relancer la meme commande avec --install-docker, ou apres avoir installe Docker"
@@ -553,6 +557,10 @@ Usage : install.sh [options]
                        chaine cj1_... affichee par le panneau (Serveurs > Ajouter) ou
                        par `sudo ciphera admin create-join-token --name <nom>` ; usage
                        unique, valable 1 h ; refuse si Ciphera est deja installe ici
+  --no-root-access-ops serveur distant seulement : le panneau ne pourra ni remplacer
+                       les cles SSH de root ni changer son mot de passe (politique
+                       /etc/ciphera-nodeop/policy : redemarrage et mises a jour
+                       seulement) ; retirer ce fichier pour tout permettre a nouveau
   --tools-manifest CIBLE
                        affiche les outils tiers epingles pour CIBLE et s'arrete
                        (construction des releases, install/package.sh)
@@ -593,6 +601,7 @@ parse_args() {
 	manifest_target=
 	join_given=no
 	join_string=
+	no_root_access_ops=no
 	while [ "$#" -gt 0 ]; do
 		case "$1" in
 		--version)
@@ -619,6 +628,10 @@ parse_args() {
 			join_given=yes
 			join_string=$2
 			shift 2
+			;;
+		--no-root-access-ops)
+			no_root_access_ops=yes
+			shift
 			;;
 		--tools-manifest)
 			[ "$#" -ge 2 ] || die "--tools-manifest attend une cible"
@@ -1142,6 +1155,52 @@ join_node() {
 	# reprenne ce noeud (et non un plan de controle) si la suite echoue.
 	write_node_role
 	check_agent_identity
+	check_node_trust
+}
+
+# Confiance des ordres signes ecrite par `ciphera-agent join` (root) :
+# dossier root 0755, cle publique et identifiant du serveur root 0644, sans
+# lien symbolique, jamais au compte de l'agent (il ne doit pas pouvoir les
+# remplacer). Sans cle (panneau anterieur) : avertissement, l'assistant root
+# refusera toute action serveur.
+check_node_trust() {
+	if [ -L "$NODEOP_TRUST_DIR" ]; then
+		die "$NODEOP_TRUST_DIR est un lien symbolique : refuse (a remplacer par un dossier de root)"
+	fi
+	if [ ! -e "$NODEOP_TRUST_DIR/ops.pub" ] && [ ! -L "$NODEOP_TRUST_DIR/ops.pub" ]; then
+		warn "$NODEOP_TRUST_DIR/ops.pub absent (panneau anterieur aux ordres signes) : les actions serveur (redemarrage, mises a jour, cles SSH, mot de passe root) seront refusees sur ce noeud"
+		return 0
+	fi
+	[ "$(stat -c '%U %a' "$NODEOP_TRUST_DIR")" = 'root 755' ] ||
+		die "$NODEOP_TRUST_DIR doit appartenir a root en 0755 apres ciphera-agent join"
+	for f in ops.pub server-id; do
+		if [ -L "$NODEOP_TRUST_DIR/$f" ] || [ ! -f "$NODEOP_TRUST_DIR/$f" ]; then
+			die "$NODEOP_TRUST_DIR/$f absent ou lien symbolique apres ciphera-agent join"
+		fi
+		[ "$(stat -c '%U %a' "$NODEOP_TRUST_DIR/$f")" = 'root 644' ] ||
+			die "$NODEOP_TRUST_DIR/$f doit appartenir a root en 0644 (jamais au compte de l'agent)"
+	done
+}
+
+# Politique du noeud (--no-root-access-ops) : actions root permises, ecrites
+# dans un fichier root 0644 de $NODEOP_TRUST_DIR, lu strictement par
+# l'assistant root. Sans l'option, une politique deja posee est gardee.
+write_node_policy() {
+	if [ -L "$NODEOP_TRUST_DIR" ]; then
+		die "$NODEOP_TRUST_DIR est un lien symbolique : refuse (a remplacer par un dossier de root)"
+	fi
+	install -d -m 0755 -o root -g root "$NODEOP_TRUST_DIR" ||
+		die "creation de $NODEOP_TRUST_DIR impossible"
+	rm -f "$NODEOP_TRUST_DIR/.policy.new"
+	{
+		printf '# Actions root permises sur ce serveur (install.sh --no-root-access-ops).\n'
+		printf '# Retirer ce fichier pour toutes les permettre a nouveau.\n'
+		printf 'reboot\nsystem_update\nagent_update\n'
+	} >"$NODEOP_TRUST_DIR/.policy.new"
+	chown root:root "$NODEOP_TRUST_DIR/.policy.new"
+	chmod 0644 "$NODEOP_TRUST_DIR/.policy.new"
+	mv -f "$NODEOP_TRUST_DIR/.policy.new" "$NODEOP_TRUST_DIR/policy"
+	say "politique du noeud : ni cles SSH ni mot de passe root depuis le panneau ($NODEOP_TRUST_DIR/policy)"
 }
 
 # Identite ecrite par `ciphera-agent join` : dossier et fichiers au compte
@@ -1783,6 +1842,9 @@ start_node_services() {
 	fi
 	install -d -m 0700 -o root -g root "$UPDATER_STATE_DIR" ||
 		die "creation de $UPDATER_STATE_DIR impossible"
+	if [ "$no_root_access_ops" = yes ]; then
+		write_node_policy
+	fi
 	systemctl enable --now ciphera-nodeop.path ||
 		die "activation de ciphera-nodeop.path impossible (journalctl -u ciphera-nodeop)"
 	if [ "$repair" = yes ]; then
@@ -1812,6 +1874,9 @@ main() {
 	detect_platform
 	require_tools
 	select_mode
+	if [ "$no_root_access_ops" = yes ] && [ "$node" = no ]; then
+		die "--no-root-access-ops concerne un serveur distant (--join) : sans objet sur le plan de controle"
+	fi
 	check_existing_install
 	preflight_checks
 	ui_step_end
@@ -1853,6 +1918,7 @@ main() {
 		join_node
 	elif [ "$node" = yes ]; then
 		check_agent_identity
+		check_node_trust
 	fi
 	install_files
 	if [ "$node" = no ]; then

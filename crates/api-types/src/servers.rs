@@ -377,6 +377,14 @@ pub struct EnrolledAgent {
     pub link_addr: String,
     /// Nom a verifier dans le certificat du lien.
     pub link_server_name: String,
+    /// Cle publique de verification des actions serveur signees par le
+    /// plan de controle (`ed25519 <base64 de 32 octets>`). `ciphera-agent
+    /// join` l'ecrit en root dans `/etc/ciphera-nodeop/ops.pub` ; l'assistant
+    /// root du noeud refuse toute action sans elle. Champ ajoute (v0.2),
+    /// omis si la cle du plan de controle est indisponible ; un agent
+    /// anterieur l'ignore.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ops_public_key: Option<String>,
 }
 
 /// Enrolement d'un agent distant par jeton de jonction et CSR (publique :

@@ -59,6 +59,10 @@ pub struct AppState {
     /// Demandes d'enrolement deposees au signataire root, par serveur
     /// (en memoire : un redemarrage fait seulement redeposer plus tot).
     pub enrollments: crate::agents::enroll::Deposits,
+    /// Signataire des actions serveur des noeuds (`tls/ops-sign.key`) ;
+    /// `None` si la cle est illisible : aucune action serveur n'est alors
+    /// envoyee, et l'enrolement ne rend pas de cle publique.
+    pub ops_signer: Option<std::sync::Arc<crate::agents::opsign::OpSigner>>,
 }
 
 impl AppState {

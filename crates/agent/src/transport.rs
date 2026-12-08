@@ -372,7 +372,11 @@ impl Agent {
                         // (`server_op::reply`) ; tout autre ordre est ignore.
                         if let Err(e) = msg.validate() {
                             tracing::warn!("ordre hors limites : {e}");
-                            if !matches!(msg, ControlToAgent::ServerOp { .. }) {
+                            if !matches!(
+                                msg,
+                                ControlToAgent::ServerOp { .. }
+                                    | ControlToAgent::SignedServerOp { .. }
+                            ) {
                                 continue;
                             }
                         }

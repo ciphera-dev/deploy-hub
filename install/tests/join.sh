@@ -16,9 +16,12 @@
 #     disque ; `ciphera admin list-servers` montre ensuite le noeud vu sur le
 #     lien (informations du noeud recues) ;
 #   - assistant root du noeud (vrai binaire, dans le bac a sable de
-#     ciphera-nodeop.service) : SetSshKeys sans cle fait, AgentUpdate vers la
-#     version installee transmis a ciphera-updater.service (demande deposee
-#     dans /var/lib/ciphera-updater, lue puis refusee par l'updater) ;
+#     ciphera-nodeop.service) : ordre forge par le compte de l'agent refuse
+#     (signature), cles SSH refusees par la politique de --no-root-access-ops,
+#     puis, politique retiree, SetSshKeys signe (cle du panneau) fait,
+#     AgentUpdate vers la version installee transmis a ciphera-updater.service
+#     (demande deposee dans /var/lib/ciphera-updater, lue puis refusee par
+#     l'updater) ;
 #   - cas d'erreur : chaine malformee (refus avant tout telechargement, rien
 #     d'installe), chaine bien formee mais illisible (refus de
 #     `ciphera-agent join`, aucune unite ni version), --join sur le plan de
@@ -52,7 +55,7 @@ for t in docker podman systemctl minisign openssl python3 curl tar sha256sum; do
 	command -v "$t" >/dev/null || die "outil requis absent : $t"
 done
 docker info >/dev/null 2>&1 || die "Docker injoignable"
-for p in /etc/ciphera /etc/ciphera-agent /usr/local/share/ciphera /etc/ciphera-updater; do
+for p in /etc/ciphera /etc/ciphera-agent /usr/local/share/ciphera /etc/ciphera-updater /etc/ciphera-nodeop; do
 	[ ! -e "$p" ] || die "$p existe deja : machine non vierge"
 done
 
@@ -182,6 +185,7 @@ cp_install() {
 host_nothing_installed() {
 	test ! -e /usr/local/bin/ciphera-agent && test ! -e /usr/local/share/ciphera &&
 		test ! -e /etc/ciphera-agent && test ! -e /etc/ciphera-updater &&
+		test ! -e /etc/ciphera-nodeop && test ! -e /var/lib/ciphera-nodeop &&
 		! id -u ciphera-agent >/dev/null 2>&1
 }
 
@@ -303,7 +307,7 @@ sh "$root/install/uninstall.sh" --purge >/dev/null 2>&1 || true
 # --- serveur distant ---------------------------------------------------------------------
 printf '== serveur distant (--join)\n'
 out="$work/node.log"
-if host_install "$out" --join "$join"; then
+if host_install "$out" --join "$join" --no-root-access-ops; then
 	check "install.sh --join : succes" true
 else
 	check "install.sh --join : succes" false
@@ -332,22 +336,112 @@ check "assistant root du noeud surveille ses demandes" sh -c 'test "$(systemctl 
 check "/root/.ssh en 0700 root" sh -c 'test "$(stat -c %a:%U /root/.ssh)" = 700:root'
 check "dossier d'etat de l'updater en 0700 root" \
 	sh -c 'test "$(stat -c %a:%U:%G /var/lib/ciphera-updater)" = 700:root:root'
+# Ordres signes (revue T12, I2) : cle publique du panneau et identifiant du
+# serveur ecrits en root par ciphera-agent join, jamais au compte de l'agent.
+check "confiance des ordres signes en root (dossier 0755, fichiers 0644)" \
+	sh -c 'test "$(stat -c %a:%U /etc/ciphera-nodeop)" = 755:root && for f in ops.pub server-id; do test "$(stat -c %a:%U "/etc/ciphera-nodeop/$f")" = 644:root || exit 1; done'
+check "cle publique des ordres : celle du panneau" \
+	sh -c 'grep -Eqx "ed25519 [A-Za-z0-9+/]{43}=" /etc/ciphera-nodeop/ops.pub'
+check "identifiant du serveur : celui du certificat de l'agent" \
+	sh -c 'grep -Eqx "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}" /etc/ciphera-nodeop/server-id &&
+		openssl x509 -in /etc/ciphera-agent/agent.crt -noout -text | grep -qF "$(cat /etc/ciphera-nodeop/server-id)"'
+# Politique (--no-root-access-ops, I3) : ni cles SSH ni mot de passe root.
+check "politique du noeud ecrite par --no-root-access-ops (root 0644)" \
+	sh -c 'test "$(stat -c %a:%U /etc/ciphera-nodeop/policy)" = 644:root &&
+		test "$(grep -v "^#" /etc/ciphera-nodeop/policy)" = "$(printf "reboot\nsystem_update\nagent_update")"'
 
 # Vrai binaire de l'assistant root dans son bac a sable (ProtectSystem=strict,
-# ReadWritePaths, CapabilityBoundingSet) : demandes deposees comme l'agent
-# (compte ciphera-agent, renommage atomique, 0600), agent arrete pour qu'il
-# ne consomme pas les resultats.
+# ReadWritePaths, StateDirectory, CapabilityBoundingSet) : demandes deposees
+# comme l'agent (compte ciphera-agent, renommage atomique, 0600), agent
+# arrete pour qu'il ne consomme pas les resultats. Les ordres valides sont
+# signes ici avec la cle du panneau (conteneur), comme le plan de controle.
 printf '== assistant root du noeud (vrai binaire, bac a sable de l unite)\n'
 systemctl stop ciphera-agent.service
 nodeop_requests=/var/lib/ciphera-agent/node-ops
 nodeop_results=/var/lib/ciphera-agent/node-op-results
 runuser -u ciphera-agent -- sh -c "umask 077 && mkdir -p $nodeop_requests"
-# node_op <op en JSON> : depose la demande, attend son resultat, l'affiche.
+(umask 077 && in_cp 'base64 -w0 /etc/ciphera/tls/ops-sign.key' | base64 -d >"$work/ops-sign.key")
+check "cle de signature du panneau en 0600 au compte ciphera" \
+	in_cp 'test "$(stat -c %a:%U /etc/ciphera/tls/ops-sign.key)" = 600:ciphera'
+# request <op_id> <action> [version] [signer|forge] : demande JSON
+# (nodeop::OpRequest) pour l'action (set_ssh_keys sans cle ou agent_update),
+# signee avec la cle du panneau (Ed25519 de la RFC 8032, implementation de
+# reference en Python : aucune dependance a la version d'openssl) ou forgee
+# (signature au hasard, comme le compte de l'agent le pourrait). La cle
+# publique derivee doit etre celle d'ops.pub.
+request() {
+	python3 - "$1" "$2" "${3:-}" "${4:-signer}" "$(cat /etc/ciphera-nodeop/server-id)" "$work/ops-sign.key" "$(cat /etc/ciphera-nodeop/ops.pub)" <<'PY'
+import base64, hashlib, json, os, struct, sys, time, uuid
+op_id, action, version, mode, server, key, ops_pub = sys.argv[1:8]
+P = 2**255 - 19
+Q = 2**252 + 27742317777372353535851937790883648493
+D = -121665 * pow(121666, P - 2, P) % P
+def add(a, b):
+    e = (a[1] - a[0]) * (b[1] - b[0]) % P
+    f = (a[1] + a[0]) * (b[1] + b[0]) % P
+    c = 2 * a[3] * b[3] * D % P
+    g = 2 * a[2] * b[2] % P
+    w, x, y, z = f - e, g - c, g + c, f + e
+    return (w * x % P, y * z % P, x * y % P, w * z % P)
+def mul(s, pt):
+    acc = (0, 1, 1, 0)
+    while s:
+        if s & 1:
+            acc = add(acc, pt)
+        pt = add(pt, pt)
+        s >>= 1
+    return acc
+gy = 4 * pow(5, P - 2, P) % P
+x2 = (gy * gy - 1) * pow(D * gy * gy + 1, P - 2, P)
+gx = pow(x2, (P + 3) // 8, P)
+if (gx * gx - x2) % P:
+    gx = gx * pow(2, (P - 1) // 4, P) % P
+if gx & 1:
+    gx = P - gx
+G = (gx, gy, 1, gx * gy % P)
+def compress(pt):
+    zi = pow(pt[2], P - 2, P)
+    x, y = pt[0] * zi % P, pt[1] * zi % P
+    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+def sign(seed, msg):
+    h = hashlib.sha512(seed).digest()
+    a = (int.from_bytes(h[:32], "little") & ((1 << 254) - 8)) | (1 << 254)
+    pub = compress(mul(a, G))
+    r = int.from_bytes(hashlib.sha512(h[32:] + msg).digest(), "little") % Q
+    big_r = compress(mul(r, G))
+    k = int.from_bytes(hashlib.sha512(big_r + pub + msg).digest(), "little") % Q
+    return pub, big_r + ((r + k * a) % Q).to_bytes(32, "little")
+# postcard de proto::ServerOp : indice de variante, puis champs.
+if action == "set_ssh_keys":
+    op = bytes([3, 0])
+else:
+    op = bytes([2, len(version)]) + version.encode()
+not_after = int(time.time()) + 600
+msg = (b"ciphera-opsig-v1\0" + bytes([1]) + uuid.UUID(op_id).bytes
+       + uuid.UUID(server).bytes + struct.pack(">Q", not_after)
+       + struct.pack(">I", len(op)) + op)
+if mode == "signer":
+    # PKCS#8 Ed25519 : graine dans l'OCTET STRING 04 22 04 20 <32 octets>.
+    der = open(key, "rb").read()
+    at = der.index(b"\x04\x22\x04\x20") + 4
+    pub, sig = sign(der[at:at + 32], msg)
+    if ops_pub != "ed25519 " + base64.b64encode(pub).decode():
+        sys.exit("cle du panneau differente d'ops.pub")
+else:
+    sig = os.urandom(64)
+b64 = lambda b: base64.b64encode(b).decode()
+print(json.dumps({"op_id": op_id, "signed": {"alg": "Ed25519", "op_id": op_id,
+      "server_id": server, "not_after": not_after, "op": b64(op), "signature": b64(sig)}}))
+PY
+}
+# node_op <action> [version] [signer|forge] : depose la demande, attend son
+# resultat, l'affiche.
 node_op() {
-	local id
+	local id req
 	id=$(cat /proc/sys/kernel/random/uuid)
+	req=$(request "$id" "$@")
 	runuser -u ciphera-agent -- sh -c 'umask 077 && printf "%s" "$2" >"$1/.$3.tmp" && mv "$1/.$3.tmp" "$1/$3.json"' \
-		sh "$nodeop_requests" "{\"op_id\":\"$id\",\"op\":$1}" "$id"
+		sh "$nodeop_requests" "$req" "$id"
 	if wait_for 90 "test -s $nodeop_results/$id.json && test \"\$(systemctl show -p ActiveState --value ciphera-nodeop.service)\" != activating"; then
 		cat "$nodeop_results/$id.json"
 	else
@@ -355,23 +449,34 @@ node_op() {
 		journalctl -u ciphera-nodeop -u ciphera-updater --no-pager -n 60 >&2 || true
 	fi
 }
-result=$(node_op '{"SetSshKeys":{"keys":[]}}')
-check "assistant : SetSshKeys (aucune cle) fait dans le bac a sable ($result)" \
+# Ordre forge par le compte de l'agent : refuse, rien d'execute.
+result=$(node_op set_ssh_keys '' forge)
+check "assistant : ordre non signe par le panneau refuse ($result)" \
+	sh -c 'printf "%s" "$1" | grep -qF "signature invalide"' sh "$result"
+# Ordre signe mais refuse par la politique (--no-root-access-ops).
+result=$(node_op set_ssh_keys)
+check "assistant : cles SSH refusees par la politique du serveur ($result)" \
+	sh -c 'printf "%s" "$1" | grep -qF "refusé par la politique de ce serveur"' sh "$result"
+rm -f /etc/ciphera-nodeop/policy
+result=$(node_op set_ssh_keys)
+check "assistant : SetSshKeys signe (aucune cle) fait dans le bac a sable ($result)" \
 	sh -c 'printf "%s" "$1" | grep -qF "\"outcome\":\"Done\""' sh "$result"
 check "assistant : unite terminee avec succes" \
 	sh -c 'test "$(systemctl show -p Result --value ciphera-nodeop.service)" = success'
+check "assistant : journal des ordres recus en root (dossier 0700)" \
+	sh -c 'test "$(stat -c %a:%U /var/lib/ciphera-nodeop)" = 700:root && test "$(stat -c %U /var/lib/ciphera-nodeop/seen)" = root'
 # Mise a jour vers la version installee : l'assistant depose la demande dans
 # /var/lib/ciphera-updater (ReadWritePaths) et lance ciphera-updater.service
 # depuis son bac a sable ; l'updater la lit, la consomme et la refuse (pas
 # plus recente) : echec de l'updater, jamais d'erreur d'ecriture.
-result=$(node_op "{\"AgentUpdate\":{\"version\":\"$version\"}}")
+result=$(node_op agent_update "$version")
 check "assistant : AgentUpdate transmis a l'updater, refuse par lui ($result)" \
 	sh -c 'printf "%s" "$1" | grep -qF "Mise à jour de l'"'"'agent en échec" &&
 		! printf "%s" "$1" | grep -qF "non écrite"' sh "$result"
 check "assistant : demande de l'updater consommee" test ! -e /var/lib/ciphera-updater/node-request
 check "updater : demande du noeud lue puis refusee (journal)" \
 	sh -c "journalctl -u ciphera-updater --no-pager -n 40 | grep -qF \"n'est pas superieure a la version installee\""
-rm -f "$nodeop_results"/*.json
+rm -f "$nodeop_results"/*.json "$work/ops-sign.key"
 systemctl start ciphera-agent.service
 # Autre version d'install.sh sur un noeud : montee de version renvoyee vers
 # l'updater (role noeud), retour arriere refuse.
