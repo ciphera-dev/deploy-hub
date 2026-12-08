@@ -150,7 +150,7 @@ export function DeployRow({ deployment: d, open, onToggle, actions }: { deployme
           {d.status === "failed" && d.error && (
             <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 12, padding: "14px 18px", borderRadius: 12, background: "rgba(239,68,68,.05)", border: "1px solid rgba(239,68,68,.18)", marginBottom: 10 }}>
               <Icon name="CircleX" size={15} color="#f87171" />
-              <div style={{ flex: "1 1 200px", minWidth: 0, font: "400 12px/1.4 var(--font-sans)", color: "var(--text-body)" }}>
+              <div style={{ flex: "1 1 200px", minWidth: 0, overflowWrap: "anywhere", font: "400 12px/1.4 var(--font-sans)", color: "var(--text-body)" }}>
                 <FailureCause message={d.error} />
               </div>
               {actions.canDeploy && (

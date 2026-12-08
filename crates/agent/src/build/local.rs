@@ -234,7 +234,7 @@ fn strip_ansi(text: &str) -> String {
 
 /// Ligne qui dit quelque chose (au moins une lettre ou un chiffre une fois
 /// les sequences de terminal retirees).
-fn significant(line: &str) -> bool {
+pub(super) fn significant(line: &str) -> bool {
     strip_ansi(line).chars().any(char::is_alphanumeric)
 }
 
@@ -358,7 +358,20 @@ fn tool_cause(tail: &[String], secrets: &[EnvValue]) -> Option<String> {
     let last = clean_line(tail.last()?, secrets);
     let last = last.trim();
     if cause::is_wrapper(last) {
-        let cleaned: Vec<String> = tail.iter().map(|l| clean_line(l, secrets)).collect();
+        let cleaned: Vec<cause::Line> = tail
+            .iter()
+            .map(|l| {
+                // Masquee d'abord ; le prefixe d'etape `#N` est lu sur la
+                // ligne brute, avant le traitement des `\r` (`plain_line`) :
+                // un `\r` dans la sortie ne fabrique pas de fausse etape.
+                let masked = scrub(l, secrets);
+                let (step, rest) = cause::split_step(&masked);
+                cause::Line {
+                    step: step.map(str::to_string),
+                    text: clean_line(rest, secrets),
+                }
+            })
+            .collect();
         let mut shown = String::new();
         for line in cause::useful_lines(&cleaned) {
             let room =
@@ -382,13 +395,36 @@ fn tool_cause(tail: &[String], secrets: &[EnvValue]) -> Option<String> {
             shown.push_str(&line);
         }
         if !shown.is_empty() {
-            return Some(format!(
-                "{shown} (derniere ligne : {})",
-                bound_words(last, MAX_CONTEXT_BYTES)
-            ));
+            return Some(format!("{shown} (derniere ligne : {})", context_line(last)));
         }
     }
     Some(bound_cause(last))
+}
+
+/// Ligne generique de BuildKit en contexte, bornee a `MAX_CONTEXT_BYTES` ;
+/// coupee, son code de sortie (`exit code: 137`, souvent en fin de ligne)
+/// passe en tete pour rester visible.
+fn context_line(last: &str) -> String {
+    if last.len() <= MAX_CONTEXT_BYTES {
+        return last.to_string();
+    }
+    const MARK: &str = "exit code: ";
+    let code = last.rfind(MARK).map(|i| {
+        let rest = &last[i + MARK.len()..];
+        &rest[..rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len())]
+    });
+    match code {
+        Some(code) if (1..=5).contains(&code.len()) => {
+            let head = format!("{MARK}{code} - ");
+            format!(
+                "{head}{}",
+                bound_words(last, MAX_CONTEXT_BYTES - head.len())
+            )
+        }
+        _ => bound_words(last, MAX_CONTEXT_BYTES),
+    }
 }
 
 /// Echec de `step` (code `status`) : la cause est ajoutee si la sortie
@@ -1452,8 +1488,69 @@ mod tests {
         assert_eq!(e.to_string(), "git clone : echec (exit status: 128)");
     }
 
+    /// Fin de sortie construite comme en production (`forward_lines`) :
+    /// lignes significatives seules, bornees.
     fn fixture(text: &str) -> Vec<String> {
-        text.lines().map(str::to_string).collect()
+        let mut tail = OutputTail::default();
+        for line in text.lines() {
+            if significant(line) {
+                tail.push(line.to_string());
+            }
+        }
+        tail.into_lines()
+    }
+
+    /// M5 : le prefixe d'etape `#N` est lu sur la ligne brute : un `\r`
+    /// dans la sortie (barre de progression, ou texte choisi par le build)
+    /// ne fabrique pas une fausse etape en echec.
+    #[test]
+    fn step_prefix_is_read_before_carriage_returns() {
+        let lines = fixture(
+            "#5 [2/2] RUN npm ci\n\
+             #5 0.4 npm error Missing: zod@3.23.8 from lock file\n\
+             #5 0.5 progression 10%\r#7 ERROR: fausse etape\n\
+             #5 ERROR: process \"/bin/sh -c npm ci\" did not complete successfully: exit code: 1\n\
+             progression 99%\r#9 ERROR: autre fausse etape\n\
+             error: failed to solve: process \"/bin/sh -c npm ci\" did not complete successfully: exit code: 1",
+        );
+        let message = build_failure(&lines, &[]);
+        assert!(
+            message.contains(": npm error Missing: zod@3.23.8 from lock file (derniere ligne : "),
+            "{message}"
+        );
+        assert!(!message.contains("fausse"), "{message}");
+    }
+
+    /// M3 : ligne de contexte trop longue : le code de sortie de l'etape
+    /// (137 : memoire, 127 : commande introuvable) reste visible, en tete.
+    #[test]
+    fn context_keeps_the_exit_code_when_cut() {
+        for code in ["137", "127"] {
+            let lines = fixture(&format!(
+                "#5 [2/2] RUN npm run build\n\
+                 #5 3.1 npm error Missing: zod@3.23.8 from lock file\n\
+                 #5 ERROR: process \"/bin/sh -c npm ci && npm run build --workspaces --if-present\" did not complete successfully: exit code: {code}\n\
+                 error: failed to solve: process \"/bin/sh -c npm ci && npm run build --workspaces --if-present\" did not complete successfully: exit code: {code}"
+            ));
+            let message = build_failure(&lines, &[]);
+            assert!(
+                message.contains(&format!(
+                    "(derniere ligne : exit code: {code} - error: failed to solve: process"
+                )),
+                "{message}"
+            );
+            assert!(message.ends_with("...)"), "{message}");
+        }
+        // Ligne courte : inchangee, rien d'ajoute.
+        let lines = fixture(
+            "#5 0.1 E: Unable to locate package foo\n\
+             #5 ERROR: process \"/bin/sh -c x\" did not complete successfully: exit code: 100\n\
+             error: process \"/bin/sh -c x\" exit code: 100",
+        );
+        assert!(
+            build_failure(&lines, &[])
+                .ends_with("(derniere ligne : error: process \"/bin/sh -c x\" exit code: 100)")
+        );
     }
 
     fn build_failure(lines: &[String], secrets: &[EnvValue]) -> String {
@@ -1481,7 +1578,7 @@ mod tests {
             "{npm}"
         );
         assert!(
-            npm.contains(" | npm error Missing: zod@3.23.8 from lock file | npm error Invalid: lock file's express@4.18.2 does not satisfy express@4.21.1 (derniere ligne : error: failed to solve: process \"/bin/sh -c npm ci\""),
+            npm.contains(" | npm error Missing: zod@3.23.8 from lock file | npm error Invalid: lock file's express@4.18.2 does not satisfy express@4.21.1 (derniere ligne : exit code: 1 - error: failed to solve: process \"/bin/sh -c npm ci\""),
             "{npm}"
         );
         assert!(npm.ends_with(")"), "{npm}");

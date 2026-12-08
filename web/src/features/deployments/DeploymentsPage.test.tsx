@@ -95,6 +95,18 @@ it("un échec déplié montre sa cause ; un déploiement en file ou en cours peu
   expect(await screen.findByText("pnpm install a échoué (ERR_PNPM_LOCKFILE)")).toBeInTheDocument();
 });
 
+it("cause d'échec longue, sans blanc (réf. BuildKit, URL) : coupée n'importe où, rendue en texte", async () => {
+  const cause =
+    'buildctl build : echec (exit status: 1) : ERROR: failed to calculate checksum of ref 6f1c0e3a-5b8e-4f0e-9d1c-7a2b3c4d5e6f::q8wz3n2k1x0v9b8c7d6e5f4g3: "/config/settings.json": not found <b>x</b>';
+  deployments = DEPLOYMENTS.map((d) => (d.number === 4807 ? { ...d, error: cause } : d));
+  mount("/deployments");
+  await loaded();
+  fireEvent.click(within(rowOf(4807)).getByText("Échec"));
+  const shown = await screen.findByText(cause);
+  expect(shown.style.overflowWrap).toBe("anywhere");
+  expect(shown.querySelector("b")).toBeNull();
+});
+
 it("annuler envoie POST /api/deployments/:id/cancel avec le jeton CSRF", async () => {
   mount("/deployments");
   await loaded();

@@ -1109,6 +1109,54 @@ async fn builds_are_serialized() {
     );
 }
 
+/// C8 : un vrai buildctl en echec sur une etape `RUN` qui ecrit une ligne
+/// d'erreur de npm : le message de l'etape Build montre cette ligne, puis la
+/// derniere ligne generique en contexte, et tient dans les 512 caracteres
+/// affiches par le plan de controle. Variante : deux etapes en parallele,
+/// l'une echoue pendant que l'autre dort (annulee) : la ligne de l'etape en
+/// echec est choisie.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "Docker reel, buildkitd et outils de build : job agent-docker de la CI"]
+async fn failed_build_message_shows_the_real_cause() {
+    const CAUSE: &str = "npm error Missing: zod@3.23.8 from lock file";
+    let tmp = TempDir::new();
+    let mut cleanup = Cleanup { images: Vec::new() };
+    cleanup.run().await;
+    let (build_cfg, backend, _manager) = start_buildkit(&tmp).await;
+    let project = format!("it{}", &DeploymentId::new().to_string()[..8]);
+    let single =
+        format!("FROM docker.io/library/busybox:1.37\nRUN echo \"{CAUSE}\" >&2 && exit 1\n");
+    let parallel = format!(
+        "FROM docker.io/library/busybox:1.37 AS slow\n\
+         RUN echo debut-lent && sleep 20 && echo fin > /slow\n\
+         FROM docker.io/library/busybox:1.37 AS bad\n\
+         RUN sleep 2 && echo \"{CAUSE}\" >&2 && exit 1\n\
+         FROM docker.io/library/busybox:1.37\n\
+         COPY --from=slow /slow /slow\n\
+         COPY --from=bad /etc/hostname /bad\n"
+    );
+    for (name, dockerfile) in [("cause-single", single), ("cause-parallel", parallel)] {
+        let repo = tmp.subdir(name, 0o755);
+        std::fs::write(repo.join("Dockerfile"), dockerfile).unwrap();
+        let s = dockerfile_spec(&project, (ProjectId::new(), EnvironmentId::new()));
+        cleanup.images.push(format!(
+            "ciphera.invalid/{project}-production:{}",
+            s.deployment_id
+        ));
+        let (result, stages) = build_local(&build_cfg, &backend, &s, &repo).await;
+        assert!(
+            matches!(result, Err(BuildError::Tool { .. })),
+            "{name} : {result:?}"
+        );
+        let Some((Stage::Build, StageStatus::Failed { message })) = stages.last() else {
+            panic!("{name} : {stages:?}");
+        };
+        assert!(message.contains(CAUSE), "{name} : {message}");
+        assert!(message.contains("(derniere ligne : "), "{name} : {message}");
+        assert!(message.chars().count() <= 512, "{name} : {message}");
+    }
+}
+
 /// Un outil annule (delai depasse) est tue avec ses descendants : le
 /// processus lance en arriere-plan par l'outil ne survit pas.
 #[tokio::test(flavor = "multi_thread")]

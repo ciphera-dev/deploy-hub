@@ -9,8 +9,9 @@ use std::collections::VecDeque;
 
 /// Octets gardes au plus de la fin de la sortie d'erreur d'un outil : une
 /// ligne de journal maximale (`MAX_LOG_LINE`). BuildKit ecrit la sortie de
-/// l'etape en echec juste avant son message final (et la recopie dans son
-/// bloc `------`) : la cause est dans les dernieres centaines de lignes.
+/// l'etape en echec (lignes `#N`) juste avant son message final : la cause
+/// est dans les dernieres centaines de lignes. Sa recopie dans le bloc
+/// `------` n'est pas lue : ses lignes n'ont pas de prefixe d'etape.
 pub(super) const TAIL_MAX_BYTES: usize = 64 * 1024;
 /// Lignes gardees au plus (lignes courtes : la borne en octets n'agit pas).
 pub(super) const TAIL_MAX_LINES: usize = 1000;
@@ -93,40 +94,46 @@ fn strip_timestamp(text: &str) -> &str {
     if int_ok && frac_ok { rest } else { text }
 }
 
-/// Lignes a examiner : celles de l'etape en echec (`#N ERROR`) et des blocs
-/// `------` de BuildKit ; sans etape en echec connue, toutes les lignes hors
-/// etapes (ou toutes, si la sortie n'a pas d'etapes).
-fn candidates(lines: &[String]) -> Vec<&str> {
+/// Lignes a examiner : celles de l'etape en echec (`#N ERROR`) ; sans etape
+/// en echec connue, toutes les lignes hors etapes (ou toutes, si la sortie
+/// n'a pas d'etapes).
+fn candidates(lines: &[Line]) -> Vec<&str> {
     let failed = lines
         .iter()
-        .filter_map(|l| step_of(l))
-        .filter(|(_, rest)| rest.starts_with("ERROR"))
-        .map(|(n, _)| n)
+        .filter(|l| l.text.starts_with("ERROR"))
+        .filter_map(|l| l.step.as_deref())
         .next_back();
     let mut out = Vec::new();
-    let mut in_block = false;
     for line in lines {
-        if line.trim_end() == "------" {
-            in_block = !in_block;
-            continue;
-        }
-        match step_of(line) {
-            Some((n, rest)) => {
-                // En-tete d'etape (`[2/5] RUN ...`) : la commande, pas sa sortie.
-                if Some(n) == failed && !rest.starts_with('[') {
-                    out.push(strip_timestamp(rest));
-                }
+        let text = line.text.as_str();
+        match line.step.as_deref() {
+            // En-tete d'etape (`[2/5] RUN ...`) : la commande, pas sa sortie.
+            Some(n) if Some(n) == failed && !text.starts_with('[') => {
+                out.push(strip_timestamp(text));
             }
-            None if in_block => {
-                if !line.starts_with(" > ") {
-                    out.push(strip_timestamp(line));
-                }
-            }
-            None if failed.is_none() => out.push(line),
+            Some(_) => {}
+            None if failed.is_none() => out.push(text),
             None => {}
         }
     }
     out
+}
+
+/// Ligne de la fin de sortie prete au choix : numero d'etape BuildKit
+/// (`#N`, lu sur la ligne brute) et texte masque puis nettoye.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Line {
+    pub(super) step: Option<String>,
+    pub(super) text: String,
+}
+
+/// Numero d'etape BuildKit (`#N `) et reste de la ligne ; sans prefixe :
+/// `None` et la ligne entiere.
+pub(super) fn split_step(raw: &str) -> (Option<&str>, &str) {
+    match step_of(raw) {
+        Some((n, rest)) => (Some(n), rest),
+        None => (None, raw),
+    }
 }
 
 /// Reste d'une ligne d'erreur de npm (10 et plus : `npm error`, 6 a 9 :
@@ -209,7 +216,7 @@ fn npm_usage(lines: &[&str]) -> Vec<bool> {
 
 /// Lignes utiles (au plus `MAX_USEFUL_LINES`, dans l'ordre, sans doublon)
 /// de l'etape en echec, ou vide si aucune regle ne s'applique.
-pub(super) fn useful_lines(lines: &[String]) -> Vec<String> {
+pub(super) fn useful_lines(lines: &[Line]) -> Vec<String> {
     let lines: Vec<&str> = candidates(lines).into_iter().map(str::trim_end).collect();
     let usage = npm_usage(&lines);
     let mut ranked: Vec<(u8, &str)> = Vec::new();
@@ -254,8 +261,50 @@ pub(super) fn useful_lines(lines: &[String]) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// Fin de sortie construite comme en production : lignes significatives
+    /// seules (`local::significant`), bornees (`OutputTail`).
     fn fixture(text: &str) -> Vec<String> {
-        text.lines().map(str::to_string).collect()
+        let mut tail = OutputTail::default();
+        for line in text.lines() {
+            if super::super::local::significant(line) {
+                tail.push(line.to_string());
+            }
+        }
+        tail.into_lines()
+    }
+
+    /// Lignes brutes sans masque ni sequence : etape lue sur la ligne brute.
+    fn useful(lines: &[String]) -> Vec<String> {
+        let lines: Vec<Line> = lines
+            .iter()
+            .map(|l| {
+                let (step, text) = split_step(l);
+                Line {
+                    step: step.map(str::to_string),
+                    text: text.to_string(),
+                }
+            })
+            .collect();
+        useful_lines(&lines)
+    }
+
+    /// I1 : une seule ligne `Missing:` (cas courant) : l'aide d'usage de
+    /// npm ne remonte jamais, meme si les delimiteurs du bloc `------`
+    /// arrivaient dans la fin de sortie.
+    #[test]
+    fn npm_usage_never_comes_up_with_a_single_missing_line() {
+        let text: String = NPM
+            .lines()
+            .filter(|l| !l.contains("Invalid: lock file"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let want = [
+            "npm error `npm ci` can only install packages when your package.json and package-lock.json or npm-shrinkwrap.json are in sync. Please update your lock file with `npm install` before continuing.",
+            "npm error Missing: zod@3.23.8 from lock file",
+        ];
+        assert_eq!(useful(&fixture(&text)), want);
+        let raw: Vec<String> = text.lines().map(str::to_string).collect();
+        assert_eq!(useful(&raw), want);
     }
 
     const NPM: &str = include_str!("../../tests/fixtures/build-failures/npm-ci-lock.log");
@@ -287,7 +336,7 @@ mod tests {
 
     #[test]
     fn npm_ci_lock_mismatch_gives_the_npm_cause() {
-        let got = useful_lines(&fixture(NPM));
+        let got = useful(&fixture(NPM));
         assert_eq!(
             got,
             [
@@ -301,7 +350,7 @@ mod tests {
     #[test]
     fn pip_failure_gives_the_pip_errors() {
         assert_eq!(
-            useful_lines(&fixture(PIP)),
+            useful(&fixture(PIP)),
             [
                 "ERROR: Could not find a version that satisfies the requirement djangoo==5.1 (from versions: none)",
                 "ERROR: No matching distribution found for djangoo==5.1",
@@ -312,7 +361,7 @@ mod tests {
     #[test]
     fn cargo_failure_gives_the_compiler_errors() {
         assert_eq!(
-            useful_lines(&fixture(CARGO)),
+            useful(&fixture(CARGO)),
             [
                 "error[E0425]: cannot find value `config` in this scope",
                 "error: could not compile `app` (bin \"app\") due to 1 previous error",
@@ -323,7 +372,7 @@ mod tests {
     #[test]
     fn missing_copy_source_is_named() {
         assert_eq!(
-            useful_lines(&fixture(COPY)),
+            useful(&fixture(COPY)),
             [
                 "ERROR: failed to calculate checksum of ref 6f1c0e3a-5b8e-4f0e-9d1c-7a2b3c4d5e6f::q8wz3n2k1x0v9b8c7d6e5f4g3: \"/config/settings.json\": not found"
             ]
@@ -335,7 +384,7 @@ mod tests {
              error: failed to solve: executor failed running [COPY dist/ /usr/share/nginx/html]: exit code: 1",
         );
         assert_eq!(
-            useful_lines(&old),
+            useful(&old),
             [
                 "ERROR: COPY failed: file not found in build context or excluded by .dockerignore: stat dist/: file does not exist"
             ]
@@ -345,15 +394,15 @@ mod tests {
     #[test]
     fn apt_failure_gives_the_apt_error() {
         assert_eq!(
-            useful_lines(&fixture(APT)),
+            useful(&fixture(APT)),
             ["E: Unable to locate package postgresql-clientt"]
         );
     }
 
     #[test]
     fn output_without_useful_line_gives_nothing() {
-        assert!(useful_lines(&fixture(NONE)).is_empty());
-        assert!(useful_lines(&[]).is_empty());
+        assert!(useful(&fixture(NONE)).is_empty());
+        assert!(useful(&[]).is_empty());
     }
 
     /// Lignes d'une autre etape (en parallele, reussie) : jamais choisies
@@ -371,7 +420,7 @@ mod tests {
              error: failed to solve: process \"/bin/sh -c go build ./...\" did not complete successfully: exit code: 1",
         );
         assert_eq!(
-            useful_lines(&out),
+            useful(&out),
             [
                 "go: github.com/acme/missing@v1.2.3: reading https://proxy.golang.org/github.com/acme/missing/@v/v1.2.3.mod: 404 Not Found"
             ]
@@ -392,14 +441,14 @@ mod tests {
         };
         // npm 6 a 9.
         assert_eq!(
-            useful_lines(&step(
+            useful(&step(
                 "npm ERR! code ERESOLVE\nnpm ERR! ERESOLVE unable to resolve dependency tree\nnpm ERR! A complete log of this run can be found in:"
             )),
             ["npm ERR! ERESOLVE unable to resolve dependency tree"]
         );
         // pnpm.
         assert_eq!(
-            useful_lines(&step(
+            useful(&step(
                 " ERR_PNPM_OUTDATED_LOCKFILE  Cannot install with \"frozen-lockfile\" because pnpm-lock.yaml is not up to date with package.json"
             )),
             [
@@ -408,28 +457,28 @@ mod tests {
         );
         // yarn 1.
         assert_eq!(
-            useful_lines(&step(
+            useful(&step(
                 "yarn install v1.22.22\ninfo No lockfile found.\nerror Couldn't find package \"left-padd\" on the \"npm\" registry.\ninfo Visit https://yarnpkg.com/en/docs/cli/install for documentation about this command."
             )),
             ["error Couldn't find package \"left-padd\" on the \"npm\" registry."]
         );
         // apk.
         assert_eq!(
-            useful_lines(&step(
+            useful(&step(
                 "fetch https://dl-cdn.alpinelinux.org/alpine/v3.20/main/x86_64/APKINDEX.tar.gz\nERROR: unable to select packages:\n  libfoo (no such package):"
             )),
             ["ERROR: unable to select packages:"]
         );
         // Python : derniere ligne de la trace.
         assert_eq!(
-            useful_lines(&step(
+            useful(&step(
                 "Traceback (most recent call last):\n  File \"/app/manage.py\", line 3, in <module>\n    import django\nModuleNotFoundError: No module named 'django'"
             )),
             ["ModuleNotFoundError: No module named 'django'"]
         );
         // Repli : `error:` n'importe ou dans la ligne.
         assert_eq!(
-            useful_lines(&step(
+            useful(&step(
                 "vite v5.4.10 building for production...\n[vite]: Rollup failed to resolve import \"lodash\"\nBuild error: Could not resolve entry module \"index.html\"."
             )),
             ["Build error: Could not resolve entry module \"index.html\"."]
@@ -454,7 +503,7 @@ mod tests {
         out.push("------".into());
         out.push("error: failed to solve: process \"/bin/sh -c make\" did not complete successfully: exit code: 2".into());
         assert_eq!(
-            useful_lines(&out),
+            useful(&out),
             [
                 "error: probleme 0",
                 "error: probleme 1",
@@ -469,7 +518,7 @@ mod tests {
         let out = fixture(
             "Step 1/4 : FROM python:3.13\nE: Unable to locate package foo\nexecutor failed running [/bin/sh -c apt-get install foo]: exit code: 100",
         );
-        assert_eq!(useful_lines(&out), ["E: Unable to locate package foo"]);
+        assert_eq!(useful(&out), ["E: Unable to locate package foo"]);
     }
 
     #[test]
