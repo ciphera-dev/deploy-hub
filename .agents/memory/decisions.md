@@ -1554,3 +1554,20 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 ## 2026-12-08 — Actions root des nœuds : ordres signés et politique par serveur (décision utilisateur)
 - Revue T12 (I2) : le compte `ciphera-agent` pouvait forger `SetSshKeys`/`ResetRootPassword` et garder un accès root après révocation. Décision : **ordres signés**. Le plan de contrôle signe chaque `ServerOp` (enveloppe : algorithme, `op_id`, `server_id`, op, échéance courte) ; la clé publique est remise à la jonction et écrite par `join` (root) dans un emplacement root que l'agent ne peut pas modifier ; l'assistant root refuse toute action non signée, expirée, destinée à un autre serveur ou déjà vue (`op_id`). Algorithme : Ed25519 (aws-lc-rs, stable) avec champ d'algorithme pour passer à ML-DSA quand l'option aws-lc-rs sera stable (cf. D2).
 - Revue T12 (I3) : un plan de contrôle compromis aurait root sur tous les nœuds. Décision : **politique par serveur**, fichier root sur le nœud listant les actions permises ; tout permis par défaut ; l'administrateur du nœud peut couper notamment mot de passe root et clés SSH ; option d'install.sh pour les couper à l'installation.
+
+## 2026-12-08 — Carte blanche à l'orchestrateur (décision utilisateur)
+- Contexte : l'utilisateur ne veut plus être sollicité à chaque étape. Ses mots : « arrête de me demander, fais tout automatiquement », « carte blanche ».
+- Décision : l'orchestrateur enchaîne sans demander d'accord. Cela couvre :
+  - le commit, le push des branches de tâche et l'ouverture des PR ;
+  - les revues, les tours de correction et l'intégration `--ff-only` sur main ;
+  - la mémoire et le nettoyage ;
+  - le lancement des tâches suivantes du plan.
+
+  Cela vaut aussi quand le contrôle des permissions a refusé un commit ou un push à un sous-agent : l'orchestrateur le fait lui-même, en le notant dans le journal.
+- Les choix techniques ouverts suivent l'option recommandée, notée ici avec sa raison.
+- Restent soumis à l'utilisateur :
+  - la publication d'une release ;
+  - les dépenses ;
+  - les actions en administrateur sur le PC ;
+  - la modification des permissions ou des hooks ;
+  - toute action destructrice hors de ce flux.
