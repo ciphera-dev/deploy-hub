@@ -34,17 +34,18 @@ Le lien des agents doit être ouvert sur le plan de contrôle (`CIPHERA_AGENT_LI
 
 En mode serveur distant, l'installeur :
 
-- refuse `--join` si Ciphera est déjà installé sur la machine (version installée, plan de contrôle même désinstallé sans `--purge`, identité d'agent déjà enrôlée) : `sudo sh uninstall.sh --purge` d'abord ;
+- refuse `--join` si Ciphera est déjà installé sur la machine : plan de contrôle (même désinstallé sans `--purge`) ou autre installation, `sudo sh uninstall.sh --purge` d'abord ; serveur distant déjà enrôlé (marqueur ou certificat d'agent présent), relancer `install.sh` sans `--join`, qui garde son identité ;
+- refuse `--join` sans Docker, avant l'enrôlement (la chaîne n'est pas consommée), sauf avec `--install-docker` ou si l'installeur peut proposer de l'installer : l'agent d'un serveur distant ne démarre qu'avec Docker ;
 - vérifie la forme de la chaîne avant tout téléchargement (`cj1_`, base64 URL, 512 caractères au plus) ; son contenu est vérifié par l'agent ;
 - crée les comptes `ciphera-agent`, `ciphera-proxy` et `ciphera-build` (ni `ciphera`, ni `ciphera-postgres`), puis installe `ciphera-agent`, `ciphera-proxy` et `ciphera-cli` ;
-- écrit la chaîne dans un fichier 0600 d'un dossier temporaire root 0700, lance `ciphera-agent join --join-file` puis efface ce fichier, que l'enrôlement réussisse ou non (et à l'interruption du script). La chaîne n'est jamais passée à l'agent en argument ni dans l'environnement, et n'est écrite dans aucun journal ;
+- écrit la chaîne dans un fichier 0600 d'un dossier root 0700 sous `/run` (tmpfs ; dossier temporaire ordinaire seulement sans `/run`), lance `ciphera-agent join --join-file` puis efface ce fichier, que l'enrôlement réussisse ou non (et à l'interruption du script). La chaîne n'est jamais passée à l'agent en argument ni dans l'environnement, n'est écrite dans aucun journal, et la trace de `sh -x` est coupée dès le début du script quand `--join` est donné ;
 - vérifie que l'identité écrite dans `/etc/ciphera-agent` (clé 0600, certificat, CA, `agent.env`) appartient au compte `ciphera-agent` : sinon l'installation échoue ;
 - pose le marqueur root `/etc/ciphera-updater/role` (`node`), seule source du rôle pour les composants root (`agent.env` est modifiable par le compte de l'agent) ;
 - installe les unités de l'agent, du proxy, de l'updater et du filtrage de sortie, et les dossiers de sockets sans PostgreSQL (`ciphera-node.tmpfiles.conf`) ; ni `ciphera.service`, ni `ciphera-certsign.*`, ni `ciphera init`. `ciphera-updater.path` n'est pas activé sur un serveur distant.
 
 Si l'enrôlement échoue (panneau injoignable, attente trop longue), relancer la même commande tant que la chaîne est valable : la clé gardée est reprise. Une chaîne refusée (expirée, déjà utilisée) exige un nouveau jeton. La chaîne figure dans la ligne de commande du script pendant l'installation (liste des processus, journal de `sudo`) : elle ne vaut plus rien une fois utilisée.
 
-Relancer `install.sh` sans `--join` sur un serveur distant le répare (mêmes fichiers du nœud, services relancés), y compris après `uninstall.sh` sans `--purge`, qui garde son identité. `uninstall.sh` rappelle de révoquer le serveur dans le panneau, ou par `sudo ciphera admin revoke-agent <id>` sur le plan de contrôle, s'il ne doit pas revenir.
+Relancer `install.sh` sans `--join` sur un serveur distant le répare (mêmes fichiers du nœud, services relancés), y compris après `uninstall.sh` sans `--purge`, qui garde son identité. La mise à jour d'un serveur distant vers une autre version arrivera dans une version ultérieure : `install.sh` d'une autre version refuse sur un serveur distant, et `ciphera-cli updater` refuse de s'exécuter quand `/etc/ciphera-updater/role` (fichier de root) contient `node`. `uninstall.sh` rappelle de révoquer le serveur dans le panneau, ou par `sudo ciphera admin revoke-agent <id>` sur le plan de contrôle, s'il ne doit pas revenir.
 
 ### Affichage et journal d'installation
 

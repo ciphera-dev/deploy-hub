@@ -15,6 +15,11 @@
 # Tout le code est dans des fonctions et `main` est appele a la derniere
 # ligne : un telechargement coupe n'execute rien.
 set -eu
+# Chaine de jonction : jamais dans une trace (sh -x). Coupee ici, avant que
+# main et parse_args ne recoivent les arguments (un `case` n'est pas trace).
+case " $* " in
+*" --join "*) set +x ;;
+esac
 
 # Cles publiques minisign de confiance des releases, separees par des
 # espaces (plusieurs pendant une rotation ; une signature de l'une suffit) :
@@ -78,6 +83,7 @@ AGENT_ACCOUNT=ciphera-agent
 NODE_ROLE_FILE=$UPDATER_CONFIG_DIR/role
 # Longueur maximale d'une chaine de jonction (shared::join::MAX_JOIN_STRING_LEN).
 JOIN_MAX_LEN=512
+DOCKER_FOR_JOIN="Docker Engine absent : --join refuse avant l'enrolement (chaine non consommee), l'agent d'un serveur distant ne demarre qu'avec Docker. Relancer la meme commande avec --install-docker, ou apres avoir installe Docker"
 # Compte de buildkitd rootless et sa plage de sous-uids/sous-gids.
 BUILD_ACCOUNT=ciphera-build
 SUBID_MIN=100000
@@ -607,8 +613,7 @@ parse_args() {
 			shift
 			;;
 		--join)
-			# La chaine ne doit apparaitre dans aucune trace (sh -x).
-			case $- in *x*) set +x ;; esac
+			# Trace deja coupee en tete du script (sh -x).
 			[ "$#" -ge 2 ] || die "--join attend une chaine de jonction (cj1_...)"
 			join_given=yes
 			join_string=$2
@@ -1011,6 +1016,7 @@ setup_docker() {
 			;;
 		esac
 	fi
+	[ "$join_given" = no ] || die "$DOCKER_FOR_JOIN"
 	warn "Docker Engine absent : non installe (relancer avec --install-docker pour l'installer)."
 	warn "ciphera-agent est installe mais ne sera demarre qu'avec Docker."
 }
@@ -1112,7 +1118,13 @@ write_updater_config() {
 # compte de l'agent : `ciphera-agent join` ne fait qu'avertir s'il n'a pas
 # pu la lui donner, ici c'est un echec.
 join_node() {
-	join_dir=$(mktemp -d) || die "dossier temporaire impossible"
+	# /run : tmpfs de root, independant de TMPDIR ; dossier temporaire
+	# ordinaire seulement sur un systeme sans /run.
+	if [ -d /run ]; then
+		join_dir=$(mktemp -d /run/ciphera-join.XXXXXX) || die "dossier temporaire impossible dans /run"
+	else
+		join_dir=$(mktemp -d) || die "dossier temporaire impossible"
+	fi
 	chmod 0700 "$join_dir"
 	if ! (umask 077 && printf '%s\n' "$join_string" >"$join_dir/join"); then
 		die "ecriture de la chaine de jonction impossible"
@@ -1339,6 +1351,11 @@ check_existing_install() {
 	if [ -e "$UPDATER_STATE_DIR/journal.json" ]; then
 		die "mise a jour interrompue en attente de reprise : lancer sudo ciphera-cli updater --recover (ou redemarrer la machine), puis relancer l'installation"
 	fi
+	if [ "$node" = yes ] && [ "$(version_cmp "$version" "$installed")" != 0 ]; then
+		# L'updater ne connait que le plan de controle (il refuse sur un
+		# noeud) : aucun renvoi vers lui.
+		die "serveur distant en $installed : installation de $version refusee. La mise a jour d'un serveur distant arrivera dans une version ulterieure de Ciphera ; pour reparer ce serveur, relancer l'installeur de $installed (--version $installed)"
+	fi
 	case $(version_cmp "$version" "$installed") in
 	-1) die "Ciphera $installed est installe : retour a $version refuse (base deja migree). Retour arriere : sudo ciphera-cli updater --version $version --allow-downgrade --restore-db <sauvegarde de $version>" ;;
 	1) die "Ciphera $installed est installe : pour passer a $version, lancer sudo ciphera-cli updater --version $version (sauvegarde de la base, retour arriere automatique)" ;;
@@ -1391,10 +1408,23 @@ node_marker_present() {
 # interrompu (agent.key sans agent.crt) n'empeche pas de relancer avec la
 # meme chaine : `ciphera-agent join` la reprend.
 refuse_join_if_installed() {
-	for p in "$SHARE_DIR/VERSION" "$NODE_ROLE_FILE" "$CONFIG_DIR" "$AGENT_DIR/agent.crt"; do
-		if [ -e "$p" ] || [ -L "$p" ]; then
-			die "Ciphera est deja installe sur cette machine ($p present) : --join refuse. Pour en faire un serveur distant : sudo sh uninstall.sh --purge (efface tout, donnees comprises), puis relancer avec une nouvelle chaine"
-		fi
+	# Plan de controle (meme desinstalle sans --purge) : seule la purge en
+	# fait un serveur distant.
+	if [ -e "$CONFIG_DIR" ] || [ -L "$CONFIG_DIR" ]; then
+		die "Ciphera est deja installe sur cette machine ($CONFIG_DIR present) : --join refuse. Pour en faire un serveur distant : sudo sh uninstall.sh --purge (efface tout, donnees comprises), puis relancer avec une nouvelle chaine"
+	fi
+	# Serveur distant deja enrole (par exemple, join reussi puis une etape
+	# suivante en echec) : son identite est valable et une relance sans
+	# --join le reprend (marqueur de root : select_mode) ; une purge la
+	# jetterait.
+	if [ -e "$NODE_ROLE_FILE" ] || [ -L "$NODE_ROLE_FILE" ]; then
+		die "serveur distant deja enrole ($NODE_ROLE_FILE present) : --join refuse. Pour reprendre ou reparer ce serveur, relancer install.sh sans --join (identite gardee)"
+	fi
+	# Identite sans marqueur : une relance sans --join installerait un plan
+	# de controle.
+	for p in "$SHARE_DIR/VERSION" "$AGENT_DIR/agent.crt"; do
+		[ -e "$p" ] || [ -L "$p" ] || continue
+		die "Ciphera est deja installe sur cette machine ($p present) : --join refuse. Pour en faire un serveur distant : sudo sh uninstall.sh --purge (efface tout, donnees comprises), puis relancer avec une nouvelle chaine"
 	done
 }
 
@@ -1427,11 +1457,24 @@ recheck_existing_install() {
 		die "version installee changee pendant les telechargements (${installed:-aucune} -> ${now:-aucune}) : rien n'est installe, relancer l'installation"
 }
 
+# Un serveur distant sans Docker ne se connecte jamais (l'agent exige
+# docker.sock) : avec --join, refus avant l'enrolement, sans consommer la
+# chaine. Une installation de Docker demandee (--install-docker) ou
+# possible (question a l'etape 3) laisse continuer.
+check_docker_for_join() {
+	[ "$join_given" = yes ] || return 0
+	command -v docker >/dev/null 2>&1 && return 0
+	[ "$install_docker" = yes ] && return 0
+	can_prompt && return 0
+	die "$DOCKER_FOR_JOIN"
+}
+
 # Verifications locales, avant tout telechargement : un compte ciphera-build
 # deja present (uid, groupe, plages) est refuse ici plutot qu'apres le
 # telechargement des archives. Un compte absent est cree puis verifie de
 # meme pendant l'installation.
 preflight_checks() {
+	check_docker_for_join
 	if [ "$node" = no ]; then
 		check_postgres_account
 	fi
@@ -1806,7 +1849,11 @@ main() {
 
 	if [ "$node" = yes ]; then
 		ui_finish "$version" "" ""
-		say "serveur distant enrole : il apparait dans le panneau (Serveurs) des que l'agent est connecte"
+		if [ "$have_docker" = yes ]; then
+			say "serveur distant enrole : il apparait dans le panneau (Serveurs) des que l'agent est connecte"
+		else
+			warn "serveur distant enrole, mais Docker est absent : installer Docker, puis sudo systemctl start ciphera-agent"
+		fi
 		return 0
 	fi
 

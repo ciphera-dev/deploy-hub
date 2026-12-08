@@ -320,20 +320,30 @@ pub struct Paths {
     pub updater_config: PathBuf,
     /// Profils AppArmor (`/etc/apparmor.d`).
     pub apparmor_dir: PathBuf,
+    /// Role de la machine (`/etc/ciphera-updater/role`, root 0644), pose
+    /// par `install.sh --join` sur un serveur distant (`node`).
+    pub role: PathBuf,
+    /// Proprietaire attendu des fichiers de root lus par l'updater : 0 ;
+    /// sous [`Paths::under`], l'utilisateur courant (tests sans root).
+    pub root_uid: u32,
 }
 
 impl Paths {
     /// Chemins de production (ceux d'`install.sh`).
     pub fn system() -> Paths {
-        Paths::with_root(Path::new("/"))
+        Paths::with_root(Path::new("/"), 0)
     }
 
     /// Meme arborescence sous `root` (tests).
     pub fn under(root: &Path) -> Paths {
-        Paths::with_root(root)
+        #[cfg(unix)]
+        let uid = rustix::process::geteuid().as_raw();
+        #[cfg(not(unix))]
+        let uid = 0;
+        Paths::with_root(root, uid)
     }
 
-    fn with_root(root: &Path) -> Paths {
+    fn with_root(root: &Path, root_uid: u32) -> Paths {
         Paths {
             root: root.to_path_buf(),
             bin_dir: root.join("usr/local/bin"),
@@ -353,6 +363,8 @@ impl Paths {
             lock: root.join("run/ciphera/update.lock"),
             updater_config: root.join("etc/ciphera-updater/updater.env"),
             apparmor_dir: root.join("etc/apparmor.d"),
+            role: root.join("etc/ciphera-updater/role"),
+            root_uid,
         }
     }
 }
@@ -815,10 +827,58 @@ pub fn run(
     paths: &Paths,
     sources: &Sources,
 ) -> Result<Outcome, UpdateError> {
+    // Avant tout le reste (verrou, demande, telechargement) : rien n'est lu
+    // ni ecrit sur un serveur distant.
+    check_role(paths)?;
     let progress = Progress::new(sys, paths, matches!(mode, Mode::Request));
     let result = run_with(mode, sys, paths, sources, &progress);
     progress.finish(&result);
     result
+}
+
+/// Refus sur un serveur distant (`install.sh --join`) : l'updater ne sait
+/// mettre a jour que le plan de controle ; sur un noeud, il y installerait
+/// et demarrerait `ciphera.service`. Marqueur lu comme `install.sh` le lit :
+/// fichier ordinaire (jamais suivi s'il est un lien), de root, premiere
+/// ligne `node`. Un marqueur present sous une autre forme est refuse aussi.
+fn check_role(paths: &Paths) -> Result<(), UpdateError> {
+    let meta = match fs::symlink_metadata(&paths.role) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(UpdateError::Refused(format!(
+                "role de la machine illisible ({}) : {e}",
+                paths.role.display()
+            )));
+        }
+    };
+    #[cfg(unix)]
+    let owned_by_root = {
+        use std::os::unix::fs::MetadataExt;
+        meta.uid() == paths.root_uid
+    };
+    #[cfg(not(unix))]
+    let owned_by_root = true;
+    let first_line = if meta.file_type().is_file() && owned_by_root {
+        fs::read_to_string(&paths.role)
+            .ok()
+            .and_then(|t| t.lines().next().map(str::to_owned))
+    } else {
+        None
+    };
+    if first_line.as_deref() == Some("node") {
+        return Err(UpdateError::Refused(
+            "serveur distant (noeud) : la mise a jour d'un serveur distant arrivera dans \
+             une version ulterieure de Ciphera ; l'updater ne met a jour que le plan de \
+             controle"
+                .into(),
+        ));
+    }
+    Err(UpdateError::Refused(format!(
+        "role de la machine inattendu ({}) : fichier de root contenant node attendu, \
+         a corriger ou a retirer",
+        paths.role.display()
+    )))
 }
 
 fn run_with(

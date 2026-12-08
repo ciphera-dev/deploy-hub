@@ -181,12 +181,20 @@ host_nothing_installed() {
 		! id -u ciphera-agent >/dev/null 2>&1
 }
 
-# Aucune unite ni version installee, aucun marqueur de noeud, aucun fichier
-# de chaine laisse dans un dossier temporaire.
+# Aucune unite ni version installee, aucun marqueur de noeud, aucun dossier
+# de chaine laisse (/run, ou dossier temporaire sans /run).
 host_not_installed_after_join_failure() {
 	test ! -e /usr/local/share/ciphera/VERSION && test ! -e /etc/systemd/system/ciphera-agent.service &&
 		test ! -e /etc/ciphera-updater/role && test ! -e /etc/ciphera-agent/agent.crt &&
+		[ -z "$(find /run -maxdepth 1 -name 'ciphera-join.*' 2>/dev/null)" ] &&
 		[ -z "$(find /tmp /var/tmp -path '*/tmp.*/join' 2>/dev/null)" ]
+}
+
+# Echec venu de `ciphera-agent join` (join_node), avec la cause exacte
+# donnee par l'agent : <journal> <message de l'agent>
+join_failed_with() {
+	grep -qF 'enrolement impossible (ciphera-agent join, code ' "$1" &&
+		grep -qF "ciphera-agent join : $2" "$1"
 }
 
 # Aucune trace de <chaine> : sortie d'install.sh, journaux, disque (hors
@@ -216,7 +224,12 @@ for _ in $(seq 1 30); do
 	in_cp 'test -s /run/ciphera-test-tls/ready' && break
 	sleep 1
 done
+# Champ historique vide avec netavark sur un reseau nomme : repli sur
+# l'adresse du premier reseau du conteneur.
 cp_ip=$(podman inspect -f '{{.NetworkSettings.IPAddress}}' "$cp")
+if [ -z "$cp_ip" ]; then
+	cp_ip=$(podman inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$cp" | awk '{ print $1 }')
+fi
 [ -n "$cp_ip" ] || die "adresse IP du conteneur introuvable"
 
 out="$work/cp.log"
@@ -277,7 +290,8 @@ out="$work/bad-content.log"
 if host_install "$out" --join cj1_AAAAAAAAAAAAAAAAAAAAAAAA; then
 	check "chaine illisible refusee par ciphera-agent join" false
 else
-	check "chaine illisible refusee par ciphera-agent join" grep -q 'ciphera-agent join' "$out"
+	check "chaine illisible refusee par ciphera-agent join" \
+		join_failed_with "$out" 'chaîne de jonction invalide (copier la commande complète'
 fi
 check "chaine illisible : ni unite, ni version, ni fichier de chaine" host_not_installed_after_join_failure
 sh "$root/install/uninstall.sh" --purge >/dev/null 2>&1 || true
@@ -310,6 +324,28 @@ check "jeton absent de la sortie, des journaux et du disque" no_trace_of "${join
 check "proxy actif" sh -c 'test "$(systemctl is-active ciphera-proxy)" = active'
 check "agent actif" wait_for 60 'test "$(systemctl is-active ciphera-agent)" = active'
 check "ciphera-updater.path non active sur un noeud" sh -c '! systemctl is-enabled ciphera-updater.path >/dev/null 2>&1'
+# Autre version d'install.sh sur un noeud : jamais renvoye vers l'updater
+# (qui y installerait le plan de controle) ; l'updater refuse lui-meme.
+for other in v0.0.1 v99.0.0; do
+	printf '%s\n' "$other" >/usr/local/share/ciphera/VERSION
+	out="$work/node-other.log"
+	if host_install "$out"; then
+		check "noeud en $other : install.sh $version refuse" false
+	else
+		check "noeud en $other : install.sh $version refuse sans renvoyer vers l'updater" \
+			sh -c 'grep -qF "mise a jour d'"'"'un serveur distant arrivera dans une version ulterieure" "$1" && ! grep -qF "ciphera-cli updater" "$1"' sh "$out"
+	fi
+done
+printf '%s\n' "$version" >/usr/local/share/ciphera/VERSION
+out="$work/node-updater.log"
+if /usr/local/bin/ciphera-cli updater --version v99.0.0 >"$out" 2>&1; then
+	check "updater refuse sur un noeud" false
+else
+	check "updater refuse sur un noeud" \
+		grep -qF 'serveur distant (noeud) : la mise a jour d'"'"'un serveur distant arrivera dans une version ulterieure' "$out"
+fi
+check "noeud intact apres les refus" \
+	sh -c 'test ! -e /usr/local/bin/ciphera && test ! -e /etc/systemd/system/ciphera.service && test "$(systemctl is-active ciphera-proxy)" = active'
 servers="$work/servers.txt"
 if wait_for 90 "podman exec $cp /usr/local/bin/ciphera admin list-servers 2>/dev/null | awk -F '\t' '\$2 == \"noeud-1\" && \$4 == \"node\" && \$5 == \"vu\" && \$7 != \"-\" { ok = 1 } END { exit !ok }'"; then
 	check "list-servers : noeud-1 vu sur le lien" true
@@ -330,9 +366,10 @@ check "uninstall.sh rappelle la revocation" grep -q 'revoke-agent' "$out"
 check "rien ne subsiste du noeud" host_nothing_installed
 out="$work/replay.log"
 if host_install "$out" --join "$join"; then
-	check "jeton rejoue refuse" false
+	check "jeton rejoue refuse par le panneau" false
 else
-	check "jeton rejoue refuse" grep -q 'refus' "$out"
+	check "jeton rejoue refuse par le panneau" \
+		join_failed_with "$out" 'jeton de jonction refusé par le panneau'
 fi
 check "jeton rejoue : ni unite, ni version, ni fichier de chaine" host_not_installed_after_join_failure
 sh "$root/install/uninstall.sh" --purge >/dev/null 2>&1 || true

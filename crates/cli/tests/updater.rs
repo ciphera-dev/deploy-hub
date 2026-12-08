@@ -764,6 +764,65 @@ fn request_with_bad_hmac_ignored() {
     );
 }
 
+/// Serveur distant (marqueur de root `/etc/ciphera-updater/role` = `node`,
+/// pose par `install.sh --join`) : l'updater ne connait pas encore ce role
+/// (il y installerait le plan de controle) et refuse tout, avant le moindre
+/// telechargement ou la moindre ecriture.
+#[test]
+fn node_role_refuses_every_mode() {
+    let env = env();
+    let role = env.paths.root.join("etc/ciphera-updater/role");
+    std::fs::create_dir_all(role.parent().unwrap()).unwrap();
+    std::fs::write(&role, "node\n").unwrap();
+    let key = env.key;
+    let sys = Mock::new(&env, true);
+    for mode in [manual("v0.2.0"), Mode::Latest, Mode::Request, Mode::Recover] {
+        env.write_request(&UpdateRequest::sign(v("v0.2.0"), NOW, &key));
+        let r = updater::run(mode, &sys, &env.paths, &env.sources);
+        match &r {
+            Err(UpdateError::Refused(m)) => {
+                assert!(m.contains("serveur distant"), "{m}");
+                assert!(m.contains("version ulterieure"), "{m}");
+            }
+            other => panic!("refus attendu : {other:?}"),
+        }
+    }
+    assert!(sys.events().is_empty(), "{:?}", sys.events());
+    assert_eq!(sys.count("download"), 0);
+    assert!(!env.paths.state_dir.exists(), "rien ecrit");
+    env.assert_untouched();
+}
+
+/// Marqueur de role present mais pas un fichier de root contenant `node`
+/// (autre contenu, lien symbolique) : refus aussi, comme `install.sh`.
+#[test]
+fn unexpected_role_marker_refused() {
+    let env = env();
+    let role = env.paths.root.join("etc/ciphera-updater/role");
+    std::fs::create_dir_all(role.parent().unwrap()).unwrap();
+    std::fs::write(&role, "autre\n").unwrap();
+    let sys = Mock::new(&env, true);
+    let r = updater::run(manual("v0.2.0"), &sys, &env.paths, &env.sources);
+    assert!(
+        matches!(&r, Err(UpdateError::Refused(m)) if m.contains("role")),
+        "{r:?}"
+    );
+    #[cfg(unix)]
+    {
+        let elsewhere = env._tmp.0.join("role-ailleurs");
+        std::fs::write(&elsewhere, "node\n").unwrap();
+        std::fs::remove_file(&role).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &role).unwrap();
+        let r = updater::run(manual("v0.2.0"), &sys, &env.paths, &env.sources);
+        assert!(
+            matches!(&r, Err(UpdateError::Refused(m)) if m.contains("role")),
+            "{r:?}"
+        );
+    }
+    assert!(sys.events().is_empty(), "{:?}", sys.events());
+    env.assert_untouched();
+}
+
 #[test]
 fn request_for_older_or_same_version_refused() {
     let env = env();
