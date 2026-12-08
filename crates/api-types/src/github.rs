@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::ToSchema;
 
+use crate::projects::GenerateSpec;
+
 /// Corps de `POST /api/connectors/github/manifest`.
 #[derive(Debug, Default, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -311,6 +313,38 @@ pub struct ComposeVariable {
     pub places: Vec<String>,
     /// Nom accepte comme cle de variable de Ciphera (`^[A-Z_][A-Z0-9_]*$`).
     pub settable: bool,
+    /// Classement par regles fixes (nom, services du fichier), sans modele.
+    pub class: ComposeVarClass,
+    /// `generate` seulement : format propose (indice du depot, sinon defaut
+    /// sur).
+    pub generate: Option<GenerateSpec>,
+    /// Fichier du depot d'ou vient le format propose ; absent : defaut.
+    pub format_from: Option<String>,
+    /// `provide` seulement : a quoi sert la cle, quand Ciphera la connait
+    /// (texte de Ciphera, jamais du depot).
+    pub purpose: Option<String>,
+    /// `ordinary` seulement : valeur proposee (table de Ciphera, jamais du
+    /// depot).
+    pub proposed: Option<String>,
+    /// Famille d'une base de donnees (`DATABASE_URL`, `POSTGRES_*`,
+    /// `MYSQL_*`…) : signal pour une etape future, sans effet aujourd'hui.
+    pub database: bool,
+}
+
+/// Classe d'une variable pour l'assistant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ComposeVarClass {
+    /// Secret interne (`*_SECRET`, cle de chiffrement ou de signature,
+    /// `SALT`, `JWT_*`, `SESSION_*`, mot de passe d'une base du fichier) :
+    /// Ciphera peut le generer.
+    Generate,
+    /// Identifiant d'un service externe ou valeur que Ciphera ne peut pas
+    /// inventer (`STRIPE_*`, `*_API_KEY`, `*_CLIENT_ID`, paire de cles…) :
+    /// jamais genere.
+    Provide,
+    /// Valeur ordinaire (`NODE_ENV`, `PORT`…).
+    Ordinary,
 }
 
 /// Fichier `env_file` attendu par un service.
@@ -400,6 +434,10 @@ pub struct ComposeAnalysis {
     /// Arguments de build acceptes (`build.args`), par service puis dans
     /// l'ordre du fichier ; les arguments refuses sont des `points`.
     pub build_args: Vec<ComposeBuildArg>,
+    /// Une variable de la famille d'une base (`database`) est attendue et le
+    /// fichier ne definit aucun service de base : l'application attend sans
+    /// doute une base externe. Signal seulement (etape future).
+    pub expects_database: bool,
     /// Une liste a atteint sa borne (variables, points, fichiers
     /// `env_file`, services par fichier, candidats, etages, remarques,
     /// arguments de build) : resultat partiel.

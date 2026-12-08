@@ -7285,6 +7285,7 @@
           "candidates",
           "notices",
           "build_args",
+          "expects_database",
           "truncated"
         ],
         "properties": {
@@ -7312,6 +7313,10 @@
             "items": {
               "$ref": "#/components/schemas/ComposeEnvFile"
             }
+          },
+          "expects_database": {
+            "type": "boolean",
+            "description": "Une variable de la famille d'une base (`database`) est attendue et le\nfichier ne definit aucun service de base : l'application attend sans\ndoute une base externe. Signal seulement (etape future)."
           },
           "notices": {
             "type": "array",
@@ -7750,6 +7755,15 @@
           }
         }
       },
+      "ComposeVarClass": {
+        "type": "string",
+        "description": "Classe d'une variable pour l'assistant.",
+        "enum": [
+          "generate",
+          "provide",
+          "ordinary"
+        ]
+      },
       "ComposeVarForm": {
         "type": "string",
         "description": "Forme d'une reference `${…}` du fichier.",
@@ -7791,18 +7805,46 @@
           "secret",
           "build",
           "places",
-          "settable"
+          "settable",
+          "class",
+          "database"
         ],
         "properties": {
           "build": {
             "type": "boolean",
             "description": "Utilisee par `build.args` : figee dans l'image."
           },
+          "class": {
+            "$ref": "#/components/schemas/ComposeVarClass",
+            "description": "Classement par regles fixes (nom, services du fichier), sans modele."
+          },
+          "database": {
+            "type": "boolean",
+            "description": "Famille d'une base de donnees (`DATABASE_URL`, `POSTGRES_*`,\n`MYSQL_*`…) : signal pour une etape future, sans effet aujourd'hui."
+          },
+          "format_from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Fichier du depot d'ou vient le format propose ; absent : defaut."
+          },
           "forms": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/ComposeVarForm"
             }
+          },
+          "generate": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GenerateSpec",
+                "description": "`generate` seulement : format propose (indice du depot, sinon defaut\nsur)."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "name": {
             "type": "string"
@@ -7816,6 +7858,20 @@
               "type": "string"
             },
             "description": "Lieux d'utilisation (`service.cle`), 8 au plus."
+          },
+          "proposed": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`ordinary` seulement : valeur proposee (table de Ciphera, jamais du\ndepot)."
+          },
+          "purpose": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`provide` seulement : a quoi sert la cle, quand Ciphera la connait\n(texte de Ciphera, jamais du depot)."
           },
           "secret": {
             "type": "boolean",
@@ -8690,6 +8746,26 @@
             "description": "`CIPHERA_UPDATE_CHECK=0` sur le serveur : verification coupee quel\nque soit `update_check` (interrupteur grise dans le panneau)."
           }
         }
+      },
+      "GenerateSpec": {
+        "type": "object",
+        "description": "Format d'une valeur generee par Ciphera.",
+        "required": [
+          "kind",
+          "length"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/SecretFormat"
+          },
+          "length": {
+            "type": "integer",
+            "format": "int32",
+            "description": "`hex`, `base64`, `base64url` : octets aleatoires encodes (16 a 256) ;\n`alnum` : caracteres (16 a 256) ; `uuid` : 16 (octets d'un UUID v4).",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
       },
       "GitSettings": {
         "type": "object",
@@ -9806,21 +9882,36 @@
         "description": "Variable ecrite a la creation du projet. Jamais renvoyee ni journalisee.",
         "required": [
           "key",
-          "value",
           "secret"
         ],
         "properties": {
+          "generate": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GenerateSpec",
+                "description": "Format de la valeur a generer : obligatoire pour `generate`, interdit\nsinon."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "key": {
             "type": "string",
             "description": "`^[A-Z_][A-Z0-9_]{0,127}$`."
           },
+          "mode": {
+            "$ref": "#/components/schemas/VariableMode",
+            "description": "Origine de la valeur ; `provide` par defaut."
+          },
           "secret": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "Toujours vrai pour `generate`."
           },
           "value": {
             "type": "string",
             "format": "password",
-            "description": "32 Kio au plus ; obligatoire pour un secret."
+            "description": "32 Kio au plus ; obligatoire pour un secret saisi. Vide (ou absente)\npour `generate` : le client n'envoie jamais de valeur generee."
           }
         },
         "additionalProperties": false
@@ -10854,6 +10945,17 @@
             "description": "Deploiement servi dont les conteneurs redemarrent."
           }
         }
+      },
+      "SecretFormat": {
+        "type": "string",
+        "description": "Alphabet d'une valeur generee.",
+        "enum": [
+          "hex",
+          "base64",
+          "base64url",
+          "uuid",
+          "alnum"
+        ]
       },
       "ServerLoad": {
         "type": "object",
@@ -12125,6 +12227,15 @@
           }
         },
         "additionalProperties": false
+      },
+      "VariableMode": {
+        "type": "string",
+        "description": "Origine de la valeur d'une variable ecrite a la creation du projet.",
+        "enum": [
+          "generate",
+          "provide",
+          "default"
+        ]
       },
       "VariablesStatus": {
         "type": "object",

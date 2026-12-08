@@ -47,7 +47,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use api_types::github::{
     ComposeAction, ComposeAnalysis, ComposeBuildArg, ComposeBuildArgSource, ComposeBuildTarget,
     ComposeCandidate, ComposeCandidateKind, ComposeEnvFile, ComposeNotice, ComposePoint,
-    ComposePortSource, ComposeVarForm, ComposeVarNeed, ComposeVarToday, ComposeVariable,
+    ComposePortSource, ComposeVarClass, ComposeVarForm, ComposeVarNeed, ComposeVarToday,
+    ComposeVariable,
 };
 use serde_json::Value;
 use shared::compose_rules::{
@@ -57,6 +58,8 @@ use shared::compose_rules::{
 };
 
 use super::detect::{self, HTTP_PORTS, ParseError, Role};
+use super::env_hints::{self, FileHints};
+use crate::domain::secret_gen::{self, Class, Facts};
 
 /// Dockerfiles lus au plus (services construits).
 pub const MAX_DOCKERFILES: usize = 4;
@@ -708,6 +711,9 @@ pub struct Context {
     pub tree_truncated: bool,
     /// Noms de `.env.example`.
     pub env_example: Vec<String>,
+    /// Indices de format des secrets (`.env.example`, schemas), faits
+    /// seulement : le texte des fichiers est oublie a la lecture.
+    pub hints: Vec<FileHints>,
 }
 
 // --- analyse --------------------------------------------------------------------
@@ -724,6 +730,18 @@ struct VarAcc {
     elsewhere: bool,
     /// Au moins une reference hors de `build.args` (Compose la lit).
     outside_args: bool,
+    /// Lue par un service qui garde des donnees (base, cache, file de
+    /// messages, stockage, recherche).
+    infra: bool,
+}
+
+/// Service qui garde des donnees : le mot de passe qu'il lit est interne au
+/// fichier (genere en « Projet neuf »).
+fn holds_data(role: Role) -> bool {
+    matches!(
+        role,
+        Role::Database | Role::Cache | Role::Queue | Role::Storage | Role::Search
+    )
 }
 
 struct Points {
@@ -793,13 +811,15 @@ fn only_reference(text: &str, name: &str) -> bool {
     (rest.is_empty() || rest.starts_with([':', '-', '?', '+'])) && !rest.contains(['$', '}'])
 }
 
-fn collect_vars(doc: &Value, vars: &mut BTreeMap<String, VarAcc>) {
-    // `own` : cle `environment` qui porte la valeur (sinon `None`).
-    let mut add = |place: String, text: &str, build: bool, own: Option<&str>| {
+fn collect_vars(doc: &Value, infra: &HashSet<&str>, vars: &mut BTreeMap<String, VarAcc>) {
+    // `own` : cle `environment` qui porte la valeur (sinon `None`) ; `data` :
+    // lue par un service qui garde des donnees.
+    let mut add = |place: String, text: &str, build: bool, own: Option<&str>, data: bool| {
         for r in refs(text) {
             let acc = vars.entry(r.name.clone()).or_default();
             acc.forms.insert(r.form);
             acc.build |= build;
+            acc.infra |= data;
             // `build.args` : resolu par l'agent avec la valeur du projet
             // (composition comprise, C6).
             if !build {
@@ -833,7 +853,13 @@ fn collect_vars(doc: &Value, vars: &mut BTreeMap<String, VarAcc>) {
                 v => strings(v, &mut found, Some(key.as_str())),
             }
             for (place, text) in found {
-                add(place.unwrap_or_else(|| key.clone()), text, false, None);
+                add(
+                    place.unwrap_or_else(|| key.clone()),
+                    text,
+                    false,
+                    None,
+                    false,
+                );
             }
         }
     }
@@ -841,12 +867,13 @@ fn collect_vars(doc: &Value, vars: &mut BTreeMap<String, VarAcc>) {
         let Some(map) = service.as_object() else {
             continue;
         };
+        let data = infra.contains(name);
         for (key, value) in map {
             match (key.as_str(), value) {
                 ("environment", Value::Object(env)) => {
                     for (k, v) in env {
                         if let Some(s) = v.as_str() {
-                            add(format!("{name}.{k}"), s, false, Some(k));
+                            add(format!("{name}.{k}"), s, false, Some(k), data);
                         }
                     }
                 }
@@ -854,7 +881,7 @@ fn collect_vars(doc: &Value, vars: &mut BTreeMap<String, VarAcc>) {
                     for e in list {
                         if let (Some(k), Some(s)) = (env_key(e, None), e.as_str()) {
                             let value = s.split_once('=').map_or("", |(_, v)| v);
-                            add(format!("{name}.{k}"), value, false, Some(k.as_str()));
+                            add(format!("{name}.{k}"), value, false, Some(k.as_str()), data);
                         }
                     }
                 }
@@ -865,12 +892,16 @@ fn collect_vars(doc: &Value, vars: &mut BTreeMap<String, VarAcc>) {
                                 for e in rules::build_arg_entries(args).0 {
                                     let place = format!("{name}.build.args.{}", e.name);
                                     match &e.value {
-                                        Some(text) => add(place, text, true, None),
+                                        Some(text) => add(place, text, true, None, data),
                                         // `NOM` seul : la variable du projet de
                                         // meme nom.
-                                        None if valid_name(&e.name) => {
-                                            add(place, &format!("${{{}}}", e.name), true, None)
-                                        }
+                                        None if valid_name(&e.name) => add(
+                                            place,
+                                            &format!("${{{}}}", e.name),
+                                            true,
+                                            None,
+                                            data,
+                                        ),
                                         None => {}
                                     }
                                 }
@@ -879,7 +910,7 @@ fn collect_vars(doc: &Value, vars: &mut BTreeMap<String, VarAcc>) {
                                 let mut found = Vec::new();
                                 strings(v, &mut found, None);
                                 for (_, text) in found {
-                                    add(format!("{name}.build.{other}"), text, false, None);
+                                    add(format!("{name}.build.{other}"), text, false, None, data);
                                 }
                             }
                         }
@@ -889,7 +920,7 @@ fn collect_vars(doc: &Value, vars: &mut BTreeMap<String, VarAcc>) {
                     let mut found = Vec::new();
                     strings(v, &mut found, None);
                     for (_, text) in found {
-                        add(format!("{name}.{other}"), text, false, None);
+                        add(format!("{name}.{other}"), text, false, None, data);
                     }
                 }
             }
@@ -897,9 +928,64 @@ fn collect_vars(doc: &Value, vars: &mut BTreeMap<String, VarAcc>) {
     }
 }
 
+/// Ce que le fichier sait de toutes les variables (classement).
+struct ClassCtx<'a> {
+    /// Le fichier definit un service qui garde des donnees.
+    infra_in_file: bool,
+    hints: &'a [FileHints],
+    /// Port propose pour le service expose (valeur proposee de `PORT`).
+    port: Option<u16>,
+}
+
+/// Champs de classement d'une variable : classe, format propose et sa
+/// source, usage, valeur proposee, famille d'une base.
+struct Classified {
+    class: ComposeVarClass,
+    generate: Option<api_types::projects::GenerateSpec>,
+    format_from: Option<String>,
+    purpose: Option<String>,
+    proposed: Option<String>,
+    database: bool,
+}
+
+fn classified(name: &str, used_by_infra: bool, ctx: &ClassCtx<'_>) -> Classified {
+    let facts = Facts {
+        used_by_infra,
+        infra_in_file: ctx.infra_in_file,
+    };
+    let mut out = Classified {
+        class: ComposeVarClass::Ordinary,
+        generate: None,
+        format_from: None,
+        purpose: None,
+        proposed: None,
+        database: secret_gen::database_family(name),
+    };
+    match secret_gen::classify(name, facts) {
+        Class::Generate => {
+            out.class = ComposeVarClass::Generate;
+            let (spec, from) = env_hints::resolve(name, ctx.hints, secret_gen::default_spec(name));
+            out.generate = Some(spec);
+            out.format_from = from.map(|p| shown(&p));
+        }
+        Class::Provide(purpose) => {
+            out.class = ComposeVarClass::Provide;
+            out.purpose = purpose.map(str::to_string);
+        }
+        Class::Ordinary(proposed) => {
+            out.proposed = match (name, ctx.port) {
+                ("PORT", Some(p)) => Some(p.to_string()),
+                _ => proposed.map(str::to_string),
+            };
+        }
+    }
+    out
+}
+
 fn variables(
     vars: BTreeMap<String, VarAcc>,
     env_example: &[String],
+    class_ctx: &ClassCtx<'_>,
     notices: &mut Vec<ComposeNotice>,
 ) -> (Vec<ComposeVariable>, bool) {
     let mut out: Vec<ComposeVariable> = Vec::new();
@@ -941,28 +1027,43 @@ fn variables(
         } else {
             ComposeVarToday::Applied
         };
+        let c = classified(name, acc.infra, class_ctx);
         out.push(ComposeVariable {
             settable: settable(name),
             name: name.clone(),
             need,
             today,
             forms: acc.forms.iter().copied().collect(),
-            secret,
+            // Une valeur generee est toujours un secret.
+            secret: secret || c.class == ComposeVarClass::Generate,
             build: acc.build,
             places: acc.places.clone(),
+            class: c.class,
+            generate: c.generate,
+            format_from: c.format_from,
+            purpose: c.purpose,
+            proposed: c.proposed,
+            database: c.database,
         });
     }
     for name in env_example {
         if !vars.contains_key(name) {
+            let c = classified(name, false, class_ctx);
             out.push(ComposeVariable {
                 settable: settable(name),
                 name: name.clone(),
                 need: ComposeVarNeed::Suggested,
                 today: ComposeVarToday::Applied,
                 forms: Vec::new(),
-                secret: looks_secret(name),
+                secret: looks_secret(name) || c.class == ComposeVarClass::Generate,
                 build: false,
                 places: vec![".env.example".into()],
+                class: c.class,
+                generate: c.generate,
+                format_from: c.format_from,
+                purpose: c.purpose,
+                proposed: c.proposed,
+                database: c.database,
             });
         }
     }
@@ -2363,9 +2464,23 @@ pub fn analyze(
         });
     }
 
+    let data: HashSet<&str> = detected
+        .iter()
+        .filter(|s| holds_data(s.role))
+        .map(|s| s.name.as_str())
+        .collect();
+    let has_database = detected.iter().any(|s| s.role == Role::Database);
     let mut vars: BTreeMap<String, VarAcc> = BTreeMap::new();
-    collect_vars(doc, &mut vars);
-    let (variables, vars_truncated) = variables(vars, &ctx.env_example, &mut notices);
+    collect_vars(doc, &data, &mut vars);
+    let class_ctx = ClassCtx {
+        infra_in_file: !data.is_empty(),
+        hints: &ctx.hints,
+        port: recommended.and_then(|c| c.port),
+    };
+    let (variables, vars_truncated) = variables(vars, &ctx.env_example, &class_ctx, &mut notices);
+    // Signal pour les bases managees (etape future) : variable d'une base
+    // attendue, aucun service de base dans le fichier.
+    let expects_database = !has_database && variables.iter().any(|v| v.database);
     let (build_args, args_truncated) = build_arg_list(doc);
     if notices.len() > MAX_NOTICES {
         truncated = true;
@@ -2384,6 +2499,7 @@ pub fn analyze(
         candidates,
         notices,
         build_args,
+        expects_database,
     })
 }
 
@@ -3122,5 +3238,119 @@ mod tests {
         // Aucune valeur ni defaut dans la reponse.
         let json = serde_json::to_string(&a).unwrap();
         assert!(!json.contains("prod\""), "{json}");
+    }
+
+    const C9_FILE: &str = "services:
+  app:
+    image: example.com/app_a:1
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      PORT: ${PORT:-3000}
+      JWT_SECRET: ${JWT_SECRET:?}
+      SESSION_SECRET: ${SESSION_SECRET:?}
+      RESEND_API_KEY: ${RESEND_API_KEY}
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL}
+      DATABASE_URL: postgres://app_a:${POSTGRES_PASSWORD}@db/app_a
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: app_a
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+";
+
+    /// C9 : chaque variable est classee (a generer, a fournir, ordinaire),
+    /// avec le format propose et sa source ; aucun texte du depot recopie.
+    #[test]
+    fn variables_are_classified_with_their_format() {
+        use api_types::projects::{GenerateSpec, SecretFormat};
+        let ctx = Context {
+            env_example: vec!["SESSION_SECRET".into(), "CRON_SECRET".into()],
+            hints: vec![FileHints {
+                path: ".env.example".into(),
+                facts: vec![
+                    (
+                        "JWT_SECRET".into(),
+                        env_hints::Fact::Kind(SecretFormat::Hex),
+                    ),
+                    ("JWT_SECRET".into(), env_hints::Fact::Bytes(32)),
+                ],
+            }],
+            ..Context::default()
+        };
+        let a = analyze_text(C9_FILE, "compose.yaml", &ctx).unwrap();
+
+        let jwt = var(&a, "JWT_SECRET");
+        assert_eq!(jwt.class, ComposeVarClass::Generate);
+        assert_eq!(
+            jwt.generate,
+            Some(GenerateSpec {
+                kind: SecretFormat::Hex,
+                length: 32
+            })
+        );
+        assert_eq!(jwt.format_from.as_deref(), Some(".env.example"));
+        assert!(jwt.secret);
+
+        let session = var(&a, "SESSION_SECRET");
+        assert_eq!(session.class, ComposeVarClass::Generate);
+        assert_eq!(
+            session.generate,
+            Some(GenerateSpec {
+                kind: SecretFormat::Base64url,
+                length: 32
+            })
+        );
+        assert_eq!(session.format_from, None);
+
+        // Mot de passe de la base du fichier : alphanumerique (place dans une
+        // URL), famille d'une base.
+        let pw = var(&a, "POSTGRES_PASSWORD");
+        assert_eq!(pw.class, ComposeVarClass::Generate);
+        assert_eq!(
+            pw.generate,
+            Some(GenerateSpec {
+                kind: SecretFormat::Alnum,
+                length: 32
+            })
+        );
+        assert!(pw.database);
+
+        let resend = var(&a, "RESEND_API_KEY");
+        assert_eq!(resend.class, ComposeVarClass::Provide);
+        assert_eq!(resend.generate, None);
+        assert!(
+            resend
+                .purpose
+                .as_deref()
+                .is_some_and(|p| p.contains("Resend"))
+        );
+
+        let node = var(&a, "NODE_ENV");
+        assert_eq!(node.class, ComposeVarClass::Ordinary);
+        assert_eq!(node.proposed.as_deref(), Some("production"));
+        assert_eq!(var(&a, "PORT").proposed.as_deref(), Some("3000"));
+        assert_eq!(
+            var(&a, "NEXT_PUBLIC_API_URL").class,
+            ComposeVarClass::Ordinary
+        );
+        // Proposee par .env.example seulement : classee aussi.
+        assert_eq!(var(&a, "CRON_SECRET").class, ComposeVarClass::Generate);
+        // Base dans le fichier : pas de base externe attendue.
+        assert!(!a.expects_database);
+
+        // Sans service de base : DATABASE_URL attendue, base externe.
+        let text = "services:
+  app:
+    image: example.com/app_a:1
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+";
+        let a = analyze_text(text, "compose.yaml", &Context::default()).unwrap();
+        assert!(a.expects_database);
+        assert_eq!(var(&a, "DATABASE_URL").class, ComposeVarClass::Provide);
+        assert!(var(&a, "DATABASE_URL").database);
+        // Mot de passe d'une base hors du fichier : a fournir.
+        assert_eq!(var(&a, "POSTGRES_PASSWORD").class, ComposeVarClass::Provide);
     }
 }

@@ -118,15 +118,19 @@ const PROD_SERVICES: ComposeServices = {
 
 type ComposeAnalysis = components["schemas"]["ComposeAnalysis"];
 
+/** Champs C9 d'une variable ordinaire sans valeur proposée. */
+export const ORDINARY = { class: "ordinary", generate: null, format_from: null, purpose: null, proposed: null, database: false } as const satisfies Partial<components["schemas"]["ComposeVariable"]>;
+
 /** Analyse du fichier de reference : noms de variables seulement, jamais de valeur. */
 export const REFERENCE_ANALYSIS: ComposeAnalysis = {
   variables: [
-    { name: "POSTGRES_PASSWORD", need: "required", forms: ["required_non_empty"], secret: true, build: false, places: ["postgres.environment", "app.environment"], settable: true, today: "fails" },
-    { name: "APP_DOMAIN", need: "required", forms: ["required"], secret: false, build: false, places: ["app.labels"], settable: true, today: "fails" },
-    { name: "SMTP_HOST", need: "empty", forms: ["bare"], secret: false, build: false, places: ["app.environment"], settable: true, today: "applied" },
-    { name: "LOG_LEVEL", need: "default", forms: ["default"], secret: false, build: false, places: ["app.command"], settable: true, today: "not_applied" },
-    { name: "SENTRY_DSN", need: "suggested", forms: [], secret: false, build: false, places: [".env.example"], settable: true, today: "applied" },
+    { name: "POSTGRES_PASSWORD", need: "required", forms: ["required_non_empty"], secret: true, build: false, places: ["postgres.environment", "app.environment"], settable: true, today: "fails", class: "generate", generate: { kind: "alnum", length: 32 }, format_from: null, purpose: null, proposed: null, database: true },
+    { name: "APP_DOMAIN", need: "required", forms: ["required"], secret: false, build: false, places: ["app.labels"], settable: true, today: "fails", ...ORDINARY },
+    { name: "SMTP_HOST", need: "empty", forms: ["bare"], secret: false, build: false, places: ["app.environment"], settable: true, today: "applied", ...ORDINARY },
+    { name: "LOG_LEVEL", need: "default", forms: ["default"], secret: false, build: false, places: ["app.command"], settable: true, today: "not_applied", ...ORDINARY, proposed: "info" },
+    { name: "SENTRY_DSN", need: "suggested", forms: [], secret: false, build: false, places: [".env.example"], settable: true, today: "applied", ...ORDINARY, class: "provide", purpose: "Suivi des erreurs (Sentry)" },
   ],
+  expects_database: false,
   env_files: [{ path: ".env", required: false, services: ["app"], present: false }],
   build_targets: [{ service: "app", target: "runner", dockerfile: "Dockerfile", found: true, stages: ["deps", "builder", "runner"] }],
   points: [

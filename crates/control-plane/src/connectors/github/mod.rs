@@ -17,6 +17,7 @@ pub mod app;
 pub mod cache;
 pub mod compose_analysis;
 pub mod detect;
+pub mod env_hints;
 pub mod installations;
 pub mod manifest;
 pub mod scan;

@@ -21,8 +21,11 @@
 //!   (jamais un `.env` ni un autre fichier du depot), 256 Kio au plus.
 //!   L'analyse (`compose-analysis`) lit en plus l'arbre du commit, les
 //!   Dockerfiles presents des services construits (nom contenant
-//!   `dockerfile`, 128 Kio, 4 au plus) et `.env.example` (64 Kio, noms
-//!   seulement) ; jamais `.env`.
+//!   `dockerfile`, 128 Kio, 4 au plus), `.env.example` (64 Kio, noms et
+//!   indices de format seulement) et, pour les indices de format des secrets
+//!   (C9), au plus 6 fichiers presents dans l'arbre et choisis par nom
+//!   (`.env.sample`, `src/env.ts`, `config/*.ts`, `settings.py`…, 64 Kio
+//!   chacun, 256 Kio en tout, faits seulement) ; jamais `.env`.
 //! - La reponse ne porte que des noms de services et des indices (voir
 //!   `detect` et `compose_analysis`) : jamais le contenu du fichier ni une
 //!   valeur de variable.
@@ -48,6 +51,7 @@ use super::app::{FileContent, GithubError};
 use super::cache::{AnalysisOutcome, ServicesOutcome};
 use super::compose_analysis;
 use super::detect::{self, FileKind, ParseError, Role};
+use super::env_hints;
 use super::{load, not_connected};
 use crate::auth::internal;
 use crate::authz::{Require, lvl, res};
@@ -553,8 +557,35 @@ async fn analysis_of(
         )
         .await?
     {
-        // Noms seulement : le contenu (valeurs d'exemple) est oublie ici.
+        // Noms et indices de format seulement : le contenu (valeurs
+        // d'exemple) est oublie ici.
         ctx.env_example = compose_analysis::env_example_names(&text);
+        ctx.hints.push(env_hints::FileHints {
+            facts: env_hints::env_example_facts(&text),
+            path: example,
+        });
+    }
+    // Indices de format des secrets (C9) : quelques fichiers choisis par nom
+    // dans l'arbre, bornes en nombre et en taille ; faits seulement.
+    let mut budget = env_hints::MAX_HINT_TOTAL_BYTES;
+    for hint in env_hints::hint_paths(&tree, path) {
+        if budget == 0 {
+            break;
+        }
+        let max = budget.min(env_hints::MAX_HINT_FILE_BYTES);
+        let Some(text) = optional_text(state, repository, &hint, sha, token, max).await? else {
+            continue;
+        };
+        budget = budget.saturating_sub(text.len() as u64);
+        let facts = if env_hints::is_env_template(&hint) {
+            env_hints::env_example_facts(&text)
+        } else {
+            env_hints::schema_facts(&text)
+        };
+        drop(text);
+        if !facts.is_empty() {
+            ctx.hints.push(env_hints::FileHints { path: hint, facts });
+        }
     }
     ctx.tree = Some(tree);
     let compose_path = path.to_string();

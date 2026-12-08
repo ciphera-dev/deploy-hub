@@ -6,7 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vite
 
 import { ToastProvider } from "@/design-system";
 import { setCsrfToken } from "@/lib/api/csrf";
-import { COMPOSE_FILES, composeServices, GITHUB_BRANCHES, GITHUB_REPOS, REFERENCE_ANALYSIS } from "@/mocks/fixtures/github";
+import { COMPOSE_FILES, composeServices, GITHUB_BRANCHES, GITHUB_REPOS, ORDINARY, REFERENCE_ANALYSIS } from "@/mocks/fixtures/github";
 import { DEPLOYMENTS, queuedDeployment } from "@/mocks/fixtures/deployments";
 import { PROJECT_SUMMARIES, projectDetail } from "@/mocks/fixtures/projects";
 
@@ -519,6 +519,8 @@ it("analyse : variables obligatoires en tête, création bloquée tant qu'il en 
   analysisReply = () => HttpResponse.json(REFERENCE_ANALYSIS);
   await importAndCompose();
   const fields = await screen.findByRole("region", { name: "Variables à renseigner" });
+  // Base existante : rien n'est généré, le mot de passe se saisit.
+  fireEvent.click(within(fields).getByRole("radio", { name: /Connecter à l'existant/ }));
   const names = within(fields).getAllByText(/^[A-Z][A-Z0-9_]*$/).map((n) => n.textContent);
   // Obligatoires, sans défaut, proposées par .env.example, puis (repliées) celles qui ont un défaut.
   expect(names).toEqual(["POSTGRES_PASSWORD", "APP_DOMAIN", "SMTP_HOST", "SENTRY_DSN", "LOG_LEVEL"]);
@@ -548,10 +550,10 @@ it("analyse : variables obligatoires en tête, création bloquée tant qu'il en 
     source: { type: "git", repository: "acme/web", branch: "main" },
     build: { kind: "compose", path: "docker-compose.yml", service: "app" },
     internal_port: 8080,
-    // Variables facultatives vides : non envoyées.
+    // Variables facultatives vides : non envoyées ; aucune valeur proposée hors « Projet neuf ».
     variables: [
-      { key: "POSTGRES_PASSWORD", value: "s3cret-value", secret: true },
-      { key: "APP_DOMAIN", value: "app.acme.dev", secret: false },
+      { key: "POSTGRES_PASSWORD", value: "s3cret-value", secret: true, mode: "provide" },
+      { key: "APP_DOMAIN", value: "app.acme.dev", secret: false, mode: "provide" },
     ],
   });
   await waitFor(() => expect(deployPosts).toHaveLength(1));
@@ -581,7 +583,7 @@ it("analyse : variable obligatoire au nom non accepté, l'échec est annoncé", 
   analysisReply = () =>
     HttpResponse.json({
       ...REFERENCE_ANALYSIS,
-      variables: [{ name: "db_pass", need: "required", forms: ["required"], secret: true, build: false, places: ["db.environment"], settable: false, today: "fails" }],
+      variables: [{ name: "db_pass", need: "required", forms: ["required"], secret: true, build: false, places: ["db.environment"], settable: false, today: "fails", ...ORDINARY }],
     });
   await importAndCompose();
   const fields = await screen.findByRole("region", { name: "Variables à renseigner" });
@@ -623,8 +625,8 @@ it("détection : la liste est nommée par son libellé et décrite par sa note",
 const BUILD_ARGS_ANALYSIS = {
   ...REFERENCE_ANALYSIS,
   variables: [
-    { name: "API_TOKEN", need: "required", forms: ["required"], secret: true, build: true, places: ["web.build.args"], settable: true, today: "applied" },
-    { name: "NEXT_PUBLIC_SITE_URL", need: "default", forms: ["default"], secret: false, build: true, places: ["web.build.args"], settable: true, today: "applied" },
+    { name: "API_TOKEN", need: "required", forms: ["required"], secret: true, build: true, places: ["web.build.args"], settable: true, today: "applied", ...ORDINARY, class: "provide" },
+    { name: "NEXT_PUBLIC_SITE_URL", need: "default", forms: ["default"], secret: false, build: true, places: ["web.build.args"], settable: true, today: "applied", ...ORDINARY },
   ],
   points: [
     { location: "web.build.args.API_TOKEN", construction: "build.args", action: "confirm", today: null, reason: "Valeur secrète figée dans l'image si elle vient d'une variable secrète.", alternative: "Variable d'exécution du service." },
@@ -675,14 +677,14 @@ it("arguments de build : valeur secrète, case « Figer » décochée par défau
   await clickCreate();
   await waitFor(() => expect(posts).toHaveLength(1));
   expect(posts[0].body.build_arg_confirmations).toEqual([{ arg: "API_TOKEN", variable: "API_TOKEN" }]);
-  expect(posts[0].body.variables).toEqual([{ key: "API_TOKEN", value: "xxxxxxxx", secret: true }]);
+  expect(posts[0].body.variables).toEqual([{ key: "API_TOKEN", value: "xxxxxxxx", secret: true, mode: "provide" }]);
 });
 
 it("arguments de build : un argument fait de deux secrets, une case par variable, seule la cochée est envoyée", async () => {
   analysisReply = () =>
     HttpResponse.json({
       ...BUILD_ARGS_ANALYSIS,
-      variables: [...BUILD_ARGS_ANALYSIS.variables, { name: "API_SECRET", need: "required", forms: ["required"], secret: true, build: true, places: ["web.build.args"], settable: true, today: "applied" }],
+      variables: [...BUILD_ARGS_ANALYSIS.variables, { name: "API_SECRET", need: "required", forms: ["required"], secret: true, build: true, places: ["web.build.args"], settable: true, today: "applied", ...ORDINARY, class: "provide" }],
       build_args: [{ service: "web", name: "AUTH", source: "composed", variables: ["API_TOKEN", "API_SECRET"], has_default: false, required: true, secret: true }],
     });
   await importAndCompose();
@@ -708,4 +710,124 @@ it("arguments de build : variable rendue non secrète, plus de case ni de confir
   await clickCreate();
   await waitFor(() => expect(posts).toHaveLength(1));
   expect(posts[0].body).not.toHaveProperty("build_arg_confirmations");
+});
+
+/** Fichier d'une application neuve : secrets internes, clé tierce et valeur ordinaire. */
+const C9_ANALYSIS = {
+  ...REFERENCE_ANALYSIS,
+  points: REFERENCE_ANALYSIS.points.filter((p) => p.action === "kept"),
+  variables: [
+    { name: "JWT_SECRET", need: "required", forms: ["required"], secret: true, build: false, places: ["app.environment"], settable: true, today: "applied", ...ORDINARY, class: "generate", generate: { kind: "hex", length: 32 }, format_from: ".env.example" },
+    { name: "POSTGRES_PASSWORD", need: "required", forms: ["required"], secret: true, build: false, places: ["db.environment", "app.environment"], settable: true, today: "applied", ...ORDINARY, class: "generate", generate: { kind: "alnum", length: 32 }, database: true },
+    { name: "RESEND_API_KEY", need: "required", forms: ["required"], secret: true, build: false, places: ["app.environment"], settable: true, today: "applied", ...ORDINARY, class: "provide", purpose: "Envoi d'e-mails (Resend)" },
+    { name: "NODE_ENV", need: "empty", forms: ["bare"], secret: false, build: false, places: ["app.environment"], settable: true, today: "applied", ...ORDINARY, proposed: "production" },
+    { name: "STRIPE_SECRET_KEY", need: "suggested", forms: [], secret: true, build: false, places: [".env.example"], settable: true, today: "applied", ...ORDINARY, class: "provide", purpose: "Paiements (Stripe)" },
+  ],
+} satisfies typeof REFERENCE_ANALYSIS;
+
+it("secrets générés : « Projet neuf » par défaut, Ciphera génère les secrets internes sans jamais en recevoir la valeur", async () => {
+  analysisReply = () => HttpResponse.json(C9_ANALYSIS);
+  await importAndCompose();
+  const fields = await screen.findByRole("region", { name: "Variables à renseigner" });
+  expect(within(fields).getByRole("radio", { name: /Projet neuf/ })).toBeChecked();
+  // Secrets internes : pas de champ, le format seulement.
+  expect(screen.queryByLabelText("JWT_SECRET")).not.toBeInTheDocument();
+  expect(within(fields).getByText("Sera générée par Ciphera (64 caractères hex, d'après .env.example)")).toBeInTheDocument();
+  expect(within(fields).getByText("Sera générée par Ciphera (32 caractères alphanumériques)")).toBeInTheDocument();
+  expect(within(fields).getByRole("switch", { name: "Générer JWT_SECRET" })).toBeChecked();
+  // Clé tierce : à fournir, avec son usage, jamais générée.
+  expect(within(fields).getAllByText("À fournir")).toHaveLength(2);
+  expect(within(fields).getByText("Envoi d'e-mails (Resend)")).toBeInTheDocument();
+  expect(within(fields).queryByRole("switch", { name: "Générer RESEND_API_KEY" })).not.toBeInTheDocument();
+  expect((screen.getByLabelText("RESEND_API_KEY") as HTMLInputElement).value).toBe("");
+  // Valeur ordinaire proposée.
+  expect(within(fields).getByText("Proposée : production (envoyée si le champ reste vide)")).toBeInTheDocument();
+  // Seule la clé tierce manque.
+  expect(screen.getByText("Variables obligatoires à renseigner : RESEND_API_KEY.")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Créer le projet" })).toBeDisabled();
+  fireEvent.change(screen.getByLabelText("RESEND_API_KEY"), { target: { value: "xxxxxxxx" } });
+  await clickCreate();
+  await waitFor(() => expect(posts).toHaveLength(1));
+  // Aucune valeur générée côté navigateur ; la clé tierce facultative vide n'est pas envoyée.
+  expect(posts[0].body.variables).toEqual([
+    { key: "JWT_SECRET", value: "", secret: true, mode: "generate", generate: { kind: "hex", length: 32 } },
+    { key: "POSTGRES_PASSWORD", value: "", secret: true, mode: "generate", generate: { kind: "alnum", length: 32 } },
+    { key: "RESEND_API_KEY", value: "xxxxxxxx", secret: true, mode: "provide" },
+    { key: "NODE_ENV", value: "production", secret: false, mode: "default" },
+  ]);
+});
+
+it("secrets générés : « Connecter à l'existant », rien n'est généré ni proposé", async () => {
+  analysisReply = () => HttpResponse.json(C9_ANALYSIS);
+  await importAndCompose();
+  const fields = await screen.findByRole("region", { name: "Variables à renseigner" });
+  fireEvent.click(within(fields).getByRole("radio", { name: /Connecter à l'existant/ }));
+  expect(within(fields).queryByText(/Sera générée par Ciphera/)).not.toBeInTheDocument();
+  expect(within(fields).getByRole("switch", { name: "Générer JWT_SECRET" })).not.toBeChecked();
+  expect(screen.getByLabelText("JWT_SECRET")).toHaveAttribute("type", "password");
+  expect(screen.getByText("Variables obligatoires à renseigner : JWT_SECRET, POSTGRES_PASSWORD, RESEND_API_KEY.")).toBeInTheDocument();
+  for (const n of ["JWT_SECRET", "POSTGRES_PASSWORD", "RESEND_API_KEY"]) fireEvent.change(screen.getByLabelText(n), { target: { value: "xxxxxxxx" } });
+  await clickCreate();
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0].body.variables).toEqual([
+    { key: "JWT_SECRET", value: "xxxxxxxx", secret: true, mode: "provide" },
+    { key: "POSTGRES_PASSWORD", value: "xxxxxxxx", secret: true, mode: "provide" },
+    { key: "RESEND_API_KEY", value: "xxxxxxxx", secret: true, mode: "provide" },
+  ]);
+});
+
+it("secrets générés : le choix se change variable par variable", async () => {
+  analysisReply = () => HttpResponse.json(C9_ANALYSIS);
+  await importAndCompose();
+  const fields = await screen.findByRole("region", { name: "Variables à renseigner" });
+  // Projet neuf, mais mot de passe de base existant saisi à la main.
+  fireEvent.click(within(fields).getByRole("switch", { name: "Générer POSTGRES_PASSWORD" }));
+  expect(screen.getByText("Variables obligatoires à renseigner : POSTGRES_PASSWORD, RESEND_API_KEY.")).toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText("POSTGRES_PASSWORD"), { target: { value: "xxxxxxxx" } });
+  fireEvent.change(screen.getByLabelText("RESEND_API_KEY"), { target: { value: "xxxxxxxx" } });
+  await clickCreate();
+  await waitFor(() => expect(posts).toHaveLength(1));
+  const sent = posts[0].body.variables as { key: string; mode: string }[];
+  expect(sent.map((v) => [v.key, v.mode])).toEqual([
+    ["JWT_SECRET", "generate"],
+    ["POSTGRES_PASSWORD", "provide"],
+    ["RESEND_API_KEY", "provide"],
+    ["NODE_ENV", "default"],
+  ]);
+});
+
+it("secrets générés : à l'existant, un secret peut quand même être généré", async () => {
+  analysisReply = () => HttpResponse.json(C9_ANALYSIS);
+  await importAndCompose();
+  const fields = await screen.findByRole("region", { name: "Variables à renseigner" });
+  fireEvent.click(within(fields).getByRole("radio", { name: /Connecter à l'existant/ }));
+  fireEvent.click(within(fields).getByRole("switch", { name: "Générer JWT_SECRET" }));
+  expect(within(fields).getByText("Sera générée par Ciphera (64 caractères hex, d'après .env.example)")).toBeInTheDocument();
+  expect(screen.getByText("Variables obligatoires à renseigner : POSTGRES_PASSWORD, RESEND_API_KEY.")).toBeInTheDocument();
+});
+
+it("secrets générés : textes honnêtes, la valeur n'est jamais affichée", async () => {
+  analysisReply = () => HttpResponse.json(C9_ANALYSIS);
+  await importAndCompose();
+  const fields = await screen.findByRole("region", { name: "Variables à renseigner" });
+  expect(within(fields).getByText(/Ciphera génère les secrets internes sur le serveur/)).toBeInTheDocument();
+  expect(fields).toHaveTextContent("Une valeur générée est enregistrée comme secret et n'est jamais réaffichée");
+  expect(within(fields).getByText(/Les clés de services tiers ne sont jamais inventées/)).toBeInTheDocument();
+});
+
+it("secrets générés : un secret généré passé en argument de build demande la case « Figer »", async () => {
+  analysisReply = () =>
+    HttpResponse.json({
+      ...C9_ANALYSIS,
+      variables: C9_ANALYSIS.variables.map((v) => (v.name === "JWT_SECRET" ? { ...v, build: true } : v)),
+      build_args: [{ service: "app", name: "JWT_SECRET", source: "variable", variables: ["JWT_SECRET"], has_default: false, required: true, secret: true }],
+    });
+  await importAndCompose();
+  const args = await screen.findByRole("region", { name: "Arguments de build" });
+  const box = within(args).getByRole("checkbox", { name: /valeur de la variable secrète JWT_SECRET/ });
+  fireEvent.click(box);
+  fireEvent.change(screen.getByLabelText("RESEND_API_KEY"), { target: { value: "xxxxxxxx" } });
+  await clickCreate();
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0].body.build_arg_confirmations).toEqual([{ arg: "JWT_SECRET", variable: "JWT_SECRET" }]);
 });

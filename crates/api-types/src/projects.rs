@@ -118,10 +118,20 @@ pub struct NewBuildArgConfirmation {
 pub struct NewProjectVariable {
     /// `^[A-Z_][A-Z0-9_]{0,127}$`.
     pub key: String,
-    /// 32 Kio au plus ; obligatoire pour un secret.
+    /// 32 Kio au plus ; obligatoire pour un secret saisi. Vide (ou absente)
+    /// pour `generate` : le client n'envoie jamais de valeur generee.
+    #[serde(default)]
     #[schema(value_type = String, format = Password)]
     pub value: zeroize::Zeroizing<String>,
+    /// Toujours vrai pour `generate`.
     pub secret: bool,
+    /// Origine de la valeur ; `provide` par defaut.
+    #[serde(default)]
+    pub mode: VariableMode,
+    /// Format de la valeur a generer : obligatoire pour `generate`, interdit
+    /// sinon.
+    #[serde(default)]
+    pub generate: Option<GenerateSpec>,
 }
 
 impl std::fmt::Debug for NewProjectVariable {
@@ -130,8 +140,51 @@ impl std::fmt::Debug for NewProjectVariable {
             .field("key", &self.key)
             .field("value", &"***")
             .field("secret", &self.secret)
+            .field("mode", &self.mode)
+            .field("generate", &self.generate)
             .finish()
     }
+}
+
+/// Origine de la valeur d'une variable ecrite a la creation du projet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum VariableMode {
+    /// Generee par le serveur (CSPRNG) selon `generate`, enregistree comme
+    /// secret ; refusee pour une cle d'un service externe.
+    Generate,
+    /// Saisie par l'utilisateur. Vide : rien n'est enregistre (ni genere).
+    #[default]
+    Provide,
+    /// Valeur par defaut proposee par l'assistant (eventuellement modifiee).
+    /// Vide : rien n'est enregistre.
+    Default,
+}
+
+/// Alphabet d'une valeur generee.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SecretFormat {
+    /// `0-9a-f`.
+    Hex,
+    /// Base64 standard, avec remplissage `=`.
+    Base64,
+    /// Base64 pour URL (`-`, `_`), sans remplissage.
+    Base64url,
+    /// UUID v4 (36 caracteres).
+    Uuid,
+    /// `A-Za-z0-9` (mots de passe places dans une URL).
+    Alnum,
+}
+
+/// Format d'une valeur generee par Ciphera.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GenerateSpec {
+    pub kind: SecretFormat,
+    /// `hex`, `base64`, `base64url` : octets aleatoires encodes (16 a 256) ;
+    /// `alnum` : caracteres (16 a 256) ; `uuid` : 16 (octets d'un UUID v4).
+    pub length: u16,
 }
 
 /// Corps de `PATCH /api/projects/{id}` : seuls les champs presents changent.

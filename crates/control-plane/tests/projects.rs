@@ -243,6 +243,231 @@ async fn create_project_variables_and_port_are_validated() {
     assert_eq!(n, 0);
 }
 
+/// Variables de l'environnement `production` du projet, secrets dechiffres.
+async fn resolved(state: &AppState, project: &str) -> Vec<(String, String)> {
+    use control_plane::domain::variables;
+    let project = Uuid::parse_str(project).unwrap();
+    let env: Uuid = sqlx::query_scalar(
+        "SELECT id FROM environments WHERE project_id = $1 AND name = 'production'",
+    )
+    .bind(project)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    let mut conn = state.db.acquire().await.unwrap();
+    variables::resolve_env(&mut conn, &state.secrets, project, env, "production")
+        .await
+        .unwrap()
+        .iter()
+        .map(|v| (v.key.clone(), v.value.expose().to_string()))
+        .collect()
+}
+
+/// C9 : « Projet neuf ». Les secrets demandes en `generate` sont generes par
+/// le serveur au format demande, enregistres en secret, jamais renvoyes ni
+/// audites en clair ; une variable `provide` laissee vide n'est ni generee
+/// ni enregistree.
+#[tokio::test]
+async fn create_project_generates_secret_variables() {
+    let (state, _pg) = common::state().await;
+    let dev = login(&state, "developer").await;
+    let mut body = compose_project("app-a");
+    body["variables"] = json!([
+        { "key": "JWT_SECRET", "secret": true, "mode": "generate",
+          "generate": { "kind": "hex", "length": 32 } },
+        { "key": "POSTGRES_PASSWORD", "secret": true, "mode": "generate",
+          "generate": { "kind": "alnum", "length": 40 } },
+        { "key": "INSTANCE_ID", "secret": true, "mode": "generate",
+          "generate": { "kind": "uuid", "length": 16 } },
+        { "key": "SESSION_SECRET", "secret": true, "mode": "generate",
+          "generate": { "kind": "base64url", "length": 32 } },
+        { "key": "NODE_ENV", "value": "production", "secret": false, "mode": "default" },
+        { "key": "RESEND_API_KEY", "value": "", "secret": false, "mode": "provide" }
+    ]);
+    // Secret genere utilise par un argument de build : confirmation encore
+    // demandee (et acceptee).
+    body["build_arg_confirmations"] = json!([{ "arg": "JWT_SECRET", "variable": "JWT_SECRET" }]);
+    let r = send(&state, &dev, "POST", "/api/projects", Some(body)).await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+    let id = r.json()["id"].as_str().unwrap().to_string();
+
+    let vars = resolved(&state, &id).await;
+    let get = |k: &str| {
+        vars.iter()
+            .find(|(key, _)| key == k)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| panic!("{k} absente"))
+    };
+    let jwt = get("JWT_SECRET");
+    assert_eq!(jwt.len(), 64);
+    assert!(
+        jwt.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    );
+    let pw = get("POSTGRES_PASSWORD");
+    assert_eq!(pw.len(), 40);
+    assert!(pw.bytes().all(|b| b.is_ascii_alphanumeric()));
+    let instance = get("INSTANCE_ID");
+    assert_eq!(Uuid::parse_str(&instance).unwrap().get_version_num(), 4);
+    let session = get("SESSION_SECRET");
+    assert_eq!(session.len(), 43);
+    assert_eq!(get("NODE_ENV"), "production");
+    // `provide` laissee vide : ni generee ni enregistree.
+    assert!(vars.iter().all(|(k, _)| k != "RESEND_API_KEY"), "{vars:?}");
+
+    let generated = [&jwt, &pw, &instance, &session];
+    // Jamais dans la reponse de creation…
+    for v in generated {
+        assert!(!r.raw.contains(v.as_str()));
+    }
+    // …ni dans la liste des variables (secrets, sans valeur)…
+    let list = send(
+        &state,
+        &dev,
+        "GET",
+        &format!("/api/projects/{id}/variables"),
+        None,
+    )
+    .await;
+    assert_eq!(list.status, 200, "{}", list.raw);
+    for k in [
+        "JWT_SECRET",
+        "POSTGRES_PASSWORD",
+        "INSTANCE_ID",
+        "SESSION_SECRET",
+    ] {
+        let row = list
+            .json()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["key"] == k)
+            .cloned()
+            .unwrap();
+        assert_eq!(row["secret"], true, "{k}");
+        assert_eq!(row["value"], Value::Null, "{k}");
+    }
+    for v in generated {
+        assert!(!list.raw.contains(v.as_str()));
+    }
+    // …ni dans l'audit, qui nomme les variables generees.
+    let audit: Vec<String> =
+        sqlx::query_scalar("SELECT detail::text FROM audit_events WHERE action = 'variable.bulk'")
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(audit.len(), 1, "{audit:?}");
+    for v in generated {
+        assert!(!audit[0].contains(v.as_str()), "{audit:?}");
+    }
+    let detail: Value = serde_json::from_str(&audit[0]).unwrap();
+    assert_eq!(
+        detail["generated"],
+        json!([
+            "JWT_SECRET",
+            "POSTGRES_PASSWORD",
+            "INSTANCE_ID",
+            "SESSION_SECRET"
+        ])
+    );
+    let confirmed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM build_arg_confirmations c JOIN environments e ON e.id = c.environment_id \
+         WHERE e.project_id = $1::uuid AND c.arg = 'JWT_SECRET'",
+    )
+    .bind(&id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(confirmed, 1);
+
+    // Deux projets : deux tirages differents.
+    let mut body = compose_project("app-b");
+    body["variables"] = json!([
+        { "key": "JWT_SECRET", "secret": true, "mode": "generate",
+          "generate": { "kind": "hex", "length": 32 } }
+    ]);
+    let r = send(&state, &dev, "POST", "/api/projects", Some(body)).await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+    let other = resolved(&state, r.json()["id"].as_str().unwrap()).await;
+    assert_ne!(other[0].1, jwt);
+}
+
+/// C9 : le format demande est borne, le client n'envoie jamais de valeur
+/// generee, et une cle d'un service externe n'est jamais generee.
+#[tokio::test]
+async fn generated_variables_are_validated() {
+    let (state, _pg) = common::state().await;
+    let dev = login(&state, "developer").await;
+    let one = |key: &str, spec: Value| json!([{ "key": key, "secret": true, "mode": "generate", "generate": spec }]);
+    for (why, variables) in [
+        (
+            "longueur trop courte",
+            one("JWT_SECRET", json!({ "kind": "hex", "length": 8 })),
+        ),
+        (
+            "longueur trop longue",
+            one("JWT_SECRET", json!({ "kind": "base64", "length": 300 })),
+        ),
+        (
+            "uuid de 32 octets",
+            one("JWT_SECRET", json!({ "kind": "uuid", "length": 32 })),
+        ),
+        (
+            "genre inconnu",
+            one("JWT_SECRET", json!({ "kind": "base32", "length": 32 })),
+        ),
+        (
+            "cle d'un service externe",
+            one("RESEND_API_KEY", json!({ "kind": "hex", "length": 32 })),
+        ),
+        (
+            "client OAuth",
+            one(
+                "GOOGLE_CLIENT_SECRET",
+                json!({ "kind": "hex", "length": 32 }),
+            ),
+        ),
+        (
+            "sans format",
+            json!([{ "key": "JWT_SECRET", "secret": true, "mode": "generate" }]),
+        ),
+        (
+            "valeur envoyee par le client",
+            json!([{ "key": "JWT_SECRET", "value": "xxxxxxxxxxxxxxxxxxxxxxxx", "secret": true,
+                     "mode": "generate", "generate": { "kind": "hex", "length": 32 } }]),
+        ),
+        (
+            "generee mais pas secrete",
+            json!([{ "key": "JWT_SECRET", "secret": false, "mode": "generate",
+                     "generate": { "kind": "hex", "length": 32 } }]),
+        ),
+        (
+            "format sans generation",
+            json!([{ "key": "JWT_SECRET", "value": "x", "secret": true, "mode": "provide",
+                     "generate": { "kind": "hex", "length": 32 } }]),
+        ),
+        (
+            "secret a fournir laisse vide",
+            json!([{ "key": "STRIPE_SECRET_KEY", "value": "", "secret": true, "mode": "provide" }]),
+        ),
+    ] {
+        let mut body = compose_project("refuse");
+        body["variables"] = variables;
+        let r = send(&state, &dev, "POST", "/api/projects", Some(body)).await;
+        assert_eq!(r.status, 422, "{why} : {}", r.raw);
+    }
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM projects")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+    let vars: i64 = sqlx::query_scalar("SELECT count(*) FROM project_variables")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(vars, 0);
+}
+
 #[tokio::test]
 async fn create_project_for_each_build_and_image_source() {
     let (state, _pg) = common::state().await;

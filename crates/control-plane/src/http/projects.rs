@@ -15,6 +15,7 @@ use std::collections::HashSet;
 
 use api_types::projects::{
     Build, NewBuildArgConfirmation, NewProject, NewProjectVariable, Source, UpdateProject,
+    VariableMode,
 };
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -35,8 +36,10 @@ use crate::domain::build_args;
 use crate::domain::deployments::orchestrator;
 use crate::domain::projects::store::{self, Draft, PRODUCTION, StoreError};
 use crate::domain::projects::validate;
+use crate::domain::secret_gen;
 use crate::domain::variables::{self as vars, VarError, Wanted};
 use crate::state::AppState;
+use zeroize::Zeroizing;
 
 /// Corps au plus (variables de la creation comprises).
 const MAX_BODY: usize = 1024 * 1024;
@@ -152,12 +155,50 @@ fn valid_extras(port: Option<u16>, variables: &[NewProjectVariable]) -> Result<(
         if !seen.insert(v.key.as_str()) {
             return Err(invalid(&format!("Variable {} en double.", v.key)));
         }
-        if v.secret && v.value.is_empty() {
-            return Err(invalid(&format!(
-                "Valeur requise pour le secret {}.",
-                v.key
-            )));
+        match v.mode {
+            VariableMode::Generate => valid_generated(v)?,
+            VariableMode::Provide | VariableMode::Default => {
+                if v.generate.is_some() {
+                    return Err(invalid(&format!(
+                        "Format de génération donné pour {} sans le mode « generate ».",
+                        v.key
+                    )));
+                }
+                if v.secret && v.value.is_empty() {
+                    return Err(invalid(&format!(
+                        "Valeur requise pour le secret {}.",
+                        v.key
+                    )));
+                }
+            }
         }
+    }
+    Ok(())
+}
+
+/// Variable a generer : format borne, aucune valeur envoyee par le client,
+/// secrete, et jamais la cle d'un service externe (Ciphera ne l'invente
+/// pas, quel que soit le mode choisi dans l'assistant).
+fn valid_generated(v: &NewProjectVariable) -> Result<(), ApiError> {
+    let key = &v.key;
+    let Some(spec) = v.generate else {
+        return Err(invalid(&format!("Format à générer manquant pour {key}.")));
+    };
+    secret_gen::check(spec).map_err(|m| invalid(&format!("{key} : {m}")))?;
+    if !v.value.is_empty() {
+        return Err(invalid(&format!(
+            "Valeur envoyée pour {key} : Ciphera génère lui-même cette valeur, n'en envoyez pas."
+        )));
+    }
+    if !v.secret {
+        return Err(invalid(&format!(
+            "Une valeur générée est toujours secrète : {key} doit être marquée secrète."
+        )));
+    }
+    if secret_gen::third_party(key).is_some() {
+        return Err(invalid(&format!(
+            "{key} est la clé d'un service externe ou une valeur que Ciphera ne peut pas inventer : saisissez-la."
+        )));
     }
     Ok(())
 }
@@ -242,6 +283,8 @@ fn var_error(e: VarError) -> ApiError {
 
 /// Ecrit les variables de l'environnement `production` du projet cree, dans
 /// la transaction de la creation (plafonds verifies, audit sans valeur).
+/// `generate` : valeur tiree ici (CSPRNG), enregistree en secret, jamais
+/// renvoyee ni journalisee ; `provide`/`default` vides : rien n'est ecrit.
 async fn write_variables(
     state: &AppState,
     tx: &mut PgConnection,
@@ -257,7 +300,22 @@ async fn write_variables(
         .await
         .map_err(|e| internal("verrou de l'environnement", e))?;
     let now = state.clock.unix_secs();
+    let mut keys: Vec<&str> = Vec::new();
+    let mut generated: Vec<&str> = Vec::new();
     for v in variables {
+        let drawn: Zeroizing<String>;
+        let value = match (v.mode, v.generate) {
+            (VariableMode::Generate, Some(spec)) => {
+                drawn = secret_gen::generate(spec)
+                    .map_err(|e| internal("generation d'un secret", e))?;
+                generated.push(&v.key);
+                drawn.as_str()
+            }
+            // Deja refuse par `valid_extras`.
+            (VariableMode::Generate, None) => return Err(invalid("Format à générer manquant.")),
+            _ if v.value.is_empty() => continue,
+            _ => v.value.as_str(),
+        };
         vars::put(
             tx,
             &state.secrets,
@@ -265,14 +323,18 @@ async fn write_variables(
             &v.key,
             None,
             Wanted {
-                value: Some(v.value.as_str()),
-                secret: v.secret,
+                value: Some(value),
+                secret: v.secret || v.mode == VariableMode::Generate,
             },
             actor,
             now,
         )
         .await
         .map_err(var_error)?;
+        keys.push(&v.key);
+    }
+    if keys.is_empty() {
+        return Ok(());
     }
     vars::check_caps(
         tx,
@@ -285,16 +347,20 @@ async fn write_variables(
     vars::touch(tx, environment, now)
         .await
         .map_err(|e| internal("environnement des variables", e))?;
-    let keys: Vec<&str> = variables.iter().map(|v| v.key.as_str()).collect();
     sqlx::query(
         "INSERT INTO audit_events (id, actor_id, action, target, detail) \
          VALUES ($1, $2, 'variable.bulk', 'project_variable', $3)",
     )
     .bind(Uuid::new_v4())
     .bind(actor)
-    .bind(
-        json!({ "project_id": project, "environment": PRODUCTION, "changed": keys, "removed": [] }),
-    )
+    .bind(json!({
+        "project_id": project,
+        "environment": PRODUCTION,
+        "changed": keys,
+        "removed": [],
+        // Noms seulement : les valeurs generees ne sortent jamais.
+        "generated": generated,
+    }))
     .execute(&mut *tx)
     .await
     .map_err(|e| internal("audit des variables", e))?;

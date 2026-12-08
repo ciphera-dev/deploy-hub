@@ -2161,6 +2161,12 @@ export interface components {
             build_targets: components["schemas"]["ComposeBuildTarget"][];
             candidates: components["schemas"]["ComposeCandidate"][];
             env_files: components["schemas"]["ComposeEnvFile"][];
+            /**
+             * @description Une variable de la famille d'une base (`database`) est attendue et le
+             *     fichier ne definit aucun service de base : l'application attend sans
+             *     doute une base externe. Signal seulement (etape future).
+             */
+            expects_database: boolean;
             notices: components["schemas"]["ComposeNotice"][];
             points: components["schemas"]["ComposePoint"][];
             recommended?: string | null;
@@ -2330,6 +2336,11 @@ export interface components {
             services: components["schemas"]["ComposeServiceInfo"][];
         };
         /**
+         * @description Classe d'une variable pour l'assistant.
+         * @enum {string}
+         */
+        ComposeVarClass: "generate" | "provide" | "ordinary";
+        /**
          * @description Forme d'une reference `${…}` du fichier.
          * @enum {string}
          */
@@ -2352,11 +2363,31 @@ export interface components {
         ComposeVariable: {
             /** @description Utilisee par `build.args` : figee dans l'image. */
             build: boolean;
+            /** @description Classement par regles fixes (nom, services du fichier), sans modele. */
+            class: components["schemas"]["ComposeVarClass"];
+            /**
+             * @description Famille d'une base de donnees (`DATABASE_URL`, `POSTGRES_*`,
+             *     `MYSQL_*`…) : signal pour une etape future, sans effet aujourd'hui.
+             */
+            database: boolean;
+            /** @description Fichier du depot d'ou vient le format propose ; absent : defaut. */
+            format_from?: string | null;
             forms: components["schemas"]["ComposeVarForm"][];
+            generate?: components["schemas"]["GenerateSpec"] | null;
             name: string;
             need: components["schemas"]["ComposeVarNeed"];
             /** @description Lieux d'utilisation (`service.cle`), 8 au plus. */
             places: string[];
+            /**
+             * @description `ordinary` seulement : valeur proposee (table de Ciphera, jamais du
+             *     depot).
+             */
+            proposed?: string | null;
+            /**
+             * @description `provide` seulement : a quoi sert la cle, quand Ciphera la connait
+             *     (texte de Ciphera, jamais du depot).
+             */
+            purpose?: string | null;
             /** @description Le nom ressemble a un secret (mot de passe, jeton, cle…). */
             secret: boolean;
             /** @description Nom accepte comme cle de variable de Ciphera (`^[A-Z_][A-Z0-9_]*$`). */
@@ -2744,6 +2775,16 @@ export interface components {
              *     que soit `update_check` (interrupteur grise dans le panneau).
              */
             update_check_env_off: boolean;
+        };
+        /** @description Format d'une valeur generee par Ciphera. */
+        GenerateSpec: {
+            kind: components["schemas"]["SecretFormat"];
+            /**
+             * Format: int32
+             * @description `hex`, `base64`, `base64url` : octets aleatoires encodes (16 a 256) ;
+             *     `alnum` : caracteres (16 a 256) ; `uuid` : 16 (octets d'un UUID v4).
+             */
+            length: number;
         };
         /** @description Reglages Git d'un projet a source Git. */
         GitSettings: {
@@ -3264,14 +3305,19 @@ export interface components {
         };
         /** @description Variable ecrite a la creation du projet. Jamais renvoyee ni journalisee. */
         NewProjectVariable: {
+            generate?: components["schemas"]["GenerateSpec"] | null;
             /** @description `^[A-Z_][A-Z0-9_]{0,127}$`. */
             key: string;
+            /** @description Origine de la valeur ; `provide` par defaut. */
+            mode?: components["schemas"]["VariableMode"];
+            /** @description Toujours vrai pour `generate`. */
             secret: boolean;
             /**
              * Format: password
-             * @description 32 Kio au plus ; obligatoire pour un secret.
+             * @description 32 Kio au plus ; obligatoire pour un secret saisi. Vide (ou absente)
+             *     pour `generate` : le client n'envoie jamais de valeur generee.
              */
-            value: string;
+            value?: string;
         };
         /** @description Preferences de notification du compte : canal e-mail seulement (v0.1). */
         NotificationPrefs: {
@@ -3709,6 +3755,11 @@ export interface components {
             /** @description Deploiement servi dont les conteneurs redemarrent. */
             deployment_id: string;
         };
+        /**
+         * @description Alphabet d'une valeur generee.
+         * @enum {string}
+         */
+        SecretFormat: "hex" | "base64" | "base64url" | "uuid" | "alnum";
         /** @description Charge d'un serveur (derniere mesure de moins de 2 minutes). */
         ServerLoad: {
             /** Format: double */
@@ -4230,6 +4281,11 @@ export interface components {
             name?: string | null;
             theme?: components["schemas"]["WorkspaceTheme"] | null;
         };
+        /**
+         * @description Origine de la valeur d'une variable ecrite a la creation du projet.
+         * @enum {string}
+         */
+        VariableMode: "generate" | "provide" | "default";
         /**
          * @description Etat de l'environnement : une modification (suppressions comprises) attend
          *     un deploiement.

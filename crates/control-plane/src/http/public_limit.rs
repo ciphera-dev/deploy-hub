@@ -52,10 +52,13 @@ const TOKEN_CALLS: u32 = 3;
 /// branches, tete + arbre, tete + fichier).
 pub const GITHUB_SCAN_COST: u32 = TOKEN_CALLS + 2;
 /// Appels a GitHub au plus de l'analyse Compose sans cache : jeton du
-/// depot, tete de branche, fichier Compose, arbre, `.env.example` et
-/// `MAX_DOCKERFILES` Dockerfiles.
-pub const GITHUB_ANALYSIS_COST: u32 =
-    TOKEN_CALLS + 4 + crate::connectors::github::compose_analysis::MAX_DOCKERFILES as u32;
+/// depot, tete de branche, fichier Compose, arbre, `.env.example`,
+/// `MAX_DOCKERFILES` Dockerfiles et `MAX_HINT_FILES` fichiers d'indices de
+/// format des secrets (C9) : 17.
+pub const GITHUB_ANALYSIS_COST: u32 = TOKEN_CALLS
+    + 4
+    + crate::connectors::github::compose_analysis::MAX_DOCKERFILES as u32
+    + crate::connectors::github::env_hints::MAX_HINT_FILES as u32;
 /// Appels de la route d'enrolement d'un agent par IP et par fenetre
 /// (reussis ou non), avant toute lecture du corps.
 pub const ENROLL_PER_IP: u32 = 10;
@@ -360,12 +363,13 @@ mod tests {
         );
     }
 
-    /// L'analyse Compose coute ses appels reels au pire (11) : un compte en
-    /// fait au plus `GITHUB_SCAN_PER_USER / 11` par fenetre, et un reste trop
-    /// petit refuse.
+    /// L'analyse Compose coute ses appels reels au pire (17 depuis C9 : 6
+    /// fichiers d'indices en plus) : un compte en fait au plus
+    /// `GITHUB_SCAN_PER_USER / 17` par fenetre, et un reste trop petit
+    /// refuse.
     #[test]
     fn analysis_counts_its_real_github_calls() {
-        assert_eq!((GITHUB_SCAN_COST, GITHUB_ANALYSIS_COST), (5, 11));
+        assert_eq!((GITHUB_SCAN_COST, GITHUB_ANALYSIS_COST), (5, 17));
         let limits = PublicLimits::default();
         let user = uuid::Uuid::from_u128(7);
         let n = GITHUB_SCAN_PER_USER / GITHUB_ANALYSIS_COST;

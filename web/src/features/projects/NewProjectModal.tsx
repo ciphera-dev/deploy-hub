@@ -8,7 +8,7 @@ import { createDeployment, DEPLOYMENTS_QUERY_KEY, deploymentQueryKey, fetchDeplo
 import { gridCols } from "@/lib/responsive";
 
 import { createProject, type Build, type NewProject, type Project } from "./api";
-import { AdaptBox, buildArgConfirmations, BuildArgsBox, missingRequired, VariableFields, variablesToSend, type VarInput } from "./ComposePlan";
+import { AdaptBox, buildArgConfirmations, BuildArgsBox, missingRequired, VariableFields, variablesToSend, type SecretMode, type VarInput } from "./ComposePlan";
 import { updateServiceSecurity } from "./overview/api";
 import { DeployProgress } from "./DeployProgress";
 import { ScanField, type ScanStatus } from "./ScanField";
@@ -37,6 +37,10 @@ import { timeAgo } from "./format";
 // (`build.args`) : origine de chaque valeur ; un argument qui vient d'une
 // variable saisie comme secrete demande la case « Figer cette valeur secrete
 // dans l'image » (decochee par defaut), envoyee en `build_arg_confirmations`.
+// Secrets internes (C9) : « Projet neuf » (defaut) envoie `mode: generate` et le
+// format propose par l'analyse, la valeur etant tiree par le serveur ;
+// « Connecter a l'existant » ne genere rien. Choix modifiable par variable ; une
+// variable « a fournir » n'est jamais generee ni preremplie.
 
 /** Utilisateur proposé par « Exécuter sans root ». */
 const NON_ROOT = "1000:1000";
@@ -185,7 +189,14 @@ export function NewProjectModal({ onClose, onOpen, onCreated, onOpenDeployment }
   const analysis = servicesOn && kind === "compose" ? (analysisQuery.data ?? null) : null;
   const [varInputs, setVarInputs] = useState<Record<string, VarInput>>({});
   const [argChecks, setArgChecks] = useState<Record<string, boolean>>({});
-  const missing = missingRequired(analysis, varInputs);
+  // « Projet neuf » par défaut : les secrets internes sont générés par le serveur.
+  const [secretMode, setSecretMode] = useState<SecretMode>("new");
+  const changeSecretMode = (next: SecretMode) => {
+    setSecretMode(next);
+    // Le mode s'applique de nouveau à toutes les variables ; les saisies restent.
+    setVarInputs((all) => Object.fromEntries(Object.entries(all).map(([k, v]) => [k, { value: v.value, secret: v.secret }])));
+  };
+  const missing = missingRequired(analysis, varInputs, secretMode);
   const candidate = analysis?.candidates.find((c) => c.service === effService.trim() && c.kind === "web");
   const [portInput, setPortInput] = useState<string | null>(null);
   const suggestedPort = candidate?.port ?? (analysis && effService.trim() === analysis.recommended ? analysis.recommended_port : null);
@@ -225,9 +236,9 @@ export function NewProjectModal({ onClose, onOpen, onCreated, onOpenDeployment }
     const body: NewProject = isImage ? { name: name.trim(), source: { type: "image", image: source.trim() } } : { name: name.trim(), source: { type: "git", repository: source.trim(), branch: effBranch.trim() }, build };
     if (!isImage && kind === "compose") {
       if (typeof port === "number" && !Number.isNaN(port)) body.internal_port = port;
-      const variables = variablesToSend(analysis, varInputs);
+      const variables = variablesToSend(analysis, varInputs, secretMode);
       if (variables.length) body.variables = variables;
-      const confirmations = buildArgConfirmations(analysis, varInputs, argChecks);
+      const confirmations = buildArgConfirmations(analysis, varInputs, secretMode, argChecks);
       if (confirmations.length) body.build_arg_confirmations = confirmations;
     }
     setPending(true);
@@ -429,8 +440,8 @@ export function NewProjectModal({ onClose, onOpen, onCreated, onOpenDeployment }
                 {kind === "compose" && servicesOn && analysisQuery.isError && <span style={lbl}>{`Analyse indisponible : ${analysisQuery.error.message}`}</span>}
                 {analyzing && <span style={lbl}>Analyse du fichier…</span>}
                 {analysis && <AdaptBox analysis={analysis} />}
-                {analysis && <VariableFields analysis={analysis} inputs={varInputs} onChange={(k, next) => setVarInputs((all) => ({ ...all, [k]: next }))} />}
-                {analysis && <BuildArgsBox analysis={analysis} inputs={varInputs} checked={argChecks} onCheck={(k, next) => setArgChecks((all) => ({ ...all, [k]: next }))} />}
+                {analysis && <VariableFields analysis={analysis} inputs={varInputs} mode={secretMode} onMode={changeSecretMode} onChange={(k, next) => setVarInputs((all) => ({ ...all, [k]: next }))} />}
+                {analysis && <BuildArgsBox analysis={analysis} inputs={varInputs} mode={secretMode} checked={argChecks} onCheck={(k, next) => setArgChecks((all) => ({ ...all, [k]: next }))} />}
                 {kind === "compose" && missing.length > 0 && (
                   <div role="status" style={{ padding: "10px 14px", borderRadius: "var(--radius-lg)", border: hair, font: "400 12px/1.4 var(--font-sans)", color: "var(--text-body)" }}>
                     {`Variables obligatoires à renseigner : ${missing.join(", ")}.`}

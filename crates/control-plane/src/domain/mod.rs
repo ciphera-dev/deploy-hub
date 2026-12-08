@@ -8,4 +8,5 @@ pub mod metrics;
 pub mod monitoring;
 pub mod notifications;
 pub mod projects;
+pub mod secret_gen;
 pub mod variables;
