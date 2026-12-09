@@ -88,13 +88,13 @@ it("Monitoring est actif ; les entrees v0.2 et v0.3 sont visibles, desactivees, 
   expect(monitoring).toHaveAttribute("href", "/monitoring");
   expect(monitoring).not.toHaveAttribute("aria-disabled");
   expect(within(monitoring).queryByText("Bientôt")).toBeNull();
-  const servers = within(nav).getByText("Serveurs").closest("a")!;
-  expect(servers).toHaveAttribute("aria-disabled", "true");
-  expect(servers).not.toHaveAttribute("href");
-  expect(within(servers).getByText("Bientôt")).toBeInTheDocument();
-  fireEvent.click(servers);
+  const containers = within(nav).getByText("Conteneurs").closest("a")!;
+  expect(containers).toHaveAttribute("aria-disabled", "true");
+  expect(containers).not.toHaveAttribute("href");
+  expect(within(containers).getByText("Bientôt")).toBeInTheDocument();
+  fireEvent.click(containers);
   expect(router.state.location.pathname).toBe("/");
-  act(() => servers.focus());
+  act(() => containers.focus());
   expect((await screen.findAllByText("Disponible en v0.2")).length).toBeGreaterThan(0);
   const security = within(nav).getByText("Sécurité").closest("a")!;
   expect(within(security).getByText("Bientôt")).toBeInTheDocument();
@@ -179,10 +179,13 @@ it("une mutation en erreur 500 affiche un toast et garde la page montee", async 
   expect(screen.queryByRole("heading", { name: "Erreur du serveur" })).not.toBeInTheDocument();
 });
 
-it("les entrees Serveurs, Domaines et Clés API sont desactivees (v0.2)", async () => {
+it("les entrees Conteneurs, Domaines et Clés API sont desactivees (v0.2) ; Serveurs mene a /servers", async () => {
   mount("/");
   const nav = await navigation();
-  for (const label of ["Serveurs", "Domaines"]) {
+  const servers = within(nav).getByText("Serveurs").closest("a")!;
+  expect(servers).toHaveAttribute("href", "/servers");
+  expect(servers).not.toHaveAttribute("aria-disabled");
+  for (const label of ["Conteneurs", "Domaines"]) {
     const link = within(nav).getByText(label).closest("a")!;
     expect(link).toHaveAttribute("aria-disabled", "true");
     expect(within(link).getByText("Bientôt")).toBeInTheDocument();

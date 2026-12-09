@@ -8,6 +8,7 @@ import { createdHook, DEPLOY_HOOKS, gitSettings } from "./fixtures/git";
 import { COMPOSE_FILES, composeServices, GITHUB_BRANCHES, GITHUB_REPOS, githubScenario, REFERENCE_ANALYSIS } from "./fixtures/github";
 import { emptyOverview, WEB_OVERVIEW, WEB_SERVICES } from "./fixtures/overview";
 import { PROJECT_SUMMARIES, projectDetail } from "./fixtures/projects";
+import { createdJoinToken, joinTokenStatus, LINK_NOT_REACHABLE, SERVERS } from "./fixtures/servers";
 import { DANGER, DEPLOY, GENERAL, NOTIFICATIONS, PANEL_DOMAIN, SECURITY, TEAM_INVITATIONS, TEAM_MEMBERS, WORKSPACE } from "./fixtures/settings";
 import { exportedGlobals, GLOBAL_VARIABLES, PROJECT_VARIABLES } from "./fixtures/variables";
 
@@ -26,6 +27,11 @@ const NOT_FOUND = { error: { code: "not_found", message: "Déploiement introuvab
 // seulement ; le serveur distant a des mesures perimees, son flux reste muet).
 const liveMetricsLink = ws.link(/\/api\/ws\/metrics/);
 
+// Jetons de jonction de la demonstration : en attente 8 s, le serveur se connecte 6 s, puis il est
+// ajoute (identifiant -> instant de creation). Scenario `ciphera.msw.servers` = `link-closed` : lien
+// des agents en boucle locale (409 link_not_reachable).
+const joinTokens = new Map<string, number>();
+
 // Espace de la demonstration, modifiable pendant la session (fenetre « Modifier l'espace »).
 let workspace = { ...WORKSPACE };
 
@@ -43,6 +49,22 @@ export const handlers: AnyHandler[] = [
     client.send(JSON.stringify(liveMetrics(tick++)));
     const timer = setInterval(() => client.send(JSON.stringify(liveMetrics(tick++))), 10_000);
     client.addEventListener("close", () => clearInterval(timer));
+  }),
+  http.get("*/api/servers", () => HttpResponse.json(SERVERS)),
+  http.post("*/api/servers/join-tokens", async ({ request }) => {
+    const { name } = (await request.json()) as { name: string };
+    if (mswScenario("ciphera.msw.servers") === "link-closed") return HttpResponse.json(LINK_NOT_REACHABLE, { status: 409 });
+    if (SERVERS.some((s) => s.name.toLowerCase() === name.trim().toLowerCase())) return HttpResponse.json({ error: { code: "name_taken", message: "Ce nom est déjà pris par un serveur ou un ajout en cours." } }, { status: 409 });
+    const token = createdJoinToken(Date.now(), crypto.randomUUID());
+    joinTokens.set(token.id, Date.now());
+    return HttpResponse.json(token, { status: 201 });
+  }),
+  http.get("*/api/servers/join-tokens/:id", ({ params }) => {
+    const created = joinTokens.get(String(params.id));
+    if (created === undefined) return HttpResponse.json({ error: { code: "not_found", message: "Jeton de jonction introuvable." } }, { status: 404 });
+    const age = Date.now() - created;
+    const expiresAt = new Date(created + 3600_000).toISOString();
+    return HttpResponse.json(joinTokenStatus(age < 8000 ? "pending" : age < 14_000 ? "connecting" : "ready", expiresAt));
   }),
   http.get("*/api/overview", ({ request }) => HttpResponse.json({ ...OVERVIEW, period: new URL(request.url).searchParams.get("period") === "7d" ? "7d" : "30d" })),
   http.get("*/api/domains", () => HttpResponse.json(WEB_DOMAINS)),

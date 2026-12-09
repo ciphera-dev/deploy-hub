@@ -1,0 +1,8 @@
+import { createFileRoute } from "@tanstack/react-router";
+
+import { ServersPage } from "@/features/servers/ServersPage";
+
+export const Route = createFileRoute("/_app/servers/")({
+  staticData: { title: "Serveurs" },
+  component: ServersPage,
+});

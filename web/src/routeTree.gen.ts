@@ -28,6 +28,7 @@ import { Route as AppDeploymentsIndexRouteImport } from './routes/_app/deploymen
 import { Route as AppDeploymentsDeploymentIdRouteImport } from './routes/_app/deployments.$deploymentId'
 import { Route as AppProjectsIndexRouteImport } from './routes/_app/projects/index'
 import { Route as AppProjectsProjectIdRouteImport } from './routes/_app/projects/$projectId'
+import { Route as AppServersIndexRouteImport } from './routes/_app/servers/index'
 import { Route as AppSettingsIndexRouteImport } from './routes/_app/settings/index'
 import { Route as AppSettingsSectionRouteImport } from './routes/_app/settings/$section'
 import { Route as AuthInviteIndexRouteImport } from './routes/_auth/invite.index'
@@ -137,6 +138,11 @@ const AppProjectsProjectIdRoute = AppProjectsProjectIdRouteImport.update({
   path: '/projects/$projectId',
   getParentRoute: () => AppRoute,
 } as any)
+const AppServersIndexRoute = AppServersIndexRouteImport.update({
+  id: '/servers/',
+  path: '/servers/',
+  getParentRoute: () => AppRoute,
+} as any)
 const AppSettingsIndexRoute = AppSettingsIndexRouteImport.update({
   id: '/settings/',
   path: '/settings/',
@@ -240,6 +246,7 @@ export interface FileRoutesByFullPath {
   '/verify-email/$token': typeof AuthVerifyEmailTokenRoute
   '/deployments/': typeof AppDeploymentsIndexRoute
   '/projects/': typeof AppProjectsIndexRoute
+  '/servers/': typeof AppServersIndexRoute
   '/settings/': typeof AppSettingsIndexRoute
   '/invite/': typeof AuthInviteIndexRoute
   '/reset/': typeof AuthResetIndexRoute
@@ -271,6 +278,7 @@ export interface FileRoutesByTo {
   '/verify-email/$token': typeof AuthVerifyEmailTokenRoute
   '/deployments': typeof AppDeploymentsIndexRoute
   '/projects': typeof AppProjectsIndexRoute
+  '/servers': typeof AppServersIndexRoute
   '/settings': typeof AppSettingsIndexRoute
   '/invite': typeof AuthInviteIndexRoute
   '/reset': typeof AuthResetIndexRoute
@@ -308,6 +316,7 @@ export interface FileRoutesById {
   '/_auth/verify-email/$token': typeof AuthVerifyEmailTokenRoute
   '/_app/deployments/': typeof AppDeploymentsIndexRoute
   '/_app/projects/': typeof AppProjectsIndexRoute
+  '/_app/servers/': typeof AppServersIndexRoute
   '/_app/settings/': typeof AppSettingsIndexRoute
   '/_auth/invite/': typeof AuthInviteIndexRoute
   '/_auth/reset/': typeof AuthResetIndexRoute
@@ -343,6 +352,7 @@ export interface FileRouteTypes {
     | '/verify-email/$token'
     | '/deployments/'
     | '/projects/'
+    | '/servers/'
     | '/settings/'
     | '/invite/'
     | '/reset/'
@@ -374,6 +384,7 @@ export interface FileRouteTypes {
     | '/verify-email/$token'
     | '/deployments'
     | '/projects'
+    | '/servers'
     | '/settings'
     | '/invite'
     | '/reset'
@@ -410,6 +421,7 @@ export interface FileRouteTypes {
     | '/_auth/verify-email/$token'
     | '/_app/deployments/'
     | '/_app/projects/'
+    | '/_app/servers/'
     | '/_app/settings/'
     | '/_auth/invite/'
     | '/_auth/reset/'
@@ -562,6 +574,13 @@ declare module '@tanstack/react-router' {
       path: '/projects/$projectId'
       fullPath: '/projects/$projectId'
       preLoaderRoute: typeof AppProjectsProjectIdRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/servers/': {
+      id: '/_app/servers/'
+      path: '/servers'
+      fullPath: '/servers/'
+      preLoaderRoute: typeof AppServersIndexRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/settings/': {
@@ -720,6 +739,7 @@ interface AppRouteChildren {
   AppProjectsProjectIdRoute: typeof AppProjectsProjectIdRouteWithChildren
   AppSettingsSectionRoute: typeof AppSettingsSectionRoute
   AppProjectsIndexRoute: typeof AppProjectsIndexRoute
+  AppServersIndexRoute: typeof AppServersIndexRoute
   AppSettingsIndexRoute: typeof AppSettingsIndexRoute
 }
 
@@ -734,6 +754,7 @@ const AppRouteChildren: AppRouteChildren = {
   AppProjectsProjectIdRoute: AppProjectsProjectIdRouteWithChildren,
   AppSettingsSectionRoute: AppSettingsSectionRoute,
   AppProjectsIndexRoute: AppProjectsIndexRoute,
+  AppServersIndexRoute: AppServersIndexRoute,
   AppSettingsIndexRoute: AppSettingsIndexRoute,
 }
 

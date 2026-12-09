@@ -104,6 +104,15 @@ async function openWorkspaceEditor(page: Page) {
   return dialog;
 }
 
+/** Ouvre « Ajouter un serveur » et passe l'etape du nom. */
+async function openAddServer(page: Page) {
+  await page.getByRole("button", { name: "Ajouter un serveur" }).click();
+  const dialog = page.getByRole("dialog", { name: "Ajouter un serveur" });
+  await dialog.getByRole("textbox", { name: "Nom du serveur" }).fill("srv-par-03");
+  await dialog.getByRole("button", { name: "Continuer" }).click();
+  return dialog;
+}
+
 /**
  * Agrandit la fenetre a la hauteur de tout le contenu : il defile dans <main>
  * (et dans une fenetre ouverte), et ce qui est sous la ligne de flottaison
@@ -215,6 +224,31 @@ const SCENARIOS: Scenario[] = [
   },
   { name: "deploiement", path: `/deployments/${D1}`, ready: text("Clonage") },
   { name: "monitoring", path: "/monitoring", ready: heading("Monitoring") },
+  { name: "serveurs", path: "/servers", ready: text("srv-fra-01") },
+  {
+    // Fenetre d'ajout a l'etape de la commande (compte a rebours, sondage de l'etat).
+    name: "ajouter-un-serveur",
+    path: "/servers",
+    ready: text("srv-fra-01"),
+    act: async (page) => {
+      const dialog = await openAddServer(page);
+      await dialog.getByLabel("Votre mot de passe").fill("mot-de-passe-factice");
+      await dialog.getByRole("button", { name: "Créer la commande" }).click();
+      await expect(dialog.getByText(/Le jeton expire dans/)).toBeVisible();
+    },
+  },
+  {
+    name: "ajouter-un-serveur-lien-ferme",
+    path: "/servers",
+    ready: text("srv-fra-01"),
+    storage: { "ciphera.msw.servers": "link-closed" },
+    act: async (page) => {
+      const dialog = await openAddServer(page);
+      await dialog.getByLabel("Votre mot de passe").fill("mot-de-passe-factice");
+      await dialog.getByRole("button", { name: "Créer la commande" }).click();
+      await expect(dialog.getByRole("alert")).toBeVisible();
+    },
+  },
   { name: "connecteurs", path: "/connectors", ready: text("GitHub") },
   {
     name: "connecteur-github",
