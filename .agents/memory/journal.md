@@ -695,3 +695,17 @@ Chaque entrée indique l'agent qui l'a écrite.
     - indicateur « désynchronisé » et serveurs à resynchroniser.
   - **Autres :** variante `danger` du Button (contraste 5,6:1).
   - **Revue et CI :** deux tours de revue. Le job `apparmor-syntax` a été relancé une fois à cause d'un miroir Ubuntu en cours de synchronisation.
+
+- 2026-12-09 (claude) — v0.2 T17 intégrée (4fa52ca..720cfd3, PR #19, CI entièrement verte). Avec elle, la **tranche 1 « serveurs distants » est terminée** : T01 à T17.
+  - **Documentation :**
+    - `docs/operations/serveurs.md` : lien, ajout, politique root, mises à jour, clés SSH, mot de passe root, clé des ordres, révocation, dépannage ;
+    - modèle de menaces, §3.6 : STRIDE et risques R14 à R21 ;
+    - exigences : 10 remplies, 4 ouvertes ;
+    - `screens.md` : écrans serveurs marqués « branché ».
+  - **Correctifs issus de la revue de sécurité de la tranche :**
+    - création d'un jeton → 409 `ops_signer_unavailable` si la clé des ordres manque (avant le step-up) ;
+    - rôle propriétaire revérifié à la lecture du mot de passe root ;
+    - libellé « refusé par le serveur » ;
+    - lien Serveurs de la vue d'ensemble.
+  - **Fuzz :** graines v7/v8 dans `crates/proto/fuzz/seeds/decode/`, générées et vérifiées par `fuzz_seeds_v7_v8_are_current`.
+  - **Suite complète :** `cargo test --workspace` 1836 verts, vitest 582, e2e et responsive verts, clippy, deny et audit OK. Revue approuvée au premier tour.

@@ -382,3 +382,43 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - **T17 :** documenter qu'une clé privée Ed25519 en PKCS#8 demande un OpenSSH récent (10.6 vérifié).
 - **Revue T16 :** les mineurs M6, M7, M8 et M10 sont détaillés dans `.superpowers/sdd/v0.2/task-T16-report.md`.
 - **CI :** un échec de `apparmor-syntax` sur « Mirror sync in progress » vient du miroir Ubuntu : relancer le job.
+
+## 2026-12-09 — Suivis de v0.2 T17 et de la revue de sécurité de la tranche 1, non bloquants
+
+**Exigences encore ouvertes**
+- `install.sh` n'a ni `--join-prompt` ni `--join-file` : la chaîne de jonction reste visible dans argv pendant l'installation.
+- Pas de CRL.
+- Pas de rotation de la clé des ordres.
+- Les résultats des actions ne sont pas signés.
+
+**Enrôlement et jonction**
+- **m1** : la CLI `ciphera admin create-join-token` ne vérifie pas la présence de la clé des ordres. Correctif : refuser l'enrôlement côté service si la clé manque (`enroll.rs:895`), ce qui couvre aussi le panneau. Un nœud qui rejoint sans cette clé garde son ancienne `ops.pub` (suivi T12).
+- **m5** : le message `ops_signer_unavailable` affiché à la création d'un jeton est inadapté, et `AddServerModal` ne le traite pas.
+
+**Ordres et politique**
+- **R19** : un rejeu reste possible si l'horloge du nœud recule après l'expiration de l'entrée du journal.
+- **m6** : ajouter au modèle de menaces un risque R22 « politique ouverte par défaut », ainsi que le chemin CLI de m1.
+- **m3** : une politique en CRLF est jugée malformée, donc tout est refusé. À documenter, ou à tolérer.
+
+**Révocation et proxy**
+- Révoquer un serveur ne retire du nœud ni les clés SSH ni le mot de passe root.
+- **m7** : le suivi T10 n'est pas repris. Le proxy d'un nœud redirige toujours les hôtes IP vers 8443.
+
+**Documentation**
+- **m2** : `serveurs.md` l.118 dit `agent_outdated` « pour toute action », alors que `renew_cert` n'est pas concerné.
+
+**Fuzz**
+- **m4** : ajouter `crates/proto/fuzz/seeds/** binary` à `.gitattributes`.
+- **m8** : les graines ne sont pas relues côté `AgentToControl`.
+
+**Non vérifié**
+- `serveurs.md` n'a pas été rejoué sur un vrai nœud Linux (pare-feu, NAT, `bindv6only`).
+- `cargo fuzz` n'a pas été lancé.
+
+**Outillage kosmos 3.1.0**
+- `foundations` donne 322 ❌, contre 0 avec design-to-dev 2.7.0 : nouvelles règles, avec beaucoup de faux positifs sur des chaînes de test. Il faut trier et refaire la référence.
+- `security-kit verify` : `.agents/hooks.lock.json` manque. Sa régénération attend l'accord de l'utilisateur.
+- Ces deux commandes réécrivent des fichiers suivis (`etat.md`, `fondations.md`). Les lancer dans un worktree jetable, ou restaurer ces fichiers après.
+
+**Tests instables**
+- `ws_logs::ninth_ws_stream_refused_for_same_account` a échoué une fois en local sur WSAENOBUFS (Windows, connexions à la base).

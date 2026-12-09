@@ -4,12 +4,13 @@
 Exécuter la v0.2 tranche par tranche (spec : docs/superpowers/specs/2026-11-21-ciphera-v0.2-design.md) par sous-agents (subagent-driven-development) ; tranche 1 : docs/superpowers/plans/2026-12-03-ciphera-v0.2-tranche-1-serveurs.md (17 tâches)
 
 ## Tâche en cours
-v0.2 tranche 1 (serveurs distants) — statut : EN COURS (intégrées : T01 à T11, plus C1 Compose, U1 mise à jour depuis le panneau, R71 durcissement release ; C2 Compose ; v0.1.4 publiée le 2026-12-06 ; T07 intégrée ; Compose C6 build.args intégrée ; essai post-quantique PQ0 concluant ; PQ1 fournisseur TLS aws-lc-rs intégrée ; Compose C9 secrets générés intégrée ; T09 agent en mode nœud et join intégrée ; T10 install.sh --join intégrée ; T11 API des serveurs intégrée ; Compose C8 cause d'échec de build intégrée ; T12 assistant root du nœud, ordres signés et politique par serveur intégrée ; T13 actions serveur côté panneau intégrée ; T14 clés SSH intégrée ; T15 page Serveurs intégrée ; T16 gestion d'un serveur et clés SSH intégrée)
+v0.2 tranche 1 (serveurs distants) — statut : EN COURS (intégrées : T01 à T11, plus C1 Compose, U1 mise à jour depuis le panneau, R71 durcissement release ; C2 Compose ; v0.1.4 publiée le 2026-12-06 ; T07 intégrée ; Compose C6 build.args intégrée ; essai post-quantique PQ0 concluant ; PQ1 fournisseur TLS aws-lc-rs intégrée ; Compose C9 secrets générés intégrée ; T09 agent en mode nœud et join intégrée ; T10 install.sh --join intégrée ; T11 API des serveurs intégrée ; Compose C8 cause d'échec de build intégrée ; T12 assistant root du nœud, ordres signés et politique par serveur intégrée ; T13 actions serveur côté panneau intégrée ; T14 clés SSH intégrée ; T15 page Serveurs intégrée ; T16 gestion d'un serveur et clés SSH intégrée ; T17 durcissement et documentation intégrée — TRANCHE 1 TERMINÉE le 2026-12-09)
 
 ## Tâche précédente
 Task 35b : Domaine get.ciphera.ch, clé de production, tri CodeQL, SECURITY.md et CONTRIBUTING.md — statut : TERMINÉ (relectures propres ; CI à confirmer sur le dernier commit)
 
 ## Fait récemment
+- v0.2 T17 : durcissement et documentation, fin de la tranche 1 (2026-12-09)
 - v0.2 T16 : gestion d'un serveur et clés SSH générées dans le navigateur (2026-12-09)
 - v0.2 T15 : page Serveurs et ajout d'un serveur (2026-12-09)
 - v0.2 T14 : clés SSH publiques et dépôt sur un serveur (2026-12-09)
@@ -42,7 +43,7 @@ Task 35b : Domaine get.ciphera.ch, clé de production, tri CodeQL, SECURITY.md e
 - Task bump011 : Version 0.1.1
 
 ## Prochaine étape exacte
-T17 (durcissement et documentation de la tranche 1 : docs/operations/serveurs.md, threat model, revue sécurité de la tranche, suite complète ; reprendre les points « T17 » de problemes.md) (voir les suivis T09/T10 dans problemes.md) Registre : .superpowers/sdd/v0.2/progress.md (non versionné)
+Écrire le plan de la tranche 2 (placement des environnements + environnements multiples, spec §5.2) avec writing-plans ; y inclure les suivis de la tranche 1 qui touchent le placement (proxy de nœud → 8443, m1 enrôlement sans clé des ordres, install.sh --join-file). Autres chantiers : Compose C3–C5, C7 ; PQ2–PQ7. (voir les suivis T09/T10 dans problemes.md) Registre : .superpowers/sdd/v0.2/progress.md (non versionné)
 
 ## Action en cours au moment de l'arrêt (si applicable)
 - Commande / modification : aucune
