@@ -1590,3 +1590,10 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
   - un déploiement manuel est refusé (`409 server_offline`) ;
   - un push est mis en file d'attente.
 - **Raison commune :** chacun de ces choix est le plus sûr par défaut, ou le plus simple à défaire.
+
+## 2026-12-09 — Tranche 2 P01 : rattrapage du placement hors serveurs révoqués
+- **Contexte :** la migration 0051 attribue un `server_id` aux environnements qui existaient avant elle.
+- **Décision :** le serveur retenu est celui du dernier déploiement fait sur un serveur **non révoqué**. Si deux déploiements ont la même date, le plus grand `number` l'emporte. Sans déploiement de ce genre, c'est le serveur local ; sans serveur local, la valeur reste NULL. Le rattrapage peut être rejoué sans effet de bord (`WHERE server_id IS NULL`).
+- **Pourquoi :** placer un environnement sur un nœud révoqué contredirait la règle « révocation refusée tant qu'un environnement est placé ». Cela contredirait aussi `pick_server`.
+- **Contrepartie acceptée :** un environnement dont le seul déploiement était sur un serveur révoqué peut renvoyer une 502 sur le serveur local jusqu'à son prochain déploiement. Le cas est rare, puisque le serveur local ne peut pas être révoqué.
+- **Ajout de 0051 :** la table `environment_leftovers` garde la liste des « volumes restés sur `<serveur>` » ; elle sert à D6 et au repli des agents v6/v7.

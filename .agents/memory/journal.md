@@ -709,3 +709,13 @@ Chaque entrée indique l'agent qui l'a écrite.
     - lien Serveurs de la vue d'ensemble.
   - **Fuzz :** graines v7/v8 dans `crates/proto/fuzz/seeds/decode/`, générées et vérifiées par `fuzz_seeds_v7_v8_are_current`.
   - **Suite complète :** `cargo test --workspace` 1836 verts, vitest 582, e2e et responsive verts, clippy, deny et audit OK. Revue approuvée au premier tour.
+
+- 2026-12-09 (claude) — Tranche 2, P01 intégrée (19ceeb5..447a311, PR #20, CI verte, 2 tours de revue).
+  - **Migration 0051 (uniquement des ajouts) :**
+    - `environments` : `server_id`, `branch`, `moving_from`, `move_started_at`, `created_by` ;
+    - `servers` : `public_ipv4` et `public_ipv6`, qui doivent être des adresses d'hôte ;
+    - nouvelles tables `environment_removals` et `environment_leftovers` ;
+    - toutes les contraintes sont nommées ;
+    - la règle SQL des branches est alignée sur `validate::branch`.
+  - **Rattrapage :** voir decisions.md.
+  - **Tests :** `migration_0051` passe (8/8).
