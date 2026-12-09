@@ -1571,3 +1571,7 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
   - les actions en administrateur sur le PC ;
   - la modification des permissions ou des hooks ;
   - toute action destructrice hors de ce flux.
+
+## 2026-12-09 — serde 1.0.230
+- **Contexte** : serde, serde_core et serde_derive 1.0.229 ont été retirées de crates.io (« yanked »), et cargo-deny bloquait toute la CI.
+- **Décision** : mise à jour corrective vers 1.0.230 dans le lock du workspace et dans celui du fuzz de proto. `cargo audit` ne signale aucune vulnérabilité.

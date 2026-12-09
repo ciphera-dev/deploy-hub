@@ -345,3 +345,15 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
   - la clé ne doit pas entrer dans une sauvegarde exportée sans chiffrement ;
   - sans politique, tout est permis ;
   - un nœud en retard de plus de 2 min refuse les ordres.
+
+## 2026-12-09 — Suivis de v0.2 T13, non bloquants
+- **M2** : le mot de passe root est lié au compte du demandeur, pas à sa session. Le rôle n'est pas revérifié à la lecture.
+- **M8** : un redémarrage n'est pas confirmé par `boot_id`, que `NodeInfo` ne transporte pas. Il faut faire évoluer le protocole.
+- **N1** : un nœud compromis peut saturer le canal des résultats (256) avec des `op_id` inventés. Les résultats des autres serveurs sont alors perdus, y compris un mot de passe root déjà changé.
+  - Il faut n'accepter un résultat que d'un serveur qui a une action en cours, ou limiter le débit par serveur.
+- **N2** : si l'audit de lecture échoue, le mot de passe est remis en garde pour 10 min de plus. Il faut garder l'heure d'origine.
+- **N3** : l'audit `server.op.forbidden` n'a pas de limite de débit.
+- **M5** : si les 3 tentatives d'écriture d'un échec d'envoi échouent, la ligne reste `sent` jusqu'au balayage de 35 min.
+- **`renew_cert`** : `done` signifie « renouvellement demandé », pas « certificat installé ». L'interface (T16) doit le dire.
+- **Mot de passe root** : il passe par des copies impossibles à effacer (tampons QUIC, trame postcard, corps JSON). Il est perdu si le panneau redémarre avant la lecture, alors que le nœud l'a déjà changé.
+- **Test instable** : `auth_login::per_account_argon2_single_flight` dépend du timing. Il a échoué une fois en CI (6 refus au lieu de 8), puis est passé à la relance.

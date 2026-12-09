@@ -630,3 +630,27 @@ Chaque entrée indique l'agent qui l'a écrite.
   - **politique par serveur** `/etc/ciphera-nodeop/policy` : absente, tout est permis ; mal formée, tout est refusé. `install.sh --no-root-access-ops` la pose.
 
   Trois tours de revue. Les deux derniers commits sont des correctifs de CI : le montage des tests sous Linux, et 6 alertes CodeQL corrigées en retirant les résultats des messages d'assertion.
+
+- 2026-12-09 (claude) — v0.2 T13 intégrée (4e426c5..48901bf, PR #15, CI entièrement verte). Actions serveur côté panneau :
+  - **Routes :** `POST/GET /api/servers/{id}/ops`, `GET …/ops/{op_id}`.
+  - **Ordres signés à l'envoi** (`OpSigner::order`) :
+    - jamais d'ordre non signé, 409 `ops_signer_unavailable` sans signataire ;
+    - 409 `agent_offline`, `agent_outdated` (v6/v7) et `op_in_progress`, une seule action `sent` par serveur ;
+    - 409 `already_on_version` avant le step-up.
+  - **Résultats :**
+    - passent par un canal dédié (mpsc), plus par le broadcast ;
+    - dédoublonnés par `op_id`, ignorés après une issue finale ;
+    - marqués `reported_by_server`, refus de politique compris (`Refused`) ;
+    - `no_reply` après 35 min ;
+    - `AgentUpdate` rapprochée de `agent_version` à la reconnexion.
+  - **Mot de passe root :**
+    - jamais en base ni dans les journaux ;
+    - rendu une seule fois au demandeur (`no-store`) ;
+    - lecture auditée (`server.op.root_password.read`) ;
+    - effacé au bout de 10 min s'il n'est pas lu.
+  - **Audit :** `server.op.<kind>` et `server.op.forbidden`.
+  - **Migration 0049 :** colonnes `version` et `reported_by_server`.
+  - **Déroulé :**
+    - deux tours de revue ; le commit et le push ont été faits par l'orchestrateur, après refus de la permission à l'agent ;
+    - `serde` passée de 1.0.229 (retirée de crates.io) à 1.0.230 ;
+    - un test de timing d'`auth_login` a échoué une fois et est passé à la relance.
