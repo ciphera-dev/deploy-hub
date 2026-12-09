@@ -1505,3 +1505,96 @@ fn fuzz_seed_signed_server_op_is_current() {
     assert_eq!(seed, frame, "graine du fuzz perimee");
     assert_eq!(codec::decode::<ControlToAgent>(&seed).unwrap(), msg);
 }
+
+/// Graines du fuzz pour les autres variantes v7/v8 (`ServerOp` non signe,
+/// ordres signes de chaque action, `NodeInfo`, `ServerOpResult` de chaque
+/// issue, `Build` avec `build_args`) : trames completes et valides, a
+/// identifiants fixes, pour que libFuzzer parte de chaque nouvelle forme.
+/// Regenerer : `CIPHERA_BLESS_FUZZ_SEEDS=1 cargo test -p proto --test codec`.
+#[test]
+fn fuzz_seeds_v7_v8_are_current() {
+    use shared::opsig::{Alg, SignedOp};
+    let op_id = Uuid::from_u128(0x0123_4567_89ab_4cde_8f01_2345_6789_abcd);
+    let server_id = Uuid::from_u128(0xfedc_ba98_7654_4321_8fed_cba9_8765_4321);
+    let signed = |op: &ServerOp| ControlToAgent::SignedServerOp {
+        signed: SignedOp {
+            alg: Alg::Ed25519,
+            op_id,
+            server_id,
+            not_after: 1_800_000_000,
+            op: encode_server_op(op).unwrap(),
+            signature: vec![0x5a; 64],
+        },
+    };
+    let names = [
+        "reboot",
+        "system-update",
+        "agent-update",
+        "set-ssh-keys",
+        "reset-root-password",
+    ];
+    let ops = every_server_op();
+    assert_eq!(ops.len(), names.len(), "une graine par action");
+    let mut control: Vec<(String, ControlToAgent)> = Vec::new();
+    for (name, op) in names.iter().zip(&ops) {
+        control.push((
+            format!("server-op-{name}"),
+            ControlToAgent::ServerOp {
+                op_id,
+                op: op.clone(),
+            },
+        ));
+        // `signed-server-op` (SetSshKeys) a deja sa graine.
+        if *name != "set-ssh-keys" {
+            control.push((format!("signed-server-op-{name}"), signed(op)));
+        }
+    }
+    let mut spec = build_spec(DeploymentId(Uuid::from_u128(1)));
+    spec.project_id = Some(ProjectId(Uuid::from_u128(2)));
+    spec.environment_id = Some(EnvironmentId(Uuid::from_u128(3)));
+    spec.build_args = Some(build_args());
+    // Aucun jeton, meme factice, dans un fichier versionne.
+    spec.git_token = None;
+    control.push(("build-with-build-args".into(), ControlToAgent::Build(spec)));
+
+    let outcomes = [
+        ("done", ServerOpOutcome::Done),
+        (
+            "root-password",
+            ServerOpOutcome::RootPassword(Zeroizing::new("graine-du-fuzz".into())),
+        ),
+        ("refused", ServerOpOutcome::Refused("politique".into())),
+        ("failed", ServerOpOutcome::Failed("apt : code 100".into())),
+    ];
+    let mut agent: Vec<(String, AgentToControl)> =
+        vec![("node-info".into(), AgentToControl::NodeInfo(node_info()))];
+    for (name, outcome) in outcomes {
+        agent.push((
+            format!("server-op-result-{name}"),
+            AgentToControl::ServerOpResult { op_id, outcome },
+        ));
+    }
+
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/decode");
+    let bless = std::env::var_os("CIPHERA_BLESS_FUZZ_SEEDS").is_some();
+    let check = |name: &str, frame: &[u8]| {
+        let path = dir.join(name);
+        if bless {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(&path, frame).unwrap();
+        }
+        let seed = std::fs::read(&path).unwrap_or_else(|_| panic!("graine {name} absente"));
+        assert_eq!(seed, frame, "graine {name} perimee");
+    };
+    for (name, msg) in control {
+        assert_eq!(msg.validate(), Ok(()), "{name}");
+        let frame = codec::encode(&msg).unwrap();
+        assert_eq!(codec::decode::<ControlToAgent>(&frame).unwrap(), msg);
+        check(&name, &frame);
+    }
+    for (name, msg) in agent {
+        assert_eq!(msg.validate(), Ok(()), "{name}");
+        let frame = codec::encode(&msg).unwrap();
+        check(&name, &frame);
+    }
+}
