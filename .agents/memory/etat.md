@@ -43,7 +43,7 @@ Task 35b : Domaine get.ciphera.ch, clé de production, tri CodeQL, SECURITY.md e
 - Task bump011 : Version 0.1.1
 
 ## Prochaine étape exacte
-Écrire le plan de la tranche 2 (placement des environnements + environnements multiples, spec §5.2) avec writing-plans ; y inclure les suivis de la tranche 1 qui touchent le placement (proxy de nœud → 8443, m1 enrôlement sans clé des ordres, install.sh --join-file). Autres chantiers : Compose C3–C5, C7 ; PQ2–PQ7. (voir les suivis T09/T10 dans problemes.md) Registre : .superpowers/sdd/v0.2/progress.md (non versionné)
+Tranche 2 (placement des environnements), plan docs/superpowers/plans/2026-12-09-ciphera-v0.2-tranche-2-placement.md (13 tâches, choix D1–D7 dans decisions.md) : tâche P01 (schéma du placement) en cours. Registre : .superpowers/sdd/v0.2-t2/progress.md (non versionné). Autres chantiers : Compose C3–C5, C7 ; PQ2–PQ7.
 
 ## Action en cours au moment de l'arrêt (si applicable)
 - Commande / modification : aucune

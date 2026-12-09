@@ -1575,3 +1575,18 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 ## 2026-12-09 — serde 1.0.230
 - **Contexte** : serde, serde_core et serde_derive 1.0.229 ont été retirées de crates.io (« yanked »), et cargo-deny bloquait toute la CI.
 - **Décision** : mise à jour corrective vers 1.0.230 dans le lock du workspace et dans celui du fuzz de proto. `cargo audit` ne signale aucune vulnérabilité.
+
+## 2026-12-09 — Tranche 2 (placement des environnements) : choix D1 à D7
+- **Contexte :** le plan `docs/superpowers/plans/2026-12-09-ciphera-v0.2-tranche-2-placement.md` laisse sept choix ouverts. L'utilisateur a donné carte blanche, donc l'option recommandée est retenue pour chacun. Il peut revenir sur l'un d'eux à tout moment.
+- **D1, déplacer un environnement :** autorisé, en deux temps. Le nouveau serveur construit l'environnement pendant que l'ancien continue de servir, jusqu'à ce qu'on choisisse « Terminer » ; on peut aussi annuler.
+- **D2, serveur en drainage :** il ne reçoit plus de nouvel environnement. Ceux qui y sont déjà placés continuent d'être déployés.
+- **D3, secrets à la création d'un environnement :** ils ne sont pas copiés par défaut. Les copier demande `Variables:Admin` et l'opération est auditée.
+- **D4, branches :** une branche par environnement, unique dans le projet.
+- **D5, droits :**
+  - créer un environnement ou changer sa branche demande `Projects:Write` ;
+  - déplacer ou supprimer un environnement demande `Projects:Admin`, avec une confirmation renforcée.
+- **D6, volumes de l'ancien serveur :** ils sont gardés à la fin d'un déplacement. La purge se fait à part. Le panneau et la documentation préviennent que les données ne suivent pas le déplacement.
+- **D7, serveur hors ligne :**
+  - un déploiement manuel est refusé (`409 server_offline`) ;
+  - un push est mis en file d'attente.
+- **Raison commune :** chacun de ces choix est le plus sûr par défaut, ou le plus simple à défaire.
