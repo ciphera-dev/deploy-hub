@@ -1340,6 +1340,23 @@ async fn enrollment_suggests_the_observed_public_ipv4() {
         public_ipv4(&inst, t.server).await.as_deref(),
         Some("198.51.100.21")
     );
+    // IP deja renseignee (par un administrateur) : jamais remplacee.
+    let t = inst.token("web-4").await;
+    let (_, csr4) = csr();
+    assert_eq!(inst.post(&t.token, &csr4).await.status, 202);
+    assert_eq!(inst.sign().await.signed.len(), 1);
+    assert_eq!(enroll::collect_enrollments(&inst.state).await.unwrap(), 1);
+    sqlx::query("UPDATE servers SET public_ipv4 = '192.0.2.50' WHERE id = $1")
+        .bind(t.server)
+        .execute(&inst.state.db)
+        .await
+        .unwrap();
+    let r = inst.post_from("198.51.100.22:40000", &t.token, &csr4).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(
+        public_ipv4(&inst, t.server).await.as_deref(),
+        Some("192.0.2.50")
+    );
     // Adresse privee : rien de propose.
     let t = inst.token("web-3").await;
     let (_, csr3) = csr();

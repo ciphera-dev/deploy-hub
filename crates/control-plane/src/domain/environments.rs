@@ -233,7 +233,7 @@ async fn lock_project(
     project: Uuid,
 ) -> sqlx::Result<Option<Option<String>>> {
     let locked: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM projects WHERE id = $1 FOR UPDATE")
+        sqlx::query_scalar("SELECT id FROM projects WHERE id = $1 FOR NO KEY UPDATE")
             .bind(project)
             .fetch_optional(&mut *conn)
             .await?;
@@ -540,14 +540,29 @@ pub async fn placed_server(
             let Some(local) = local_server(conn).await? else {
                 return Ok(None);
             };
-            sqlx::query("UPDATE environments SET server_id = $2 WHERE id = $1")
-                .bind(environment)
-                .bind(local)
-                .execute(&mut *conn)
-                .await?;
-            tracing::info!(environment_id = %environment, server_id = %local,
-                "environnement sans serveur place sur le serveur local");
-            Ok(Some(local))
+            // Seulement si la ligne est toujours sans serveur : hors
+            // transaction, le verrou du `SELECT` est deja relache, et un
+            // placement concurrent n'est jamais ecrase.
+            let placed: Option<Uuid> = sqlx::query_scalar(
+                "UPDATE environments SET server_id = $2 WHERE id = $1 AND server_id IS NULL \
+                 RETURNING server_id",
+            )
+            .bind(environment)
+            .bind(local)
+            .fetch_optional(&mut *conn)
+            .await?;
+            if placed.is_some() {
+                tracing::info!(environment_id = %environment, server_id = %local,
+                    "environnement sans serveur place sur le serveur local");
+                return Ok(placed);
+            }
+            // Place entre-temps (ou supprime) : valeur effective.
+            let effective: Option<Option<Uuid>> =
+                sqlx::query_scalar("SELECT server_id FROM environments WHERE id = $1")
+                    .bind(environment)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+            Ok(effective.flatten())
         }
     }
 }
@@ -556,13 +571,25 @@ pub async fn placed_server(
 /// les deploiements de la v0.1, le serveur local, sinon le plus ancien
 /// serveur ni revoque ni en drainage ; `None` s'il n'y en a aucun (la ligne
 /// sera placee par [`placed_server`]).
+///
+/// La ligne du serveur choisi est verrouillee en partage (`FOR SHARE`)
+/// jusqu'a la fin de la transaction : une revocation ou un drainage
+/// concurrent attend l'insertion de l'environnement. Si le serveur vu a ete
+/// revoque ou draine pendant l'attente, PostgreSQL ne rend aucune ligne
+/// (`LIMIT` evalue avant le verrou) : le choix est refait une fois.
 pub async fn default_server(conn: &mut PgConnection) -> sqlx::Result<Option<Uuid>> {
-    sqlx::query_scalar(
-        "SELECT id FROM servers WHERE revoked_at IS NULL AND draining_at IS NULL \
-         ORDER BY (kind = 'local') DESC, created_at LIMIT 1",
-    )
-    .fetch_optional(conn)
-    .await
+    for _ in 0..2 {
+        let server: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM servers WHERE revoked_at IS NULL AND draining_at IS NULL \
+             ORDER BY (kind = 'local') DESC, created_at LIMIT 1 FOR SHARE",
+        )
+        .fetch_optional(&mut *conn)
+        .await?;
+        if server.is_some() {
+            return Ok(server);
+        }
+    }
+    Ok(None)
 }
 
 /// [`check_placeable`] avec l'erreur de base de donnees a part. La ligne

@@ -924,3 +924,88 @@ fn suggested_public_ip_ignores_private_and_cgnat() {
     let mapped: IpAddr = "::ffff:203.0.113.7".parse().unwrap();
     assert_eq!(servers::suggested_public_ip(mapped), Some(public));
 }
+
+/// Deux creations simultanees sur la dixieme place : le verrou du projet
+/// les sert l'une apres l'autre, une seule passe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_creations_cannot_exceed_the_cap() {
+    let (db, _pg) = common::database().await;
+    let secrets = std::sync::Arc::new(secret_box());
+    let local = add_server(&db, "local").await;
+    let (project, _) = add_project(&db, true, Some(local)).await;
+    let actor = add_user(&db).await;
+    for i in 1..MAX_PER_PROJECT - 1 {
+        let (name, branch) = (format!("env-{i}"), format!("b{i}"));
+        create(
+            &db,
+            &secrets,
+            project,
+            new_env(&name, local, Some(&branch), actor),
+        )
+        .await
+        .unwrap();
+    }
+    let attempt = |name: &'static str| {
+        let (db, secrets) = (db.clone(), secrets.clone());
+        tokio::spawn(async move {
+            let mut tx = db.begin().await.unwrap();
+            let r = envs::create(
+                &mut tx,
+                &secrets,
+                project,
+                new_env(name, local, Some(name), actor),
+            )
+            .await;
+            if r.is_ok() {
+                // Fenetre elargie : l'autre creation attend le verrou.
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                tx.commit().await.unwrap();
+            }
+            r.map(|_| ())
+        })
+    };
+    let (a, b) = tokio::join!(attempt("dixieme-a"), attempt("dixieme-b"));
+    let results = [a.unwrap(), b.unwrap()];
+    assert_eq!(
+        results.iter().filter(|r| r.is_ok()).count(),
+        1,
+        "{results:?}"
+    );
+    assert!(
+        results.iter().any(|r| matches!(r, Err(EnvError::TooMany))),
+        "{results:?}"
+    );
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM environments WHERE project_id = $1")
+        .bind(project)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(count, MAX_PER_PROJECT);
+}
+
+/// Serveur de la production d'un nouveau projet : verrouille en partage
+/// jusqu'a la fin de la transaction, une revocation concurrente attend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn default_server_is_locked_until_the_project_is_created() {
+    let (db, _pg) = common::database().await;
+    let remote = add_server(&db, "remote").await;
+    let mut tx = db.begin().await.unwrap();
+    assert_eq!(envs::default_server(&mut tx).await.unwrap(), Some(remote));
+    let revoke = {
+        let db = db.clone();
+        tokio::spawn(async move {
+            sqlx::query("UPDATE servers SET revoked_at = now() WHERE id = $1")
+                .bind(remote)
+                .execute(&db)
+                .await
+                .unwrap();
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!revoke.is_finished(), "la revocation n'a pas attendu");
+    tx.commit().await.unwrap();
+    revoke.await.unwrap();
+    // Revoque : plus jamais choisi.
+    let mut conn = db.acquire().await.unwrap();
+    assert_eq!(envs::default_server(&mut conn).await.unwrap(), None);
+}

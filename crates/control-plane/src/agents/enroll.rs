@@ -888,15 +888,16 @@ pub async fn enroll(
             )
             .await?
         };
-        if registration != Registration::Failed {
+        // Certificat servi seulement avec sa ligne `servers` (creee ici ou
+        // deja la) et apres verification (CA, identifiant, cle) ; l'IP
+        // observee n'est notee que pour un certificat servi.
+        let served = registration != Registration::Failed
+            && verify_issued(&cas, &cert_pem, claimed.server_id, &key).is_some();
+        if served {
             suggest_public_ipv4(&mut tx, claimed.server_id, observed).await?;
         }
         tx.commit().await?;
-        // Certificat servi seulement avec sa ligne `servers` (creee ici ou
-        // deja la) et apres verification (CA, identifiant, cle).
-        if registration == Registration::Failed
-            || verify_issued(&cas, &cert_pem, claimed.server_id, &key).is_none()
-        {
+        if !served {
             return Err(EnrollError::Refused);
         }
         state.enrollments.forget(claimed.server_id);
