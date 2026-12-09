@@ -2,7 +2,6 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 
-import type { RoutePath } from "@/app/layout/nav";
 import { Button, CodeBlock, Icon, Modal, TextField } from "@/design-system";
 import { FormError } from "@/features/auth/ui";
 import { useStepUp } from "@/features/settings/StepUpModal";
@@ -41,9 +40,6 @@ const DESCRIPTION: Record<Step["kind"], string> = {
 
 /** Heure locale d'une échéance : « 14:32 ». */
 const clock = (iso: string) => new Date(iso).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
-
-/** Page d'un serveur (route `$serverId`, livrée par la tâche 16). */
-const serverPath = (id: string) => `/servers/${encodeURIComponent(id)}` as RoutePath;
 
 function useNow(active: boolean): number {
   const [now, setNow] = useState(() => Date.now());
@@ -226,7 +222,7 @@ export function AddServerModal({ onClose }: { onClose: () => void }) {
       break;
     case "ready":
       body = step.serverId ? (
-        <Link className="srv-link" to={serverPath(step.serverId)}>
+        <Link className="srv-link" to="/servers/$serverId" params={{ serverId: step.serverId }}>
           Voir le serveur
           <Icon name="ArrowRight" size={14} />
         </Link>

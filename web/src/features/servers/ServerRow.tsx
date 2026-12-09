@@ -1,16 +1,19 @@
+import { Link } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 
 import { Badge, Icon, type IconName } from "@/design-system";
 
 import type { Server, ServerStatus } from "./api";
-import { displayAddress, NONE, STATUS_LABEL } from "./format";
+import { displayAddress, keysDesynced, NONE, STATUS_LABEL } from "./format";
 
 // Ligne de ServersPage.jsx#ServerRow, réduite aux données de GET /api/servers :
 // nom (servers.name), adresse vue par le panneau, état (registre des agents),
 // système et version de l'agent. Les champs venus de NodeInfo (nom d'hôte,
 // système, noyau, architecture, version de l'agent) sont déclarés par l'agent :
 // texte seul, isolé dans <bdi>, jamais utilisés pour une décision (ni logo, ni
-// lien, ni action). Aucune action ici (révocation, drainage : page du serveur).
+// lien, ni action). Aucune action ici (révocation, drainage : page du serveur,
+// ouverte par le nom). « clés SSH désynchronisées » : dernier dépôt refusé,
+// échoué ou sans réponse, ou clé supprimée depuis (revue T14, I1 et I2).
 
 const STATUS_ICON: Record<ServerStatus, [IconName, string]> = {
   online: ["CircleCheck", "var(--green-500)"],
@@ -44,8 +47,11 @@ export function ServerRow({ server: s }: { server: Server }) {
         </span>
         <div className="srv-stack">
           <span className="srv-title">
-            <span className="srv-name">{s.name}</span>
+            <Link className="srv-name srv-name--link" to="/servers/$serverId" params={{ serverId: s.id }}>
+              {s.name}
+            </Link>
             {s.outdated_agent && <Badge>agent à mettre à jour</Badge>}
+            {s.kind === "remote" && keysDesynced(s) && <Badge>clés SSH désynchronisées</Badge>}
           </span>
           <span className="srv-sub">
             <span className="srv-declared">hôte déclaré par l'agent : </span>

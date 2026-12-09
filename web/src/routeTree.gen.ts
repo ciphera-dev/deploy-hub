@@ -29,6 +29,7 @@ import { Route as AppDeploymentsDeploymentIdRouteImport } from './routes/_app/de
 import { Route as AppProjectsIndexRouteImport } from './routes/_app/projects/index'
 import { Route as AppProjectsProjectIdRouteImport } from './routes/_app/projects/$projectId'
 import { Route as AppServersIndexRouteImport } from './routes/_app/servers/index'
+import { Route as AppServersServerIdRouteImport } from './routes/_app/servers/$serverId'
 import { Route as AppSettingsIndexRouteImport } from './routes/_app/settings/index'
 import { Route as AppSettingsSectionRouteImport } from './routes/_app/settings/$section'
 import { Route as AuthInviteIndexRouteImport } from './routes/_auth/invite.index'
@@ -143,6 +144,11 @@ const AppServersIndexRoute = AppServersIndexRouteImport.update({
   path: '/servers/',
   getParentRoute: () => AppRoute,
 } as any)
+const AppServersServerIdRoute = AppServersServerIdRouteImport.update({
+  id: '/servers/$serverId',
+  path: '/servers/$serverId',
+  getParentRoute: () => AppRoute,
+} as any)
 const AppSettingsIndexRoute = AppSettingsIndexRouteImport.update({
   id: '/settings/',
   path: '/settings/',
@@ -240,6 +246,7 @@ export interface FileRoutesByFullPath {
   '/setup': typeof SetupSetupRoute
   '/deployments/$deploymentId': typeof AppDeploymentsDeploymentIdRoute
   '/projects/$projectId': typeof AppProjectsProjectIdRouteWithChildren
+  '/servers/$serverId': typeof AppServersServerIdRoute
   '/settings/$section': typeof AppSettingsSectionRoute
   '/invite/$token': typeof AuthInviteTokenRoute
   '/reset/$token': typeof AuthResetTokenRoute
@@ -272,6 +279,7 @@ export interface FileRoutesByTo {
   '/register': typeof AuthRegisterRoute
   '/setup': typeof SetupSetupRoute
   '/deployments/$deploymentId': typeof AppDeploymentsDeploymentIdRoute
+  '/servers/$serverId': typeof AppServersServerIdRoute
   '/settings/$section': typeof AppSettingsSectionRoute
   '/invite/$token': typeof AuthInviteTokenRoute
   '/reset/$token': typeof AuthResetTokenRoute
@@ -310,6 +318,7 @@ export interface FileRoutesById {
   '/_app/': typeof AppIndexRoute
   '/_app/deployments/$deploymentId': typeof AppDeploymentsDeploymentIdRoute
   '/_app/projects/$projectId': typeof AppProjectsProjectIdRouteWithChildren
+  '/_app/servers/$serverId': typeof AppServersServerIdRoute
   '/_app/settings/$section': typeof AppSettingsSectionRoute
   '/_auth/invite/$token': typeof AuthInviteTokenRoute
   '/_auth/reset/$token': typeof AuthResetTokenRoute
@@ -346,6 +355,7 @@ export interface FileRouteTypes {
     | '/setup'
     | '/deployments/$deploymentId'
     | '/projects/$projectId'
+    | '/servers/$serverId'
     | '/settings/$section'
     | '/invite/$token'
     | '/reset/$token'
@@ -378,6 +388,7 @@ export interface FileRouteTypes {
     | '/register'
     | '/setup'
     | '/deployments/$deploymentId'
+    | '/servers/$serverId'
     | '/settings/$section'
     | '/invite/$token'
     | '/reset/$token'
@@ -415,6 +426,7 @@ export interface FileRouteTypes {
     | '/_app/'
     | '/_app/deployments/$deploymentId'
     | '/_app/projects/$projectId'
+    | '/_app/servers/$serverId'
     | '/_app/settings/$section'
     | '/_auth/invite/$token'
     | '/_auth/reset/$token'
@@ -583,6 +595,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppServersIndexRouteImport
       parentRoute: typeof AppRoute
     }
+    '/_app/servers/$serverId': {
+      id: '/_app/servers/$serverId'
+      path: '/servers/$serverId'
+      fullPath: '/servers/$serverId'
+      preLoaderRoute: typeof AppServersServerIdRouteImport
+      parentRoute: typeof AppRoute
+    }
     '/_app/settings/': {
       id: '/_app/settings/'
       path: '/settings'
@@ -737,6 +756,7 @@ interface AppRouteChildren {
   AppVariablesRoute: typeof AppVariablesRoute
   AppIndexRoute: typeof AppIndexRoute
   AppProjectsProjectIdRoute: typeof AppProjectsProjectIdRouteWithChildren
+  AppServersServerIdRoute: typeof AppServersServerIdRoute
   AppSettingsSectionRoute: typeof AppSettingsSectionRoute
   AppProjectsIndexRoute: typeof AppProjectsIndexRoute
   AppServersIndexRoute: typeof AppServersIndexRoute
@@ -752,6 +772,7 @@ const AppRouteChildren: AppRouteChildren = {
   AppVariablesRoute: AppVariablesRoute,
   AppIndexRoute: AppIndexRoute,
   AppProjectsProjectIdRoute: AppProjectsProjectIdRouteWithChildren,
+  AppServersServerIdRoute: AppServersServerIdRoute,
   AppSettingsSectionRoute: AppSettingsSectionRoute,
   AppProjectsIndexRoute: AppProjectsIndexRoute,
   AppServersIndexRoute: AppServersIndexRoute,

@@ -1,5 +1,7 @@
 import { http, HttpResponse, ws, type AnyHandler } from "msw";
 
+import type { ServerOperation } from "@/features/servers/api";
+
 import { OVERVIEW } from "./fixtures/dashboard";
 import { DEPLOYMENTS, queuedDeployment } from "./fixtures/deployments";
 import { liveMetrics, LOCAL_ID, serverMetrics } from "./fixtures/monitoring";
@@ -8,7 +10,7 @@ import { createdHook, DEPLOY_HOOKS, gitSettings } from "./fixtures/git";
 import { COMPOSE_FILES, composeServices, GITHUB_BRANCHES, GITHUB_REPOS, githubScenario, REFERENCE_ANALYSIS } from "./fixtures/github";
 import { emptyOverview, WEB_OVERVIEW, WEB_SERVICES } from "./fixtures/overview";
 import { PROJECT_SUMMARIES, projectDetail } from "./fixtures/projects";
-import { createdJoinToken, joinTokenStatus, LINK_NOT_REACHABLE, SERVERS } from "./fixtures/servers";
+import { createdJoinToken, joinTokenStatus, LINK_NOT_REACHABLE, SERVERS, serverOperation, serverOperations, SSH_KEYS } from "./fixtures/servers";
 import { DANGER, DEPLOY, GENERAL, NOTIFICATIONS, PANEL_DOMAIN, SECURITY, TEAM_INVITATIONS, TEAM_MEMBERS, WORKSPACE } from "./fixtures/settings";
 import { exportedGlobals, GLOBAL_VARIABLES, PROJECT_VARIABLES } from "./fixtures/variables";
 
@@ -32,6 +34,45 @@ const liveMetricsLink = ws.link(/\/api\/ws\/metrics/);
 // des agents en boucle locale (409 link_not_reachable).
 const joinTokens = new Map<string, number>();
 
+// Serveurs, actions et cles SSH de la demonstration, modifiables pendant la session. Une action
+// envoyee se conclut au bout de 6 s (« rapportee par le serveur ») ; le mot de passe root factice
+// est tire au hasard et rendu une seule fois, comme le fait le panneau.
+const demoServers = SERVERS.map((s) => ({ ...s }));
+let demoKeys = SSH_KEYS.map((k) => ({ ...k, server_ids: [...k.server_ids] }));
+const demoOps = new Map<string, ServerOperation[]>();
+const demoRootPasswords = new Map<string, string>();
+const OP_DELAY_MS = 6000;
+const SERVER_NOT_FOUND = { error: { code: "not_found", message: "Serveur introuvable." } };
+
+function opsOf(id: string): ServerOperation[] {
+  if (!demoOps.has(id)) demoOps.set(id, id === SERVERS[0]!.id ? [] : serverOperations(id));
+  const list = demoOps.get(id)!;
+  // Conclusion des actions envoyees depuis plus de 6 s.
+  for (const [i, op] of list.entries()) {
+    if (op.status !== "sent" || Date.now() - Date.parse(op.created_at) < OP_DELAY_MS) continue;
+    list[i] = { ...op, status: "done", finished_at: new Date().toISOString(), reported_by_server: op.kind !== "renew_cert" };
+    if (op.kind === "reset_root_password") demoRootPasswords.set(op.id, Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(36).padStart(2, "0")).join(""));
+    if (op.kind === "ssh_keys") {
+      const s = demoServers.find((x) => x.id === id);
+      if (s) Object.assign(s, { ssh_keys_status: "done", ssh_keys_resync: false });
+    }
+  }
+  return list;
+}
+
+function startDemoOp(id: string, kind: ServerOperation["kind"], version?: string): Response {
+  const s = demoServers.find((x) => x.id === id);
+  if (!s) return HttpResponse.json(SERVER_NOT_FOUND, { status: 404 });
+  if (s.kind === "local") return HttpResponse.json({ error: { code: "local_server", message: "Le serveur local fait tourner le panneau : il n'a pas d'assistant root, ces actions ne s'y font pas depuis le panneau." } }, { status: 409 });
+  if (!s.online) return HttpResponse.json({ error: { code: "agent_offline", message: "L'agent de ce serveur n'est pas connecté : réessayez quand le serveur est en ligne." } }, { status: 409 });
+  const list = opsOf(id);
+  if (list.some((o) => o.status === "sent")) return HttpResponse.json({ error: { code: "op_in_progress", message: "Une action est déjà en cours sur ce serveur : attendez son issue." } }, { status: 409 });
+  const op = serverOperation(id, { id: crypto.randomUUID(), kind, status: "sent", version: version ?? null, created_at: new Date().toISOString() });
+  list.unshift(op);
+  if (kind === "ssh_keys") s.ssh_keys_status = "sent";
+  return HttpResponse.json({ op_id: op.id }, { status: 202 });
+}
+
 // Espace de la demonstration, modifiable pendant la session (fenetre « Modifier l'espace »).
 let workspace = { ...WORKSPACE };
 
@@ -50,7 +91,59 @@ export const handlers: AnyHandler[] = [
     const timer = setInterval(() => client.send(JSON.stringify(liveMetrics(tick++))), 10_000);
     client.addEventListener("close", () => clearInterval(timer));
   }),
-  http.get("*/api/servers", () => HttpResponse.json(SERVERS)),
+  http.get("*/api/servers", () => HttpResponse.json(demoServers.filter((s) => s.status !== "revoked"))),
+  http.get("*/api/servers/:id", ({ params }) => {
+    const found = demoServers.find((s) => s.id === params.id);
+    if (found) opsOf(found.id);
+    return found ? HttpResponse.json(found) : HttpResponse.json(SERVER_NOT_FOUND, { status: 404 });
+  }),
+  http.patch("*/api/servers/:id", async ({ params, request }) => {
+    const found = demoServers.find((s) => s.id === params.id);
+    if (!found) return HttpResponse.json(SERVER_NOT_FOUND, { status: 404 });
+    const { draining } = (await request.json()) as { draining?: boolean };
+    if (typeof draining === "boolean") Object.assign(found, { draining, status: draining ? "draining" : found.online ? "online" : "offline" });
+    return HttpResponse.json(found);
+  }),
+  http.delete("*/api/servers/:id", ({ params }) => {
+    const found = demoServers.find((s) => s.id === params.id);
+    if (!found) return HttpResponse.json(SERVER_NOT_FOUND, { status: 404 });
+    Object.assign(found, { status: "revoked", online: false, revoked_at: new Date().toISOString() });
+    return new HttpResponse(null, { status: 204 });
+  }),
+  http.get("*/api/servers/:id/ops", ({ params }) => HttpResponse.json(opsOf(String(params.id)))),
+  http.post("*/api/servers/:id/ops", async ({ params, request }) => {
+    const body = (await request.json()) as { kind: ServerOperation["kind"]; version?: string };
+    return startDemoOp(String(params.id), body.kind, body.version);
+  }),
+  http.get("*/api/servers/:id/ops/:opId", ({ params }) => {
+    const op = opsOf(String(params.id)).find((o) => o.id === params.opId);
+    if (!op) return HttpResponse.json({ error: { code: "not_found", message: "Action introuvable." } }, { status: 404 });
+    const secret = demoRootPasswords.get(op.id);
+    demoRootPasswords.delete(op.id);
+    return HttpResponse.json({ ...op, root_password: secret ?? null });
+  }),
+  http.put("*/api/servers/:id/ssh-keys", async ({ params, request }) => {
+    const id = String(params.id);
+    const { key_ids } = (await request.json()) as { key_ids: string[] };
+    const reply = startDemoOp(id, "ssh_keys");
+    if (reply.status !== 202) return reply;
+    demoKeys = demoKeys.map((k) => ({ ...k, server_ids: key_ids.includes(k.id) ? [...new Set([...k.server_ids, id])] : k.server_ids.filter((x) => x !== id) }));
+    return reply;
+  }),
+  http.get("*/api/ssh-keys", () => HttpResponse.json(demoKeys)),
+  http.post("*/api/ssh-keys", async ({ request }) => {
+    const { name, public_key } = (await request.json()) as { name: string; public_key: string };
+    const key = { ...SSH_KEYS[0]!, id: crypto.randomUUID(), name: name.trim(), public_key: public_key.trim(), key_type: public_key.trim().split(" ")[0] ?? "", fingerprint: "SHA256:cle-de-demonstration", created_at: new Date().toISOString(), server_ids: [] };
+    demoKeys = [...demoKeys, key];
+    return HttpResponse.json(key, { status: 201 });
+  }),
+  http.delete("*/api/ssh-keys/:id", ({ params }) => {
+    const key = demoKeys.find((k) => k.id === params.id);
+    if (!key) return HttpResponse.json({ error: { code: "not_found", message: "Clé SSH introuvable." } }, { status: 404 });
+    demoKeys = demoKeys.filter((k) => k.id !== key.id);
+    for (const s of demoServers) if (key.server_ids.includes(s.id)) s.ssh_keys_resync = true;
+    return HttpResponse.json({ resync_server_ids: key.server_ids });
+  }),
   http.post("*/api/servers/join-tokens", async ({ request }) => {
     const { name } = (await request.json()) as { name: string };
     if (mswScenario("ciphera.msw.servers") === "link-closed") return HttpResponse.json(LINK_NOT_REACHABLE, { status: 409 });

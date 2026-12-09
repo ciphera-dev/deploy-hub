@@ -1,4 +1,4 @@
-import type { ServerStatus } from "./api";
+import type { Server, ServerOperation, ServerOpKind, ServerOpStatus, ServerStatus } from "./api";
 
 /** Valeur absente (`null`, agent jamais connecté ou en version 6) : « — ». */
 export const NONE = "—";
@@ -36,3 +36,58 @@ export function nameProblem(raw: string): string | null {
   if (name.toLowerCase() === "local") return "Le nom « local » est réservé au serveur de cette instance.";
   return null;
 }
+
+export const OP_KIND_LABEL: Record<ServerOpKind, string> = {
+  reboot: "Redémarrage",
+  system_update: "Mise à jour du système",
+  agent_update: "Mise à jour de l'agent",
+  ssh_keys: "Dépôt des clés SSH",
+  reset_root_password: "Nouveau mot de passe root",
+  renew_cert: "Renouvellement du certificat",
+};
+
+/**
+ * Issue d'une action, telle que le panneau la connaît. `refused` vient de la politique du nœud,
+ * `no_reply` du délai dépassé côté panneau ; pour `renew_cert`, `done` veut dire que le
+ * renouvellement a été demandé (le panneau ne voit pas l'installation du certificat).
+ */
+export function opOutcome(op: Pick<ServerOperation, "kind" | "status">): string {
+  switch (op.status) {
+    case "sent":
+      return "en cours";
+    case "done":
+      return op.kind === "renew_cert" ? "renouvellement demandé" : "terminé";
+    case "refused":
+      return "refusé par la politique du serveur";
+    case "failed":
+      return "échoué";
+    case "no_reply":
+      return "sans réponse";
+  }
+}
+
+/** Mention d'une issue venue de l'agent du serveur (non authentifiée). */
+export const REPORTED = "rapporté par le serveur";
+
+/** Dernier dépôt de clés qui n'a pas abouti : `authorized_keys` peut différer de la liste du panneau. */
+export const desyncedStatus = (s: ServerOpStatus | null | undefined) => s === "refused" || s === "failed" || s === "no_reply";
+
+/** Clés du serveur peut-être différentes de celles du panneau (dépôt raté, ou clé supprimée depuis). */
+export const keysDesynced = (s: Pick<Server, "ssh_keys_status" | "ssh_keys_resync">) => desyncedStatus(s.ssh_keys_status) || s.ssh_keys_resync;
+
+/** Statut du dernier dépôt de clés, pour un serveur. */
+export function depositLabel(s: ServerOpStatus | null | undefined): string {
+  if (!s) return "aucun dépôt";
+  if (s === "done") return "clés déposées";
+  return opOutcome({ kind: "ssh_keys", status: s });
+}
+
+/** Date et heure locales : « 9 déc. 2026, 08:41 ». */
+export function dateTime(iso: string | null | undefined): string {
+  if (!iso) return NONE;
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? NONE : d.toLocaleString("fr-FR", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
+/** Règle `vX.Y.Z` de la mise à jour de l'agent (agents::ops::valid_version) ; le serveur fait foi. */
+export const validVersion = (v: string) => /^v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$/.test(v.trim());

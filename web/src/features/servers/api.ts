@@ -13,6 +13,12 @@ export type ServerStatus = components["schemas"]["ServerStatus"];
 export type CreatedJoinToken = components["schemas"]["CreatedJoinToken"];
 export type JoinTokenStatus = components["schemas"]["JoinTokenStatus"];
 export type JoinTokenState = components["schemas"]["JoinTokenState"];
+export type ServerOperation = components["schemas"]["ServerOperation"];
+export type ServerOpKind = components["schemas"]["ServerOpKind"];
+export type ServerOpStatus = components["schemas"]["ServerOpStatus"];
+export type SshKey = components["schemas"]["SshKey"];
+export type DeletedSshKey = components["schemas"]["DeletedSshKey"];
+export type CreatedServerOp = components["schemas"]["CreatedServerOp"];
 
 export const SERVERS_QUERY_KEY = ["servers"] as const;
 export const joinTokenQueryKey = (id: string) => ["servers", "join-tokens", id] as const;
@@ -128,4 +134,127 @@ export function useJoinTokenStatus(token: { id: string; expires_at: string } | u
     gcTime: 0,
     meta: KEEP_PAGE_ON_REFETCH_ERROR,
   });
+}
+
+// --- Un serveur, ses actions et les clés SSH (tâche 16) ---------------------------------------
+
+export const serverQueryKey = (id: string) => ["servers", "one", id] as const;
+export const serverOpsQueryKey = (id: string) => ["servers", "ops", id] as const;
+export const SSH_KEYS_QUERY_KEY = ["ssh-keys"] as const;
+
+/** Sondage de l'historique tant qu'une action est en cours (issue rapportée par l'agent). */
+export const OPS_POLL_MS = 3_000;
+
+/** GET /api/servers/{id} : un serveur, révoqué compris. */
+export async function fetchServer(id: string, signal?: AbortSignal): Promise<Server> {
+  return unwrap(await api.GET("/api/servers/{id}", { params: { path: { id } }, signal }));
+}
+
+export function useServer(id: string) {
+  return useQuery({
+    queryKey: serverQueryKey(id),
+    queryFn: ({ signal }) => fetchServer(id, signal),
+    refetchInterval: SERVERS_REFRESH_MS,
+    meta: KEEP_PAGE_ON_REFETCH_ERROR,
+  });
+}
+
+/**
+ * GET /api/servers/{id}/ops : 50 dernières actions. La liste ne porte jamais le mot de passe root
+ * (lu une seule fois par `fetchServerOp`, hors de react-query).
+ */
+export async function fetchServerOps(id: string, signal?: AbortSignal): Promise<ServerOperation[]> {
+  return unwrap(await api.GET("/api/servers/{id}/ops", { params: { path: { id } }, signal }));
+}
+
+export const isRunning = (op: Pick<ServerOperation, "status">) => op.status === "sent";
+
+export function useServerOps(id: string) {
+  return useQuery({
+    queryKey: serverOpsQueryKey(id),
+    queryFn: ({ signal }) => fetchServerOps(id, signal),
+    refetchInterval: (q) => (q.state.data?.some(isRunning) ? OPS_POLL_MS : SERVERS_REFRESH_MS),
+    meta: KEEP_PAGE_ON_REFETCH_ERROR,
+  });
+}
+
+const UNREACHABLE: Failure = { ok: false, status: 0, code: "unreachable", message: "Serveur injoignable. Réessayez." };
+
+interface Raw<T> {
+  data?: T;
+  error?: unknown;
+  response: Response;
+}
+
+/** Réponse d'openapi-fetch en succès ou en message (le message du serveur pour 401/404/409/422). */
+async function settle<T>(request: () => Promise<Raw<T>>, okWithoutBody?: T): Promise<Result<T>> {
+  let result: Raw<T>;
+  try {
+    result = await request();
+  } catch {
+    return UNREACHABLE;
+  }
+  const { status } = result.response;
+  if (result.response.ok) return { ok: true, data: (result.data ?? okWithoutBody) as T };
+  const err = (result.error as { error?: { code?: unknown; message?: unknown } } | undefined)?.error;
+  const code = typeof err?.code === "string" ? err.code : "";
+  const serverMessage = typeof err?.message === "string" ? err.message : "";
+  let message = "Action impossible pour le moment. Réessayez.";
+  if (status === 403) message = "Accès refusé : votre rôle ne permet pas cette action.";
+  else if (status === 429) message = "Trop de tentatives. Réessayez dans quelques minutes.";
+  else if (serverMessage && [400, 401, 404, 409, 422].includes(status)) message = serverMessage;
+  return { ok: false, status, code, message };
+}
+
+/** Confirmation renforcée : le code n'est envoyé que s'il est demandé. */
+const confirmation = (stepUp: StepUp) => ({ password: stepUp.password, ...(stepUp.code ? { code: stepUp.code } : {}) });
+
+/**
+ * POST /api/servers/{id}/ops. Appel direct, sans `useMutation` : le mot de passe (variables) ne
+ * reste dans aucun cache de react-query.
+ */
+export function startServerOp(id: string, kind: Exclude<ServerOpKind, "ssh_keys">, stepUp: StepUp, version?: string): Promise<Result<CreatedServerOp>> {
+  return settle(() => api.POST("/api/servers/{id}/ops", { params: { path: { id } }, body: { kind, ...(version ? { version } : {}), ...confirmation(stepUp) } }));
+}
+
+/**
+ * GET /api/servers/{id}/ops/{opId} (`no-store`). Pour le mot de passe root : rendu une seule fois
+ * au demandeur ; appelé directement, jamais par `useQuery` (ni cache, ni relecture).
+ */
+export async function fetchServerOp(id: string, opId: string, signal?: AbortSignal): Promise<ServerOperation> {
+  return unwrap(await api.GET("/api/servers/{id}/ops/{opId}", { params: { path: { id, opId } }, signal, cache: "no-store" }));
+}
+
+/** PATCH /api/servers/{id} : drainage (admin). */
+export function setDraining(id: string, draining: boolean): Promise<Result<Server>> {
+  return settle(() => api.PATCH("/api/servers/{id}", { params: { path: { id } }, body: { draining } }));
+}
+
+/** DELETE /api/servers/{id} : révocation (propriétaire, confirmation renforcée). */
+export function revokeServer(id: string, stepUp: StepUp): Promise<Result<null>> {
+  return settle(() => api.DELETE("/api/servers/{id}", { params: { path: { id } }, body: confirmation(stepUp) }), null);
+}
+
+/** GET /api/ssh-keys : clés publiques de l'instance et serveurs qui les portent. */
+export async function fetchSshKeys(signal?: AbortSignal): Promise<SshKey[]> {
+  return unwrap(await api.GET("/api/ssh-keys", { signal }));
+}
+
+export function useSshKeys(enabled = true) {
+  return useQuery({ queryKey: SSH_KEYS_QUERY_KEY, queryFn: ({ signal }) => fetchSshKeys(signal), enabled, meta: KEEP_PAGE_ON_REFETCH_ERROR });
+}
+
+/** POST /api/ssh-keys : clé **publique** seulement (admin). */
+export function addSshKey(name: string, publicKey: string): Promise<Result<SshKey>> {
+  return settle(() => api.POST("/api/ssh-keys", { body: { name, public_key: publicKey } }));
+}
+
+/** DELETE /api/ssh-keys/{id} (admin, confirmation renforcée) : rend les serveurs à resynchroniser. */
+export function deleteSshKey(id: string, stepUp: StepUp): Promise<Result<DeletedSshKey>> {
+  return settle(() => api.DELETE("/api/ssh-keys/{id}", { params: { path: { id } }, body: confirmation(stepUp) }));
+}
+
+/** PUT /api/servers/{id}/ssh-keys (propriétaire, confirmation renforcée) : liste complète des clés. */
+export function assignSshKeys(id: string, keyIds: string[], stepUp: StepUp): Promise<Result<CreatedServerOp>> {
+  return settle(() => api.PUT("/api/servers/{id}/ssh-keys", { params: { path: { id } }, body: { key_ids: keyIds, ...confirmation(stepUp) } }));
 }

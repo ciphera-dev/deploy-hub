@@ -1,43 +1,68 @@
 import { useQuery } from "@tanstack/react-query";
+import { useNavigate, useSearch } from "@tanstack/react-router";
 import { useState } from "react";
 
 import { Button, Icon, Tabs } from "@/design-system";
 import { fetchMe, ME_QUERY_KEY, MFA_PENDING } from "@/features/auth/api";
 
 import { AddServerModal } from "./AddServerModal";
-import { useServers } from "./api";
+import { useServers, useSshKeys } from "./api";
+import type { Role } from "./ServerActions";
 import { ServerRow } from "./ServerRow";
+import { SshKeysTab } from "./SshKeysTab";
 import "./servers.css";
 
 // Portage de ServersPage.jsx#ServersList (onglets, lignes) branché sur
 // GET /api/servers. Non portés : le globe (aucune donnée de position), les
 // jauges CPU/RAM/disque (page Monitoring) et le menu d'actions (page du
-// serveur). L'onglet « Clés SSH » arrive avec la page de gestion.
+// serveur). Onglet « Clés SSH » : clés de l'instance (SshKeysTab), choisi par
+// `?tab=keys`.
 
 /** Rôle du compte chargé par le shell, sans nouvelle requête. */
-function useIsOwner(): boolean {
+function useRole(): Role {
   const me = useQuery({ queryKey: ME_QUERY_KEY, queryFn: fetchMe, retryOnMount: false, refetchOnMount: false });
-  return !!me.data && me.data !== MFA_PENDING && me.data.role === "owner";
+  const role = me.data && me.data !== MFA_PENDING ? me.data.role : undefined;
+  return role === "owner" || role === "admin" ? role : "other";
+}
+
+/** Nombre de clés : lu à l'ouverture de l'onglet (aucune requête avant), gardé ensuite. */
+function useKeysCount(open: boolean): number | undefined {
+  return useSshKeys(open).data?.length;
 }
 
 export function ServersPage() {
   const query = useServers();
-  const owner = useIsOwner();
+  const role = useRole();
+  const owner = role === "owner";
+  const { tab } = useSearch({ from: "/_app/servers/" });
+  const navigate = useNavigate({ from: "/servers/" });
   const [adding, setAdding] = useState(false);
   const list = query.data;
+  const keysTab = tab === "keys";
+  const keysCount = useKeysCount(keysTab);
 
   return (
     <div className="srv-page r-page">
       <div className="srv-head">
-        <Tabs tabs={[{ value: "servers", label: "Serveurs", count: list?.servers.length }]} value="servers" label="Sections des serveurs" />
-        {owner && (
+        <Tabs
+          tabs={[
+            { value: "servers", label: "Serveurs", count: list?.servers.length },
+            { value: "keys", label: "Clés SSH", count: keysCount },
+          ]}
+          value={keysTab ? "keys" : "servers"}
+          onChange={(v) => void navigate({ search: v === "keys" ? { tab: "keys" } : {} })}
+          label="Sections des serveurs"
+        />
+        {owner && !keysTab && (
           <Button variant="inverse" icon="Plus" onClick={() => setAdding(true)}>
             Ajouter un serveur
           </Button>
         )}
       </div>
 
-      {!list ? (
+      {keysTab ? (
+        <SshKeysTab role={role} />
+      ) : !list ? (
         query.isError ? (
           <div role="alert" className="srv-card srv-empty">
             <Icon name="TriangleExclamationPoint" size={18} color="var(--srv-warn)" />

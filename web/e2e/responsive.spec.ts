@@ -29,6 +29,8 @@ const SHOTS = process.env.CIPHERA_E2E_SHOTS;
 
 const P1 = "00000000-0000-4000-8000-000000000001";
 const D1 = "10000000-0000-4000-8000-000000004821";
+/** Serveur distant de l'API simulee (src/mocks/fixtures/servers.ts). */
+const SRV = "00000000-0000-4000-8000-00000000a002";
 const IN_A_DAY = Math.floor(Date.now() / 1000) + 86_400;
 
 /**
@@ -247,6 +249,32 @@ const SCENARIOS: Scenario[] = [
       await dialog.getByLabel("Votre mot de passe").fill("mot-de-passe-factice");
       await dialog.getByRole("button", { name: "Créer la commande" }).click();
       await expect(dialog.getByRole("alert")).toBeVisible();
+    },
+  },
+  // Page d'un serveur (actions, mesures, informations, cles, historique) et cles SSH de l'instance.
+  { name: "serveur", path: `/servers/${SRV}`, ready: heading("srv-fra-01") },
+  {
+    name: "serveur-redemarrer",
+    path: `/servers/${SRV}`,
+    ready: heading("srv-fra-01"),
+    act: async (page) => {
+      await page.getByRole("region", { name: "Actions sur le serveur" }).getByRole("button", { name: /^Redémarrer/ }).click();
+      await expect(page.getByRole("dialog", { name: "Redémarrer le serveur ?" })).toBeVisible();
+    },
+  },
+  { name: "cles-ssh", path: "/servers?tab=keys", ready: text("Portable de Lina") },
+  {
+    // Paire generee dans le navigateur : cle publique affichee, cle privee a telecharger.
+    name: "ajouter-une-cle-ssh",
+    path: "/servers?tab=keys",
+    ready: text("Portable de Lina"),
+    act: async (page) => {
+      await page.getByRole("button", { name: "Ajouter une clé" }).click();
+      const dialog = page.getByRole("dialog", { name: "Ajouter une clé SSH" });
+      await dialog.getByRole("radio", { name: /Générer une paire/ }).check();
+      await dialog.getByRole("textbox", { name: "Nom de la clé" }).fill("Poste de démonstration");
+      await dialog.getByRole("button", { name: "Générer la paire" }).click();
+      await expect(dialog.getByTestId("generated-public-key")).toBeVisible();
     },
   },
   { name: "connecteurs", path: "/connectors", ready: text("GitHub") },

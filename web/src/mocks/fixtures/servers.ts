@@ -1,8 +1,10 @@
-import type { CreatedJoinToken, JoinTokenStatus, Server } from "@/features/servers/api";
+import type { CreatedJoinToken, JoinTokenStatus, Server, ServerOperation, SshKey } from "@/features/servers/api";
 
 // Serveurs simulés (mode MSW et tests) : le serveur local du panneau, un nœud
 // en ligne dont l'agent est à mettre à jour, un nœud hors ligne qui n'a jamais
-// déclaré ses informations (champs `null`) et un nœud en drainage. Formes de
+// déclaré ses informations (champs `null`) et dont le dernier dépôt de clés est
+// resté sans réponse, et un nœud en drainage dont le dépôt a été refusé et qui
+// est à resynchroniser. Formes de
 // GET /api/servers et des jetons de jonction. Aucun jeton réel : la commande
 // factice ne contient qu'une chaîne d'exemple.
 
@@ -32,6 +34,8 @@ export const SERVERS: Server[] = [
     draining: false,
     cert_expires_at: "2027-03-14T00:00:00.000Z",
     outdated_agent: false,
+    ssh_keys_status: null,
+    ssh_keys_resync: false,
   },
   {
     id: NODE_ID,
@@ -52,6 +56,8 @@ export const SERVERS: Server[] = [
     draining: false,
     cert_expires_at: "2027-03-04T14:02:00.000Z",
     outdated_agent: true,
+    ssh_keys_status: "done",
+    ssh_keys_resync: false,
   },
   {
     id: OFFLINE_ID,
@@ -72,6 +78,8 @@ export const SERVERS: Server[] = [
     draining: false,
     cert_expires_at: null,
     outdated_agent: false,
+    ssh_keys_status: "no_reply",
+    ssh_keys_resync: false,
   },
   {
     id: DRAINING_ID,
@@ -92,6 +100,8 @@ export const SERVERS: Server[] = [
     draining: true,
     cert_expires_at: "2027-03-07T16:45:00.000Z",
     outdated_agent: false,
+    ssh_keys_status: "refused",
+    ssh_keys_resync: true,
   },
 ];
 
@@ -118,3 +128,56 @@ export const LINK_NOT_REACHABLE = {
       "Le lien des agents n'écoute que cette machine : un serveur distant ne pourrait pas s'y connecter. Ouvrez-le avec CIPHERA_AGENT_LINK_BIND (par exemple 0.0.0.0), autorisez le port UDP du lien dans le pare-feu, puis redémarrez Ciphera.",
   },
 };
+
+export const KEY_LAPTOP_ID = "00000000-0000-4000-8000-00000000c001";
+export const KEY_CI_ID = "00000000-0000-4000-8000-00000000c002";
+
+/** Clés publiques d'exemple (blobs valides pour shared::ssh_key, aucune clé réelle). */
+export const SSH_KEYS: SshKey[] = [
+  {
+    id: KEY_LAPTOP_ID,
+    name: "Portable de Lina",
+    key_type: "ssh-ed25519",
+    public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJclbTCnKO8yne7X/IAvxZfZY8VBKVX5kEGgLFTDuKyS lina@portable",
+    fingerprint: "SHA256:7vVdW6YsFE8NbrAyC19LH34Koj14qRLzVMOeUhQXPl8",
+    created_by: "u1",
+    created_at: "2026-12-05T10:00:00.000Z",
+    server_ids: [NODE_ID, DRAINING_ID],
+  },
+  {
+    id: KEY_CI_ID,
+    name: "CI de secours",
+    key_type: "ssh-ed25519",
+    public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcH ci",
+    fingerprint: "SHA256:gNSIRW+2Iyiuvsdp/bgjy38bvWHw6wQm3tuoXrl3WjQ",
+    created_by: "u1",
+    created_at: "2026-12-06T09:30:00.000Z",
+    server_ids: [NODE_ID],
+  },
+];
+
+/** Action serveur d'exemple. */
+export function serverOperation(serverId: string, over: Partial<ServerOperation> & Pick<ServerOperation, "id" | "kind" | "status">): ServerOperation {
+  return {
+    server_id: serverId,
+    detail: null,
+    version: null,
+    actor_id: "u1",
+    created_at: "2026-12-09T07:40:00.000Z",
+    finished_at: over.status === "sent" ? null : "2026-12-09T07:41:00.000Z",
+    reported_by_server: over.status !== "sent" && over.status !== "no_reply" && over.kind !== "renew_cert",
+    root_password: null,
+    ...over,
+  };
+}
+
+/** Historique d'exemple d'un nœud : chaque issue possible, la plus récente d'abord. */
+export function serverOperations(serverId: string): ServerOperation[] {
+  return [
+    serverOperation(serverId, { id: "00000000-0000-4000-8000-00000000d005", kind: "renew_cert", status: "done", created_at: "2026-12-09T07:50:00.000Z" }),
+    serverOperation(serverId, { id: "00000000-0000-4000-8000-00000000d004", kind: "system_update", status: "refused", detail: "Mises à jour du système désactivées sur ce nœud.", created_at: "2026-12-09T07:30:00.000Z" }),
+    serverOperation(serverId, { id: "00000000-0000-4000-8000-00000000d003", kind: "reboot", status: "no_reply", detail: "Aucune réponse du serveur dans le délai.", created_at: "2026-12-08T22:00:00.000Z" }),
+    serverOperation(serverId, { id: "00000000-0000-4000-8000-00000000d002", kind: "ssh_keys", status: "done", created_at: "2026-12-08T20:00:00.000Z" }),
+    serverOperation(serverId, { id: "00000000-0000-4000-8000-00000000d001", kind: "agent_update", status: "failed", version: "v0.2.0", detail: "Téléchargement impossible.", created_at: "2026-12-08T18:00:00.000Z" }),
+  ];
+}
