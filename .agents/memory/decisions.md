@@ -1602,3 +1602,14 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 - **Contexte :** la version 0.17.0 d'`ecdsa` a été retirée de crates.io, et cargo-deny bloque la CI (même cas que serde 1.0.230).
 - **Décision :** passage à 0.17.1 par `cargo update -p ecdsa`. Le lock de fuzz n'est pas concerné. Effet de bord du résolveur : `tempfile` utilise maintenant `getrandom 0.3.4`, une version déjà présente dans le lock.
 - **Vérification :** `cargo audit` ne relève aucune vulnérabilité, seulement les 7 avertissements « non maintenu » déjà admis ; `cargo deny check advisories` passe.
+
+## 2026-12-09 — Tranche 2 P03 : refus des déploiements selon l'état du serveur (précision de D7)
+- **Contexte :** D7 ne réglait que le déploiement manuel. La revue de P03 a relevé que le retour arrière, le deploy hook et le push n'étaient pas traités, ni le cas d'un environnement sans serveur.
+- **Décision :**
+  - Une action de l'utilisateur (déploiement manuel, redéploiement, retour arrière) vers un serveur **hors ligne** est refusée : 409 `server_offline`.
+  - L'automatisation (push, deploy hook) vers un serveur hors ligne est mise en file.
+  - Un serveur **révoqué** est refusé quelle que soit l'origine (409 `server_revoked`) ; un push vers un serveur révoqué ne met rien en file d'attente.
+  - Un environnement **sans serveur** est refusé avec un code distinct : 409 `no_server`.
+- **Pourquoi :**
+  - Un clic de l'utilisateur doit recevoir une réponse immédiate et exacte, et non un déploiement bloqué qui échoue 10 minutes plus tard.
+  - Un serveur révoqué ne reviendra pas.

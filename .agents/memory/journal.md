@@ -731,3 +731,10 @@ Chaque entrée indique l'agent qui l'a écrite.
   - **Suivis reportés :**
     - dans le plan : tâche 6 (plafond des secrets) et tâche 8 (IP qui revient, `ip_not_public`) ;
     - bug `healthcheck_path` de la migration 0013 noté dans problemes.md.
+
+- 2026-12-10 (claude) — Tranche 2, P03 intégrée (jusqu'à 10f4481, PR #22, CI 27/27, revue en 2 tours).
+  - **Déploiements placés :** `start_next` passe par `placed_server` et ne se replie jamais sur un autre serveur ; `pick_server` est supprimé.
+  - **Refus 409 :** `server_offline`, `server_revoked`, `no_server` et `rollback_other_server` (voir decisions.md).
+  - **Webhook :** une tâche par environnement dont la branche correspond, clé `{delivery}:{project}:{environment}`.
+  - **Redémarrage :** `Target::Environment`.
+  - **Suivis :** reportés dans le plan (tâches 6 et 7).
