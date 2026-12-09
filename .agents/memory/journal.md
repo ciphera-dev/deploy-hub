@@ -654,3 +654,17 @@ Chaque entrée indique l'agent qui l'a écrite.
     - deux tours de revue ; le commit et le push ont été faits par l'orchestrateur, après refus de la permission à l'agent ;
     - `serde` passée de 1.0.229 (retirée de crates.io) à 1.0.230 ;
     - un test de timing d'`auth_login` a échoué une fois et est passé à la relance.
+
+- 2026-12-09 (claude) — v0.2 T14 intégrée (943c4bf, PR #16, CI entièrement verte).
+  - **Clés SSH, routes :**
+    - `GET/POST /api/ssh-keys` ;
+    - `DELETE /api/ssh-keys/{id}` (step-up), qui renvoie les serveurs à resynchroniser, lus avant la cascade ;
+    - `PUT /api/servers/{id}/ssh-keys` (propriétaire + step-up), qui envoie l'ordre signé `SetSshKeys`.
+  - **Validation commune :** elle vit dans `shared::ssh_key`, derrière la feature `ssh-key` (base64 + sha2, sans aws-lc). L'agent la réexporte.
+  - **Règles :**
+    - empreinte `SHA256:` au format OpenSSH ;
+    - clé privée refusée où qu'elle soit dans le texte, jamais recopiée ;
+    - caractères invisibles refusés ;
+    - 50 clés par instance (sous verrou consultatif), 20 par serveur.
+  - **Transaction :** l'association et la ligne `sent` sont écrites dans la même transaction. L'ordre est signé et envoyé après le commit ; s'il ne part pas, l'ancienne association est restaurée.
+  - **Déroulé :** une revue approuvée, puis une finition. Les deux commits ont été fusionnés en un seul parce que gitleaks scanne l'historique : le premier commit contenait des en-têtes factices de clé privée dans les tests.

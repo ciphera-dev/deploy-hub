@@ -357,3 +357,10 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - **`renew_cert`** : `done` signifie « renouvellement demandé », pas « certificat installé ». L'interface (T16) doit le dire.
 - **Mot de passe root** : il passe par des copies impossibles à effacer (tampons QUIC, trame postcard, corps JSON). Il est perdu si le panneau redémarre avant la lecture, alors que le nœud l'a déjà changé.
 - **Test instable** : `auth_login::per_account_argon2_single_flight` dépend du timing. Il a échoué une fois en CI (6 refus au lieu de 8), puis est passé à la relance.
+
+## 2026-12-09 — Suivis de v0.2 T14, non bloquants
+- **I1 (à faire en T16)** : `server_ssh_keys` enregistre les clés *demandées*, pas celles réellement déposées. Si le retrait d'une clé échoue sur le nœud, elle reste dans `authorized_keys` avec un accès root. Il faut afficher le statut du dernier dépôt et un indicateur « désynchronisé ».
+- **I2 (à faire en T16)** : les serveurs à resynchroniser après une suppression de clé ne sont gardés que dans la réponse HTTP et dans l'audit. Il faut un marqueur persistant pour chaque serveur.
+- **M4** : le step-up est consommé avant le second contrôle, comme dans T13.
+- **M6** : `restore` duplique `ops::finish`.
+- **gitleaks** : il scanne tout l'historique d'une PR. Une chaîne factice qui ressemble à un secret doit être construite à l'exécution dès le premier commit, sinon il faut réécrire la branche.
