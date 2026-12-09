@@ -66,7 +66,7 @@ Intentions : dashboard, backend. Source : `references/stacks.md` + écrans du de
   - révocation à la suppression d'un serveur ;
   - le jeton d'enrôlement est à usage unique, expire en 1 h (décision de l'utilisateur du 2026-12-03, ADR 0004 ; 15 min auparavant) et n'est stocké que sous forme de hash.
   - État v0.1 : un seul agent, local ; révocation par `ciphera admin revoke-agent`, rotation de la CA par `ciphera admin rotate-ca`.
-  - État v0.2 (en cours) : le lien écoute toujours `127.0.0.1` (agent local) ; l'administrateur peut l'ouvrir en plus avec `CIPHERA_AGENT_LINK_BIND` (adresse précise, `0.0.0.0` ou `::` ; nom, port, IPv4 mappée ou compatible, lien-local IPv6, diffusion et multicast refusés au démarrage avec la raison ; avertissement journalisé quand il est ouvert). Poignées de main bornées : 10 s, 32 en cours hors boucle locale dont 4 par source (IPv4 ou /64 IPv6), budget séparé pour la boucle locale ; 64 agents authentifiés au plus hors boucle locale. L'enrôlement par jeton (`docs/adr/0004-enrolement-des-agents.md`) n'est pas encore livré : la création d'un jeton sera refusée tant que le lien reste en boucle locale.
+  - État v0.2 (en cours) : le lien écoute toujours `127.0.0.1` (agent local) ; l'administrateur peut l'ouvrir en plus avec `CIPHERA_AGENT_LINK_BIND` (adresse précise, `0.0.0.0` ou `::` ; nom, port, IPv4 mappée ou compatible, lien-local IPv6, diffusion et multicast refusés au démarrage avec la raison ; avertissement journalisé quand il est ouvert). Poignées de main bornées : 10 s, 32 en cours hors boucle locale dont 4 par source (IPv4 ou /64 IPv6), budget séparé pour la boucle locale ; 64 agents authentifiés au plus hors boucle locale. Enrôlement par jeton livré (tranche 1, `docs/adr/0004-enrolement-des-agents.md`) : la création d'un jeton est refusée tant que le lien reste en boucle locale ; exigences détaillées dans « Serveurs distants (v0.2, tranche 1) » plus bas.
 - [ ] Terminal (ADR 0002) :
   - désactivé par défaut ;
   - réservé aux rôles owner/admin, avec re-auth + MFA ;
@@ -74,6 +74,25 @@ Intentions : dashboard, backend. Source : `references/stacks.md` + écrans du de
   - expiration après inactivité ;
   - refusable par l'agent (`terminal = false`).
 - [ ] Docker via bollard uniquement, aucune commande shell construite à partir d'entrées utilisateur. Les builds BuildKit tournent avec des secrets de build non persistés dans les couches.
+
+### Serveurs distants (v0.2, tranche 1)
+
+Revue de sécurité de la tranche (tâche 17, 2026-12-09) ; modèle de menaces : `docs/security/threat-model.md` § 3.6 ; exploitation : `docs/operations/serveurs.md`.
+
+- [x] **Jeton de jonction** : propriétaire + step-up (ou root par `ciphera admin create-join-token`) ; 32 octets `SysRng`, SHA-256 en base, comparaison par index de hache, usage unique, 1 h, lié à la clé du premier agent ; rendu une seule fois (`no-store`), jamais journalisé ni audité en clair ; 10 en attente au plus ; refusé tant que le lien est en boucle locale, que l'IP annoncée est inutilisable ou hors de la famille du lien, ou que la clé des ordres manque (ASVS V2.10, V3.5 ; CWE-330, CWE-294).
+- [x] **Route d'enrôlement** `POST /v1/agents/enroll` : 10 appels par minute et par IP avant lecture du corps, corps de 8 Kio au plus, champ inconnu refusé, budget de 60 échecs par minute pour l'instance, réponse 403 identique pour tout jeton inutilisable, CSR strictement validée, ni jeton ni CSR dans les journaux (ASVS V5.1, V7.1 ; CWE-307, CWE-203).
+- [x] **Écoute 8443 réduite** quand l'accès direct est fermé : seule la route d'enrôlement, 404 ailleurs, ouverte seulement tant qu'un jeton peut aboutir, mêmes plafonds de connexions que l'accès direct.
+- [x] **Invariant de l'enrôlement** : le signataire root n'émet qu'un certificat d'agent (`issue_agent_cert` : SAN `urn:ciphera:agent:<id>` du jeton, usage client, `CA:false`) ; jamais `ServerAuth`, jamais de SAN DNS ou IP ; registre root `ca/enrolled` (identifiant et clé jamais réutilisés).
+- [x] **Épinglage** : l'agent n'envoie le jeton qu'au serveur dont la SPKI a le SHA-256 de la chaîne ; réponse vérifiée (certificat de sa clé, émis par la CA, bon serveur) avant toute écriture (ASVS V9.2.1 ; CWE-295).
+- [x] **Lien public** : mTLS obligatoire, certificat d'agent non révoqué relu après inscription, Retry QUIC, budgets de poignées de main, version négociée, jamais un message plus récent que la version de l'agent (CWE-306, CWE-400).
+- [x] **Actions root** : variantes typées à arguments fixes, ordres signés Ed25519 au moment de l'envoi (serveur visé, échéance 10 min, tolérance d'horloge 2 min), journal de rejeu root, politique root par serveur, une action à la fois, audit `server.op.<kind>`, issue `no_reply` après 35 min (ASVS V1.4, V4.1.3 ; CWE-78, CWE-294, CWE-862).
+- [x] **Mot de passe root** : propriétaire + step-up ; généré sur le nœud (`SysRng`), jamais sur disque, en mémoire seulement côté panneau, rendu une seule fois au demandeur (lecture auditée), effacé après 10 min (ASVS V2.10, V8.3 ; CWE-312, CWE-532).
+- [x] **Clés SSH** : même validation au panneau et sur le nœud (une ligne, aucune option, types sûrs, RSA ≥ 3072, 1024 octets), clé privée jamais acceptée ni recopiée, bloc délimité de `authorized_keys`, état du dernier dépôt et marqueur « à resynchroniser » ; génération dans le navigateur (WebCrypto), clé privée jamais envoyée (CWE-20, CWE-522).
+- [x] **Données déclarées par l'agent** (`NodeInfo`) : nettoyées, affichées comme telles, jamais utilisées pour une autorisation, un chemin ou une commande (CWE-20).
+- [ ] **Révocation cryptographique** (CRL ou certificats courts) : non faite, la révocation repose sur `servers.revoked_at` (threat-model R14).
+- [ ] **Rotation de la clé des ordres** : non faite ; perte ou fuite = réenrôlement de chaque nœud (R17).
+- [ ] **Résultats signés par le nœud** : non faits ; résultats « rapportés par le serveur » (R18).
+- [ ] **Chaîne de jonction hors de l'argv** (`install.sh --join-prompt`, `--join-file`) : non fait (R15).
 
 ### Secrets et données
 - [ ] Variables secrètes, tokens de connecteurs, clés S3/Supabase, clé Tailscale : chiffrement enveloppe age côté serveur, **écriture seule** (l'API ne renvoie jamais la valeur), export `.env` sans les secrets.
@@ -88,6 +107,7 @@ Intentions : dashboard, backend. Source : `references/stacks.md` + écrans du de
 - [ ] WebAuthn (passkeys) + TOTP (seed chiffré) + codes de secours (hashés). 2FA obligatoire activable pour l'organisation, SSO SAML/OIDC sans licence.
 - [ ] Re-auth + MFA pour : reset du mot de passe root, révélation des identifiants de base de données, création de jeton, restauration, suppression d'organisation, ouverture du terminal.
   - État v0.1 : step-up mot de passe + second facteur pour la suppression de l'organisation, la création d'un deploy hook et la prolongation de son expiration, la modification des réglages SMTP et les changements d'équipe privilégiés (invitation, changement de rôle, retrait d'un membre, lien de réinitialisation du mot de passe et remise à zéro du second facteur d'un membre, R56) ; chaque changement d'équipe est notifié aux autres propriétaires quand SMTP est configuré. Les autres actions de la liste n'existent pas encore en v0.1.
+  - État v0.2 (tranche 1) : step-up aussi pour la création d'un jeton de jonction, la révocation d'un serveur, chaque action serveur (redémarrage, mises à jour, renouvellement du certificat, mot de passe root), le dépôt des clés SSH sur un serveur et la suppression d'une clé SSH de l'instance ; réservés au propriétaire : jeton de jonction, révocation, mot de passe root, dépôt des clés SSH.
 
 ### Livraison
 - [ ] `install.sh` (ADR 0003) :
