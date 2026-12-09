@@ -7,7 +7,6 @@ import { fetchMe, ME_QUERY_KEY, MFA_PENDING } from "@/features/auth/api";
 import type { Deployment } from "@/features/deployments/api";
 import { deploymentTitle, shortSha } from "@/features/deployments/format";
 import { timeAgo } from "@/features/projects/format";
-import { soonTooltip } from "@/app/layout/nav";
 
 import { gridCols } from "@/lib/responsive";
 
@@ -258,7 +257,7 @@ export function OverviewView({ o, name, period, onPeriod, now }: { o: Overview; 
           <div style={{ display: "flex", alignItems: "center", padding: "16px 20px" }}>
             <span style={{ font: "600 14px/1 var(--font-sans)", color: "var(--text-strong)" }}>Charge des serveurs</span>
             <span style={{ flex: 1 }} />
-            {link("Serveurs", null, soonTooltip("v0.2"))}
+            {link("Serveurs", () => void navigate({ to: "/servers" }))}
           </div>
           {(o.servers ?? []).length === 0 && <div style={{ borderTop: hair, padding: "18px 20px", ...lbl, fontSize: 13 }}>Aucun serveur enregistré.</div>}
           {(o.servers ?? []).map((s) => {

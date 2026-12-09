@@ -1,5 +1,5 @@
 import { createMemoryHistory } from "@tanstack/react-router";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from "vitest";
@@ -102,3 +102,14 @@ it("lecture refusée : écran d'erreur du shell, sans données factices", async 
   expect(await screen.findByText("Accès refusé", undefined, { timeout: 5000 })).toBeInTheDocument();
   expect(screen.queryByText("Rien à signaler")).not.toBeInTheDocument();
 }, 20_000);
+
+it("le lien « Serveurs » de la charge des serveurs ouvre la page Serveurs", async () => {
+  server.use(http.get("*/api/servers", () => HttpResponse.json([])));
+  const router = mount();
+  const load = await screen.findByRole("region", { name: "Charge des serveurs" }, { timeout: 5000 });
+  const go = within(load).getByRole("button", { name: "Serveurs" });
+  expect(go).toBeEnabled();
+  expect(go).not.toHaveAttribute("title");
+  fireEvent.click(go);
+  await waitFor(() => expect(router.state.location.pathname).toBe("/servers"));
+});
