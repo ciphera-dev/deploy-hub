@@ -680,3 +680,18 @@ Chaque entrée indique l'agent qui l'a écrite.
     - le jeton et le mot de passe restent dans l'état de la fenêtre : jamais de stockage, d'URL ni de cache de mutation.
   - **Revues :** trois tours, dont une régression R1 (sondage arrêté pendant `connecting`) corrigée au tour 2.
   - **CI :** l'orchestrateur a corrigé un test e2e `shell.spec.ts` qui attendait encore « Serveurs » désactivé.
+
+- 2026-12-09 (claude) — v0.2 T16 intégrée (f9e2931..6d18271, PR #18, CI entièrement verte).
+  - **API :**
+    - migration 0050 : `servers.ssh_keys_resync_at` est posé quand une clé est supprimée (sous verrou, `clock_timestamp`, serveurs non révoqués), puis effacé par un dépôt `done` demandé après la suppression ;
+    - `Server.ssh_keys_status` et `ssh_keys_resync` sont exposés.
+  - **Panneau, page `/servers/$serverId` :**
+    - actions avec step-up et historique, libellés « rapporté par le serveur », « sans réponse », « refusé par la politique du serveur », « renouvellement demandé » ;
+    - serveur local : aucune action. Révocation et mot de passe root : propriétaire seulement ;
+    - mot de passe root lu par un appel direct `no-store`, hors TanStack. En cas d'erreur, nouvel essai avec délai croissant pendant 10 min. Fermer la fenêtre demande une confirmation. « Afficher le mot de passe » reste disponible dans l'historique pour le demandeur.
+  - **Panneau, onglet « Clés SSH » :**
+    - paire de clés générée dans le navigateur (`sshKeygen.ts` : Ed25519, ou P-256 en repli), clé privée en PKCS#8 jamais envoyée ;
+    - second téléchargement possible, case « J'ai bien enregistré la clé privée » obligatoire ;
+    - indicateur « désynchronisé » et serveurs à resynchroniser.
+  - **Autres :** variante `danger` du Button (contraste 5,6:1).
+  - **Revue et CI :** deux tours de revue. Le job `apparmor-syntax` a été relancé une fois à cause d'un miroir Ubuntu en cours de synchronisation.

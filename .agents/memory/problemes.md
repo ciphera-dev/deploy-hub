@@ -372,3 +372,13 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - **Tâche transverse :** borner la longueur du code du second facteur dans `useStepUp` (partagé avec Paramètres).
 - **Design system :** créer un jeton de thème `--warning` pour remplacer `--srv-warn`, défini localement sur `.r-modal`.
 - **Docs et vue d'ensemble :** `docs/operations/serveurs.md` n'existe pas encore (prévu en T17). `OverviewPage.tsx:261` affiche encore « Serveurs » comme « Disponible en v0.2 ».
+
+## 2026-12-09 — Suivis de v0.2 T16, non bloquants
+- **N1 :** en développement seulement, le double montage de React StrictMode peut consommer le mot de passe root à une réouverture depuis l'historique. Il suffit de différer le premier GET d'un tick.
+- **N2 :** un 404 sur la lecture du mot de passe affiche à tort « seul le demandeur… ». L'action devrait aussi être marquée comme vue dans l'état « gone ».
+- **N3 :** la variante `danger` du Button n'a pas de retour au survol.
+- **Rôle dupliqué :** `useRole` de `ServersPage` et `useAccount` de `ServerManage` sont à factoriser.
+- **Envoi impossible :** il compte comme « désynchronisé ». C'est prudent, mais pas toujours exact.
+- **T17 :** documenter qu'une clé privée Ed25519 en PKCS#8 demande un OpenSSH récent (10.6 vérifié).
+- **Revue T16 :** les mineurs M6, M7, M8 et M10 sont détaillés dans `.superpowers/sdd/v0.2/task-T16-report.md`.
+- **CI :** un échec de `apparmor-syntax` sur « Mirror sync in progress » vient du miroir Ubuntu : relancer le job.
