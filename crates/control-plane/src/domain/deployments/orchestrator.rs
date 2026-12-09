@@ -160,19 +160,35 @@ async fn create_push(
         tracing::warn!(%project, "push ignore : trop de deploiements en file sur l'environnement");
         return Ok(());
     }
+    // Serveur revoque ou absent : jamais mis en file. Le deploiement est
+    // enregistre en echec avec la raison (visible et notifie) ; un serveur
+    // seulement hors ligne garde la mise en file (D7).
+    let placed = environments::placed_server(&mut tx, environment).await?;
+    let refusal = server_refusal(&mut tx, placed).await?;
+    let id = Uuid::new_v4();
+    let at = now(state);
     sqlx::query(
         "INSERT INTO deployments (id, project_id, environment_id, trigger, commit_sha, branch, \
-         job_id, created_at) VALUES ($1, $2, $3, 'push', $4, $5, $6, to_timestamp($7::float8))",
+         job_id, created_at, status, error, started_at, finished_at) \
+         VALUES ($1, $2, $3, 'push', $4, $5, $6, to_timestamp($7::float8), \
+                 CASE WHEN $8::text IS NULL THEN 'queued' ELSE 'failed' END, $8, \
+                 CASE WHEN $8::text IS NULL THEN NULL ELSE to_timestamp($7::float8) END, \
+                 CASE WHEN $8::text IS NULL THEN NULL ELSE to_timestamp($7::float8) END)",
     )
-    .bind(Uuid::new_v4())
+    .bind(id)
     .bind(project)
     .bind(environment)
     .bind(commit)
     .bind(&branch)
     .bind(job)
-    .bind(now(state))
+    .bind(at)
+    .bind(refusal)
     .execute(&mut *tx)
     .await?;
+    if let Some(reason) = refusal {
+        tracing::warn!(%project, environment_id = %environment, "push non mis en file : {reason}");
+        notifications::enqueue(&mut tx, state, Event::DeployFailed { deployment_id: id }).await?;
+    }
     tx.commit().await
 }
 
@@ -188,11 +204,17 @@ pub enum RequestError {
     InProgress,
     /// Deja `MAX_QUEUED` deploiements en file sur l'environnement.
     TooManyQueued,
-    /// Agent du serveur de l'environnement deconnecte (deploiement manuel,
-    /// D7) : 409 `server_offline`.
+    /// Agent du serveur de l'environnement deconnecte : 409 `server_offline`.
+    /// Refuse pour tout geste manuel (deploiement, redeploiement, rollback,
+    /// D7) ; un push ou un deploy hook reste en file. Toute nouvelle entree
+    /// manuelle doit appeler `check_server_reachable`.
     ServerOffline,
-    /// Serveur de l'environnement revoque : 409 `server_revoked`.
+    /// Serveur de l'environnement revoque : 409 `server_revoked`, quelle que
+    /// soit l'origine de la demande.
     ServerRevoked,
+    /// Aucun serveur attribue a l'environnement (ni serveur local) :
+    /// 409 `no_server`, quelle que soit l'origine.
+    NoServer,
     /// Rollback vers une image restee sur un autre serveur que celui de
     /// l'environnement : 409 `rollback_other_server`.
     OtherServer,
@@ -295,11 +317,11 @@ pub async fn request(
     let env = env.ok_or(RequestError::NotFound)?;
     lock_environment(&mut tx, env).await?;
     let branch = environments::effective_branch(&mut tx, env).await?;
-    if matches!(origin, Origin::Manual(_)) {
-        // Un clic sans effet pendant 10 min est pire qu'un refus explique
-        // (D7) ; un deploy hook reste en file comme un push.
-        check_server_reachable(state, &mut tx, env).await?;
-    }
+    // Serveur absent ou revoque : refus pour toute origine (definitif).
+    // Hors ligne : refus d'un geste manuel seulement (un clic sans effet
+    // pendant 10 min est pire qu'un refus explique, D7) ; un deploy hook
+    // reste en file comme un push.
+    check_server(state, &mut tx, env, matches!(origin, Origin::Manual(_))).await?;
     if guard != Guard::None {
         // Refus : tout deploiement en file ou en cours. Reutilisation : un
         // deploiement en file qui resoudra la branche a son demarrage
@@ -372,24 +394,50 @@ pub async fn request(
     Ok(Requested::Created(id))
 }
 
-/// Serveur de l'environnement pour un deploiement manuel : ni revoque
-/// (`ServerRevoked`), ni hors ligne (`ServerOffline`, aussi sans serveur du
-/// tout). Un serveur en drainage deploie toujours ses environnements (D2).
+/// Serveur de l'environnement pour un geste manuel : attribue (`NoServer`),
+/// non revoque (`ServerRevoked`) et en ligne (`ServerOffline`). Un serveur
+/// en drainage deploie toujours ses environnements (D2).
 async fn check_server_reachable(
     state: &AppState,
     conn: &mut PgConnection,
     environment: Uuid,
 ) -> Result<(), RequestError> {
+    check_server(state, conn, environment, true).await
+}
+
+/// Comme [`check_server_reachable`] ; la connexion de l'agent n'est
+/// exigee que si `online`.
+async fn check_server(
+    state: &AppState,
+    conn: &mut PgConnection,
+    environment: Uuid,
+    online: bool,
+) -> Result<(), RequestError> {
     let Some(server) = environments::placed_server(conn, environment).await? else {
-        return Err(RequestError::ServerOffline);
+        return Err(RequestError::NoServer);
     };
     if server_revoked(conn, server).await? {
         return Err(RequestError::ServerRevoked);
     }
-    if !state.agents.is_connected(ServerId(server)) {
+    if online && !state.agents.is_connected(ServerId(server)) {
         return Err(RequestError::ServerOffline);
     }
     Ok(())
+}
+
+/// Raison d'echec d'un deploiement qui ne peut pas demarrer sur `server`
+/// (le serveur de son environnement) : absent ou revoque.
+async fn server_refusal(
+    conn: &mut PgConnection,
+    server: Option<Uuid>,
+) -> sqlx::Result<Option<&'static str>> {
+    Ok(match server {
+        None => Some("Aucun serveur enregistré pour exécuter le déploiement."),
+        Some(s) if server_revoked(conn, s).await? => {
+            Some("Le serveur de cet environnement a été révoqué : déplacez l'environnement.")
+        }
+        Some(_) => None,
+    })
 }
 
 /// Le serveur est revoque (ou n'existe plus).
@@ -458,9 +506,15 @@ pub async fn rollback(state: &AppState, source: Uuid, actor: Uuid) -> Result<Uui
         return Err(RequestError::NotRollbackable);
     }
     let placed = environments::placed_server(&mut tx, env).await?;
-    if placed.is_none() || src.server_id != placed {
+    if placed.is_none() {
+        return Err(RequestError::NoServer);
+    }
+    if src.server_id != placed {
         return Err(RequestError::OtherServer);
     }
+    // Geste manuel : refus explique si le serveur est revoque ou hors
+    // ligne (D7).
+    check_server_reachable(state, &mut tx, env).await?;
     if queue_full(&mut tx, env).await? {
         return Err(RequestError::TooManyQueued);
     }
@@ -844,13 +898,7 @@ async fn start_next(state: &AppState, environment: Uuid) -> sqlx::Result<Option<
             None => environments::placed_server(&mut tx, environment).await?,
         };
         let at = now(state);
-        let refusal = match server {
-            None => Some("Aucun serveur enregistré pour exécuter le déploiement."),
-            Some(s) if server_revoked(&mut tx, s).await? => {
-                Some("Le serveur de cet environnement a été révoqué : déplacez l'environnement.")
-            }
-            Some(_) => None,
-        };
+        let refusal = server_refusal(&mut tx, server).await?;
         let (Some(server), None) = (server, refusal) else {
             sqlx::query(
                 "UPDATE deployments SET status = 'failed', started_at = to_timestamp($2::float8), \

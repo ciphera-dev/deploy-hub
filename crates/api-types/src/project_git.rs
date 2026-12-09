@@ -285,6 +285,7 @@ pub fn delete_deploy_hook() {}
     responses(
         (status = 202, description = "Deploiement mis en file", body = HookTriggered),
         (status = 404, description = "Hook inconnu, expire ou secret invalide"),
+        (status = 409, description = "`server_revoked` : serveur de la production revoque ; `no_server` : aucun serveur attribue a la production (un serveur seulement hors ligne garde la mise en file)"),
         (status = 429, description = "Trop de tentatives (`Retry-After`), ou `too_many_queued` : 10 deploiements deja en file"),
     )
 )]
@@ -326,7 +327,7 @@ pub fn restart_project() {}
         (status = 201, description = "Deploiement mis en file (`queued`)", body = Deployment),
         (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
         (status = 404, description = "Projet introuvable"),
-        (status = 409, description = "`deployment_in_progress` : un deploiement est deja en file ou en cours ; `server_offline` : serveur de la production hors ligne ; `server_revoked` : serveur de la production revoque"),
+        (status = 409, description = "`deployment_in_progress` : un deploiement est deja en file ou en cours ; `server_offline` : serveur de la production hors ligne ; `server_revoked` : serveur de la production revoque ; `no_server` : aucun serveur attribue a la production"),
     )
 )]
 #[allow(dead_code)]

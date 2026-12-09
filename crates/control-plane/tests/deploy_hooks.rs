@@ -67,8 +67,25 @@ async fn send(
     .await
 }
 
-/// Projet Git `ciphera/web` sur `main` ; renvoie (projet, environnement production).
+/// Serveur local (agent non connecte), cree au premier appel : un
+/// environnement sans serveur refuse tout deploiement (`no_server`).
+async fn local_server(state: &AppState) -> Uuid {
+    sqlx::query(
+        "INSERT INTO servers (id, name, kind, cert_fingerprint)          VALUES (gen_random_uuid(), 'local', 'local', 'AA:BB') ON CONFLICT DO NOTHING",
+    )
+    .execute(&state.db)
+    .await
+    .unwrap();
+    sqlx::query_scalar("SELECT id FROM servers WHERE kind = 'local'")
+        .fetch_one(&state.db)
+        .await
+        .unwrap()
+}
+
+/// Projet Git `ciphera/web` sur `main` (production placee sur le serveur
+/// local) ; renvoie (projet, environnement production).
 async fn git_project(state: &AppState, name: &str) -> (Uuid, Uuid) {
+    local_server(state).await;
     let dev = login(state, "developer").await;
     let r = send(
         state,
@@ -1195,14 +1212,7 @@ async fn restart_targets_serving_deployment_or_409() {
     let r = send(&state, &viewer, "POST", &path, None).await;
     assert_eq!(r.status, 403, "{}", r.raw);
 
-    let server = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO servers (id, name, kind, cert_fingerprint) VALUES ($1, 'local', 'local', 'AA:BB')",
-    )
-    .bind(server)
-    .execute(&state.db)
-    .await
-    .unwrap();
+    let server = local_server(&state).await;
     let serving = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO deployments (id, project_id, environment_id, server_id, status, trigger, \
@@ -1250,14 +1260,7 @@ async fn redeploy_refused_while_one_is_active() {
     assert_eq!(r.status, 403, "{}", r.raw);
 
     // Serveur local sans agent connecte : refus explique (D7), rien en file.
-    let server = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO servers (id, name, kind, cert_fingerprint) VALUES ($1, 'local', 'local', 'AA:BB')",
-    )
-    .bind(server)
-    .execute(&state.db)
-    .await
-    .unwrap();
+    let server = local_server(&state).await;
     let dev = login(&state, "developer").await;
     let r = send(&state, &dev, "POST", &path, None).await;
     assert_eq!(r.status, 409, "{}", r.raw);
@@ -1360,4 +1363,37 @@ async fn github_webhook_is_rate_limited_per_ip() {
     // projet ne suit le depot).
     let ok = webhook(&state, push(&["a"], "feat: x", "alice")).await;
     assert_eq!(ok.status, 404, "{}", ok.raw);
+}
+
+/// Deploy hook vers un serveur revoque : refus definitif (409), rien en
+/// file ; serveur seulement hors ligne : mis en file comme un push (D7).
+#[tokio::test]
+async fn hook_to_revoked_server_is_refused_offline_is_queued() {
+    let (state, _pg) = common::state().await;
+    let (project, _) = git_project(&state, "web").await;
+    let created = create_hook(&state, project).await;
+    let path = format!(
+        "{}?token={}",
+        created["url_path"].as_str().unwrap(),
+        created["token"].as_str().unwrap()
+    );
+
+    // Agent local deconnecte : 202, deploiement en file.
+    let r = trigger(&state, &path, "198.51.100.30:4000").await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    assert_eq!(r.json()["status"], "queued");
+    assert_eq!(count(&state, "SELECT count(*) FROM deployments").await, 1);
+    sqlx::query("UPDATE deployments SET status = 'cancelled', finished_at = now()")
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+    sqlx::query("UPDATE servers SET revoked_at = now()")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let r = trigger(&state, &path, "198.51.100.30:4000").await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.code(), "server_revoked");
+    assert_eq!(count(&state, "SELECT count(*) FROM deployments").await, 1);
 }

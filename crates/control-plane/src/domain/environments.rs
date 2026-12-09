@@ -519,17 +519,19 @@ async fn local_server(conn: &mut PgConnection) -> sqlx::Result<Option<Uuid>> {
     .await
 }
 
-/// Serveur ou partent les nouveaux deploiements ; `NULL` → serveur local, écrit sous `FOR UPDATE`.
+/// Serveur ou partent les nouveaux deploiements ; `NULL` → serveur local, écrit sous verrou.
 ///
-/// La ligne de l'environnement est verrouillee (`FOR UPDATE`) jusqu'a la
-/// fin de la transaction de l'appelant. `None` : environnement inconnu, ou
+/// La ligne de l'environnement est verrouillee (`FOR NO KEY UPDATE` : les
+/// insertions qui la referencent n'attendent pas) jusqu'a la fin de la
+/// transaction de l'appelant. Ordre des verrous : d'abord le verrou
+/// consultatif de deploiement de l'environnement, puis cette ligne. `None` : environnement inconnu, ou
 /// sans serveur et sans serveur local.
 pub async fn placed_server(
     conn: &mut PgConnection,
     environment: Uuid,
 ) -> sqlx::Result<Option<Uuid>> {
     let current: Option<Option<Uuid>> =
-        sqlx::query_scalar("SELECT server_id FROM environments WHERE id = $1 FOR UPDATE")
+        sqlx::query_scalar("SELECT server_id FROM environments WHERE id = $1 FOR NO KEY UPDATE")
             .bind(environment)
             .fetch_optional(&mut *conn)
             .await?;

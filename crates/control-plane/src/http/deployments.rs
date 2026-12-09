@@ -81,6 +81,11 @@ pub(super) fn request_error(context: &str, e: RequestError) -> ApiError {
             "server_revoked",
             "Le serveur de cet environnement a été révoqué : déplacez l'environnement.",
         ),
+        RequestError::NoServer => ApiError::new(
+            409,
+            "no_server",
+            "Aucun serveur n'est attribué à cet environnement.",
+        ),
         RequestError::OtherServer => ApiError::new(
             409,
             "rollback_other_server",

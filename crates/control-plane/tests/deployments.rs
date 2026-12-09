@@ -3121,3 +3121,85 @@ async fn restart_targets_the_requested_environment() {
     assert_eq!(r.status, 202, "{}", r.raw);
     assert_eq!(r.json()["deployment_id"], prod_v1.to_string());
 }
+
+#[tokio::test]
+async fn rollback_to_offline_or_revoked_server_is_refused() {
+    let mut env = Env::new().await;
+    let (p, prod) = image_project(&env.state, "web").await;
+    let v1 = successful_deploy(&mut env, p).await;
+    env.run_jobs().await;
+    env.orders();
+    let before = deployment_count(&env.state, prod).await;
+    let dev = login(&env.state, "developer").await;
+    let path = format!("/api/deployments/{v1}/rollback");
+
+    // Agent hors ligne : refus explique (D7), rien en file.
+    env.state.agents.disconnect(ServerId(env.server));
+    let r = send(&env.state, &dev, "POST", &path, None).await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.code(), "server_offline");
+    assert_eq!(deployment_count(&env.state, prod).await, before);
+
+    // Serveur revoque (la source y est aussi) : refus immediat.
+    env.agent = env.state.agents.attach_channel(ServerId(env.server));
+    sqlx::query("UPDATE servers SET revoked_at = now() WHERE id = $1")
+        .bind(env.server)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let r = send(&env.state, &dev, "POST", &path, None).await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.code(), "server_revoked");
+    assert_eq!(deployment_count(&env.state, prod).await, before);
+    env.run_jobs().await;
+    assert!(env.orders().is_empty());
+}
+
+#[tokio::test]
+async fn deploy_without_any_server_is_refused_with_no_server() {
+    // Instance sans aucun serveur enregistre : la production n'a pas de
+    // serveur et ne peut pas en recevoir.
+    let (state, _pg) = common::state().await;
+    let (p, prod) = image_project(&state, "web").await;
+    let r = deploy_to(&state, p, "production").await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.code(), "no_server");
+    assert_eq!(
+        r.json()["error"]["message"],
+        "Aucun serveur n'est attribué à cet environnement."
+    );
+    assert_eq!(deployment_count(&state, prod).await, 0);
+}
+
+#[tokio::test]
+async fn queued_deployment_without_any_server_fails_at_start() {
+    // Chemin « aucun serveur » de `start_next` : deploiement deja en file
+    // (cree avant la disparition de tout serveur), environnement sans
+    // serveur, aucun serveur local.
+    let (state, _pg) = common::state().await;
+    let (p, prod) = image_project(&state, "web").await;
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO deployments (id, project_id, environment_id, trigger, created_at) \
+         VALUES ($1, $2, $3, 'manual', now())",
+    )
+    .bind(id)
+    .bind(p)
+    .bind(prod)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    orchestrator::advance(&state, prod).await.unwrap();
+    let (status, error, server): (String, Option<String>, Option<Uuid>) =
+        sqlx::query_as("SELECT status, error, server_id FROM deployments WHERE id = $1")
+            .bind(id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(status, "failed");
+    assert_eq!(
+        error.as_deref(),
+        Some("Aucun serveur enregistré pour exécuter le déploiement.")
+    );
+    assert_eq!(server, None);
+}

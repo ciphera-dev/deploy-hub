@@ -5948,7 +5948,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description `not_rollbackable` : deploiement non reussi ou image supprimee ; `rollback_other_server` : image restee sur un autre serveur que celui de l'environnement */
+            /** @description `not_rollbackable` : deploiement non reussi ou image supprimee ; `rollback_other_server` : image restee sur un autre serveur que celui de l'environnement ; `server_offline` : serveur de l'environnement hors ligne ; `server_revoked` : serveur de l'environnement revoque ; `no_server` : aucun serveur attribue a l'environnement */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -8287,7 +8287,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description `server_offline` : serveur de l'environnement hors ligne ; `server_revoked` : serveur de l'environnement revoque */
+            /** @description `server_offline` : serveur de l'environnement hors ligne ; `server_revoked` : serveur de l'environnement revoque ; `no_server` : aucun serveur attribue a l'environnement */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -8487,7 +8487,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description `deployment_in_progress` : un deploiement est deja en file ou en cours ; `server_offline` : serveur de la production hors ligne ; `server_revoked` : serveur de la production revoque */
+            /** @description `deployment_in_progress` : un deploiement est deja en file ou en cours ; `server_offline` : serveur de la production hors ligne ; `server_revoked` : serveur de la production revoque ; `no_server` : aucun serveur attribue a la production */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -11574,6 +11574,13 @@ export interface operations {
             };
             /** @description Hook inconnu, expire ou secret invalide */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `server_revoked` : serveur de la production revoque ; `no_server` : aucun serveur attribue a la production (un serveur seulement hors ligne garde la mise en file) */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

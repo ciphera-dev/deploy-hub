@@ -2616,8 +2616,9 @@ async fn push_on_staging_branch_does_not_deploy_production() {
         vec![(staging, Some(format!("d-dev:{web}:{staging}")))]
     );
 
-    // La tache cree le deploiement de staging sur sa branche. Serveur
-    // revoque : le deploiement echoue sans qu'aucun build ne parte.
+    // La tache enregistre le deploiement de staging sur sa branche. Serveur
+    // revoque : jamais mis en file, enregistre en echec avec la raison,
+    // aucun build ne part.
     sqlx::query("UPDATE servers SET revoked_at = now() WHERE id = $1")
         .bind(server)
         .execute(&state.db)
@@ -2628,8 +2629,9 @@ async fn push_on_staging_branch_does_not_deploy_production() {
         .unwrap()
         .expect("tache deploy");
     orchestrator::handle_deploy(&state, job).await.unwrap();
-    let rows: Vec<(Uuid, Option<String>, Option<String>, String)> =
-        sqlx::query_as("SELECT environment_id, branch, commit_sha, status FROM deployments")
+    type Row = (Uuid, Option<String>, Option<String>, String, Option<String>);
+    let rows: Vec<Row> =
+        sqlx::query_as("SELECT environment_id, branch, commit_sha, status, error FROM deployments")
             .fetch_all(&state.db)
             .await
             .unwrap();
@@ -2639,9 +2641,20 @@ async fn push_on_staging_branch_does_not_deploy_production() {
             staging,
             Some("develop".to_string()),
             Some(COMMIT.to_string()),
-            "failed".to_string()
+            "failed".to_string(),
+            Some(
+                "Le serveur de cet environnement a été révoqué : déplacez l'environnement."
+                    .to_string()
+            ),
         )]
     );
+    let started: bool = sqlx::query_scalar(
+        "SELECT started_at IS NOT NULL AND finished_at IS NOT NULL FROM deployments",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert!(started, "echec date");
     let in_prod: i64 =
         sqlx::query_scalar("SELECT count(*) FROM deployments WHERE environment_id = $1")
             .bind(prod)
