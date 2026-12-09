@@ -1,11 +1,14 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react";
+import { Link } from "@tanstack/react-router";
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 
+import type { RoutePath } from "@/app/layout/nav";
 import { Button, CodeBlock, Icon, Modal, TextField } from "@/design-system";
 import { FormError } from "@/features/auth/ui";
 import { useStepUp } from "@/features/settings/StepUpModal";
+import { ApiError } from "@/lib/api/errors";
 
-import { SERVERS_QUERY_KEY, useCreateJoinToken, useJoinTokenStatus, type CreatedJoinToken, type Failure, type JoinTokenState, type StepUp } from "./api";
+import { SERVERS_QUERY_KEY, useCreateJoinToken, useJoinTokenStatus, type CreatedJoinToken, type Failure, type StepUp } from "./api";
 import { countdown, nameProblem } from "./format";
 
 // Servers.jsx#AddServerModal branché sur POST /api/servers/join-tokens et
@@ -15,32 +18,35 @@ import { countdown, nameProblem } from "./format";
 // pas porté : l'agent s'installe seulement par le script.
 //
 // La commande contient le jeton : elle ne vit que dans l'état de cette fenêtre
-// (ni stockage du navigateur, ni URL, ni journal) et disparaît dès que le
-// serveur est ajouté, que le jeton expire ou que la fenêtre se ferme.
+// (ni stockage du navigateur, ni URL, ni journal, ni cache de react-query) et
+// disparaît dès que le serveur est ajouté, que le jeton expire ou que la
+// fenêtre se ferme. Tant qu'elle est affichée, la fenêtre ne se ferme qu'après
+// confirmation : le nom reste réservé jusqu'à l'expiration du jeton.
 
 /** Refus du lien des agents (agents::enroll::LinkRefusal) : rien à corriger dans la fenêtre. */
 const LINK_REFUSALS = new Set(["link_not_reachable", "public_ip_unknown", "public_ip_not_ipv4", "link_family_mismatch"]);
-/** Refus portant sur le nom : retour à la première étape. */
-const NAME_REFUSALS = new Set(["name_taken", "validation_failed"]);
+
+/** Marge pour l'écart d'horloge avant de tenir le jeton pour expiré côté client. */
+export const EXPIRY_MARGIN_MS = 5_000;
 
 export const OPERATIONS_DOC = "docs/operations/serveurs.md";
 
-type Step = { kind: "name" } | { kind: "confirm" } | { kind: "link"; message: string } | { kind: "command"; token: CreatedJoinToken } | { kind: "ready"; serverId: string } | { kind: "expired" };
+type Step = { kind: "name" } | { kind: "confirm" } | { kind: "link"; message: string } | { kind: "command"; token: CreatedJoinToken } | { kind: "ready"; serverId?: string } | { kind: "expired" };
 
 const DESCRIPTION: Record<Step["kind"], string> = {
   name: "L'agent Ciphera s'installe sur la machine à ajouter et rejoint ce panneau par un lien chiffré (QUIC, mTLS).",
   confirm: "Confirmez votre identité pour créer la commande d'installation. Elle n'est affichée qu'une fois.",
   link: "Aucun serveur distant ne pourrait joindre ce panneau pour le moment.",
-  command: "Lancez cette commande en root sur la machine à ajouter. Elle contient un jeton à usage unique : ne la partagez pas.",
+  command: "Lancez cette commande en root sur la machine à ajouter. Elle contient un jeton à usage unique : ne la partagez pas. Le nom reste réservé jusqu'à l'expiration du jeton.",
   ready: "Le serveur a rejoint l'instance.",
   expired: "Le jeton n'a pas été utilisé à temps.",
 };
 
-/** Message annoncé (région `role="status"`) pour l'état du jeton. */
-function joinMessage(state: JoinTokenState | undefined): string {
-  if (state === "connecting") return "Le serveur se connecte…";
-  return "En attente du serveur : la commande n'a pas encore été lancée.";
-}
+/** Heure locale d'une échéance : « 14:32 ». */
+const clock = (iso: string) => new Date(iso).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+
+/** Page d'un serveur (route `$serverId`, livrée par la tâche 16). */
+const serverPath = (id: string) => `/servers/${encodeURIComponent(id)}` as RoutePath;
 
 function useNow(active: boolean): number {
   const [now, setNow] = useState(() => Date.now());
@@ -54,20 +60,29 @@ function useNow(active: boolean): number {
 
 export function AddServerModal({ onClose }: { onClose: () => void }) {
   const client = useQueryClient();
-  const create = useCreateJoinToken();
+  const createJoinToken = useCreateJoinToken();
   const [name, setName] = useState("");
   const [nameError, setNameError] = useState("");
   const [step, setStep] = useState<Step>({ kind: "name" });
+  // Demande de fermeture pendant l'affichage de la commande : confirmation.
+  const [closing, setClosing] = useState(false);
   const token = step.kind === "command" ? step.token : undefined;
-  const status = useJoinTokenStatus(token?.id);
-  const state = status.data?.status;
   const now = useNow(step.kind === "command");
+  // Échéance dépassée côté client (avec une marge) : plus de sondage, sauf si le serveur se connecte.
+  const lapsed = !!token && now >= Date.parse(token.expires_at) + EXPIRY_MARGIN_MS;
+  const status = useJoinTokenStatus(token, lapsed);
+  const state = status.data?.status;
+  const gone = status.error instanceof ApiError && status.error.status === 404;
   const formId = useId();
+  const bodyRef = useRef<HTMLDivElement>(null);
 
   // Fin du sondage, ajustée pendant le rendu : la commande (et son jeton) quitte l'état.
   if (step.kind === "command") {
-    if (state === "ready" && status.data?.server_id) setStep({ kind: "ready", serverId: status.data.server_id });
-    else if (state === "expired") setStep({ kind: "expired" });
+    if (state === "ready") setStep({ kind: "ready", serverId: status.data?.server_id ?? undefined });
+    else if (state === "expired" || gone || (lapsed && state !== "connecting")) {
+      setStep({ kind: "expired" });
+      setClosing(false);
+    }
   }
   // Serveur ajouté : la liste le montre.
   const added = step.kind === "ready";
@@ -75,9 +90,19 @@ export function AddServerModal({ onClose }: { onClose: () => void }) {
     if (added) void client.invalidateQueries({ queryKey: SERVERS_QUERY_KEY });
   }, [added, client]);
 
-  // Fenêtre fermée : rien ne reste dans le cache des mutations.
-  const { reset } = create;
-  useEffect(() => () => reset(), [reset]);
+  // Focus à chaque étape : élément marqué, sinon premier champ, sinon premier bouton du corps.
+  const focusKey = `${step.kind}:${closing}`;
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      const dialog = bodyRef.current?.closest<HTMLElement>("[role='dialog']");
+      const target = dialog?.querySelector<HTMLElement>("[data-autofocus]") ?? bodyRef.current?.querySelector<HTMLElement>("input, button, a[href]");
+      target?.focus();
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [focusKey]);
+
+  // Fermeture (fond, Échap, croix, boutons) : confirmée tant que la commande est affichée.
+  const requestClose = () => (step.kind === "command" ? setClosing(true) : onClose());
 
   const submitName = (e: FormEvent) => {
     e.preventDefault();
@@ -89,9 +114,7 @@ export function AddServerModal({ onClose }: { onClose: () => void }) {
   };
 
   const confirm = async (stepUp: StepUp): Promise<Failure | null> => {
-    const result = await create.mutateAsync({ name: name.trim(), stepUp });
-    // Mot de passe (variables) et jeton (réponse) quittent aussitôt le cache des mutations.
-    create.reset();
+    const result = await createJoinToken(name.trim(), stepUp);
     if (result.ok) {
       setStep({ kind: "command", token: result.data });
       return null;
@@ -100,7 +123,8 @@ export function AddServerModal({ onClose }: { onClose: () => void }) {
       setStep({ kind: "link", message: result.message });
       return null;
     }
-    if (NAME_REFUSALS.has(result.code)) {
+    // Nom pris : retour à la première étape. Un 422 (code trop long, corps refusé) reste ici.
+    if (result.code === "name_taken") {
       setNameError(result.message);
       setStep({ kind: "name" });
       return null;
@@ -108,7 +132,13 @@ export function AddServerModal({ onClose }: { onClose: () => void }) {
     return result;
   };
 
-  const live = step.kind === "command" ? joinMessage(state) : step.kind === "ready" ? `Serveur ajouté : « ${name.trim()} » a rejoint l'instance.` : step.kind === "expired" ? "Jeton expiré : la commande ne fonctionne plus." : "";
+  let live = "";
+  if (step.kind === "command") {
+    if (status.isError) live = "Suivi momentanément interrompu, nouvelle tentative…";
+    else if (state === "connecting") live = "Le serveur se connecte…";
+    else live = "En attente du serveur : la commande n'a pas encore été lancée.";
+  } else if (step.kind === "ready") live = `Serveur ajouté : « ${name.trim()} » a rejoint l'instance.`;
+  else if (step.kind === "expired") live = "Jeton expiré : la commande ne fonctionne plus.";
 
   let body: ReactNode;
   let footer: ReactNode;
@@ -136,7 +166,7 @@ export function AddServerModal({ onClose }: { onClose: () => void }) {
     case "link":
       body = (
         <div role="alert" className="srv-alert">
-          <Icon name="Unplug" size={16} color="#e5b454" />
+          <Icon name="Unplug" size={16} color="var(--srv-warn)" />
           <div className="srv-stack">
             <span>{step.message}</span>
             <span>
@@ -145,9 +175,37 @@ export function AddServerModal({ onClose }: { onClose: () => void }) {
           </div>
         </div>
       );
-      footer = <Button onClick={onClose}>Annuler</Button>;
+      footer = (
+        <Button data-autofocus onClick={onClose}>
+          Annuler
+        </Button>
+      );
       break;
     case "command":
+      if (closing) {
+        body = (
+          <div className="srv-alert" role="group" aria-label="Fermer sans la commande ?">
+            <Icon name="TriangleExclamationPoint" size={16} color="var(--srv-warn)" />
+            <div className="srv-stack">
+              <strong>Fermer la fenêtre ?</strong>
+              <span>
+                La commande ne sera plus affichée. Le nom « {name.trim()} » reste réservé jusqu'à {clock(step.token.expires_at)}, expiration du jeton. Si elle n'a pas été lancée, un nouvel ajout sous ce nom ne sera possible qu'après.
+              </span>
+            </div>
+          </div>
+        );
+        footer = (
+          <>
+            <Button data-autofocus onClick={() => setClosing(false)}>
+              Revenir à la commande
+            </Button>
+            <Button variant="inverse" onClick={onClose}>
+              Fermer définitivement
+            </Button>
+          </>
+        );
+        break;
+      }
       body = (
         <div className="srv-stack srv-stack--gap">
           <span className="srv-label">Commande à lancer sur le serveur</span>
@@ -157,17 +215,21 @@ export function AddServerModal({ onClose }: { onClose: () => void }) {
           </span>
         </div>
       );
-      footer = null;
+      footer = (
+        <Button icon="Check" onClick={requestClose}>
+          J'ai copié la commande, fermer
+        </Button>
+      );
       break;
     case "ready":
-      body = (
-        <a className="srv-link" href={`/servers/${encodeURIComponent(step.serverId)}`}>
+      body = step.serverId ? (
+        <Link className="srv-link" to={serverPath(step.serverId)}>
           Voir le serveur
           <Icon name="ArrowRight" size={14} />
-        </a>
-      );
+        </Link>
+      ) : null;
       footer = (
-        <Button variant="inverse" onClick={onClose}>
+        <Button variant="inverse" data-autofocus onClick={onClose}>
           Terminé
         </Button>
       );
@@ -177,7 +239,7 @@ export function AddServerModal({ onClose }: { onClose: () => void }) {
       footer = (
         <>
           <Button onClick={onClose}>Annuler</Button>
-          <Button variant="inverse" icon="RefreshCw" onClick={() => setStep({ kind: "confirm" })}>
+          <Button variant="inverse" icon="RefreshCw" data-autofocus onClick={() => setStep({ kind: "confirm" })}>
             Créer un nouveau jeton
           </Button>
         </>
@@ -186,10 +248,12 @@ export function AddServerModal({ onClose }: { onClose: () => void }) {
   }
 
   return (
-    <Modal title="Ajouter un serveur" description={DESCRIPTION[step.kind]} width={580} onClose={onClose} footer={footer}>
-      {body}
+    <Modal title="Ajouter un serveur" description={DESCRIPTION[step.kind]} width={580} onClose={requestClose} footer={footer}>
+      <div ref={bodyRef} className="srv-body">
+        {body}
+      </div>
       <p role="status" className="srv-live" data-step={step.kind}>
-        {live && <Icon name={step.kind === "ready" ? "CircleCheck" : step.kind === "expired" ? "Clock" : "Loader"} size={13} color={step.kind === "ready" ? "var(--green-500)" : step.kind === "expired" ? "#e5b454" : "var(--text-subtle)"} />}
+        {live && <Icon name={step.kind === "ready" ? "CircleCheck" : step.kind === "expired" || status.isError ? "Clock" : "Loader"} size={13} color={step.kind === "ready" ? "var(--green-500)" : step.kind === "expired" || status.isError ? "var(--srv-warn)" : "var(--text-subtle)"} />}
         {live}
       </p>
     </Modal>
@@ -223,7 +287,7 @@ function ConfirmStep({ name, onBack, run }: { name: string; onBack: () => void; 
       {stepUp.fields(() => setErr(""))}
       {err && <FormError>{err}</FormError>}
       <div className="srv-actions">
-        <Button onClick={onBack} icon="ArrowLeft">
+        <Button onClick={onBack} icon="ArrowLeft" disabled={busy}>
           Retour
         </Button>
         <Button variant="inverse" type="submit" icon={busy ? "Loader" : "Terminal"} disabled={!stepUp.ready || busy}>

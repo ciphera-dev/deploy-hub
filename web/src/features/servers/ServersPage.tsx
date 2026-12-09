@@ -40,7 +40,7 @@ export function ServersPage() {
       {!list ? (
         query.isError ? (
           <div role="alert" className="srv-card srv-empty">
-            <Icon name="TriangleExclamationPoint" size={18} color="#e5b454" />
+            <Icon name="TriangleExclamationPoint" size={18} color="var(--srv-warn)" />
             <span>Liste des serveurs indisponible pour le moment.</span>
             <Button size="sm" icon="RefreshCw" onClick={() => void query.refetch()}>
               Réessayer
@@ -55,7 +55,7 @@ export function ServersPage() {
         <section aria-label="Serveurs" className="srv-card">
           {query.isError && (
             <div role="status" className="srv-banner">
-              <Icon name="TriangleExclamationPoint" size={14} color="#e5b454" />
+              <Icon name="TriangleExclamationPoint" size={14} color="var(--srv-warn)" />
               Actualisation impossible : la liste affichée peut être dépassée.
             </div>
           )}

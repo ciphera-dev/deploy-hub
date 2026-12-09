@@ -14,8 +14,8 @@ import { displayAddress, NONE, STATUS_LABEL } from "./format";
 
 const STATUS_ICON: Record<ServerStatus, [IconName, string]> = {
   online: ["CircleCheck", "var(--green-500)"],
-  offline: ["CircleX", "#f87171"],
-  draining: ["CirclePause", "#e5b454"],
+  offline: ["CircleX", "var(--text-negative)"],
+  draining: ["CirclePause", "var(--srv-warn)"],
   revoked: ["Ban", "var(--text-muted)"],
 };
 
@@ -45,10 +45,10 @@ export function ServerRow({ server: s }: { server: Server }) {
         <div className="srv-stack">
           <span className="srv-title">
             <span className="srv-name">{s.name}</span>
-            {s.outdated_agent && <Badge tone="negative">agent à mettre à jour</Badge>}
+            {s.outdated_agent && <Badge>agent à mettre à jour</Badge>}
           </span>
           <span className="srv-sub">
-            <span className="srv-field__k srv-field__k--inline">Nom d'hôte (déclaré par l'agent) : </span>
+            <span className="srv-declared">hôte déclaré par l'agent : </span>
             <Declared value={s.hostname} />
           </span>
         </div>

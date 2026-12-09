@@ -1,18 +1,18 @@
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 
 import { KEEP_PAGE_ON_REFETCH_ERROR } from "@/app/query-client";
 import { api } from "@/lib/api/client";
 import { unwrap } from "@/lib/api/errors";
 import type { components } from "@/lib/api/schema";
+import type { Failure, Result, StepUp } from "@/features/settings/api";
+
+export type { Failure, Result, StepUp };
 
 export type Server = components["schemas"]["Server"];
 export type ServerStatus = components["schemas"]["ServerStatus"];
 export type CreatedJoinToken = components["schemas"]["CreatedJoinToken"];
 export type JoinTokenStatus = components["schemas"]["JoinTokenStatus"];
 export type JoinTokenState = components["schemas"]["JoinTokenState"];
-
-/** Confirmation renforcée : mot de passe, plus le code du second facteur s'il y en a un. */
-export type StepUp = { password: string; code?: string };
 
 export const SERVERS_QUERY_KEY = ["servers"] as const;
 export const joinTokenQueryKey = (id: string) => ["servers", "join-tokens", id] as const;
@@ -44,10 +44,6 @@ export function useServers() {
   });
 }
 
-/** Échec d'une création de jeton : code de l'API et message affichable. */
-export type Failure = { ok: false; status: number; code: string; message: string };
-export type Result<T> = { ok: true; data: T } | Failure;
-
 /**
  * POST /api/servers/join-tokens (propriétaire, confirmation renforcée). La réponse contient le
  * jeton (dans `command` et `join`) : elle ne quitte jamais la mémoire de la fenêtre d'ajout
@@ -73,14 +69,11 @@ export async function createJoinToken(name: string, stepUp: StepUp): Promise<Res
 }
 
 /**
- * Création d'un jeton. Le résultat (qui contient le jeton) n'est pas gardé dans le cache des
- * mutations après la fermeture de la fenêtre (`gcTime: 0`) ; la fenêtre appelle `reset()`.
+ * Création d'un jeton, sans `useMutation` : ni le mot de passe (variables) ni la commande
+ * (réponse) n'entrent dans le cache des mutations de react-query.
  */
-export function useCreateJoinToken() {
-  return useMutation({
-    mutationFn: ({ name, stepUp }: { name: string; stepUp: StepUp }) => createJoinToken(name, stepUp),
-    gcTime: 0,
-  });
+export function useCreateJoinToken(): typeof createJoinToken {
+  return createJoinToken;
 }
 
 /** GET /api/servers/join-tokens/{id} : état, jamais le jeton. */
@@ -91,13 +84,20 @@ export async function fetchJoinTokenStatus(id: string, signal?: AbortSignal): Pr
 /** États après lesquels le sondage s'arrête. */
 export const isFinalJoinState = (s: JoinTokenState | undefined) => s === "ready" || s === "expired";
 
-/** Sondage toutes les 2 s tant que le jeton n'est ni utilisé (`ready`) ni expiré. */
-export function useJoinTokenStatus(id: string | undefined) {
+/**
+ * Sondage toutes les 2 s tant que le jeton n'est ni utilisé (`ready`) ni expiré. Il part de l'état
+ * connu à la création (`pending`, données de date 0 : sondé tout de suite) : une erreur, même à la
+ * première requête, garde la page et la fenêtre (méta `KEEP_PAGE_ON_REFETCH_ERROR`) au lieu de
+ * l'écran d'erreur plein page. `stopped` arrête le sondage (échéance constatée côté client).
+ */
+export function useJoinTokenStatus(token: { id: string; expires_at: string } | undefined, stopped = false) {
   return useQuery({
-    queryKey: joinTokenQueryKey(id ?? ""),
-    queryFn: ({ signal }) => fetchJoinTokenStatus(id!, signal),
-    enabled: !!id,
-    refetchInterval: (query) => (isFinalJoinState(query.state.data?.status) ? false : JOIN_POLL_MS),
+    queryKey: joinTokenQueryKey(token?.id ?? ""),
+    queryFn: ({ signal }) => fetchJoinTokenStatus(token!.id, signal),
+    enabled: !!token && !stopped,
+    initialData: token ? { status: "pending" as const, expires_at: token.expires_at, server_id: null } : undefined,
+    initialDataUpdatedAt: 0,
+    refetchInterval: (query) => (stopped || isFinalJoinState(query.state.data?.status) ? false : JOIN_POLL_MS),
     refetchIntervalInBackground: true,
     gcTime: 0,
     meta: KEEP_PAGE_ON_REFETCH_ERROR,

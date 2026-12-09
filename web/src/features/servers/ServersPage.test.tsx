@@ -71,3 +71,24 @@ it("masque « Ajouter un serveur » pour un admin", async () => {
   await row(NODE_ID);
   expect(screen.queryByRole("button", { name: "Ajouter un serveur" })).toBeNull();
 });
+
+it("valeurs hostiles déclarées par l'agent : rendues comme texte isolé", async () => {
+  const hostile = {
+    ...SERVERS[1]!,
+    hostname: "<img src=x onerror=alert(1)>",
+    os: "Ubuntu \u202Excod.exe",
+    kernel: "<script>alert(1)</script>",
+    agent_version: "local",
+  };
+  server.use(http.get("*/api/servers", () => HttpResponse.json([hostile])));
+  mount();
+  const node = await row(NODE_ID);
+  expect(within(node).getByText("<img src=x onerror=alert(1)>").tagName).toBe("BDI");
+  expect(within(node).getByText("Ubuntu \u202Excod.exe").tagName).toBe("BDI");
+  expect(within(node).getByText("<script>alert(1)</script>").tagName).toBe("BDI");
+  expect(document.querySelector("img[src='x'], script:not([src])[data-hostile], [onerror]")).toBeNull();
+  expect(node.querySelector("script")).toBeNull();
+  // Le nom affiché reste celui du panneau, jamais une valeur de l'agent ; la mention est visible.
+  expect(within(node).getByText("srv-fra-01", { selector: ".srv-name" })).toBeInTheDocument();
+  expect(within(node).getByText(/hôte déclaré par l'agent/)).toBeVisible();
+});

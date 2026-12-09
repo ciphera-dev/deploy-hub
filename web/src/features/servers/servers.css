@@ -3,12 +3,15 @@
    en-tetes ; sous 1024 px, chaque serveur devient une carte dont les champs
    portent leur libelle. */
 
+/* Ambre d'avertissement du panneau (meme valeur que Monitoring ; aucun jeton de theme ne le porte).
+   Pose aussi sur la fenetre, rendue hors de la page. */
+.srv-page, .r-modal { --srv-warn: #e5b454; }
 .srv-page { display: flex; flex-direction: column; gap: 16px; }
 .srv-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px 16px; flex-wrap: wrap; padding-left: 12px; }
 .srv-head > [role="tablist"] { flex: 1 1 200px; min-width: 0; }
 .srv-card { border-radius: var(--radius-xl); border: 1px solid var(--border-default); background: var(--surface-app); min-width: 0; overflow: hidden; }
 .srv-empty { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 18px 20px; font: 400 13px/1.5 var(--font-sans); color: var(--text-muted); }
-.srv-banner { display: flex; align-items: center; gap: 8px; padding: 10px 16px; border-bottom: 1px solid var(--border-subtle); background: rgba(229,180,84,.08); font: 400 12px/1.4 var(--font-sans); color: var(--text-body); }
+.srv-banner { display: flex; align-items: center; gap: 8px; padding: 10px 16px; border-bottom: 1px solid var(--border-subtle); background: color-mix(in srgb, var(--srv-warn) 8%, transparent); font: 400 12px/1.4 var(--font-sans); color: var(--text-body); }
 
 /* Colonnes du bureau : serveur, adresse, etat, systeme, agent. */
 .srv-cols, .srv-row { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.3fr) minmax(0, .8fr); gap: 16px; align-items: center; padding: 14px 18px; }
@@ -29,6 +32,7 @@
 .srv-stack--gap { gap: 10px; }
 .srv-title { display: flex; align-items: center; gap: 6px 8px; flex-wrap: wrap; min-width: 0; }
 .srv-name { font: 500 13px/1.3 var(--font-mono); color: var(--text-strong); overflow-wrap: anywhere; }
+.srv-declared { color: var(--text-faint); }
 .srv-sub { font: 400 12px/1.4 var(--font-sans); color: var(--text-subtle); overflow-wrap: anywhere; }
 .srv-text { margin: 0; font: 400 13px/1.4 var(--font-sans); color: var(--text-body); overflow-wrap: anywhere; }
 .srv-mono { font: 400 12px/1.4 var(--font-mono); color: var(--text-body); overflow-wrap: anywhere; }
@@ -40,7 +44,6 @@
   .srv-row { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 16px; align-items: start; }
   .srv-field--name { grid-column: 1 / -1; }
   .srv-field__k { position: static; width: auto; height: auto; margin: 0; overflow: visible; clip: auto; white-space: normal; font: 400 11px/1.3 var(--font-sans); color: var(--text-subtle); }
-  .srv-field__k--inline { display: none; }
   .srv-field--agent { text-align: left; justify-self: stretch; }
 }
 @media (max-width: 767.98px) {
@@ -49,10 +52,12 @@
 }
 
 /* Fenetre d'ajout */
+.srv-body { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
+.srv-body:empty { display: none; }
 .srv-form { display: flex; flex-direction: column; gap: 14px; }
 .srv-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; padding-top: 4px; }
 .srv-label { font: 400 12px/1.4 var(--font-sans); color: var(--text-muted); }
-.srv-alert { display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border-radius: 12px; border: 1px solid rgba(229,180,84,.35); background: rgba(229,180,84,.08); font: 400 13px/1.5 var(--font-sans); color: var(--text-body); }
+.srv-alert { display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border-radius: 12px; border: 1px solid color-mix(in srgb, var(--srv-warn) 35%, transparent); background: color-mix(in srgb, var(--srv-warn) 8%, transparent); font: 400 13px/1.5 var(--font-sans); color: var(--text-body); }
 .srv-alert > svg { flex: none; margin-top: 3px; }
 .srv-live { display: flex; align-items: center; gap: 8px; margin: 0; font: 400 12px/1.4 var(--font-sans); color: var(--text-body); }
 .srv-live:empty { margin-top: -18px; }
@@ -61,4 +66,4 @@
 @keyframes srv-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .srv-live[data-step="command"] > svg { animation: none; } }
 .srv-link { display: inline-flex; align-items: center; gap: 8px; align-self: flex-start; font: 500 13px/1.2 var(--font-sans); color: var(--text-strong); text-decoration: underline; text-underline-offset: 3px; }
-.srv-link:focus-visible { outline: 2px solid #fff; outline-offset: 2px; border-radius: 4px; }
+.srv-link:focus-visible { outline: 2px solid var(--text-strong); outline-offset: 2px; border-radius: 4px; }
