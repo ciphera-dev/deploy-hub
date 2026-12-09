@@ -11806,7 +11806,8 @@
           "online",
           "created_at",
           "draining",
-          "outdated_agent"
+          "outdated_agent",
+          "ssh_keys_resync"
         ],
         "properties": {
           "address": {
@@ -11916,6 +11917,21 @@
           },
           "role": {
             "$ref": "#/components/schemas/ServerRole"
+          },
+          "ssh_keys_resync": {
+            "type": "boolean",
+            "description": "Une cle que portait ce serveur a ete supprimee depuis le dernier depot\nreussi : elle reste dans son `authorized_keys` tant que la liste n'y\nest pas redeposee (`PUT /api/servers/{id}/ssh-keys`)."
+          },
+          "ssh_keys_status": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ServerOpStatus",
+                "description": "Etat du dernier depot de cles SSH (`null` : aucun). `refused`,\n`failed` ou `no_reply` : le noeud peut garder des cles retirees du\npanneau (avec un acces root) ; a presenter comme desynchronise."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "status": {
             "$ref": "#/components/schemas/ServerStatus"

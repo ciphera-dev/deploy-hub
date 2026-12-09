@@ -669,6 +669,19 @@ pub async fn record_result(
     .bind(detail)
     .execute(&mut *tx)
     .await?;
+    // Depot de cles reussi : les cles supprimees avant sa demande sont
+    // retirees du noeud, le marqueur « a resynchroniser » tombe. Une
+    // suppression posterieure a la demande le garde.
+    if status == "done" && running.kind == OpKind::SshKeys.as_str() {
+        sqlx::query(
+            "UPDATE servers SET ssh_keys_resync_at = NULL WHERE id = $1 \
+             AND ssh_keys_resync_at <= (SELECT created_at FROM server_ops WHERE id = $2)",
+        )
+        .bind(server)
+        .bind(op_id)
+        .execute(&mut *tx)
+        .await?;
+    }
     // Garde avant la validation : l'action n'est jamais vue `done` sans
     // son mot de passe ; retire si la validation echoue.
     let holds = password.is_some();

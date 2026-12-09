@@ -4089,6 +4089,13 @@ export interface components {
             /** @description Revocation (RFC 3339), pour un serveur revoque. */
             revoked_at?: string | null;
             role: components["schemas"]["ServerRole"];
+            /**
+             * @description Une cle que portait ce serveur a ete supprimee depuis le dernier depot
+             *     reussi : elle reste dans son `authorized_keys` tant que la liste n'y
+             *     est pas redeposee (`PUT /api/servers/{id}/ssh-keys`).
+             */
+            ssh_keys_resync: boolean;
+            ssh_keys_status?: components["schemas"]["ServerOpStatus"] | null;
             status: components["schemas"]["ServerStatus"];
         };
         /**

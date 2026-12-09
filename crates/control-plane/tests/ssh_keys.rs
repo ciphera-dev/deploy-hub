@@ -746,3 +746,144 @@ async fn assignment_refusals_record_nothing() {
     assert_eq!(ops, 0);
     assert_eq!(audits(&state, "server.ssh_keys.assign").await, 0);
 }
+
+/// Etat du depot de cles d'un serveur, d'apres `GET /api/servers/{id}` :
+/// statut de la derniere action `ssh_keys` et marqueur « a resynchroniser ».
+async fn sync_state(state: &AppState, s: &Session, server: ServerId) -> (Value, Value) {
+    let r = send(state, s, "GET", &format!("/api/servers/{}", server.0), None).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let v = r.json();
+    (v["ssh_keys_status"].clone(), v["ssh_keys_resync"].clone())
+}
+
+fn op_of(r: &Reply) -> Uuid {
+    assert_eq!(r.status, 202, "{}", r.raw);
+    Uuid::parse_str(r.json()["op_id"].as_str().unwrap()).unwrap()
+}
+
+async fn delete_key(state: &AppState, s: &Session, key: Uuid) {
+    let r = send(
+        state,
+        s,
+        "DELETE",
+        &format!("/api/ssh-keys/{key}"),
+        Some(json!({ "password": PASSWORD.as_str() })),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+}
+
+/// Revue T14 I1 et I2 : statut du dernier depot rendu par l'API, marqueur
+/// « a resynchroniser » garde en base apres une suppression de cle, efface
+/// seulement par un depot reussi demande apres cette suppression.
+#[tokio::test]
+async fn deleting_a_key_marks_servers_until_a_deposit_succeeds() {
+    use control_plane::agents::ops;
+    use proto::ServerOpOutcome;
+
+    let (state, _pg) = common::state().await;
+    let owner = login(&state, "owner").await;
+    let sid = node(&state).await;
+    let untouched = node(&state).await;
+    let mut rx = state.agents.attach_channel(sid);
+    let k1 = added(&state, &owner, &ed25519("un")).await;
+    let k2 = added(&state, &owner, &ed25519("deux")).await;
+
+    // Jamais de depot : aucun statut, rien a resynchroniser.
+    assert_eq!(
+        sync_state(&state, &owner, untouched).await,
+        (Value::Null, json!(false))
+    );
+
+    let op1 = op_of(&assign(&state, &owner, sid, &[k1, k2]).await);
+    received(&state, &mut rx, sid);
+    assert_eq!(
+        sync_state(&state, &owner, sid).await,
+        (json!("sent"), json!(false))
+    );
+    ops::record_result(
+        &state,
+        sid,
+        op1,
+        ServerOpOutcome::Refused("politique".into()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        sync_state(&state, &owner, sid).await,
+        (json!("refused"), json!(false)),
+        "depot refuse : statut rendu, desynchronisation visible"
+    );
+
+    // Suppression d'une cle deposee : marqueur pose sur le serveur.
+    delete_key(&state, &owner, k1).await;
+    assert_eq!(
+        sync_state(&state, &owner, sid).await,
+        (json!("refused"), json!(true))
+    );
+    assert_eq!(
+        sync_state(&state, &owner, untouched).await,
+        (Value::Null, json!(false))
+    );
+
+    // Depot qui echoue : le marqueur reste.
+    let op2 = op_of(&assign(&state, &owner, sid, &[k2]).await);
+    received(&state, &mut rx, sid);
+    ops::record_result(&state, sid, op2, ServerOpOutcome::Failed("disque".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        sync_state(&state, &owner, sid).await,
+        (json!("failed"), json!(true))
+    );
+
+    // Depot sans reponse : le marqueur reste.
+    let op3 = op_of(&assign(&state, &owner, sid, &[k2]).await);
+    received(&state, &mut rx, sid);
+    sqlx::query("UPDATE server_ops SET status = 'no_reply', finished_at = now() WHERE id = $1")
+        .bind(op3)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        sync_state(&state, &owner, sid).await,
+        (json!("no_reply"), json!(true))
+    );
+
+    // Depot reussi demande apres la suppression : marqueur efface.
+    let op4 = op_of(&assign(&state, &owner, sid, &[k2]).await);
+    received(&state, &mut rx, sid);
+    ops::record_result(&state, sid, op4, ServerOpOutcome::Done)
+        .await
+        .unwrap();
+    assert_eq!(
+        sync_state(&state, &owner, sid).await,
+        (json!("done"), json!(false))
+    );
+
+    // Cle supprimee pendant un depot qui la contient : le depot reussi ne
+    // l'a pas retiree, le marqueur reste.
+    let op5 = op_of(&assign(&state, &owner, sid, &[k2]).await);
+    received(&state, &mut rx, sid);
+    delete_key(&state, &owner, k2).await;
+    ops::record_result(&state, sid, op5, ServerOpOutcome::Done)
+        .await
+        .unwrap();
+    assert_eq!(
+        sync_state(&state, &owner, sid).await,
+        (json!("done"), json!(true))
+    );
+
+    // La liste rend les memes champs.
+    let r = send(&state, &owner, "GET", "/api/servers", None).await;
+    let listed = r
+        .json()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == json!(sid.0.to_string()))
+        .cloned()
+        .unwrap();
+    assert_eq!(listed["ssh_keys_status"], json!("done"));
+    assert_eq!(listed["ssh_keys_resync"], json!(true));
+}

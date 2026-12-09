@@ -10,6 +10,10 @@
 //!   `agent_version`) sont des donnees de l'agent, nettoyees a l'ecriture
 //!   (`agents::servers::record_node_info`), rendues comme texte et jamais
 //!   utilisees ici pour une decision ; le role vient de `servers.role`.
+//!   Cles SSH (revue T14 I1, I2) : `ssh_keys_status`, etat de la derniere
+//!   action `ssh_keys` (refusee, echouee ou sans reponse : le noeud peut
+//!   garder des cles retirees du panneau) ; `ssh_keys_resync`, marqueur
+//!   pose par la suppression d'une cle qu'il portait (`http::ssh_keys`).
 //! - `PATCH /api/servers/{id} { name?, draining? }` (`Servers` admin) :
 //!   `agents::servers::update` (memes regles de nom que les jetons, sous le
 //!   verrou des jetons). Le serveur local ne se renomme ni ne se draine
@@ -156,6 +160,8 @@ struct Row {
     created_at: String,
     draining: bool,
     revoked_at: Option<String>,
+    ssh_keys_status: Option<String>,
+    ssh_keys_resync: bool,
 }
 
 /// Selection des serveurs.
@@ -184,7 +190,11 @@ async fn rows(state: &AppState, which: Which) -> Result<(Vec<Row>, bool), ApiErr
                 to_char(last_seen_at AT TIME ZONE 'UTC', {TS}) AS last_seen_at, \
                 to_char(created_at AT TIME ZONE 'UTC', {TS}) AS created_at, \
                 draining_at IS NOT NULL AS draining, \
-                to_char(revoked_at AT TIME ZONE 'UTC', {TS}) AS revoked_at \
+                to_char(revoked_at AT TIME ZONE 'UTC', {TS}) AS revoked_at, \
+                (SELECT o.status FROM server_ops o \
+                 WHERE o.server_id = servers.id AND o.kind = 'ssh_keys' \
+                 ORDER BY o.created_at DESC, o.id DESC LIMIT 1) AS ssh_keys_status, \
+                ssh_keys_resync_at IS NOT NULL AS ssh_keys_resync \
          FROM servers WHERE {filter} \
          ORDER BY {order} LIMIT $1"
     );
@@ -255,6 +265,8 @@ fn to_server(state: &AppState, r: Row) -> Server {
         cert_expires_at: state.agents.cert_not_after(id).and_then(rfc3339),
         link_error: state.agents.link_error(id).filter(|_| !online),
         outdated_agent: proto_version.is_some_and(|v| v < proto::PROTO_VERSION),
+        ssh_keys_status: r.ssh_keys_status.as_deref().map(op_status),
+        ssh_keys_resync: r.ssh_keys_resync,
     }
 }
 
@@ -615,6 +627,17 @@ fn op_select(filter: &str) -> String {
     )
 }
 
+/// Etat d'une action (`server_ops.status`, contrainte CHECK de la table).
+fn op_status(status: &str) -> ServerOpStatus {
+    match status {
+        "sent" => ServerOpStatus::Sent,
+        "done" => ServerOpStatus::Done,
+        "refused" => ServerOpStatus::Refused,
+        "failed" => ServerOpStatus::Failed,
+        _ => ServerOpStatus::NoReply,
+    }
+}
+
 fn to_operation(r: OpRow) -> ServerOperation {
     let kind = match OpKind::parse(&r.kind) {
         Some(OpKind::Reboot) => ServerOpKind::Reboot,
@@ -625,13 +648,7 @@ fn to_operation(r: OpRow) -> ServerOperation {
         // Contrainte CHECK de la table : aucun autre genre.
         Some(OpKind::RenewCert) | None => ServerOpKind::RenewCert,
     };
-    let status = match r.status.as_str() {
-        "sent" => ServerOpStatus::Sent,
-        "done" => ServerOpStatus::Done,
-        "refused" => ServerOpStatus::Refused,
-        "failed" => ServerOpStatus::Failed,
-        _ => ServerOpStatus::NoReply,
-    };
+    let status = op_status(&r.status);
     ServerOperation {
         id: r.id.to_string(),
         server_id: r.server_id.to_string(),

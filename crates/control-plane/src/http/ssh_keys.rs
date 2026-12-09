@@ -20,9 +20,11 @@
 //! - `DELETE /api/ssh-keys/{id} { password, code? }` (`Servers` admin +
 //!   step-up, echec audite `ssh_key.delete.failure`) : dans une transaction,
 //!   cle verrouillee (`FOR UPDATE`), serveurs qui la portent lus **avant**
-//!   la suppression (la cascade efface les associations), suppression,
-//!   audit `ssh_key.delete`. Rend `resync_server_ids` ; aucun ordre n'est
-//!   envoye (le depot exige le proprietaire).
+//!   la suppression (la cascade efface les associations), marqueur
+//!   `servers.ssh_keys_resync_at` pose sur ces serveurs, suppression, audit
+//!   `ssh_key.delete`. Rend `resync_server_ids` ; aucun ordre n'est envoye
+//!   (le depot exige le proprietaire). Le marqueur est efface par un depot
+//!   reussi demande apres la suppression (`agents::ops::record_result`).
 //! - `PUT /api/servers/{id}/ssh-keys { key_ids, password, code? }`
 //!   (proprietaire + step-up ; non-proprietaire : 403 audite
 //!   `server.ssh_keys.forbidden`, echec du step-up `server.ssh_keys.failure`).
@@ -453,6 +455,14 @@ async fn remove(
     .fetch_all(&mut *tx)
     .await
     .map_err(|e| internal("serveurs d'une cle SSH", e))?;
+    // Marqueur persistant (revue T14 I2) : heure de l'horloge, prise apres
+    // le verrou de la cle, donc posterieure a la creation de tout depot qui
+    // la contenait encore ; seul un depot demande ensuite l'efface.
+    sqlx::query("UPDATE servers SET ssh_keys_resync_at = clock_timestamp() WHERE id = ANY($1)")
+        .bind(&servers)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| internal("serveurs a resynchroniser", e))?;
     sqlx::query("DELETE FROM ssh_keys WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)

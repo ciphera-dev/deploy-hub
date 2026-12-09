@@ -94,6 +94,14 @@ pub struct Server {
     /// Agent en version du protocole plus ancienne que celle du plan de
     /// controle : a mettre a jour.
     pub outdated_agent: bool,
+    /// Etat du dernier depot de cles SSH (`null` : aucun). `refused`,
+    /// `failed` ou `no_reply` : le noeud peut garder des cles retirees du
+    /// panneau (avec un acces root) ; a presenter comme desynchronise.
+    pub ssh_keys_status: Option<ServerOpStatus>,
+    /// Une cle que portait ce serveur a ete supprimee depuis le dernier depot
+    /// reussi : elle reste dans son `authorized_keys` tant que la liste n'y
+    /// est pas redeposee (`PUT /api/servers/{id}/ssh-keys`).
+    pub ssh_keys_resync: bool,
 }
 
 /// Corps de `PATCH /api/servers/{id}` : au moins un champ.
