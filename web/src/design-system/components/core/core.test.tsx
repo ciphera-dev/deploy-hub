@@ -1,6 +1,20 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { vi } from "vitest";
 import { Avatar, Badge, Button, ButtonGroup, CopyButton, Delta, GroupButton, Icon, IconButton, LegendItem, Select } from "@/design-system";
+import colorsCss from "@/styles/tokens/colors.css?raw";
+
+/** Contraste WCAG entre deux couleurs #rrggbb. */
+function contrast(a: string, b: string): number {
+  const lum = (hex: string) => {
+    const [r, g, bl] = [1, 3, 5].map((i) => {
+      const c = parseInt(hex.slice(i, i + 2), 16) / 255;
+      return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r! + 0.7152 * g! + 0.0722 * bl!;
+  };
+  const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x);
+  return (hi! + 0.05) / (lo! + 0.05);
+}
 
 describe("Icon", () => {
   it("rend un SVG masque aux lecteurs d'ecran sans aucune requete reseau", () => {
@@ -27,6 +41,14 @@ describe("Button", () => {
     render(<Button disabled onClick={onClick}>Ajouter</Button>);
     fireEvent.click(screen.getByRole("button", { name: "Ajouter" }));
     expect(onClick).not.toHaveBeenCalled();
+  });
+  it("danger : jetons du thème, contraste AA (4,5:1) au moins", () => {
+    render(<Button variant="danger">Révoquer</Button>);
+    const style = screen.getByRole("button", { name: "Révoquer" }).style;
+    expect(style.background).toBe("var(--red-600)");
+    expect(style.color).toBe("var(--white)");
+    const token = (name: string) => colorsCss.match(new RegExp(`--${name}:(#[0-9a-f]{6})`, "i"))![1]!;
+    expect(contrast(token("red-600"), token("white"))).toBeGreaterThanOrEqual(4.5);
   });
 });
 

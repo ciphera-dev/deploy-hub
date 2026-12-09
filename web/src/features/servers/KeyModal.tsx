@@ -11,7 +11,10 @@ import { generateKeyPair, safeComment, type GeneratedKeyPair } from "./sshKeygen
 // nouvelle paire ») branché sur POST /api/ssh-keys, qui ne reçoit que la clé
 // publique. La paire générée ne quitte jamais le navigateur : la clé privée est
 // gardée dans une référence (jamais dans l'état rendu, ni le stockage, ni une
-// requête), proposée en téléchargement une fois, puis oubliée.
+// requête). Elle reste téléchargeable (un clic ne prouve pas que le fichier
+// est enregistré : boîte annulée, téléchargement bloqué) jusqu'à
+// l'enregistrement de la clé publique, qui demande une confirmation explicite ;
+// elle est oubliée à l'enregistrement et à la fermeture de la fenêtre.
 
 type Mode = "import" | "generate";
 
@@ -44,6 +47,7 @@ export function KeyModal({ onClose, onAdded }: { onClose: () => void; onAdded: (
   const [publicKey, setPublicKey] = useState("");
   const [generated, setGenerated] = useState<Omit<GeneratedKeyPair, "privateKeyPem"> | null>(null);
   const [downloaded, setDownloaded] = useState(false);
+  const [kept, setKept] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const privateRef = useRef<string | null>(null);
@@ -65,7 +69,7 @@ export function KeyModal({ onClose, onAdded }: { onClose: () => void; onAdded: (
   const pasted = publicKey.trim();
   const privatePasted = mode === "import" && looksPrivate(publicKey);
   const shapeProblem = mode === "import" && pasted && !privatePasted && (!KEY_TYPE.test(pasted) || /[\r\n]/.test(pasted)) ? "Collez une seule ligne qui commence par ssh-ed25519, ecdsa-sha2-… ou ssh-rsa (fichier .pub)." : "";
-  const canSave = !!name.trim() && !busy && (mode === "import" ? !!pasted && !privatePasted && !shapeProblem : !!generated && downloaded);
+  const canSave = !!name.trim() && !busy && (mode === "import" ? !!pasted && !privatePasted && !shapeProblem : !!generated && downloaded && kept);
 
   const switchMode = (next: Mode) => {
     setMode(next);
@@ -80,6 +84,7 @@ export function KeyModal({ onClose, onAdded }: { onClose: () => void; onAdded: (
       privateRef.current = pair.privateKeyPem;
       setGenerated({ publicKey: pair.publicKey, algorithm: pair.algorithm });
       setDownloaded(false);
+      setKept(false);
     } catch {
       setErr("Ce navigateur ne sait pas générer de clé (WebCrypto indisponible). Importez une clé créée avec ssh-keygen.");
     } finally {
@@ -91,7 +96,6 @@ export function KeyModal({ onClose, onAdded }: { onClose: () => void; onAdded: (
     const pem = privateRef.current;
     if (!pem || !generated) return;
     download(`ciphera-${safeComment(name.trim())}.pem`, pem);
-    privateRef.current = null;
     setDownloaded(true);
   };
 
@@ -103,6 +107,7 @@ export function KeyModal({ onClose, onAdded }: { onClose: () => void; onAdded: (
     const result = await addSshKey(name.trim(), line);
     setBusy(false);
     if (!result.ok) return setErr(result.message);
+    privateRef.current = null;
     void client.invalidateQueries({ queryKey: SSH_KEYS_QUERY_KEY });
     onAdded(result.data.name);
   };
@@ -150,7 +155,7 @@ export function KeyModal({ onClose, onAdded }: { onClose: () => void; onAdded: (
           </label>
         ) : (
           <div className="srv-stack srv-stack--gap">
-            <p className="srv-text">La paire est créée dans ce navigateur. La clé privée n'est jamais envoyée au panneau : téléchargez-la, elle est oubliée ensuite.</p>
+            <p className="srv-text">La paire est créée dans ce navigateur. La clé privée n'est jamais envoyée au panneau : téléchargez-la ; elle est oubliée à la fermeture de cette fenêtre.</p>
             {!generated ? (
               <Button icon={busy ? "Loader" : "Sparkles"} disabled={!name.trim() || busy} onClick={() => void generate()}>
                 Générer la paire
@@ -161,9 +166,15 @@ export function KeyModal({ onClose, onAdded }: { onClose: () => void; onAdded: (
                 <span className="srv-mono srv-keyline" data-testid="generated-public-key">
                   {generated.publicKey}
                 </span>
-                <Button icon={downloaded ? "Check" : "Download"} disabled={downloaded} onClick={savePrivate}>
-                  {downloaded ? "Clé privée téléchargée" : "Télécharger la clé privée"}
+                <Button icon="Download" onClick={savePrivate}>
+                  {downloaded ? "Télécharger à nouveau la clé privée" : "Télécharger la clé privée"}
                 </Button>
+                {downloaded && (
+                  <label className="srv-choice__item">
+                    <input type="checkbox" className="srv-check" checked={kept} onChange={(e) => setKept(e.target.checked)} />
+                    <span>J'ai bien enregistré la clé privée</span>
+                  </label>
+                )}
                 <p className="srv-sub">
                   Sur votre poste : <span className="srv-mono">chmod 600</span> sur le fichier, puis <span className="srv-mono">ssh -i &lt;fichier&gt; root@&lt;adresse&gt;</span> une fois la clé déposée sur un serveur.
                 </p>

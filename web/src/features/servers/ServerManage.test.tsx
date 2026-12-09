@@ -22,7 +22,7 @@ const NEW_OP = "00000000-0000-4000-8000-00000000e001";
 let ops: ServerOperation[] = [];
 let posted: Record<string, unknown>[] = [];
 let opReads = 0;
-let opReply: (id: string) => ServerOperation = () => serverOperation(NODE_ID, { id: NEW_OP, kind: "reboot", status: "sent" });
+let opReply: (id: string) => ServerOperation | Response = () => serverOperation(NODE_ID, { id: NEW_OP, kind: "reboot", status: "sent" });
 
 const server = setupServer(
   http.get("*/api/me", () => HttpResponse.json(me)),
@@ -41,7 +41,8 @@ const server = setupServer(
   }),
   http.get("*/api/servers/:id/ops/:opId", ({ params }) => {
     opReads += 1;
-    return HttpResponse.json(opReply(String(params.opId)));
+    const reply = opReply(String(params.opId));
+    return reply instanceof Response ? reply : HttpResponse.json(reply);
   }),
   http.get("*/api/metrics", ({ request }) => HttpResponse.json(serverMetrics("24h", new URL(request.url).searchParams.get("server") ?? undefined))),
   http.get("*/api/ssh-keys", () => HttpResponse.json(SSH_KEYS)),
@@ -145,6 +146,90 @@ it("le mot de passe root n'est affiché qu'une fois", async () => {
   await new Promise((r) => setTimeout(r, 300));
   expect(opReads).toBe(reads);
   expect(document.body.textContent).not.toContain(ROOT_PASSWORD);
+});
+
+/** Lance la réinitialisation du mot de passe root depuis la carte des actions. */
+async function resetRootPassword() {
+  fireEvent.click(within(await actions()).getByRole("button", { name: /^Réinitialiser le mot de passe root/ }));
+  const dialog = await screen.findByRole("dialog", { name: "Réinitialiser le mot de passe root ?" });
+  fireEvent.change(within(dialog).getByLabelText("Votre mot de passe"), { target: { value: PASSWORD } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Réinitialiser" }));
+  return screen.findByRole("dialog", { name: "Nouveau mot de passe root" });
+}
+
+const rootOp = (over: Partial<ServerOperation> = {}) =>
+  serverOperation(NODE_ID, { id: NEW_OP, kind: "reset_root_password", status: "done", finished_at: new Date().toISOString(), ...over });
+
+it("mot de passe root : une erreur passagère du suivi n'arrête pas l'attente", async () => {
+  let reads = 0;
+  opReply = () => {
+    reads += 1;
+    // Proxy qui redémarre : 503, puis le nœud a fini.
+    if (reads === 1) return HttpResponse.json({ error: { code: "unavailable", message: "Indisponible." } }, { status: 503 });
+    if (reads === 2) return new Response(null, { status: 502 });
+    return { ...rootOp(), root_password: ROOT_PASSWORD };
+  };
+  mount();
+  const shown = await resetRootPassword();
+  expect(await within(shown).findByText(/nouvel essai/i)).toBeInTheDocument();
+  expect(await within(shown).findByText(ROOT_PASSWORD, undefined, { timeout: 8_000 })).toBeInTheDocument();
+  expect(reads).toBe(3);
+}, 12_000);
+
+it("mot de passe root : fermer pendant l'attente demande confirmation, puis l'historique le rend", async () => {
+  opReply = () => rootOp({ status: "sent", finished_at: null });
+  mount();
+  let modal = await resetRootPassword();
+  // Fermer : confirmation d'abord ; « Continuer d'attendre » garde la fenêtre.
+  fireEvent.click(within(modal).getAllByRole("button", { name: "Fermer" }).at(-1)!);
+  expect(await within(modal).findByText(/depuis l'historique des actions/)).toBeInTheDocument();
+  fireEvent.click(within(modal).getByRole("button", { name: "Continuer d'attendre" }));
+  expect(screen.getByRole("dialog", { name: "Nouveau mot de passe root" })).toBeInTheDocument();
+  // Échap passe aussi par la confirmation.
+  fireEvent.keyDown(modal, { key: "Escape" });
+  fireEvent.click(await within(modal).findByRole("button", { name: "Fermer quand même" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  const reads = opReads;
+  await new Promise((r) => setTimeout(r, 300));
+  expect(opReads).toBe(reads);
+
+  // Le nœud a fini : l'historique propose d'afficher le mot de passe, une fois.
+  let delivered = false;
+  opReply = () => {
+    if (delivered) return rootOp();
+    delivered = true;
+    return { ...rootOp(), root_password: ROOT_PASSWORD };
+  };
+  ops = [rootOp()];
+  const history = await screen.findByRole("region", { name: "Historique des actions" });
+  fireEvent.click(await within(history).findByRole("button", { name: "Afficher le mot de passe" }, { timeout: 8_000 }));
+  modal = await screen.findByRole("dialog", { name: "Nouveau mot de passe root" });
+  expect(await within(modal).findByText(ROOT_PASSWORD)).toBeInTheDocument();
+  // Avant de l'avoir noté, fermer par la croix demande confirmation.
+  fireEvent.click(within(modal).getAllByRole("button", { name: "Fermer" })[0]!);
+  expect(await within(modal).findByText(/ne pourra plus le montrer/)).toBeInTheDocument();
+  fireEvent.click(within(modal).getByRole("button", { name: "Revenir au mot de passe" }));
+  fireEvent.click(await within(modal).findByRole("button", { name: "J'ai noté le mot de passe" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  // Affiché : le bouton de l'historique disparaît.
+  expect(within(history).queryByRole("button", { name: "Afficher le mot de passe" })).toBeNull();
+  expect(document.body.textContent).not.toContain(ROOT_PASSWORD);
+}, 15_000);
+
+it("historique : « Afficher le mot de passe » seulement pour le demandeur, pendant 10 minutes", async () => {
+  const old = new Date(Date.now() - 11 * 60_000).toISOString();
+  ops = [
+    rootOp({ id: "00000000-0000-4000-8000-00000000e101" }),
+    rootOp({ id: "00000000-0000-4000-8000-00000000e102", actor_id: "u2" }),
+    rootOp({ id: "00000000-0000-4000-8000-00000000e103", finished_at: old, created_at: old }),
+    rootOp({ id: "00000000-0000-4000-8000-00000000e104", status: "failed" }),
+  ];
+  mount();
+  const history = await screen.findByRole("region", { name: "Historique des actions" });
+  const items = await within(history).findAllByRole("listitem");
+  expect(items).toHaveLength(4);
+  expect(within(items[0]!).getByRole("button", { name: "Afficher le mot de passe" })).toBeInTheDocument();
+  for (const item of items.slice(1)) expect(within(item).queryByRole("button", { name: "Afficher le mot de passe" })).toBeNull();
 });
 
 it("révoquer est réservé au propriétaire", async () => {

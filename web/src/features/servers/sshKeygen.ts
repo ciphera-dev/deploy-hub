@@ -80,25 +80,28 @@ async function generate(algorithm: KeyAlgorithm): Promise<CryptoKeyPair> {
   return pair;
 }
 
-/**
- * Génère une paire de clés SSH : Ed25519 par WebCrypto, ECDSA P-256 si le navigateur ne propose
- * pas Ed25519. Clé publique au format OpenSSH (commentaire nettoyé par `safeComment`), clé privée
- * en PKCS#8 PEM. Rien n'est journalisé ni gardé ici.
- */
-export async function generateKeyPair(comment: string): Promise<GeneratedKeyPair> {
-  const subtle = globalThis.crypto?.subtle;
-  if (!subtle) throw new Error("WebCrypto indisponible (page servie hors HTTPS ?)");
-  let algorithm: KeyAlgorithm = "ed25519";
-  let pair: CryptoKeyPair;
-  try {
-    pair = await generate("ed25519");
-  } catch {
-    algorithm = "ecdsa-p256";
-    pair = await generate(algorithm);
-  }
+/** Paire complète d'un algorithme : génération et les deux exports (tout échec remonte). */
+async function build(subtle: SubtleCrypto, algorithm: KeyAlgorithm, comment: string): Promise<GeneratedKeyPair> {
+  const pair = await generate(algorithm);
   const raw = new Uint8Array(await subtle.exportKey("raw", pair.publicKey));
   const der = new Uint8Array(await subtle.exportKey("pkcs8", pair.privateKey));
   const privateKeyPem = pem(der);
   der.fill(0);
-  return { publicKey: openSshPublicKey(algorithm, raw, safeComment(comment)), privateKeyPem, algorithm };
+  return { publicKey: openSshPublicKey(algorithm, raw, comment), privateKeyPem, algorithm };
+}
+
+/**
+ * Génère une paire de clés SSH : Ed25519 par WebCrypto, ECDSA P-256 si le navigateur ne propose
+ * pas Ed25519 (refus à la génération ou à l'export). Clé publique au format OpenSSH (commentaire
+ * nettoyé par `safeComment`), clé privée en PKCS#8 PEM. Rien n'est journalisé ni gardé ici.
+ */
+export async function generateKeyPair(comment: string): Promise<GeneratedKeyPair> {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) throw new Error("WebCrypto indisponible (page servie hors HTTPS ?)");
+  const cleaned = safeComment(comment);
+  try {
+    return await build(subtle, "ed25519", cleaned);
+  } catch {
+    return build(subtle, "ecdsa-p256", cleaned);
+  }
 }

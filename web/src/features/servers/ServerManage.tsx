@@ -1,18 +1,18 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 
 import { KEEP_PAGE_ON_REFETCH_ERROR } from "@/app/query-client";
-import { Badge, CopyButton, Icon, type IconName } from "@/design-system";
+import { Badge, Button, CopyButton, Icon, type IconName } from "@/design-system";
 import { fetchMe, ME_QUERY_KEY, MFA_PENDING } from "@/features/auth/api";
 import { fetchMetrics, metricsQueryKey, REFRESH_MS } from "@/features/monitoring/api";
-import { diskPercent, formatBytes, formatPercent, pointLabel } from "@/features/monitoring/format";
+import { diskPercent, formatBytes, formatPercent, pointLabel, SERIES_COLOR } from "@/features/monitoring/format";
 import { MultiChart } from "@/features/monitoring/MultiChart";
 import { ApiError } from "@/lib/api/errors";
 
 import { isRunning, useServer, useServerOps, type Server, type ServerOperation, type ServerStatus } from "./api";
 import { dateTime, displayAddress, NONE, OP_KIND_LABEL, opOutcome, REPORTED, STATUS_LABEL } from "./format";
-import { ServerActions, type Role } from "./ServerActions";
+import { ROOT_PASSWORD_WINDOW_MS, RootPasswordModal, ServerActions, type Role } from "./ServerActions";
 import { ServerSshKeys } from "./SshKeysTab";
 import "./servers.css";
 
@@ -35,10 +35,23 @@ const STATUS_ICON: Record<ServerStatus, [IconName, string]> = {
   revoked: ["Ban", "var(--text-muted)"],
 };
 
-function useRole(): Role {
+/** Rôle (affichage seulement) et identifiant du compte connecté. */
+function useAccount(): { role: Role; id: string | null } {
   const me = useQuery({ queryKey: ME_QUERY_KEY, queryFn: fetchMe, retryOnMount: false, refetchOnMount: false });
-  const role = me.data && me.data !== MFA_PENDING ? me.data.role : undefined;
-  return role === "owner" || role === "admin" ? role : "other";
+  const account = me.data && me.data !== MFA_PENDING ? me.data : null;
+  const role = account?.role;
+  return { role: role === "owner" || role === "admin" ? role : "other", id: account?.id ?? null };
+}
+
+/**
+ * Le mot de passe root de cette action peut encore être lu : réinitialisation demandée par ce
+ * compte, en cours ou réussie depuis moins de 10 minutes, pas encore affichée ici. Le panneau
+ * refait le contrôle (demandeur, délai, lecture unique) et fait foi.
+ */
+function rootPasswordReadable(op: ServerOperation, accountId: string | null, now: number): boolean {
+  if (op.kind !== "reset_root_password" || !accountId || op.actor_id !== accountId) return false;
+  if (op.status === "sent") return true;
+  return op.status === "done" && !!op.finished_at && now - Date.parse(op.finished_at) < ROOT_PASSWORD_WINDOW_MS;
 }
 
 /** Valeur déclarée par l'agent : texte isolé, « — » si absente. */
@@ -102,8 +115,8 @@ function Metrics({ server }: { server: Server }) {
               label="CPU et mémoire du serveur sur 24 heures"
               labels={data.points.map((p) => pointLabel(p.t, "24h"))}
               series={[
-                { name: "CPU", data: data.points.map((p) => p.cpu_percent), color: "#8b7cf6", fmt: (v) => formatPercent(v) },
-                { name: "Mémoire", data: data.points.map((p) => p.mem_percent), color: "#22c08a", fmt: (v) => formatPercent(v) },
+                { name: "CPU", data: data.points.map((p) => p.cpu_percent), color: SERIES_COLOR.cpu, fmt: (v) => formatPercent(v) },
+                { name: "Mémoire", data: data.points.map((p) => p.mem_percent), color: SERIES_COLOR.mem, fmt: (v) => formatPercent(v) },
               ]}
               yMax={100}
               yFmt={(v) => `${Math.round(v)} %`}
@@ -116,7 +129,7 @@ function Metrics({ server }: { server: Server }) {
   );
 }
 
-function OpItem({ op }: { op: ServerOperation }) {
+function OpItem({ op, onShowPassword }: { op: ServerOperation; onShowPassword?: () => void }) {
   const tone = op.status === "done" ? "var(--green-500)" : op.status === "sent" ? "var(--text-subtle)" : op.status === "no_reply" ? "var(--srv-warn)" : "var(--text-negative)";
   const icon: IconName = op.status === "done" ? "CircleCheck" : op.status === "sent" ? "Loader" : op.status === "no_reply" ? "Clock" : "CircleX";
   return (
@@ -135,9 +148,19 @@ function OpItem({ op }: { op: ServerOperation }) {
         )}
       </div>
       <span className="srv-sub srv-op__when">{dateTime(op.created_at)}</span>
+      {onShowPassword && (
+        <div className="srv-op__extra">
+          <Button size="sm" icon="KeyRound" onClick={onShowPassword}>
+            Afficher le mot de passe
+          </Button>
+        </div>
+      )}
     </li>
   );
 }
+
+/** Pas de l'horloge de la page. */
+const CLOCK_MS = 15_000;
 
 /** Message de la zone d'annonce : action suivie en cours, puis son issue. */
 function liveText(ops: ServerOperation[] | undefined, watched: string | null, message: string): string {
@@ -151,9 +174,23 @@ function liveText(ops: ServerOperation[] | undefined, watched: string | null, me
 export function ServerManage({ serverId }: { serverId: string }) {
   const query = useServer(serverId);
   const ops = useServerOps(serverId);
-  const role = useRole();
+  const account = useAccount();
+  const role = account.role;
   const [watched, setWatched] = useState<string | null>(null);
   const [message, setMessage] = useState("");
+  // Fenêtre du mot de passe root (après la demande ou depuis l'historique) et actions déjà lues.
+  const [rootView, setRootView] = useState<{ opId: string; since?: number } | null>(null);
+  const [seen, setSeen] = useState<ReadonlySet<string>>(() => new Set());
+  // Horloge de la page : retire le bouton « Afficher le mot de passe » une fois le délai passé.
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), CLOCK_MS);
+    return () => clearInterval(timer);
+  }, []);
+  const markSeen = useCallback(() => {
+    const id = rootView?.opId;
+    if (id) setSeen((prev) => (prev.has(id) ? prev : new Set(prev).add(id)));
+  }, [rootView?.opId]);
   const s = query.data;
 
   const back = (
@@ -221,7 +258,7 @@ export function ServerManage({ serverId }: { serverId: string }) {
       </p>
 
       <div className="srv-grid">
-        <ServerActions server={s} role={role} ops={ops.data} onStarted={started} announce={setMessage} />
+        <ServerActions server={s} role={role} ops={ops.data} onStarted={started} onRootPassword={(opId) => setRootView({ opId })} announce={setMessage} />
         <Metrics server={s} />
       </div>
 
@@ -268,12 +305,17 @@ export function ServerManage({ serverId }: { serverId: string }) {
         ) : (
           <ul className="srv-list srv-list--ops">
             {ops.data.map((op) => (
-              <OpItem key={op.id} op={op} />
+              <OpItem
+                key={op.id}
+                op={op}
+                onShowPassword={role === "owner" && !seen.has(op.id) && rootPasswordReadable(op, account.id, now) ? () => setRootView({ opId: op.id, since: op.finished_at ? Date.parse(op.finished_at) : undefined }) : undefined}
+              />
             ))}
           </ul>
         )}
         <p className="srv-sub">Les issues marquées « {REPORTED} » viennent de l'agent du serveur, sans preuve indépendante. 50 dernières actions.</p>
       </section>
+      {rootView && <RootPasswordModal key={rootView.opId} serverId={s.id} opId={rootView.opId} since={rootView.since} onShown={markSeen} onClose={() => setRootView(null)} />}
     </div>
   );
 }

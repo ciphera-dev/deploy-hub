@@ -887,3 +887,92 @@ async fn deleting_a_key_marks_servers_until_a_deposit_succeeds() {
     assert_eq!(listed["ssh_keys_status"], json!("done"));
     assert_eq!(listed["ssh_keys_resync"], json!(true));
 }
+
+/// Marqueur « a resynchroniser » d'un serveur, lu en base.
+async fn resync_marked(state: &AppState, server: ServerId) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT ssh_keys_resync_at IS NOT NULL FROM servers WHERE id = $1",
+    )
+    .bind(server.0)
+    .fetch_one(&state.db)
+    .await
+    .unwrap()
+}
+
+/// Depose `keys` sur `server` et enregistre un depot reussi.
+async fn deposited(state: &AppState, s: &Session, server: ServerId, keys: &[Uuid]) {
+    use control_plane::agents::ops;
+    let mut rx = state.agents.attach_channel(server);
+    let op = op_of(&assign(state, s, server, keys).await);
+    received(state, &mut rx, server);
+    ops::record_result(state, server, op, proto::ServerOpOutcome::Done)
+        .await
+        .unwrap();
+    assert!(!resync_marked(state, server).await);
+}
+
+/// Revue T16 M9 : un serveur revoque n'est pas marque par la suppression
+/// d'une cle qu'il portait (aucun depot ne lui sera plus envoye).
+#[tokio::test]
+async fn deleting_a_key_leaves_revoked_servers_unmarked() {
+    let (state, _pg) = common::state().await;
+    let owner = login(&state, "owner").await;
+    let live = node(&state).await;
+    let revoked = node(&state).await;
+    let key = added(&state, &owner, &ed25519("secours")).await;
+    deposited(&state, &owner, live, &[key]).await;
+    deposited(&state, &owner, revoked, &[key]).await;
+    sqlx::query("UPDATE servers SET revoked_at = now() WHERE id = $1")
+        .bind(revoked.0)
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+    delete_key(&state, &owner, key).await;
+    assert!(resync_marked(&state, live).await);
+    assert!(
+        !resync_marked(&state, revoked).await,
+        "serveur revoque marque"
+    );
+}
+
+/// Revue T16 M9 : une seconde suppression de la meme cle repond 404 et ne
+/// pose aucun marqueur, y compris quand les deux arrivent ensemble.
+#[tokio::test]
+async fn deleting_a_key_twice_is_a_404_without_marker() {
+    let (state, _pg) = common::state().await;
+    let owner = login(&state, "owner").await;
+    let sid = node(&state).await;
+    let key = added(&state, &owner, &ed25519("double")).await;
+    deposited(&state, &owner, sid, &[key]).await;
+
+    delete_key(&state, &owner, key).await;
+    assert!(resync_marked(&state, sid).await);
+    // Marqueur efface a la main : seule la seconde suppression pourrait le reposer.
+    sqlx::query("UPDATE servers SET ssh_keys_resync_at = NULL WHERE id = $1")
+        .bind(sid.0)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let body = || Some(json!({ "password": PASSWORD.as_str() }));
+    let path = format!("/api/ssh-keys/{key}");
+    let again = send(&state, &owner, "DELETE", &path, body()).await;
+    assert_eq!(again.status, 404, "{}", again.raw);
+    assert!(
+        !resync_marked(&state, sid).await,
+        "404 qui marque le serveur"
+    );
+
+    // Deux suppressions simultanees : une seule aboutit.
+    let other = added(&state, &owner, &ed25519("simultanee")).await;
+    let path = format!("/api/ssh-keys/{other}");
+    let (a, b) = tokio::join!(
+        send(&state, &owner, "DELETE", &path, body()),
+        send(&state, &owner, "DELETE", &path, body())
+    );
+    let mut statuses = [a.status, b.status];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 404], "{} / {}", a.raw, b.raw);
+    // La cle n'etait deposee nulle part : aucun marqueur.
+    assert!(!resync_marked(&state, sid).await);
+}

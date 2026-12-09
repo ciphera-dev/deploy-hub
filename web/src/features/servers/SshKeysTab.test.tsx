@@ -108,6 +108,17 @@ it("la clé privée n'apparaît dans aucune requête", async () => {
   expect(click).toHaveBeenCalledTimes(1);
   await waitFor(() => expect(file).toContain(`-----BEGIN ${PEM_LABEL}-----`));
   await waitFor(() => expect(revokeObjectURL).toHaveBeenCalledWith("blob:cle-privee"));
+  const first = file;
+  // Un clic ne prouve pas que le fichier est enregistré : la clé reste téléchargeable, et
+  // l'enregistrement attend une confirmation explicite.
+  expect(within(dialog).getByRole("button", { name: "Enregistrer la clé publique" })).toBeDisabled();
+  file = "";
+  fireEvent.click(within(dialog).getByRole("button", { name: "Télécharger à nouveau la clé privée" }));
+  expect(click).toHaveBeenCalledTimes(2);
+  await waitFor(() => expect(file).toBe(first));
+  const confirm = within(dialog).getByRole("checkbox", { name: "J'ai bien enregistré la clé privée" });
+  expect(confirm).not.toBeChecked();
+  fireEvent.click(confirm);
   fireEvent.click(within(dialog).getByRole("button", { name: "Enregistrer la clé publique" }));
   await waitFor(() => expect(added).toHaveLength(1));
   expect(added[0]).toEqual({ name: "Poste de Lina", public_key: line });
@@ -125,6 +136,44 @@ it("la clé privée n'apparaît dans aucune requête", async () => {
   expect([...Object.values({ ...localStorage }), ...Object.values({ ...sessionStorage })].join("")).not.toContain(secret.slice(0, 32));
   expect(JSON.stringify(client.getQueryCache().getAll().map((q) => q.state.data))).not.toContain(secret.slice(0, 32));
   expect(document.body.textContent).not.toContain(secret.slice(0, 32));
+});
+
+it("fermer la fenêtre oublie la clé privée générée", async () => {
+  let file = "";
+  Object.assign(URL, {
+    createObjectURL: vi.fn((blob: Blob) => {
+      void blob.text().then((t) => (file = t));
+      return "blob:cle-privee";
+    }),
+    revokeObjectURL: vi.fn(),
+  });
+  vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
+  mount();
+  const tab = await keysTab();
+  const open = async () => {
+    fireEvent.click(within(tab).getByRole("button", { name: "Ajouter une clé" }));
+    const dialog = await screen.findByRole("dialog", { name: "Ajouter une clé SSH" });
+    fireEvent.click(within(dialog).getByRole("radio", { name: /Générer une paire/ }));
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Nom de la clé" }), { target: { value: "poste" } });
+    return dialog;
+  };
+  let dialog = await open();
+  fireEvent.click(within(dialog).getByRole("button", { name: "Générer la paire" }));
+  await within(dialog).findByTestId("generated-public-key");
+  fireEvent.click(within(dialog).getByRole("button", { name: "Télécharger la clé privée" }));
+  await waitFor(() => expect(file).toContain(PEM_LABEL));
+  const first = file;
+  fireEvent.click(within(dialog).getByRole("button", { name: "Annuler" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  // Rouverte : nouvelle paire à générer, l'ancienne clé privée n'est plus proposée.
+  dialog = await open();
+  expect(within(dialog).queryByTestId("generated-public-key")).toBeNull();
+  expect(within(dialog).queryByRole("button", { name: /Télécharger/ })).toBeNull();
+  fireEvent.click(within(dialog).getByRole("button", { name: "Générer la paire" }));
+  await within(dialog).findByTestId("generated-public-key");
+  fireEvent.click(within(dialog).getByRole("button", { name: "Télécharger la clé privée" }));
+  await waitFor(() => expect(file).not.toBe(first));
+  expect(added).toHaveLength(0);
 });
 
 it("une clé privée collée est refusée avant tout envoi", async () => {

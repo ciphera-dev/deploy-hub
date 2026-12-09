@@ -6,7 +6,7 @@ import { KEEP_PAGE_ON_REFETCH_ERROR } from "@/app/query-client";
 import { ApiError } from "@/lib/api/errors";
 
 import { fetchMetrics, metricsQueryKey, RANGES, REFRESH_MS, type ContainerUsage, type LiveMetrics, type MetricsPoint, type MetricsRange, type ServerMetrics } from "./api";
-import { ago, appendLive, diskPercent, formatBytes, formatPercent, formatRate, gaugeColor, pointLabel, RANGE_SECS, summary } from "./format";
+import { ago, appendLive, diskPercent, formatBytes, formatPercent, formatRate, gaugeColor, pointLabel, RANGE_SECS, SERIES_COLOR, summary } from "./format";
 import { ChartTable, MultiChart, type ChartSeries } from "./MultiChart";
 import { useLiveMetrics, type LiveState } from "./useLiveMetrics";
 import "./monitoring.css";
@@ -166,11 +166,11 @@ export function MonitoringView({ data, range, onRange, onServer, live, refreshFa
 
   const labels = points.map((p) => pointLabel(p.t, range));
   const SERIES: Record<Metric, ChartSeries[]> = {
-    cpu: [{ name: "CPU", data: points.map((p) => p.cpu_percent), color: "#a78bfa", fmt: formatPercent }],
-    mem: [{ name: "Mémoire", data: points.map((p) => p.mem_percent), color: "#7dd3fc", fmt: formatPercent }],
+    cpu: [{ name: "CPU", data: points.map((p) => p.cpu_percent), color: SERIES_COLOR.cpu, fmt: formatPercent }],
+    mem: [{ name: "Mémoire", data: points.map((p) => p.mem_percent), color: SERIES_COLOR.mem, fmt: formatPercent }],
     net: [
-      { name: "Entrant", data: points.map((p) => p.net_rx_bps), color: "#86efac", fmt: formatRate },
-      { name: "Sortant", data: points.map((p) => p.net_tx_bps), color: "#a78bfa", fmt: formatRate },
+      { name: "Entrant", data: points.map((p) => p.net_rx_bps), color: SERIES_COLOR.rx, fmt: formatRate },
+      { name: "Sortant", data: points.map((p) => p.net_tx_bps), color: SERIES_COLOR.tx, fmt: formatRate },
     ],
   };
   const chart = SERIES[metric];

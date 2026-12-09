@@ -59,6 +59,9 @@ export function summary(values: (number | null | undefined)[]): { avg: number; m
 /** Pourcentage d'utilisation du disque (une décimale) ; taille inconnue : null. */
 export const diskPercent = (p: MetricsPoint): number | null => (p.disk_total_bytes > 0 ? Math.round((p.disk_used_bytes / p.disk_total_bytes) * 1000) / 10 : null);
 
+/** Couleurs des séries des graphiques (Monitoring.jsx) : à reprendre partout où l'on trace ces mesures. */
+export const SERIES_COLOR = { cpu: "#a78bfa", mem: "#7dd3fc", rx: "#86efac", tx: "#a78bfa" } as const;
+
 /** Couleur d'une jauge : rouge à 85 % et plus, ambre à 70 %, violet sinon (Monitoring.jsx#Bar). */
 export const gaugeColor = (v: number): string => (v >= 85 ? "var(--red-500)" : v >= 70 ? "#e5b454" : "#8b7cf6");
 

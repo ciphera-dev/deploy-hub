@@ -81,6 +81,15 @@ it("même encodage que la clé de test d'OpenSSH (shared::ssh_key)", () => {
 });
 
 it("sans Ed25519 dans le navigateur : ECDSA P-256", async () => {
+  withoutEd25519();
+  const pair = await generateKeyPair("ci");
+  expect(pair.algorithm).toBe("ecdsa-p256");
+  checkLine(pair.publicKey, "ci");
+  checkPem(pair.privateKeyPem);
+});
+
+/** Force le repli P-256 : Ed25519 refusé à la génération. */
+function withoutEd25519() {
   const subtle = globalThis.crypto.subtle;
   const original = subtle.generateKey.bind(subtle);
   vi.spyOn(subtle, "generateKey").mockImplementation(((alg: AlgorithmIdentifier, extractable: boolean, usages: KeyUsage[]) => {
@@ -88,6 +97,49 @@ it("sans Ed25519 dans le navigateur : ECDSA P-256", async () => {
     if (name === "Ed25519") return Promise.reject(new DOMException("Algorithm: Unrecognized name", "NotSupportedError"));
     return original(alg as EcKeyGenParams, extractable, usages);
   }) as typeof subtle.generateKey);
+}
+
+/** Signe avec la clé privée PEM, vérifie avec la clé publique décodée de la ligne OpenSSH. */
+async function signsWith(privateKeyPem: string, publicLine: string, message: Uint8Array<ArrayBuffer>): Promise<boolean> {
+  const subtle = globalThis.crypto.subtle;
+  const der = fromB64(privateKeyPem.trim().split(/\n/).slice(1, -1).join(""));
+  const parts = strings(fromB64(publicLine.split(" ")[1]!));
+  const ed = text(parts[0]!) === "ssh-ed25519";
+  const keyAlg: AlgorithmIdentifier | EcKeyImportParams = ed ? { name: "Ed25519" } : { name: "ECDSA", namedCurve: "P-256" };
+  const signAlg: AlgorithmIdentifier | EcdsaParams = ed ? { name: "Ed25519" } : { name: "ECDSA", hash: "SHA-256" };
+  const priv = await subtle.importKey("pkcs8", der, keyAlg, false, ["sign"]);
+  const pub = await subtle.importKey("raw", parts.at(-1)!.slice(), keyAlg, false, ["verify"]);
+  const signature = await subtle.sign(signAlg, priv, message);
+  return subtle.verify(signAlg, pub, signature, message);
+}
+
+const MESSAGE = new TextEncoder().encode("ciphera : aller-retour de signature");
+
+it("la clé privée signe ce que vérifie la clé publique (Ed25519)", async () => {
+  const pair = await generateKeyPair("a");
+  expect(pair.algorithm).toBe("ed25519");
+  expect(await signsWith(pair.privateKeyPem, pair.publicKey, MESSAGE)).toBe(true);
+  // Contre-épreuve : la clé publique d'une autre paire refuse la signature.
+  const other = await generateKeyPair("b");
+  expect(await signsWith(pair.privateKeyPem, other.publicKey, MESSAGE)).toBe(false);
+});
+
+it("la clé privée signe ce que vérifie la clé publique (ECDSA P-256)", async () => {
+  withoutEd25519();
+  const pair = await generateKeyPair("a");
+  expect(pair.algorithm).toBe("ecdsa-p256");
+  expect(await signsWith(pair.privateKeyPem, pair.publicKey, MESSAGE)).toBe(true);
+  const other = await generateKeyPair("b");
+  expect(await signsWith(pair.privateKeyPem, other.publicKey, MESSAGE)).toBe(false);
+});
+
+it("Ed25519 généré mais non exportable : repli P-256", async () => {
+  const subtle = globalThis.crypto.subtle;
+  const original = subtle.exportKey.bind(subtle);
+  vi.spyOn(subtle, "exportKey").mockImplementation(((format: KeyFormat, key: CryptoKey) => {
+    if (key.algorithm.name === "Ed25519" && format === "raw") return Promise.reject(new DOMException("export refusé", "NotSupportedError"));
+    return original(format as "raw", key);
+  }) as typeof subtle.exportKey);
   const pair = await generateKeyPair("ci");
   expect(pair.algorithm).toBe("ecdsa-p256");
   checkLine(pair.publicKey, "ci");

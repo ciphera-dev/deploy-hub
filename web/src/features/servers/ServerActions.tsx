@@ -6,6 +6,8 @@ import { Button, CopyButton, Icon, Modal, TextField, type IconName } from "@/des
 import { FormError } from "@/features/auth/ui";
 import { useStepUp } from "@/features/settings/StepUpModal";
 
+import { ApiError } from "@/lib/api/errors";
+
 import { fetchServerOp, isRunning, revokeServer, serverOpsQueryKey, serverQueryKey, SERVERS_QUERY_KEY, setDraining, startServerOp, type Failure, type Server, type ServerOperation, type ServerOpKind, type StepUp } from "./api";
 import { OP_KIND_LABEL, opOutcome, REPORTED, validVersion } from "./format";
 
@@ -17,7 +19,9 @@ import { OP_KIND_LABEL, opOutcome, REPORTED, validVersion } from "./format";
 //
 // Mot de passe du compte et mot de passe root : jamais dans react-query (appels
 // directs, sans useMutation), ni stockage, ni URL, ni console. Le mot de passe
-// root ne vit que dans l'état de sa fenêtre et disparaît à sa fermeture.
+// root ne vit que dans l'état de sa fenêtre et disparaît à sa fermeture ; tant
+// que le panneau le garde (10 minutes, demandeur seulement), il se relit depuis
+// l'historique tant qu'il n'a pas été affiché.
 
 export type Role = "owner" | "admin" | "other";
 
@@ -79,7 +83,7 @@ export function StepUpDialog({
           <Button onClick={onClose} disabled={busy}>
             Annuler
           </Button>
-          <Button variant="inverse" type="submit" form={formId} icon={busy ? "Loader" : icon} disabled={!stepUp.ready || !ready || busy} style={danger ? { background: "var(--red-500)", color: "#fff" } : undefined}>
+          <Button variant={danger ? "danger" : "inverse"} type="submit" form={formId} icon={busy ? "Loader" : icon} disabled={!stepUp.ready || !ready || busy}>
             {action}
           </Button>
         </>
@@ -94,7 +98,7 @@ export function StepUpDialog({
   );
 }
 
-type Dialog = { kind: Exclude<ServerOpKind, "ssh_keys"> } | { kind: "revoke" } | { kind: "root-password"; opId: string };
+type Dialog = { kind: Exclude<ServerOpKind, "ssh_keys"> } | { kind: "revoke" };
 
 const OP_TEXT: Record<Exclude<ServerOpKind, "ssh_keys">, { label: string; hint: string; icon: IconName; title: string; description: string; action: string }> = {
   reboot: { label: "Redémarrer", hint: "Redémarre la machine ; ses conteneurs s'arrêtent le temps du redémarrage.", icon: "RotateCw", title: "Redémarrer le serveur ?", description: "Les applications de ce serveur sont indisponibles pendant le redémarrage.", action: "Redémarrer" },
@@ -104,19 +108,38 @@ const OP_TEXT: Record<Exclude<ServerOpKind, "ssh_keys">, { label: string; hint: 
   reset_root_password: { label: "Réinitialiser le mot de passe root", hint: "Le serveur génère un nouveau mot de passe, affiché une seule fois.", icon: "KeyRound", title: "Réinitialiser le mot de passe root ?", description: "Un nouveau mot de passe root est généré sur le serveur. Il vous est affiché une seule fois, à vous seulement.", action: "Réinitialiser" },
 };
 
+/** Bouton d'action : le libellé fait le nom accessible, l'aide sa description. */
 function ActionButton({ icon, label, hint, disabled, danger, onClick }: { icon: IconName; label: string; hint: string; disabled?: boolean; danger?: boolean; onClick: () => void }) {
+  const hintId = useId();
   return (
-    <button type="button" className={`srv-action${danger ? " srv-action--danger" : ""}`} disabled={disabled} onClick={onClick}>
+    <button type="button" className={`srv-action${danger ? " srv-action--danger" : ""}`} disabled={disabled} onClick={onClick} aria-describedby={hintId}>
       <Icon name={icon} size={15} />
       <span className="srv-stack srv-stack--tight">
         <span className="srv-action__label">{label}</span>
-        <span className="srv-sub">{hint}</span>
+        <span className="srv-sub" id={hintId} aria-hidden="true">
+          {hint}
+        </span>
       </span>
     </button>
   );
 }
 
-export function ServerActions({ server: s, role, ops, onStarted, announce }: { server: Server; role: Role; ops: ServerOperation[] | undefined; onStarted: (opId: string) => void; announce: (text: string) => void }) {
+export function ServerActions({
+  server: s,
+  role,
+  ops,
+  onStarted,
+  onRootPassword,
+  announce,
+}: {
+  server: Server;
+  role: Role;
+  ops: ServerOperation[] | undefined;
+  onStarted: (opId: string) => void;
+  /** Réinitialisation acceptée : la page ouvre la fenêtre du mot de passe root. */
+  onRootPassword: (opId: string) => void;
+  announce: (text: string) => void;
+}) {
   const client = useQueryClient();
   const navigate = useNavigate();
   const [dialog, setDialog] = useState<Dialog | null>(null);
@@ -145,7 +168,7 @@ export function ServerActions({ server: s, role, ops, onStarted, announce }: { s
     if (!result.ok) return result;
     onStarted(result.data.op_id);
     refresh();
-    if (kind === "reset_root_password") setDialog({ kind: "root-password", opId: result.data.op_id });
+    if (kind === "reset_root_password") onRootPassword(result.data.op_id);
     return null;
   };
 
@@ -223,12 +246,11 @@ export function ServerActions({ server: s, role, ops, onStarted, announce }: { s
         }}
       />
     );
-  else if (dialog?.kind === "root-password") modal = <RootPasswordModal serverId={s.id} opId={dialog.opId} onClose={close} />;
   else if (dialog) {
     const t = OP_TEXT[dialog.kind];
     const versionOk = dialog.kind !== "agent_update" || validVersion(version);
     modal = (
-      <StepUpDialog title={t.title} description={t.description} action={t.action} icon={t.icon} ready={versionOk} run={runOp(dialog.kind)} onClose={close} onDone={() => (dialog.kind === "reset_root_password" ? undefined : close())}>
+      <StepUpDialog title={t.title} description={t.description} action={t.action} icon={t.icon} ready={versionOk} run={runOp(dialog.kind)} onClose={close} onDone={close}>
         {dialog.kind === "agent_update" && <TextField label="Version visée" placeholder="v0.3.0" mono autoComplete="off" value={version} onChange={setVersion} hint="Au format vX.Y.Z, par exemple v0.3.0." />}
       </StepUpDialog>
     );
@@ -245,33 +267,59 @@ export function ServerActions({ server: s, role, ops, onStarted, announce }: { s
 
 /** Sondage de l'issue du mot de passe root. */
 const ROOT_POLL_MS = 2_000;
+/** Plafond du délai entre deux essais après une erreur passagère. */
+const ROOT_RETRY_MAX_MS = 10_000;
+/** Durée pendant laquelle le panneau garde le mot de passe pour le demandeur (agents::ops::RootPasswords). */
+export const ROOT_PASSWORD_WINDOW_MS = 10 * 60_000;
 
-type RootState = { kind: "waiting" } | { kind: "shown"; password: string } | { kind: "gone" } | { kind: "ended"; op: ServerOperation } | { kind: "error" };
+type RootState = { kind: "waiting"; retrying: boolean } | { kind: "shown"; password: string } | { kind: "gone" } | { kind: "ended"; op: ServerOperation } | { kind: "error"; denied: boolean };
+
+/** Erreur définitive : action inconnue, refusée à ce compte, ou mot de passe expiré. */
+const finalError = (e: unknown) => e instanceof ApiError && (e.status === 403 || e.status === 404 || e.status === 410);
 
 /**
  * Nouveau mot de passe root : lu une seule fois (GET de l'action, `no-store`, hors react-query),
- * gardé dans l'état de cette fenêtre seulement, effacé à sa fermeture.
+ * gardé dans l'état de cette fenêtre seulement, effacé à sa fermeture. Une erreur passagère
+ * (réseau, 5xx) relance le suivi avec un délai croissant, jusqu'à la fin de la fenêtre de 10
+ * minutes ; fermer avant d'avoir lu le mot de passe demande confirmation. `since` : fin de
+ * l'action (ouverture depuis l'historique) ; à défaut, l'ouverture de la fenêtre.
  */
-function RootPasswordModal({ serverId, opId, onClose }: { serverId: string; opId: string; onClose: () => void }) {
-  const [state, setState] = useState<RootState>({ kind: "waiting" });
+export function RootPasswordModal({ serverId, opId, since, onShown, onClose }: { serverId: string; opId: string; since?: number; onShown?: () => void; onClose: () => void }) {
+  const [state, setState] = useState<RootState>({ kind: "waiting", retrying: false });
+  const [confirming, setConfirming] = useState(false);
   const [copied, setCopied] = useState("");
   const bodyRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const abort = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let deadline = (since ?? Date.now()) + ROOT_PASSWORD_WINDOW_MS;
+    let failures = 0;
     const poll = async () => {
       try {
         const op = await fetchServerOp(serverId, opId, abort.signal);
         if (abort.signal.aborted) return;
+        failures = 0;
         if (op.status === "sent") {
+          // Le panneau garde le mot de passe 10 minutes après la fin de l'action.
+          deadline = Date.now() + ROOT_PASSWORD_WINDOW_MS;
+          setState({ kind: "waiting", retrying: false });
           timer = setTimeout(() => void poll(), ROOT_POLL_MS);
           return;
         }
-        if (op.status === "done") setState(op.root_password ? { kind: "shown", password: op.root_password } : { kind: "gone" });
+        if (op.status === "done" && op.root_password) {
+          setState({ kind: "shown", password: op.root_password });
+        } else if (op.status === "done") setState({ kind: "gone" });
         else setState({ kind: "ended", op });
-      } catch {
-        if (!abort.signal.aborted) setState({ kind: "error" });
+      } catch (e) {
+        if (abort.signal.aborted) return;
+        if (e instanceof ApiError && e.status === 410) return setState({ kind: "gone" });
+        if (finalError(e)) return setState({ kind: "error", denied: true });
+        failures += 1;
+        const delay = Math.min(ROOT_POLL_MS * 2 ** (failures - 1), ROOT_RETRY_MAX_MS);
+        if (Date.now() + delay > deadline) return setState({ kind: "error", denied: false });
+        setState({ kind: "waiting", retrying: true });
+        timer = setTimeout(() => void poll(), delay);
       }
     };
     void poll();
@@ -279,19 +327,29 @@ function RootPasswordModal({ serverId, opId, onClose }: { serverId: string; opId
       abort.abort();
       clearTimeout(timer);
     };
-  }, [serverId, opId]);
+  }, [serverId, opId, since]);
 
-  // Issue connue : focus sur le bouton de fermeture (le mot de passe et sa copie juste avant).
+  // Mot de passe lu : le serveur ne le rendra plus, l'historique cesse de le proposer.
+  const shown = state.kind === "shown";
   useEffect(() => {
-    if (state.kind === "waiting") return;
+    if (shown) onShown?.();
+  }, [shown, onShown]);
+
+  // Issue connue ou confirmation demandée : focus sur le bouton principal du pied de fenêtre.
+  useEffect(() => {
+    if (state.kind === "waiting" && !confirming) return;
     bodyRef.current?.closest<HTMLElement>("[role='dialog']")?.querySelector<HTMLElement>("[data-autofocus]")?.focus();
-  }, [state.kind]);
+  }, [state.kind, confirming]);
+
+  // Fermer avant d'avoir lu (ou noté) le mot de passe le perdrait : confirmation d'abord.
+  const unread = state.kind === "waiting" || state.kind === "shown";
+  const requestClose = () => (unread ? setConfirming(true) : onClose());
 
   let body: ReactNode;
   let live = "";
   switch (state.kind) {
     case "waiting":
-      live = "Demande envoyée : en attente du nouveau mot de passe rapporté par le serveur…";
+      live = state.retrying ? "Suivi interrompu (réseau ou panneau indisponible) : nouvel essai automatique…" : "Demande envoyée : en attente du nouveau mot de passe rapporté par le serveur…";
       body = null;
       break;
     case "shown":
@@ -330,21 +388,47 @@ function RootPasswordModal({ serverId, opId, onClose }: { serverId: string; opId
       );
       break;
     case "error":
-      live = "Suivi impossible pour le moment.";
-      body = <p className="srv-text">Le suivi de l'action a échoué. Son issue apparaîtra dans l'historique du serveur ; le mot de passe, lui, ne pourra plus être lu après 10 minutes.</p>;
+      live = "Suivi impossible.";
+      body = state.denied ? (
+        <p className="srv-text">Cette action n'est pas lisible depuis votre compte : seul le compte qui a demandé la réinitialisation peut voir le mot de passe.</p>
+      ) : (
+        <p className="srv-text">Le panneau est resté injoignable jusqu'à la fin du délai de 10 minutes : le mot de passe ne peut plus être affiché. L'issue de l'action apparaîtra dans l'historique du serveur ; relancez la réinitialisation pour en obtenir un nouveau.</p>
+      );
       break;
   }
+
+  if (confirming)
+    body = (
+      <div className="srv-alert" role="alert">
+        <Icon name="TriangleExclamationPoint" size={16} color="var(--srv-warn)" />
+        <span>
+          {state.kind === "shown"
+            ? "Le mot de passe n'est affiché qu'ici : une fois la fenêtre fermée, le panneau ne pourra plus le montrer. Fermer quand même ?"
+            : "Le serveur change le mot de passe root. Si vous fermez maintenant, vous pourrez encore l'afficher depuis l'historique des actions, jusqu'à 10 minutes après la fin de l'action. Fermer quand même ?"}
+        </span>
+      </div>
+    );
+  const shownBehind = confirming && state.kind === "shown";
 
   return (
     <Modal
       title="Nouveau mot de passe root"
       description="Affiché une seule fois, à vous seulement."
       width={500}
-      onClose={onClose}
+      onClose={confirming ? () => setConfirming(false) : requestClose}
       footer={
-        <Button data-autofocus variant="inverse" onClick={onClose}>
-          {state.kind === "shown" ? "J'ai noté le mot de passe" : "Fermer"}
-        </Button>
+        confirming ? (
+          <>
+            <Button onClick={onClose}>Fermer quand même</Button>
+            <Button data-autofocus variant="inverse" onClick={() => setConfirming(false)}>
+              {shownBehind ? "Revenir au mot de passe" : "Continuer d'attendre"}
+            </Button>
+          </>
+        ) : (
+          <Button data-autofocus variant="inverse" onClick={state.kind === "shown" ? onClose : requestClose}>
+            {state.kind === "shown" ? "J'ai noté le mot de passe" : "Fermer"}
+          </Button>
+        )
       }
     >
       <div ref={bodyRef} className="srv-body">
