@@ -1597,3 +1597,8 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 - **Pourquoi :** placer un environnement sur un nœud révoqué contredirait la règle « révocation refusée tant qu'un environnement est placé ». Cela contredirait aussi `pick_server`.
 - **Contrepartie acceptée :** un environnement dont le seul déploiement était sur un serveur révoqué peut renvoyer une 502 sur le serveur local jusqu'à son prochain déploiement. Le cas est rare, puisque le serveur local ne peut pas être révoqué.
 - **Ajout de 0051 :** la table `environment_leftovers` garde la liste des « volumes restés sur `<serveur>` » ; elle sert à D6 et au repli des agents v6/v7.
+
+## 2026-12-09 — ecdsa 0.17.1
+- **Contexte :** la version 0.17.0 d'`ecdsa` a été retirée de crates.io, et cargo-deny bloque la CI (même cas que serde 1.0.230).
+- **Décision :** passage à 0.17.1 par `cargo update -p ecdsa`. Le lock de fuzz n'est pas concerné. Effet de bord du résolveur : `tempfile` utilise maintenant `getrandom 0.3.4`, une version déjà présente dans le lock.
+- **Vérification :** `cargo audit` ne relève aucune vulnérabilité, seulement les 7 avertissements « non maintenu » déjà admis ; `cargo deny check advisories` passe.
