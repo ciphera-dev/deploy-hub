@@ -422,3 +422,8 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 
 **Tests instables**
 - `ws_logs::ninth_ws_stream_refused_for_same_account` a échoué une fois en local sur WSAENOBUFS (Windows, connexions à la base).
+
+## 2026-12-09 — Contrainte `healthcheck_path` de la migration 0013 invalide (bug antérieur à la v0.2)
+- **Constat** (implémenteur et relecteur de P02, vérifié sur PostgreSQL 17.11) : l'expression régulière de la contrainte contient `{0,1023}`. PostgreSQL limite les répétitions à 255 et renvoie l'erreur « invalid repetition count(s) » (2201B). **Toute valeur non nulle est donc refusée**, et le PATCH du chemin de healthcheck (`domains/mod.rs:401`) échoue en 500.
+- **Correction prévue :** une migration additive qui remplace la contrainte par `char_length(healthcheck_path) <= 1024 AND healthcheck_path ~ '^/[!-~]*$'`, avec un test d'écriture réussie. À traiter avec la tâche 7 de la tranche 2, ou dans une petite tâche à part.
+- **Suivi mineur de P02 :** `updated_at` des variables copiées vient de `now()` côté base et non de l'horloge de l'application.

@@ -719,3 +719,15 @@ Chaque entrée indique l'agent qui l'a écrite.
     - la règle SQL des branches est alignée sur `validate::branch`.
   - **Rattrapage :** voir decisions.md.
   - **Tests :** `migration_0051` passe (8/8).
+
+- 2026-12-09 (claude) — Tranche 2, P02 intégrée (373f5b6..e54beea, PR #21, CI 27/27, revue approuvée en 2 tours).
+  - **Nouveau module `domain/environments.rs` :**
+    - création d'environnements : 10 au plus, branche unique, serveur ni révoqué ni en drainage ;
+    - copie des services et des variables publiques ; secrets copiés seulement sur option, rechiffrés ;
+    - `placed_server` et `default_server` (avec verrou `FOR SHARE`).
+  - **IP publiques :** celles du serveur local sont relevées au démarrage ; celle d'enrôlement est enregistrée après `verify_issued`.
+  - **Nouveaux projets :** la production est placée dès sa création.
+  - **Dépendance :** ecdsa 0.17.1 (3d1952f), la version 0.17.0 ayant été retirée de crates.io.
+  - **Suivis reportés :**
+    - dans le plan : tâche 6 (plafond des secrets) et tâche 8 (IP qui revient, `ip_not_public`) ;
+    - bug `healthcheck_path` de la migration 0013 noté dans problemes.md.
