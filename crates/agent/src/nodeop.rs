@@ -635,8 +635,15 @@ impl Helper<'_> {
         }
         let op = proto::decode_server_op(bytes)
             .map_err(|e| refuse(log, format!("Ordre signé illisible : {e}.")))?;
+        // Decision de la politique du serveur (illisible comprise) : `Refused`,
+        // pas une panne ; signature, rejeu, journal et decodage restent
+        // `Failed`.
+        let by_policy = |log: &mut Vec<String>, why: String| {
+            log.push(format!("demande {id} refusee par la politique : {why}"));
+            Some(Stored::Refused(why))
+        };
         let allowed = read_policy(&trust_dir, p).map_err(|why| {
-            refuse(
+            by_policy(
                 log,
                 format!(
                     "Politique de ce serveur ({}) illisible : {why} ; toutes les actions sont \
@@ -649,7 +656,7 @@ impl Helper<'_> {
         if let Some(allowed) = allowed
             && !allowed.contains(&action)
         {
-            return Err(refuse(
+            return Err(by_policy(
                 log,
                 format!(
                     "{action} : refusé par la politique de ce serveur ({}).",

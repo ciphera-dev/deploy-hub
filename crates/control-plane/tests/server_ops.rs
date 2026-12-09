@@ -7,7 +7,7 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use common::api::{Reply, Req, call};
@@ -24,18 +24,25 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-const PASSWORD: &str = "correct horse battery staple";
+/// Mot de passe des comptes de test, tire a l'execution.
+static PASSWORD: LazyLock<String> = LazyLock::new(|| format!("essai-{}", Uuid::new_v4().simple()));
 
 type Session = (String, String);
 
 async fn login(state: &AppState, role: &str) -> Session {
+    login_with_id(state, role).await.0
+}
+
+/// Session d'un nouveau compte de role `role`, et l'identifiant du compte.
+async fn login_with_id(state: &AppState, role: &str) -> (Session, Uuid) {
     let email = format!("{role}-{}@example.com", Uuid::new_v4().simple());
+    let user = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO users (id, email, password_hash, role, name, email_verified_at) VALUES ($1, $2, $3, $4, 'Test', now())",
     )
-    .bind(Uuid::new_v4())
+    .bind(user)
     .bind(&email)
-    .bind(password::hash(PASSWORD).unwrap())
+    .bind(password::hash(&PASSWORD).unwrap())
     .bind(role)
     .execute(&state.db)
     .await
@@ -45,13 +52,13 @@ async fn login(state: &AppState, role: &str) -> Session {
         "POST",
         "/api/auth/login",
         Req {
-            body: Some(json!({ "email": email, "password": PASSWORD })),
+            body: Some(json!({ "email": email, "password": PASSWORD.as_str() })),
             ..Req::default()
         },
     )
     .await;
     assert_eq!(r.status, 200, "{}", r.raw);
-    (r.token(), r.csrf())
+    ((r.token(), r.csrf()), user)
 }
 
 async fn send(
@@ -104,7 +111,7 @@ async fn start(state: &AppState, s: &Session, server: ServerId, body: Value) -> 
 }
 
 fn op_body(kind: &str) -> Value {
-    json!({ "kind": kind, "password": PASSWORD })
+    json!({ "kind": kind, "password": PASSWORD.as_str() })
 }
 
 /// `op_id` d'une reponse 202.
@@ -155,7 +162,11 @@ fn received(
 /// Suivi des resultats lance (comme `main`) ; arrete avec la garde.
 fn tracker(state: &AppState) -> tokio::sync::watch::Sender<bool> {
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    tokio::spawn(ops::run(state.clone(), state.agents.subscribe(), stop_rx));
+    tokio::spawn(ops::run(
+        state.clone(),
+        state.agents.take_op_results(),
+        stop_rx,
+    ));
     stop_tx
 }
 
@@ -339,12 +350,13 @@ async fn root_password_is_shown_once_to_the_requester_only() {
         ServerOp::ResetRootPassword
     );
 
-    const SECRET: &str = "Mot-De-Passe-Root-Tres-Secret-24";
+    let secret = format!("racine-{}", Uuid::new_v4().simple());
+    let secret = secret.as_str();
     state.agents.publish(
         sid,
         AgentToControl::ServerOpResult {
             op_id: op,
-            outcome: ServerOpOutcome::RootPassword(Zeroizing::new(SECRET.into())),
+            outcome: ServerOpOutcome::RootPassword(Zeroizing::new(secret.into())),
         },
     );
     // Un autre compte (admin, lecture des serveurs) ne le voit jamais, et
@@ -355,18 +367,21 @@ async fn root_password_is_shown_once_to_the_requester_only() {
     seen_by_admin = view(&state, &admin, sid, op).await;
     assert!(seen_by_admin["root_password"].is_null());
 
+    assert_eq!(reads(&state, op).await, 0, "rien lu, rien audite");
     let first = view(&state, &owner, sid, op).await;
-    assert_eq!(first["root_password"], SECRET, "rendu au demandeur");
+    assert_eq!(first["root_password"], secret, "rendu au demandeur");
     let again = view(&state, &owner, sid, op).await;
     assert!(again["root_password"].is_null(), "une seule fois");
     assert_eq!(again["status"], "done");
+    // Lecture auditee une fois, par le demandeur, sans le secret.
+    assert_eq!(reads(&state, op).await, 1);
 
     // Jamais en base : ni l'action, ni l'audit.
     let leaks: i64 = sqlx::query_scalar(
         "SELECT (SELECT count(*) FROM server_ops WHERE coalesce(detail, '') LIKE $1) \
               + (SELECT count(*) FROM audit_events WHERE detail::text LIKE $1)",
     )
-    .bind(format!("%{SECRET}%"))
+    .bind(format!("%{secret}%"))
     .fetch_one(&state.db)
     .await
     .unwrap();
@@ -380,7 +395,162 @@ async fn root_password_is_shown_once_to_the_requester_only() {
         None,
     )
     .await;
-    assert!(!r.raw.contains(SECRET));
+    assert!(!r.raw.contains(secret));
+}
+
+/// Lectures auditees du mot de passe root de l'action `op`.
+async fn reads(state: &AppState, op: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE action = 'server.op.root_password.read' \
+         AND detail->>'op_id' = $1",
+    )
+    .bind(op.to_string())
+    .fetch_one(&state.db)
+    .await
+    .unwrap()
+}
+
+/// Action d'un serveur lue par la route d'un autre (IDOR) : 404, et le mot
+/// de passe root n'est ni rendu ni consomme.
+#[tokio::test]
+async fn op_of_another_server_is_not_found() {
+    let (state, _pg) = common::state().await;
+    let _stop = tracker(&state);
+    let owner = login(&state, "owner").await;
+    let admin = login(&state, "admin").await;
+    let sid = node(&state).await;
+    let other = node(&state).await;
+    let _rx = state.agents.attach_channel(sid);
+    let op = op_id(&start(&state, &owner, sid, op_body("reset_root_password")).await);
+    let secret = format!("racine-{}", Uuid::new_v4().simple());
+    state.agents.publish(
+        sid,
+        AgentToControl::ServerOpResult {
+            op_id: op,
+            outcome: ServerOpOutcome::RootPassword(Zeroizing::new(secret.clone())),
+        },
+    );
+    // Attendu par un autre compte : la lecture ne consomme rien.
+    assert_eq!(settled(&state, &admin, sid, op).await["status"], "done");
+    for server in [other.0, Uuid::new_v4()] {
+        let r = send(
+            &state,
+            &owner,
+            "GET",
+            &format!("/api/servers/{server}/ops/{op}"),
+            None,
+        )
+        .await;
+        assert_eq!(r.status, 404, "{}", r.raw);
+        assert!(!r.raw.contains(&secret));
+    }
+    assert_eq!(reads(&state, op).await, 0);
+    // Toujours la pour le demandeur, par la bonne route.
+    assert_eq!(view(&state, &owner, sid, op).await["root_password"], secret);
+}
+
+/// Deux demandes simultanees sur le meme serveur : une seule action
+/// enregistree et envoyee, l'autre refusee `op_in_progress` (controle
+/// prealable ou index 0046 a l'insertion).
+#[tokio::test]
+async fn concurrent_ops_leave_a_single_one_running() {
+    let (state, _pg) = common::state().await;
+    let (_owner, owner_id) = login_with_id(&state, "owner").await;
+    for _ in 0..10 {
+        let sid = node(&state).await;
+        let mut rx = state.agents.attach_channel(sid);
+        let (a, b) = tokio::join!(
+            ops::start(&state, sid, owner_id, ServerOp::Reboot),
+            ops::start(&state, sid, owner_id, ServerOp::SystemUpdate),
+        );
+        let ok = [&a, &b].iter().filter(|r| r.is_ok()).count();
+        let busy = [&a, &b]
+            .iter()
+            .filter(|r| matches!(r, Err(ops::OpError::InProgress)))
+            .count();
+        assert_eq!((ok, busy), (1, 1), "{a:?} / {b:?}");
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM server_ops WHERE server_id = $1")
+            .bind(sid)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1, "une seule ligne");
+        received(&state, &mut rx, sid);
+        assert!(rx.try_recv().is_err(), "un seul ordre envoye");
+    }
+}
+
+/// Issues sans rapport avec l'action : mot de passe pour un redemarrage,
+/// `Done` sans mot de passe pour une reinitialisation. `failed`, et aucun
+/// secret garde.
+#[tokio::test]
+async fn mismatched_outcomes_fail_without_keeping_a_secret() {
+    let (state, _pg) = common::state().await;
+    let (owner, owner_id) = login_with_id(&state, "owner").await;
+    let sid = node(&state).await;
+    let _rx = state.agents.attach_channel(sid);
+
+    let reboot = op_id(&start(&state, &owner, sid, op_body("reboot")).await);
+    let secret = format!("racine-{}", Uuid::new_v4().simple());
+    assert!(
+        ops::record_result(
+            &state,
+            sid,
+            reboot,
+            ServerOpOutcome::RootPassword(Zeroizing::new(secret.clone())),
+        )
+        .await
+        .unwrap()
+    );
+    let (status, detail) = status_of(&state, reboot).await;
+    assert_eq!(status, "failed");
+    assert!(!detail.unwrap_or_default().contains(&secret));
+    assert!(state.root_passwords.take(reboot, owner_id).is_none());
+    let v = view(&state, &owner, sid, reboot).await;
+    assert!(v["root_password"].is_null());
+    assert!(!v.to_string().contains(&secret));
+
+    let reset = op_id(&start(&state, &owner, sid, op_body("reset_root_password")).await);
+    ops::record_result(&state, sid, reset, ServerOpOutcome::Done)
+        .await
+        .unwrap();
+    assert_eq!(status_of(&state, reset).await.0, "failed");
+    assert!(state.root_passwords.take(reset, owner_id).is_none());
+}
+
+/// Ordre non transmis (file de l'agent pleine) : 409 `agent_busy`, action
+/// `failed` « Ordre non transmis », aucune ligne `sent` laissee.
+#[tokio::test]
+async fn unsent_order_ends_failed() {
+    let (state, _pg) = common::state().await;
+    let owner = login(&state, "owner").await;
+    let sid = node(&state).await;
+    let _rx = state.agents.attach_channel(sid);
+    while state
+        .agents
+        .send(sid, ControlToAgent::RequestMetrics)
+        .is_ok()
+    {}
+    let r = start(&state, &owner, sid, op_body("reboot")).await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.code(), "agent_busy");
+    let rows: Vec<(String, Option<String>, bool)> = sqlx::query_as(
+        "SELECT status, detail, reported_by_server FROM server_ops WHERE server_id = $1",
+    )
+    .bind(sid)
+    .fetch_all(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "failed");
+    assert!(
+        rows[0]
+            .1
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Ordre non transmis")
+    );
+    assert!(!rows[0].2, "issue posee par le panneau");
 }
 
 #[tokio::test]
@@ -389,12 +559,30 @@ async fn ops_role_cannot_reset_root_password() {
     let sid = node(&state).await;
     let mut rx = state.agents.attach_channel(sid);
     for role in ["ops", "admin"] {
-        let s = login(&state, role).await;
+        let (s, user) = login_with_id(&state, role).await;
         let r = start(&state, &s, sid, op_body("reset_root_password")).await;
         assert_eq!(r.status, 403, "{role} : {}", r.raw);
         assert_eq!(r.code(), "forbidden");
+        // Tentative auditee : compte, serveur, action.
+        let audited: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_events WHERE action = 'server.op.forbidden' \
+             AND actor_id = $1 AND detail->>'server_id' = $2 \
+             AND detail->>'kind' = 'reset_root_password'",
+        )
+        .bind(user)
+        .bind(sid.0.to_string())
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(audited, 1, "{role}");
     }
     assert!(rx.try_recv().is_err());
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM server_ops WHERE server_id = $1")
+        .bind(sid)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
     // Le role ops peut redemarrer (Servers admin).
     let ops_session = login(&state, "ops").await;
     op_id(&start(&state, &ops_session, sid, op_body("reboot")).await);
@@ -499,7 +687,10 @@ async fn results_are_deduplicated_and_final_outcomes_kept() {
         .unwrap();
     assert_eq!(status_of(&state, op).await.0, "sent");
 
-    let refusal = "Action refusée par la politique de ce serveur.";
+    // Texte reel de l'assistant root (`nodeop::authorize`), rendu en
+    // `Refused` par le noeud depuis la revue T13.
+    let refusal = "system_update : refusé par la politique de ce serveur \
+                   (/etc/ciphera-nodeop/policy).";
     ops::record_result(
         &state,
         sid,
@@ -540,7 +731,7 @@ async fn agent_update_is_reconciled_with_the_reported_version() {
         &state,
         &owner,
         sid,
-        json!({ "kind": "agent_update", "version": "0.3.0; reboot", "password": PASSWORD }),
+        json!({ "kind": "agent_update", "version": "0.3.0; reboot", "password": PASSWORD.as_str() }),
     )
     .await;
     assert_eq!(r.status, 422, "{}", r.raw);
@@ -552,7 +743,7 @@ async fn agent_update_is_reconciled_with_the_reported_version() {
             &state,
             &owner,
             sid,
-            json!({ "kind": "agent_update", "version": "v0.3.0", "password": PASSWORD }),
+            json!({ "kind": "agent_update", "version": "v0.3.0", "password": PASSWORD.as_str() }),
         )
         .await,
     );
@@ -587,6 +778,59 @@ async fn agent_update_is_reconciled_with_the_reported_version() {
     let v = view(&state, &owner, sid, op).await;
     assert_eq!(v["status"], "done");
     assert_eq!(v["version"], "v0.3.0");
+
+    // Ordre jamais transmis (file pleine) : l'agent revenu dans cette
+    // version ne conclut pas l'action `done`.
+    let mut full = 0;
+    while state
+        .agents
+        .send(sid, ControlToAgent::RequestMetrics)
+        .is_ok()
+    {
+        full += 1;
+    }
+    assert!(full > 0);
+    let body =
+        json!({ "kind": "agent_update", "version": "v0.4.0", "password": PASSWORD.as_str() });
+    let r = start(&state, &owner, sid, body).await;
+    assert_eq!(r.code(), "agent_busy", "{}", r.raw);
+    let unsent: Uuid =
+        sqlx::query_scalar("SELECT id FROM server_ops WHERE server_id = $1 AND version = 'v0.4.0'")
+            .bind(sid)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(status_of(&state, unsent).await.0, "failed");
+    assert!(
+        !ops::reconcile_agent_update(&state.db, sid, "0.4.0")
+            .await
+            .unwrap()
+    );
+    assert_eq!(status_of(&state, unsent).await.0, "failed");
+
+    // Version deja rapportee par l'agent : refusee a la demande (409,
+    // avant le step-up), rien d'enregistre.
+    while rx.try_recv().is_ok() {}
+    sqlx::query("UPDATE servers SET agent_version = '0.4.0' WHERE id = $1")
+        .bind(sid)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let body = json!({ "kind": "agent_update", "version": "v0.4.0", "password": "faux" });
+    let r = start(&state, &owner, sid, body).await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.code(), "already_on_version");
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM server_ops WHERE server_id = $1")
+        .bind(sid)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(n, 2);
+    assert!(rx.try_recv().is_err());
+    // Une autre version reste possible.
+    let body =
+        json!({ "kind": "agent_update", "version": "v0.5.0", "password": PASSWORD.as_str() });
+    op_id(&start(&state, &owner, sid, body).await);
 }
 
 /// Sans cle de signature : aucune action envoyee (409 explicite) ; serveur

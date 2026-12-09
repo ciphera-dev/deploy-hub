@@ -1120,6 +1120,18 @@ fn assert_failed_without_run(t: &Node, id: Uuid, needle: &str) {
     assert!(t.runner.calls().is_empty(), "{needle:?} : commande lancee");
 }
 
+/// Refus avec ce texte (decision de politique, pas une panne), et rien n'a
+/// ete lance.
+fn assert_refused_without_run(t: &Node, id: Uuid, needle: &str) {
+    match t.result(id) {
+        Some(ServerOpOutcome::Refused(m)) => {
+            assert!(m.contains(needle), "{needle:?} absent du message")
+        }
+        other => panic!("{needle:?} : {}", variant(&other)),
+    }
+    assert!(t.runner.calls().is_empty(), "{needle:?} : commande lancee");
+}
+
 /// Ordres forges : non signe, autre cle, autre serveur, expire, echeance
 /// trop lointaine, modifie apres signature. Aucun n'est execute.
 #[test]
@@ -1362,12 +1374,12 @@ fn policy_refuses_unlisted_actions() {
     t.policy("reboot\nsystem_update\nagent_update\n");
     let id = t.submit(ServerOp::ResetRootPassword);
     t.pass();
-    assert_failed_without_run(&t, id, "refusé par la politique de ce serveur");
+    assert_refused_without_run(&t, id, "refusé par la politique de ce serveur");
     let id = t.submit(ServerOp::SetSshKeys {
         keys: vec![ed25519()],
     });
     t.pass();
-    assert_failed_without_run(&t, id, "refusé par la politique de ce serveur");
+    assert_refused_without_run(&t, id, "refusé par la politique de ce serveur");
     assert!(!t.paths.ssh_dir.join("authorized_keys").exists());
     let id = t.submit(ServerOp::Reboot);
     t.pass();
@@ -1383,7 +1395,8 @@ fn malformed_policy_refuses_everything() {
         t.policy(text);
         let id = t.submit(ServerOp::Reboot);
         t.pass();
-        assert_failed_without_run(&t, id, "");
+        // Malformee : « illisible » ; vide : « refusé par la politique ».
+        assert_refused_without_run(&t, id, "olitique");
     }
 }
 
@@ -1397,7 +1410,7 @@ fn symlinked_or_writable_policy_refuses_everything() {
     std::os::unix::fs::symlink(&planted, t.paths.trust.join(nodeop::POLICY_FILE)).unwrap();
     let id = t.submit(ServerOp::Reboot);
     t.pass();
-    assert_failed_without_run(&t, id, "lien symbolique");
+    assert_refused_without_run(&t, id, "lien symbolique");
 
     let t = Node::new();
     t.policy("reboot\n");
@@ -1408,7 +1421,7 @@ fn symlinked_or_writable_policy_refuses_everything() {
     .unwrap();
     let id = t.submit(ServerOp::Reboot);
     t.pass();
-    assert_failed_without_run(&t, id, "modifiable par d'autres");
+    assert_refused_without_run(&t, id, "modifiable par d'autres");
 }
 
 // --- installation de test --------------------------------------------------------

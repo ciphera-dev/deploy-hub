@@ -468,7 +468,7 @@ impl fmt::Debug for ServerOperation {
         (status = 401, description = "`invalid_credentials`, `second_factor_required` ou `invalid_code`"),
         (status = 403, description = "Role insuffisant (`reset_root_password` : proprietaire seulement), ou jeton CSRF absent ou invalide"),
         (status = 404, description = "Serveur introuvable"),
-        (status = 409, description = "`agent_offline`, `agent_outdated` (agent a mettre a jour), `op_in_progress` (une action a la fois par serveur), `local_server` (pas d'actions root sur le serveur du panneau), `server_revoked`, `ops_signer_unavailable` (cle de signature des ordres indisponible), `renewal_unavailable`, `agent_certificate_unknown`, `agent_busy`, `second_factor_unavailable`"),
+        (status = 409, description = "`agent_offline`, `agent_outdated` (agent a mettre a jour), `op_in_progress` (une action a la fois par serveur), `already_on_version` (agent deja dans la version demandee), `local_server` (pas d'actions root sur le serveur du panneau), `server_revoked`, `ops_signer_unavailable` (cle de signature des ordres indisponible), `renewal_unavailable`, `agent_certificate_unknown`, `agent_busy`, `second_factor_unavailable`"),
         (status = 422, description = "Corps invalide, genre inconnu ou `ssh_keys`, version absente ou malformee"),
         (status = 429, description = "Trop de tentatives de mot de passe"),
     )

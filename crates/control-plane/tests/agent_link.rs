@@ -976,6 +976,48 @@ async fn node_info_after_state_is_stored() {
     assert!(conn.close_reason().is_none());
 }
 
+/// Mise a jour de l'agent rapportee en echec par le noeud, puis agent
+/// reconnecte dans la version demandee : le `NodeInfo` de la connexion
+/// conclut l'action `done` (`agents::ops::reconcile_agent_update`).
+#[tokio::test]
+async fn node_info_reconciles_the_agent_update() {
+    let (db, _guard) = common::database().await;
+    let ca = Ca::generate("instance").unwrap();
+    let link = start(&db, &ca);
+    let id = ServerId::new();
+    let (identity, cert_pem) = identity(&ca, &ca, id);
+    servers::register_local(&db, &cert_pem).await.unwrap();
+    let op = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO server_ops (id, server_id, kind, status, version, reported_by_server, \
+         finished_at) VALUES ($1, $2, 'agent_update', 'failed', 'v0.2.0', true, now())",
+    )
+    .bind(op)
+    .bind(id)
+    .execute(&db)
+    .await
+    .unwrap();
+
+    let (_conn, mut send, _recv, _) = connect_as(&link, &identity, id, 7).await;
+    // `sample_node_info` : agent en 0.2.0.
+    codec::write_frame(&mut send, &AgentToControl::NodeInfo(sample_node_info()))
+        .await
+        .unwrap();
+    let dbc = db.clone();
+    wait_for_async("mise a jour de l'agent rapprochee", || {
+        let db = dbc.clone();
+        async move {
+            let status: String = sqlx::query_scalar("SELECT status FROM server_ops WHERE id = $1")
+                .bind(op)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+            status == "done"
+        }
+    })
+    .await;
+}
+
 /// Reconnexion sans `NodeInfo` (agent revenu en v6) : les informations de
 /// la connexion precedente sont effacees, elles ne decrivent plus l'agent.
 #[tokio::test]
@@ -1064,6 +1106,7 @@ async fn oversized_server_op_result_closes_the_link() {
     let (conn, mut send, _recv, _) = connect_as(&link, &identity, id, 7).await;
     wait_until("connexion", || link.registry.is_connected(id)).await;
     let mut events = link.registry.subscribe();
+    let mut results = link.registry.take_op_results();
     let result = AgentToControl::ServerOpResult {
         op_id: uuid::Uuid::new_v4(),
         outcome: ServerOpOutcome::Failed("e".repeat(proto::MAX_OUTCOME_TEXT + 1)),
@@ -1076,7 +1119,38 @@ async fn oversized_server_op_result_closes_the_link() {
         ),
         other => panic!("fermeture inattendue : {other:?}"),
     }
-    // Rien n'a ete diffuse aux abonnes.
+    // Rien n'a ete diffuse aux abonnes, ni transmis au suivi des actions.
+    assert!(events.try_recv().is_err());
+    assert!(results.try_recv().is_err());
+}
+
+/// Issue d'action valide : au suivi des actions par son canal dedie,
+/// jamais a la diffusion commune (mot de passe root).
+#[tokio::test]
+async fn server_op_result_goes_to_the_dedicated_channel_only() {
+    let (db, _guard) = common::database().await;
+    let ca = Ca::generate("instance").unwrap();
+    let link = start(&db, &ca);
+    let id = ServerId::new();
+    let (identity, cert_pem) = identity(&ca, &ca, id);
+    servers::register_local(&db, &cert_pem).await.unwrap();
+
+    let (_conn, mut send, _recv, _) = connect_as(&link, &identity, id, PROTO_VERSION).await;
+    wait_until("connexion", || link.registry.is_connected(id)).await;
+    let mut events = link.registry.subscribe();
+    let mut results = link.registry.take_op_results();
+    let op = uuid::Uuid::new_v4();
+    let result = AgentToControl::ServerOpResult {
+        op_id: op,
+        outcome: ServerOpOutcome::Done,
+    };
+    codec::write_frame(&mut send, &result).await.unwrap();
+    let (server, op_id, outcome) = tokio::time::timeout(WAIT, results.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((server, op_id), (id, op));
+    assert!(matches!(outcome, ServerOpOutcome::Done));
     assert!(events.try_recv().is_err());
 }
 

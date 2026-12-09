@@ -23,11 +23,23 @@
 //! - **Mise a jour de l'agent** ([`reconcile_agent_update`]) : l'assistant
 //!   root peut repondre `failed` apres 30 min alors que l'updater finit ;
 //!   la version rapportee par l'agent a sa reconnexion conclut l'action.
+//!   Jamais une action que le panneau n'a pas pu transmettre, et une mise a
+//!   jour vers la version deja installee est refusee a la demande
+//!   ([`OpError::AlreadyOnVersion`]).
 //! - **Mot de passe root** ([`RootPasswords`]) : jamais en base, ni dans
 //!   `detail`, ni dans les journaux ; garde en memoire (`Zeroizing`)
-//!   jusqu'a la premiere lecture par le compte qui l'a demande, au plus
-//!   [`PASSWORD_TTL`]. Copies non effacables : tampons de reception QUIC et
-//!   trame postcard decodee (avant `Zeroizing`), corps JSON de la reponse.
+//!   jusqu'a la premiere lecture par le compte qui l'a demande (lecture
+//!   auditee `server.op.root_password.read`, sans le secret), au plus
+//!   [`PASSWORD_TTL`]. Les issues passent par un canal dedie
+//!   (`AgentRegistry::take_op_results`, un seul consommateur), jamais par la
+//!   diffusion commune : ni clone par abonne, ni copie gardee dans l'anneau
+//!   de diffusion. Copies non effacables par le panneau : tampons de
+//!   reception QUIC (rustls/quinn), trame postcard lue par `codec` (le
+//!   `Vec<u8>` decode n'est pas remis a zero), chaine JSON de la reponse
+//!   HTTP et tampons de hyper. Perdu (jamais rendu) si le canal est plein,
+//!   si l'enregistrement en base echoue, si le panneau redemarre, ou s'il
+//!   n'est pas lu dans [`PASSWORD_TTL`] : le root du noeud a alors un mot de
+//!   passe que personne ne connait, il faut relancer la reinitialisation.
 //! - **Redemarrage** : confirme par l'issue `Done` de l'assistant root
 //!   seulement ; le protocole ne transporte pas d'identifiant de demarrage
 //!   (`boot_id`) qui permettrait de verifier le redemarrage reel.
@@ -37,15 +49,15 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use proto::{AgentToControl, ServerOp, ServerOpOutcome};
+use proto::{ServerOp, ServerOpOutcome};
 use serde_json::json;
 use shared::ids::ServerId;
 use sqlx::PgPool;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::agents::registry::SendError;
+use crate::agents::registry::{OpResult, SendError};
 use crate::agents::servers;
 use crate::state::AppState;
 
@@ -130,6 +142,8 @@ pub enum OpError {
     Outdated,
     /// Une action est deja en cours sur ce serveur.
     InProgress,
+    /// Mise a jour de l'agent vers la version qu'il rapporte deja.
+    AlreadyOnVersion,
     /// Cle de signature des ordres indisponible : aucun ordre n'est envoye.
     SignerUnavailable,
     /// Pas de signataire de certificats (lien agents non demarre).
@@ -158,6 +172,7 @@ impl fmt::Display for OpError {
             Self::Offline => f.write_str("agent non connecte"),
             Self::Outdated => f.write_str("agent a mettre a jour"),
             Self::InProgress => f.write_str("action deja en cours"),
+            Self::AlreadyOnVersion => f.write_str("agent deja dans cette version"),
             Self::SignerUnavailable => f.write_str("cle de signature des ordres indisponible"),
             Self::RenewalUnavailable => f.write_str("signataire de certificats indisponible"),
             Self::CertificateUnknown => f.write_str("certificat de l'agent inconnu"),
@@ -195,7 +210,9 @@ impl RootPasswords {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn put(&self, op_id: Uuid, actor: Option<Uuid>, password: Zeroizing<String>) {
+    /// Garde `password` pour l'action `op_id` du compte `actor` (aussi pour
+    /// le rendre si l'audit de sa lecture echoue).
+    pub fn put(&self, op_id: Uuid, actor: Option<Uuid>, password: Zeroizing<String>) {
         self.held().insert(
             op_id,
             Held {
@@ -267,15 +284,29 @@ pub fn valid_version(version: &str) -> bool {
 struct Target {
     control: bool,
     revoked: bool,
+    agent_version: Option<String>,
 }
 
-/// Controles d'une action `kind` sur `server`, avant toute ecriture (et
-/// avant le step-up : une demande refusee ne coute aucun essai). Refaits
-/// par [`start`] et [`renew_cert`] ; l'index de la base reste le filet de
-/// l'action unique.
-pub async fn check(state: &AppState, server: ServerId, kind: OpKind) -> Result<(), OpError> {
+/// Version rapportee par un agent (`0.3.0` ou `v0.3.0`), sous la forme
+/// `vX.Y.Z` des demandes ; `None` si elle n'a pas cette forme.
+fn reported_version(text: &str) -> Option<String> {
+    let text = text.trim();
+    let version = format!("v{}", text.strip_prefix('v').unwrap_or(text));
+    valid_version(&version).then_some(version)
+}
+
+/// Controles d'une action `kind` sur `server` (`version` : celle visee par
+/// `agent_update`), avant toute ecriture (et avant le step-up : une
+/// demande refusee ne coute aucun essai). Refaits par [`start`] et
+/// [`renew_cert`] ; l'index de la base reste le filet de l'action unique.
+pub async fn check(
+    state: &AppState,
+    server: ServerId,
+    kind: OpKind,
+    version: Option<&str>,
+) -> Result<(), OpError> {
     let target: Option<Target> = sqlx::query_as(
-        "SELECT role = 'control' AS control, revoked_at IS NOT NULL AS revoked \
+        "SELECT role = 'control' AS control, revoked_at IS NOT NULL AS revoked, agent_version \
          FROM servers WHERE id = $1",
     )
     .bind(server)
@@ -287,6 +318,18 @@ pub async fn check(state: &AppState, server: ServerId, kind: OpKind) -> Result<(
     }
     if kind.is_node_op() && target.control {
         return Err(OpError::LocalServer);
+    }
+    // Deja dans cette version : l'action serait conclue `done` a la
+    // prochaine reconnexion sans que rien n'ait ete fait.
+    if let Some(wanted) = version
+        && target
+            .agent_version
+            .as_deref()
+            .and_then(reported_version)
+            .as_deref()
+            == Some(wanted)
+    {
+        return Err(OpError::AlreadyOnVersion);
     }
     let Some(version) = state.agents.version(server) else {
         return Err(OpError::Offline);
@@ -368,6 +411,51 @@ async fn insert(
     Ok(op_id)
 }
 
+/// Ligne d'audit (cible `server`) hors transaction : lecture du mot de
+/// passe root, refus d'un privilege reserve. `detail` ne contient jamais de
+/// secret.
+pub async fn audit(
+    db: &PgPool,
+    actor: Uuid,
+    action: &str,
+    detail: serde_json::Value,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO audit_events (id, actor_id, action, target, detail) \
+         VALUES ($1, $2, $3, 'server', $4)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(actor)
+    .bind(action)
+    .bind(detail)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Tentatives de [`finish`] apres un envoi impossible : la ligne ne doit
+/// pas rester `sent` (le serveur serait bloque [`OP_TIMEOUT`]).
+const FINISH_ATTEMPTS: u32 = 3;
+
+/// Issue posee par le panneau (envoi impossible, renouvellement) sur une
+/// action encore `sent`, reessayee [`FINISH_ATTEMPTS`] fois. En dernier
+/// recours la ligne reste `sent` et [`expire_stale`] la conclura.
+async fn finish_retrying(db: &PgPool, op_id: Uuid, status: &str, detail: &str) {
+    for attempt in 1..=FINISH_ATTEMPTS {
+        match finish(db, op_id, status, Some(detail)).await {
+            Ok(()) => return,
+            Err(e) if attempt < FINISH_ATTEMPTS => {
+                tracing::warn!(%op_id, "issue d'action non enregistree (essai {attempt}) : {e}");
+                tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt))).await;
+            }
+            Err(e) => tracing::error!(
+                %op_id,
+                "issue d'action non enregistree, conclue sans reponse au prochain balayage : {e}"
+            ),
+        }
+    }
+}
+
 /// Issue posee par le panneau (envoi impossible, renouvellement) sur une
 /// action encore `sent`.
 async fn finish(
@@ -399,12 +487,12 @@ pub async fn start(
     op: ServerOp,
 ) -> Result<Uuid, OpError> {
     let kind = OpKind::of(&op);
-    check(state, server, kind).await?;
-    let signer = state.ops_signer.clone().ok_or(OpError::SignerUnavailable)?;
     let version = match &op {
         ServerOp::AgentUpdate { version } => Some(version.as_str()),
         _ => None,
     };
+    check(state, server, kind, version).await?;
+    let signer = state.ops_signer.clone().ok_or(OpError::SignerUnavailable)?;
     let op_id = insert(&state.db, server, actor, kind, version).await?;
     // Signe a l'envoi, jamais avant : l'echeance court a partir d'ici.
     let now = state
@@ -427,13 +515,15 @@ pub async fn start(
         }
         Err(e) => {
             tracing::warn!(server_id = %server, %op_id, "action serveur non envoyee : {e}");
-            finish(
+            // L'erreur d'envoi est rendue meme si l'issue n'a pas pu etre
+            // ecrite (voir `finish_retrying`).
+            finish_retrying(
                 &state.db,
                 op_id,
                 "failed",
-                Some(&format!("Ordre non transmis à l'agent : {e}.")),
+                &format!("Ordre non transmis à l'agent : {e}."),
             )
-            .await?;
+            .await;
             Err(e)
         }
     }
@@ -444,14 +534,20 @@ pub async fn start(
 /// quelle que soit sa date ; le nouveau certificat (meme cle) est envoye a
 /// l'agent par le chemin ordinaire. L'action est conclue par le panneau.
 pub async fn renew_cert(state: &AppState, server: ServerId, actor: Uuid) -> Result<Uuid, OpError> {
-    check(state, server, OpKind::RenewCert).await?;
+    check(state, server, OpKind::RenewCert, None).await?;
     let renewals = state.renewals.clone().ok_or(OpError::RenewalUnavailable)?;
     let leaf = state
         .agents
         .leaf(server)
         .ok_or(OpError::CertificateUnknown)?;
     let op_id = insert(&state.db, server, actor, OpKind::RenewCert, None).await?;
-    let (status, detail) = match renewals.request_agent_forced(server, &leaf) {
+    // Ecriture de fichier sous le verrou des demandes : hors des fils
+    // d'execution async.
+    let requested =
+        tokio::task::spawn_blocking(move || renewals.request_agent_forced(server, &leaf))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+    let (status, detail) = match requested {
         Ok(true) => (
             "done",
             "Renouvellement demandé au signataire ; le nouveau certificat sera envoyé à l'agent.",
@@ -465,7 +561,7 @@ pub async fn renew_cert(state: &AppState, server: ServerId, actor: Uuid) -> Resu
             ("failed", "Demande au signataire impossible.")
         }
     };
-    finish(&state.db, op_id, status, Some(detail)).await?;
+    finish_retrying(&state.db, op_id, status, detail).await;
     Ok(op_id)
 }
 
@@ -569,17 +665,17 @@ pub async fn expire_stale(db: &PgPool) -> Result<u64, sqlx::Error> {
 /// Agent de `server` revenu en version `agent_version` (`NodeInfo`, a la
 /// reconnexion) : sa derniere mise a jour demandee (moins de 2 h), si elle
 /// visait cette version et n'est pas deja `done` ou `refused`, est conclue
-/// `done`. Vrai si une action a ete conclue.
+/// `done`. Jamais une action que le panneau n'a pas transmise (`failed`
+/// pose par le panneau, `reported_by_server` faux) : l'agent n'a pas pu la
+/// faire. Vrai si une action a ete conclue.
 pub async fn reconcile_agent_update(
     db: &PgPool,
     server: ServerId,
     agent_version: &str,
 ) -> Result<bool, sqlx::Error> {
-    let reported = agent_version.trim();
-    let reported = format!("v{}", reported.strip_prefix('v').unwrap_or(reported));
-    if !valid_version(&reported) {
+    let Some(reported) = reported_version(agent_version) else {
         return Ok(false);
-    }
+    };
     let detail = format!("Version {reported} rapportée par l'agent à sa reconnexion.");
     let n = sqlx::query(
         "UPDATE server_ops SET status = 'done', finished_at = now(), detail = $3, \
@@ -588,7 +684,8 @@ pub async fn reconcile_agent_update(
                      WHERE server_id = $1 AND kind = 'agent_update' \
                        AND created_at > now() - make_interval(secs => $4) \
                      ORDER BY created_at DESC LIMIT 1) \
-           AND status IN ('sent', 'failed', 'no_reply') AND version = $2",
+           AND status IN ('sent', 'failed', 'no_reply') AND version = $2 \
+           AND NOT (status = 'failed' AND NOT reported_by_server)",
     )
     .bind(server)
     .bind(&reported)
@@ -601,11 +698,12 @@ pub async fn reconcile_agent_update(
 }
 
 /// Suivi des actions jusqu'a l'arret : issues des agents
-/// (`ServerOpResult`, [`record_result`]) et, toutes les 30 s, actions sans
-/// reponse ([`expire_stale`]) et mots de passe non lus effaces.
+/// (`ServerOpResult`, canal dedie `AgentRegistry::take_op_results`,
+/// [`record_result`]) et, toutes les 30 s, actions sans reponse
+/// ([`expire_stale`]) et mots de passe non lus effaces.
 pub async fn run(
     state: AppState,
-    mut events: broadcast::Receiver<(ServerId, AgentToControl)>,
+    mut results: mpsc::Receiver<OpResult>,
     mut stop: watch::Receiver<bool>,
 ) {
     let mut sweep = tokio::time::interval(SWEEP_EVERY);
@@ -631,18 +729,12 @@ pub async fn run(
                     tracing::info!("{purged} mot(s) de passe root non lu(s) efface(s)");
                 }
             }
-            event = events.recv() => match event {
-                Ok((server, AgentToControl::ServerOpResult { op_id, outcome })) => {
-                    if let Err(e) = record_result(&state, server, op_id, outcome).await {
-                        tracing::error!(server_id = %server, %op_id, "issue d'action non enregistree : {e}");
-                    }
+            // Canal ferme (registre remplace) : le balayage continue.
+            Some((server, op_id, outcome)) = results.recv() => {
+                if let Err(e) = record_result(&state, server, op_id, outcome).await {
+                    tracing::error!(server_id = %server, %op_id, "issue d'action non enregistree : {e}");
                 }
-                Ok(_) => {}
-                Err(broadcast::error::RecvError::Lagged(n)) => tracing::warn!(
-                    "actions serveur : {n} message(s) d'agent perdus ; une action concernee finira sans reponse"
-                ),
-                Err(broadcast::error::RecvError::Closed) => break,
-            },
+            }
         }
     }
 }

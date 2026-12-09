@@ -7,10 +7,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
-use proto::{AgentToControl, ControlToAgent, error_code};
+use proto::{AgentToControl, ControlToAgent, ServerOpOutcome, error_code};
 use quinn::{Connection, VarInt};
 use shared::ids::ServerId;
 use tokio::sync::{broadcast, mpsc};
+use uuid::Uuid;
 
 use crate::domain::logs::cap_received;
 use crate::domain::logs::rate::LineBucket;
@@ -18,6 +19,11 @@ use crate::domain::logs::rate::LineBucket;
 /// Ordres en attente d'ecriture par agent ; au-dela, `send` echoue.
 pub const OUTBOX_CAPACITY: usize = 256;
 const EVENTS_CAPACITY: usize = 1024;
+/// Issues d'actions serveur en attente du suivi (`agents::ops::run`).
+const OP_RESULTS_CAPACITY: usize = 256;
+
+/// Issue d'une action serveur rapportee par l'agent d'un serveur.
+pub type OpResult = (ServerId, Uuid, ServerOpOutcome);
 /// Lignes de journal en attente par abonne (canal a part : un flot de
 /// lignes ne fait jamais perdre un message de deploiement).
 const LOGS_CAPACITY: usize = 4096;
@@ -78,6 +84,10 @@ struct Inner {
     link_errors: Mutex<HashMap<ServerId, String>>,
     events: broadcast::Sender<(ServerId, AgentToControl)>,
     logs: broadcast::Sender<(ServerId, AgentToControl)>,
+    /// Issues d'actions serveur (`ServerOpResult`) : canal dedie a un seul
+    /// consommateur, jamais la diffusion commune (le mot de passe root n'est
+    /// ni clone par abonne ni garde dans l'anneau de diffusion).
+    op_results: Mutex<Option<mpsc::Sender<OpResult>>>,
     /// Debit des lignes de journal par agent (applique avant la diffusion).
     log_rates: Mutex<HashMap<ServerId, LineBucket>>,
     next_generation: AtomicU64,
@@ -108,6 +118,7 @@ impl AgentRegistry {
                 link_errors: Mutex::new(HashMap::new()),
                 events: broadcast::channel(EVENTS_CAPACITY).0,
                 logs: broadcast::channel(LOGS_CAPACITY).0,
+                op_results: Mutex::new(None),
                 log_rates: Mutex::new(HashMap::new()),
                 next_generation: AtomicU64::new(1),
             }),
@@ -142,6 +153,19 @@ impl AgentRegistry {
     /// lignes de journal (`subscribe_logs`).
     pub fn subscribe(&self) -> broadcast::Receiver<(ServerId, AgentToControl)> {
         self.inner.events.subscribe()
+    }
+
+    /// Issues d'actions serveur recues de tous les agents, a partir de
+    /// maintenant, pour un seul consommateur (`agents::ops::run`) : un
+    /// nouvel appel remplace le precedent, dont le canal se ferme.
+    pub fn take_op_results(&self) -> mpsc::Receiver<OpResult> {
+        let (tx, rx) = mpsc::channel(OP_RESULTS_CAPACITY);
+        *self
+            .inner
+            .op_results
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tx);
+        rx
     }
 
     /// Lignes de journal (`LogLine`) recues de tous les agents, a partir de
@@ -324,6 +348,26 @@ impl AgentRegistry {
                     .inner
                     .logs
                     .send((server, AgentToControl::LogLine(line)));
+                return;
+            }
+            AgentToControl::ServerOpResult { op_id, outcome } => {
+                let results = self
+                    .inner
+                    .op_results
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                // Perdue (et effacee) sans suivi ou file pleine : l'action
+                // finira sans reponse.
+                match results.map(|tx| tx.try_send((server, op_id, outcome))) {
+                    Some(Ok(())) => {}
+                    Some(Err(_)) => tracing::warn!(
+                        server_id = %server, %op_id, "issue d'action serveur perdue (suivi plein ou arrete)"
+                    ),
+                    None => tracing::warn!(
+                        server_id = %server, %op_id, "issue d'action serveur sans suivi"
+                    ),
+                }
                 return;
             }
             msg => msg,

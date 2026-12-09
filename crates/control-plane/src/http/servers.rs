@@ -45,13 +45,15 @@
 //!   `reset_root_password` : proprietaire ; `ssh_keys` : refuse ici (route
 //!   des cles SSH). Controles (404, 409 `server_revoked`, `local_server`,
 //!   `agent_offline`, `agent_outdated`, `ops_signer_unavailable`,
-//!   `op_in_progress`…) avant le step-up (echec audite
-//!   `server.op.failure`) ; puis ligne `sent`, audit `server.op.<kind>`,
-//!   ordre signe et envoye. `202 { op_id }`.
+//!   `op_in_progress`, `already_on_version`…) avant le step-up (echec
+//!   audite `server.op.failure` ; non-proprietaire sur
+//!   `reset_root_password` : 403 audite `server.op.forbidden`) ; puis
+//!   ligne `sent`, audit `server.op.<kind>`, ordre signe et envoye. `202 { op_id }`.
 //! - `GET /api/servers/{id}/ops` (`Servers` lecture) : 50 dernieres
 //!   actions ; `GET /api/servers/{id}/ops/{opId}` : une action
 //!   (`Cache-Control: no-store`), avec le mot de passe root une seule fois
-//!   pour le compte qui l'a demande. Issues marquees
+//!   pour le compte qui l'a demande (lecture auditee
+//!   `server.op.root_password.read`, sans le secret). Issues marquees
 //!   `reported_by_server` : rapportees par l'agent, non authentifiees.
 
 use api_types::servers::{
@@ -66,6 +68,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
+use serde_json::json;
 use shared::error::ApiError;
 use shared::ids::ServerId;
 use sqlx::PgConnection;
@@ -441,6 +444,10 @@ fn op_error(e: OpError) -> ApiError {
             "op_in_progress",
             "Une action est déjà en cours sur ce serveur : attendez son issue.",
         ),
+        OpError::AlreadyOnVersion => conflict(
+            "already_on_version",
+            "L'agent de ce serveur rapporte déjà cette version : rien à mettre à jour.",
+        ),
         OpError::SignerUnavailable => conflict(
             "ops_signer_unavailable",
             "La clé de signature des actions du panneau est indisponible (voir le journal du \
@@ -520,15 +527,33 @@ async fn start_op(
 ) -> Result<Response, ApiError> {
     let Json(input) = body
         .map_err(|_| ApiError::new(422, "validation_failed", "Action et mot de passe requis."))?;
-    // Mot de passe root : proprietaire seulement.
+    let server = ServerId(parse_id(&id)?);
+    // Mot de passe root : proprietaire seulement ; la tentative est auditee.
     if input.kind == ServerOpKind::ResetRootPassword && auth.role != Role::Owner {
+        ops::audit(
+            &state.db,
+            auth.user.id,
+            "server.op.forbidden",
+            json!({
+                "server_id": server,
+                "kind": OpKind::ResetRootPassword.as_str(),
+                "ip": ip.to_string(),
+            }),
+        )
+        .await
+        .map_err(|e| internal("audit d'une action serveur refusee", e))?;
         return Err(forbidden());
     }
     let order = requested(&input)?;
     let kind = op_kind(input.kind);
-    let server = ServerId(parse_id(&id)?);
+    let version = match &order {
+        Some(proto::ServerOp::AgentUpdate { version }) => Some(version.as_str()),
+        _ => None,
+    };
     // Controles avant le step-up : une demande refusee ne coute aucun essai.
-    ops::check(&state, server, kind).await.map_err(op_error)?;
+    ops::check(&state, server, kind, version)
+        .await
+        .map_err(op_error)?;
     let proof = match step_up::verify(
         &state,
         &auth.user,
@@ -658,6 +683,7 @@ async fn list_ops(
 async fn get_op(
     State(state): State<AppState>,
     auth: Require<res::Servers, lvl::Read>,
+    ClientIp(ip): ClientIp,
     Path((id, op_id)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
     let id = parse_id(&id)?;
@@ -674,7 +700,24 @@ async fn get_op(
     if operation.kind == ServerOpKind::ResetRootPassword && operation.status == ServerOpStatus::Done
     {
         // Une seule fois, au seul compte qui l'a demande ; efface ensuite.
-        operation.root_password = state.root_passwords.take(op_id, auth.user.id);
+        // Lecture auditee (sans le secret) avant d'etre rendue ; audit
+        // impossible : le mot de passe est remis en garde, pas rendu.
+        if let Some(password) = state.root_passwords.take(op_id, auth.user.id) {
+            let audited = ops::audit(
+                &state.db,
+                auth.user.id,
+                "server.op.root_password.read",
+                json!({ "server_id": id, "op_id": op_id, "ip": ip.to_string() }),
+            )
+            .await;
+            if let Err(e) = audited {
+                state
+                    .root_passwords
+                    .put(op_id, Some(auth.user.id), password);
+                return Err(internal("audit de la lecture du mot de passe root", e));
+            }
+            operation.root_password = Some(password);
+        }
     }
     let mut res = Json(operation).into_response();
     res.headers_mut()

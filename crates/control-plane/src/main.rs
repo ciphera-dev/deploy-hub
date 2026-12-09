@@ -866,8 +866,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let log_events = agents.subscribe();
     let log_lines = agents.subscribe_logs();
     let log_store_lines = agents.subscribe_logs();
-    // Resultats des actions serveur (agents::ops).
-    let op_events = agents.subscribe();
+    // Resultats des actions serveur (agents::ops), canal dedie.
+    let op_results = agents.take_op_results();
     let agent_link = start_agent_link(&cfg, &db, &agents, renewals.clone()).await?;
     tokio::spawn(renew_certs_periodically(
         cfg.clone(),
@@ -972,7 +972,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     ));
     // Actions serveur : resultats des agents, actions sans reponse apres
     // OP_TIMEOUT, mots de passe root non lus effaces.
-    let server_ops = tokio::spawn(agents::ops::run(state.clone(), op_events, stop_rx.clone()));
+    let server_ops = tokio::spawn(agents::ops::run(state.clone(), op_results, stop_rx.clone()));
     // Agregation horaire des metriques (sur la file de taches).
     let metrics_rollup = tokio::spawn(metrics::run(db.clone(), stop_rx.clone()));
     // Purge quotidienne des echecs de connexion anciens du journal d'audit.
