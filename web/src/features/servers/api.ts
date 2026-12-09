@@ -84,20 +84,46 @@ export async function fetchJoinTokenStatus(id: string, signal?: AbortSignal): Pr
 /** États après lesquels le sondage s'arrête. */
 export const isFinalJoinState = (s: JoinTokenState | undefined) => s === "ready" || s === "expired";
 
+/** Marge pour l'écart d'horloge avant de tenir le jeton pour expiré côté client. */
+export const EXPIRY_MARGIN_MS = 5_000;
+/**
+ * Délai pendant lequel un jeton utilisé avant l'échéance reste `connecting` côté serveur
+ * (`shared::join::ENROLL_GRACE`, 600 s) : borne dure du sondage.
+ */
+export const ENROLL_GRACE_MS = 600_000;
+
+/**
+ * Le jeton est-il expiré, vu du navigateur ?
+ * - au-delà de l'échéance + 600 s (+ marge) : oui, quel que soit l'état ;
+ * - au-delà de l'échéance (+ marge) : oui, si une réponse obtenue après l'échéance ne dit pas
+ *   `connecting` (un jeton pris juste avant l'échéance n'est donc jamais déclaré expiré à tort) ;
+ * - sinon : non.
+ */
+export function joinTokenLapsed(expiresAt: string, state: JoinTokenState | undefined, updatedAt: number, now: number): boolean {
+  const deadline = Date.parse(expiresAt);
+  if (now >= deadline + ENROLL_GRACE_MS + EXPIRY_MARGIN_MS) return true;
+  return now >= deadline + EXPIRY_MARGIN_MS && state !== "connecting" && updatedAt >= deadline;
+}
+
 /**
  * Sondage toutes les 2 s tant que le jeton n'est ni utilisé (`ready`) ni expiré. Il part de l'état
  * connu à la création (`pending`, données de date 0 : sondé tout de suite) : une erreur, même à la
  * première requête, garde la page et la fenêtre (méta `KEEP_PAGE_ON_REFETCH_ERROR`) au lieu de
- * l'écran d'erreur plein page. `stopped` arrête le sondage (échéance constatée côté client).
+ * l'écran d'erreur plein page. Après l'échéance, il continue tant que le serveur dit `connecting`
+ * (au plus 600 s), et s'arrête dès qu'une réponse postérieure à l'échéance dit autre chose.
  */
-export function useJoinTokenStatus(token: { id: string; expires_at: string } | undefined, stopped = false) {
+export function useJoinTokenStatus(token: { id: string; expires_at: string } | undefined) {
   return useQuery({
     queryKey: joinTokenQueryKey(token?.id ?? ""),
     queryFn: ({ signal }) => fetchJoinTokenStatus(token!.id, signal),
-    enabled: !!token && !stopped,
+    enabled: !!token,
     initialData: token ? { status: "pending" as const, expires_at: token.expires_at, server_id: null } : undefined,
     initialDataUpdatedAt: 0,
-    refetchInterval: (query) => (stopped || isFinalJoinState(query.state.data?.status) ? false : JOIN_POLL_MS),
+    refetchInterval: (query) => {
+      const s = query.state.data?.status;
+      if (!token || isFinalJoinState(s) || joinTokenLapsed(token.expires_at, s, query.state.dataUpdatedAt, Date.now())) return false;
+      return JOIN_POLL_MS;
+    },
     refetchIntervalInBackground: true,
     gcTime: 0,
     meta: KEEP_PAGE_ON_REFETCH_ERROR,

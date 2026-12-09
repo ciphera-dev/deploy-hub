@@ -212,14 +212,44 @@ it("jeton introuvable (404) : expiré côté client, commande retirée, sondage 
   expect(polls).toBe(after);
 });
 
-it("échéance dépassée côté client : expiré, sans sondage", async () => {
+it("échéance dépassée côté client : un dernier sondage, puis expiré", async () => {
   // Horloge du serveur en retard : le jeton rendu est déjà échu de 10 s pour le navigateur.
   createReply = () => HttpResponse.json(createdJoinToken(Date.now() - 3_610_000), { status: 201 });
+  statuses = ["pending"];
   mount();
   const dialog = await addServer();
   await waitFor(() => expect(within(dialog).getByRole("status")).toHaveTextContent("Jeton expiré"));
   expect(within(dialog).queryByText(/cj1_/)).toBeNull();
-  expect(polls).toBe(0);
+  // Une réponse postérieure à l'échéance a confirmé l'état avant de conclure ; plus rien ensuite.
+  expect(polls).toBe(1);
+  await pause(2500);
+  expect(polls).toBe(1);
+});
+
+it("jeton pris avant l'échéance : le sondage continue pendant connecting, puis « serveur ajouté »", async () => {
+  // Échéance passée de 10 s ; le serveur dit `connecting` (délai de grâce de 600 s), puis `ready`.
+  createReply = () => HttpResponse.json(createdJoinToken(Date.now() - 3_610_000), { status: 201 });
+  statuses = ["connecting", "ready"];
+  mount();
+  const dialog = await addServer();
+  await waitFor(() => expect(within(dialog).getByRole("status")).toHaveTextContent("le serveur termine sa connexion"));
+  expect(within(dialog).queryByText(/Jeton expiré/)).toBeNull();
+  // La commande, périmée, n'est plus affichée.
+  expect(within(dialog).queryByText(/cj1_/)).toBeNull();
+  await waitFor(() => expect(within(dialog).getByRole("status")).toHaveTextContent("Serveur ajouté"), { timeout: 6000 });
+  expect(polls).toBe(2);
+  expect(within(dialog).getByRole("link", { name: /Voir le serveur/ })).toHaveAttribute("href", `/servers/${NODE_ID}`);
+});
+
+it("borne dure : au-delà de l'échéance + 600 s, expiré même en connecting", async () => {
+  createReply = () => HttpResponse.json(createdJoinToken(Date.now() - 3_600_000 - 610_000), { status: 201 });
+  statuses = ["connecting"];
+  mount();
+  const dialog = await addServer();
+  await waitFor(() => expect(within(dialog).getByRole("status")).toHaveTextContent("Jeton expiré"));
+  const after = polls;
+  await pause(2500);
+  expect(polls).toBe(after);
 });
 
 it.each([

@@ -32,7 +32,7 @@
 .srv-stack--gap { gap: 10px; }
 .srv-title { display: flex; align-items: center; gap: 6px 8px; flex-wrap: wrap; min-width: 0; }
 .srv-name { font: 500 13px/1.3 var(--font-mono); color: var(--text-strong); overflow-wrap: anywhere; }
-.srv-declared { color: var(--text-faint); }
+.srv-declared { color: var(--text-muted); }
 .srv-sub { font: 400 12px/1.4 var(--font-sans); color: var(--text-subtle); overflow-wrap: anywhere; }
 .srv-text { margin: 0; font: 400 13px/1.4 var(--font-sans); color: var(--text-body); overflow-wrap: anywhere; }
 .srv-mono { font: 400 12px/1.4 var(--font-mono); color: var(--text-body); overflow-wrap: anywhere; }

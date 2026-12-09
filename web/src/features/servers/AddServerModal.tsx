@@ -8,7 +8,7 @@ import { FormError } from "@/features/auth/ui";
 import { useStepUp } from "@/features/settings/StepUpModal";
 import { ApiError } from "@/lib/api/errors";
 
-import { SERVERS_QUERY_KEY, useCreateJoinToken, useJoinTokenStatus, type CreatedJoinToken, type Failure, type StepUp } from "./api";
+import { joinTokenLapsed, SERVERS_QUERY_KEY, useCreateJoinToken, useJoinTokenStatus, type CreatedJoinToken, type Failure, type StepUp } from "./api";
 import { countdown, nameProblem } from "./format";
 
 // Servers.jsx#AddServerModal branché sur POST /api/servers/join-tokens et
@@ -25,9 +25,6 @@ import { countdown, nameProblem } from "./format";
 
 /** Refus du lien des agents (agents::enroll::LinkRefusal) : rien à corriger dans la fenêtre. */
 const LINK_REFUSALS = new Set(["link_not_reachable", "public_ip_unknown", "public_ip_not_ipv4", "link_family_mismatch"]);
-
-/** Marge pour l'écart d'horloge avant de tenir le jeton pour expiré côté client. */
-export const EXPIRY_MARGIN_MS = 5_000;
 
 export const OPERATIONS_DOC = "docs/operations/serveurs.md";
 
@@ -68,18 +65,18 @@ export function AddServerModal({ onClose }: { onClose: () => void }) {
   const [closing, setClosing] = useState(false);
   const token = step.kind === "command" ? step.token : undefined;
   const now = useNow(step.kind === "command");
-  // Échéance dépassée côté client (avec une marge) : plus de sondage, sauf si le serveur se connecte.
-  const lapsed = !!token && now >= Date.parse(token.expires_at) + EXPIRY_MARGIN_MS;
-  const status = useJoinTokenStatus(token, lapsed);
+  const status = useJoinTokenStatus(token);
   const state = status.data?.status;
   const gone = status.error instanceof ApiError && status.error.status === 404;
+  // Échéance passée, jeton pris : le serveur termine sa connexion (la commande ne sert plus).
+  const late = !!token && now >= Date.parse(token.expires_at);
   const formId = useId();
   const bodyRef = useRef<HTMLDivElement>(null);
 
   // Fin du sondage, ajustée pendant le rendu : la commande (et son jeton) quitte l'état.
   if (step.kind === "command") {
     if (state === "ready") setStep({ kind: "ready", serverId: status.data?.server_id ?? undefined });
-    else if (state === "expired" || gone || (lapsed && state !== "connecting")) {
+    else if (state === "expired" || gone || joinTokenLapsed(step.token.expires_at, state, status.dataUpdatedAt, now)) {
       setStep({ kind: "expired" });
       setClosing(false);
     }
@@ -102,7 +99,7 @@ export function AddServerModal({ onClose }: { onClose: () => void }) {
   }, [focusKey]);
 
   // Fermeture (fond, Échap, croix, boutons) : confirmée tant que la commande est affichée.
-  const requestClose = () => (step.kind === "command" ? setClosing(true) : onClose());
+  const requestClose = () => (step.kind === "command" && !late ? setClosing(true) : onClose());
 
   const submitName = (e: FormEvent) => {
     e.preventDefault();
@@ -135,7 +132,7 @@ export function AddServerModal({ onClose }: { onClose: () => void }) {
   let live = "";
   if (step.kind === "command") {
     if (status.isError) live = "Suivi momentanément interrompu, nouvelle tentative…";
-    else if (state === "connecting") live = "Le serveur se connecte…";
+    else if (state === "connecting") live = late ? "Le jeton a été utilisé à temps : le serveur termine sa connexion…" : "Le serveur se connecte…";
     else live = "En attente du serveur : la commande n'a pas encore été lancée.";
   } else if (step.kind === "ready") live = `Serveur ajouté : « ${name.trim()} » a rejoint l'instance.`;
   else if (step.kind === "expired") live = "Jeton expiré : la commande ne fonctionne plus.";
@@ -182,7 +179,7 @@ export function AddServerModal({ onClose }: { onClose: () => void }) {
       );
       break;
     case "command":
-      if (closing) {
+      if (closing && !late) {
         body = (
           <div className="srv-alert" role="group" aria-label="Fermer sans la commande ?">
             <Icon name="TriangleExclamationPoint" size={16} color="var(--srv-warn)" />
@@ -204,6 +201,12 @@ export function AddServerModal({ onClose }: { onClose: () => void }) {
             </Button>
           </>
         );
+        break;
+      }
+      // Échéance passée : la commande ne fonctionne plus, elle n'est plus affichée.
+      if (late) {
+        body = null;
+        footer = <Button onClick={onClose}>Fermer la fenêtre</Button>;
         break;
       }
       body = (
