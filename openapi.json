@@ -1144,7 +1144,7 @@
             "description": "Deploiement introuvable"
           },
           "409": {
-            "description": "`not_rollbackable` : deploiement non reussi ou image supprimee"
+            "description": "`not_rollbackable` : deploiement non reussi ou image supprimee ; `rollback_other_server` : image restee sur un autre serveur que celui de l'environnement"
           },
           "429": {
             "description": "`too_many_queued` : 10 deploiements deja en file sur l'environnement"
@@ -3770,7 +3770,7 @@
         "tags": [
           "deployments"
         ],
-        "summary": "Deploie la branche du projet (ou son image) sur un environnement\n(developer et plus). Le deploiement est mis en file : un seul tourne a\nla fois par environnement.",
+        "summary": "Deploie la branche suivie par un environnement (ou l'image du projet)\nsur le serveur de cet environnement (developer et plus). Le deploiement\nest mis en file : un seul tourne a la fois par environnement.",
         "operationId": "create_deployment",
         "parameters": [
           {
@@ -3821,6 +3821,9 @@
           },
           "404": {
             "description": "Projet ou environnement introuvable"
+          },
+          "409": {
+            "description": "`server_offline` : serveur de l'environnement hors ligne ; `server_revoked` : serveur de l'environnement revoque"
           },
           "422": {
             "description": "Corps invalide"
@@ -4044,7 +4047,7 @@
             "description": "Projet introuvable"
           },
           "409": {
-            "description": "`deployment_in_progress` : un deploiement est deja en file ou en cours"
+            "description": "`deployment_in_progress` : un deploiement est deja en file ou en cours ; `server_offline` : serveur de la production hors ligne ; `server_revoked` : serveur de la production revoque"
           }
         },
         "security": [

@@ -1120,9 +1120,9 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Deploie la branche du projet (ou son image) sur un environnement
-         *     (developer et plus). Le deploiement est mis en file : un seul tourne a
-         *     la fois par environnement.
+         * Deploie la branche suivie par un environnement (ou l'image du projet)
+         *     sur le serveur de cet environnement (developer et plus). Le deploiement
+         *     est mis en file : un seul tourne a la fois par environnement.
          */
         post: operations["create_deployment"];
         delete?: never;
@@ -5948,7 +5948,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description `not_rollbackable` : deploiement non reussi ou image supprimee */
+            /** @description `not_rollbackable` : deploiement non reussi ou image supprimee ; `rollback_other_server` : image restee sur un autre serveur que celui de l'environnement */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -8287,6 +8287,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description `server_offline` : serveur de l'environnement hors ligne ; `server_revoked` : serveur de l'environnement revoque */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Corps invalide */
             422: {
                 headers: {
@@ -8480,7 +8487,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description `deployment_in_progress` : un deploiement est deja en file ou en cours */
+            /** @description `deployment_in_progress` : un deploiement est deja en file ou en cours ; `server_offline` : serveur de la production hors ligne ; `server_revoked` : serveur de la production revoque */
             409: {
                 headers: {
                     [name: string]: unknown;

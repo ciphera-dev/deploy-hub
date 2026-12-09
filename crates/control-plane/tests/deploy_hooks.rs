@@ -1249,7 +1249,22 @@ async fn redeploy_refused_while_one_is_active() {
     let r = send(&state, &viewer, "POST", &path, None).await;
     assert_eq!(r.status, 403, "{}", r.raw);
 
+    // Serveur local sans agent connecte : refus explique (D7), rien en file.
+    let server = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO servers (id, name, kind, cert_fingerprint) VALUES ($1, 'local', 'local', 'AA:BB')",
+    )
+    .bind(server)
+    .execute(&state.db)
+    .await
+    .unwrap();
     let dev = login(&state, "developer").await;
+    let r = send(&state, &dev, "POST", &path, None).await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.code(), "server_offline");
+    assert_eq!(count(&state, "SELECT count(*) FROM deployments").await, 0);
+
+    let _agent = state.agents.attach_channel(ServerId(server));
     let r = send(&state, &dev, "POST", &path, None).await;
     assert_eq!(r.status, 201, "{}", r.raw);
     assert_eq!(r.json()["trigger"], "manual");

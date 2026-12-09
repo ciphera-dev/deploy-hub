@@ -302,7 +302,7 @@ async fn webhook_push_enqueues_deploy() {
             "commit_sha": COMMIT,
         })
     );
-    assert_eq!(dedupe, Some(format!("d-ok:{project_id}")));
+    assert_eq!(dedupe, Some(format!("d-ok:{project_id}:{env_id}")));
 }
 
 #[tokio::test]
@@ -2469,4 +2469,184 @@ async fn compose_scan_is_rate_limited_per_account() {
     let viewer = login(&state, "viewer").await;
     let r = send(&state, &viewer, "GET", url, None).await;
     assert_eq!(r.status, 403, "{}", r.raw);
+}
+
+// ---------------------------------------------------------------------------
+// v0.2, tranche 2 : un push deploie les environnements dont la branche
+// correspond, et eux seuls.
+
+/// Environnement `name` suivant `branch`, place sur un serveur distant
+/// cree pour l'occasion ; renvoie (environnement, serveur).
+async fn add_environment(
+    state: &AppState,
+    project: Uuid,
+    name: &str,
+    branch: &str,
+) -> (Uuid, Uuid) {
+    use control_plane::domain::environments::{self as envs, NewEnvironment};
+    let server = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO servers (id, name, kind, role, cert_fingerprint) \
+         VALUES ($1, $2, 'remote', 'node', $1::text)",
+    )
+    .bind(server)
+    .bind(format!("noeud-{}", server.simple()))
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let actor = Uuid::new_v4();
+    sqlx::query("INSERT INTO users (id, email, password_hash, role) VALUES ($1, $2, 'x', 'owner')")
+        .bind(actor)
+        .bind(format!("{actor}@example.test"))
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let mut tx = state.db.begin().await.unwrap();
+    let created = envs::create(
+        &mut tx,
+        &state.secrets,
+        project,
+        NewEnvironment {
+            name,
+            server,
+            branch: Some(branch),
+            copy_from: None,
+            copy_secrets: false,
+            actor,
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    (created.id, server)
+}
+
+/// Taches `deploy` en file : (environnement, cle de deduplication), triees.
+async fn deploy_jobs(state: &AppState) -> Vec<(Uuid, Option<String>)> {
+    let rows: Vec<(Value, Option<String>)> =
+        sqlx::query_as("SELECT payload, dedupe_key FROM jobs WHERE kind = 'deploy'")
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+    let mut out: Vec<(Uuid, Option<String>)> = rows
+        .into_iter()
+        .map(|(p, k)| {
+            (
+                Uuid::parse_str(p["environment_id"].as_str().unwrap()).unwrap(),
+                k,
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[tokio::test]
+async fn push_creates_one_job_per_matching_environment() {
+    let (state, _pg) = common::state().await;
+    install_app(&state).await;
+    // `web` deploie `main` en production ; `api` suit le meme depot, avec
+    // `release` en production et `main` en staging.
+    let (web, web_prod) = project(&state, "web", "ciphera/mono", "main").await;
+    let (api, _api_prod) = project(&state, "api", "ciphera/mono", "release").await;
+    let (api_staging, _) = add_environment(&state, api, "staging", "main").await;
+    let body = push_body("ciphera/mono", "main");
+
+    let r = webhook(
+        &state,
+        body.clone(),
+        Some(sign(WEBHOOK_SECRET, &body)),
+        "d-env",
+    )
+    .await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    assert_eq!(r.json()["jobs"], 2);
+    let mut expected = vec![
+        (web_prod, Some(format!("d-env:{web}:{web_prod}"))),
+        (api_staging, Some(format!("d-env:{api}:{api_staging}"))),
+    ];
+    expected.sort();
+    assert_eq!(deploy_jobs(&state).await, expected);
+}
+
+#[tokio::test]
+async fn redelivery_creates_nothing_more() {
+    let (state, _pg) = common::state().await;
+    install_app(&state).await;
+    let (_web, _) = project(&state, "web", "ciphera/mono", "main").await;
+    let (api, _) = project(&state, "api", "ciphera/mono", "release").await;
+    add_environment(&state, api, "staging", "main").await;
+    let body = push_body("ciphera/mono", "main");
+    let sig = sign(WEBHOOK_SECRET, &body);
+
+    let first = webhook(&state, body.clone(), Some(sig.clone()), "d-again").await;
+    assert_eq!(first.status, 202, "{}", first.raw);
+    let jobs = deploy_jobs(&state).await;
+    assert_eq!(jobs.len(), 2);
+    sqlx::query("UPDATE jobs SET status = 'done', finished_at = now()")
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+    let again = webhook(&state, body, Some(sig), "d-again").await;
+    assert_eq!(again.status, 200, "{}", again.raw);
+    assert_eq!(again.json()["status"], "duplicate");
+    assert_eq!(deploy_jobs(&state).await, jobs);
+}
+
+#[tokio::test]
+async fn push_on_staging_branch_does_not_deploy_production() {
+    use control_plane::domain::deployments::orchestrator;
+    let (state, _pg) = common::state().await;
+    install_app(&state).await;
+    let (web, prod) = project(&state, "web", "ciphera/web", "main").await;
+    let (staging, server) = add_environment(&state, web, "staging", "develop").await;
+    let body = push_body("ciphera/web", "develop");
+
+    let r = webhook(
+        &state,
+        body.clone(),
+        Some(sign(WEBHOOK_SECRET, &body)),
+        "d-dev",
+    )
+    .await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    assert_eq!(
+        deploy_jobs(&state).await,
+        vec![(staging, Some(format!("d-dev:{web}:{staging}")))]
+    );
+
+    // La tache cree le deploiement de staging sur sa branche. Serveur
+    // revoque : le deploiement echoue sans qu'aucun build ne parte.
+    sqlx::query("UPDATE servers SET revoked_at = now() WHERE id = $1")
+        .bind(server)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let job = control_plane::jobs::claim(&state.db, &state.clock, "test")
+        .await
+        .unwrap()
+        .expect("tache deploy");
+    orchestrator::handle_deploy(&state, job).await.unwrap();
+    let rows: Vec<(Uuid, Option<String>, Option<String>, String)> =
+        sqlx::query_as("SELECT environment_id, branch, commit_sha, status FROM deployments")
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        rows,
+        vec![(
+            staging,
+            Some("develop".to_string()),
+            Some(COMMIT.to_string()),
+            "failed".to_string()
+        )]
+    );
+    let in_prod: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM deployments WHERE environment_id = $1")
+            .bind(prod)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(in_prod, 0);
 }

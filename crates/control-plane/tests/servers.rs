@@ -1675,8 +1675,8 @@ async fn local_server_cannot_be_revoked() {
 
 #[tokio::test]
 async fn draining_server_is_not_picked() {
-    use control_plane::domain::deployments::orchestrator::pick_server;
     use control_plane::domain::domains::local_server;
+    use control_plane::domain::environments::default_server;
     let inst = instance().await;
     let state = &inst.state;
     // Sans serveur local : le plus ancien serveur non revoque et non draine.
@@ -1688,7 +1688,7 @@ async fn draining_server_is_not_picked() {
         .await
         .unwrap();
     let mut conn = state.db.acquire().await.unwrap();
-    assert_eq!(pick_server(&mut conn).await.unwrap(), Some(first));
+    assert_eq!(default_server(&mut conn).await.unwrap(), Some(first));
     assert_eq!(local_server(&mut conn).await.unwrap(), Some(first));
     drop(conn);
     let admin = login(state, "admin").await;
@@ -1702,7 +1702,7 @@ async fn draining_server_is_not_picked() {
     .await;
     assert_eq!(r.status, 200, "{}", r.raw);
     let mut conn = state.db.acquire().await.unwrap();
-    assert_eq!(pick_server(&mut conn).await.unwrap(), Some(second));
+    assert_eq!(default_server(&mut conn).await.unwrap(), Some(second));
     assert_eq!(local_server(&mut conn).await.unwrap(), Some(second));
     // Un environnement deja deploye sur le serveur draine y reste.
     let (project, env) = (Uuid::new_v4(), Uuid::new_v4());
@@ -1743,12 +1743,12 @@ async fn draining_server_is_not_picked() {
         .execute(&mut *conn)
         .await
         .unwrap();
-    assert_eq!(pick_server(&mut conn).await.unwrap(), None);
+    assert_eq!(default_server(&mut conn).await.unwrap(), None);
     // Le serveur local passe toujours en premier (il ne se draine pas).
     drop(conn);
     let local = insert_local(state).await;
     let mut conn = state.db.acquire().await.unwrap();
-    assert_eq!(pick_server(&mut conn).await.unwrap(), Some(local));
+    assert_eq!(default_server(&mut conn).await.unwrap(), Some(local));
     assert_eq!(local_server(&mut conn).await.unwrap(), Some(local));
 }
 

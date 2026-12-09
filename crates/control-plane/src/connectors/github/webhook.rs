@@ -316,6 +316,15 @@ async fn receive(
         return Ok((StatusCode::OK, Json(json!({ "status": "duplicate" }))).into_response());
     }
 
+    // Branche poussee ; une suppression de branche ne deploie rien.
+    let branch = event
+        .git_ref
+        .strip_prefix("refs/heads/")
+        .filter(|_| !event.deleted);
+    // Une ligne par environnement dont la branche suivie est celle du push
+    // (production : branche du projet, D4), sinon une ligne sans
+    // environnement par projet du depot. Les reglages de push restent ceux
+    // du projet.
     #[derive(sqlx::FromRow)]
     struct Target {
         project_id: Uuid,
@@ -329,10 +338,12 @@ async fn receive(
         "SELECT g.project_id, g.branch, g.github_repo_id, e.id AS environment_id, g.auto_deploy, g.skip_ci, \
                 g.ignore_bots, g.watch_paths \
          FROM git_sources g \
-         LEFT JOIN environments e ON e.project_id = g.project_id AND e.name = 'production' \
-         WHERE lower(g.repository) = lower($1) ORDER BY g.project_id",
+         LEFT JOIN environments e ON e.project_id = g.project_id \
+              AND COALESCE(e.branch, CASE WHEN e.name = 'production' THEN g.branch END) = $2 \
+         WHERE lower(g.repository) = lower($1) ORDER BY g.project_id, e.created_at, e.name",
     )
     .bind(event.repository.full_name.trim())
+    .bind(branch)
     .fetch_all(&mut *tx)
     .await
     .map_err(|e| internal("recherche des projets du depot", e))?;
@@ -361,10 +372,14 @@ async fn receive(
         return Ok(ignored("repository"));
     }
 
-    let branch = event.git_ref.strip_prefix("refs/heads/");
+    // Projets dont un environnement suit la branche, ou dont c'est la
+    // branche de production (sans environnement production : ignore).
     let matching: Vec<Target> = match branch {
-        Some(branch) if !event.deleted => rows.into_iter().filter(|t| t.branch == branch).collect(),
-        _ => Vec::new(),
+        Some(branch) => rows
+            .into_iter()
+            .filter(|t| t.environment_id.is_some() || t.branch == branch)
+            .collect(),
+        None => Vec::new(),
     };
     let facts = push_facts(&event);
     let mut targets: Vec<(Uuid, Uuid)> = Vec::new();
@@ -398,6 +413,8 @@ async fn receive(
     if !commit_ok(&commit) {
         return Err(bad_request("Commit invalide."));
     }
+    // Cle par environnement : deux environnements d'un projet ne se
+    // marchent pas dessus, et la meme livraison rejouee ne cree rien.
     for (project, environment) in &targets {
         jobs::enqueue_in(
             &mut tx,
@@ -407,7 +424,7 @@ async fn receive(
                 "environment_id": environment,
                 "commit_sha": commit,
             }),
-            Some(format!("{delivery}:{project}")),
+            Some(format!("{delivery}:{project}:{environment}")),
         )
         .await
         .map_err(|e| internal("mise en file du deploiement", e))?;

@@ -326,7 +326,7 @@ pub fn restart_project() {}
         (status = 201, description = "Deploiement mis en file (`queued`)", body = Deployment),
         (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
         (status = 404, description = "Projet introuvable"),
-        (status = 409, description = "`deployment_in_progress` : un deploiement est deja en file ou en cours"),
+        (status = 409, description = "`deployment_in_progress` : un deploiement est deja en file ou en cours ; `server_offline` : serveur de la production hors ligne ; `server_revoked` : serveur de la production revoque"),
     )
 )]
 #[allow(dead_code)]

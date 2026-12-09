@@ -15,6 +15,8 @@ use base64::engine::general_purpose::STANDARD;
 use common::api::{Reply, Req, call};
 use control_plane::auth::password;
 use control_plane::domain::deployments::{orchestrator, retention};
+use control_plane::domain::environments::{self as envs, NewEnvironment};
+use control_plane::domain::projects::services::{self, Action, Target};
 use control_plane::jobs::{self, JobKind};
 use control_plane::state::{AppState, Clock};
 use proto::{
@@ -976,9 +978,10 @@ async fn reconcile_on_reconnect_updates_status() {
     env.orders();
     // Ordres envoyes il y a plus de 30 s.
     env.advance_clock(Duration::from_secs(60));
-    // Agent coupe : le deploiement de delta ne part pas.
-    env.state.agents.disconnect(ServerId(env.server));
+    // Agent coupe juste apres la demande (D7 : refusee hors ligne) : le
+    // deploiement de delta ne part pas.
     let dd = deploy(&env.state, d).await;
+    env.state.agents.disconnect(ServerId(env.server));
     env.run_jobs().await;
     assert_eq!(env.status(dd).await, "running");
 
@@ -1787,8 +1790,9 @@ async fn cancel_between_build_and_deploy_finishes_cancelled() {
 async fn reconcile_dispatch_on_a_full_outbox_is_retried_by_a_job() {
     let mut env = Env::new().await;
     let (p, _) = image_project(&env.state, "web").await;
-    env.state.agents.disconnect(ServerId(env.server));
+    // Mis en file agent connecte (D7), agent coupe avant l'envoi.
     let id = deploy(&env.state, p).await;
+    env.state.agents.disconnect(ServerId(env.server));
     env.run_jobs().await;
     assert_eq!(env.status(id).await, "running");
     env.agent = env.state.agents.attach_channel(ServerId(env.server));
@@ -2640,12 +2644,14 @@ async fn compose_refusal_marks_the_project_failed_not_never_deployed() {
 async fn failure_before_any_stage_is_a_failure_without_stage() {
     let env = Env::new().await;
     let (p, _) = image_project(&env.state, "web").await;
+    // Mis en file, puis serveur revoque avant le demarrage (une demande
+    // manuelle vers un serveur revoque est refusee d'emblee).
+    let id = deploy(&env.state, p).await;
     sqlx::query("UPDATE servers SET revoked_at = now() WHERE id = $1")
         .bind(env.server)
         .execute(&env.state.db)
         .await
         .unwrap();
-    let id = deploy(&env.state, p).await;
     env.run_jobs().await;
     assert_eq!(env.status(id).await, "failed");
     let row = project_row(&env.state, p).await;
@@ -2794,4 +2800,324 @@ async fn cancel_queued(state: &AppState, id: Uuid) {
     .await;
     assert_eq!(r.status, 200, "{}", r.raw);
     assert_eq!(r.json()["status"], "cancelled");
+}
+
+// ---------------------------------------------------------------------------
+// v0.2, tranche 2 : chaque environnement deploie sur son serveur.
+
+/// Serveur distant enregistre (noeud), son agent simule connecte.
+async fn remote_server(env: &Env) -> (Uuid, mpsc::Receiver<ControlToAgent>) {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO servers (id, name, kind, role, cert_fingerprint) \
+         VALUES ($1, $2, 'remote', 'node', $1::text)",
+    )
+    .bind(id)
+    .bind(format!("noeud-{}", id.simple()))
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    let rx = env.state.agents.attach_channel(ServerId(id));
+    (id, rx)
+}
+
+/// Ordres en attente sur la file d'un agent simule (hors `RequestState`).
+fn drain(rx: &mut mpsc::Receiver<ControlToAgent>) -> Vec<ControlToAgent> {
+    let mut out = Vec::new();
+    while let Ok(m) = rx.try_recv() {
+        if !matches!(m, ControlToAgent::RequestState) {
+            out.push(m);
+        }
+    }
+    out
+}
+
+/// Environnement `name` du projet (image), place sur `server`, reglages
+/// copies de la production.
+async fn add_environment(state: &AppState, project: Uuid, name: &str, server: Uuid) -> Uuid {
+    let actor = Uuid::new_v4();
+    sqlx::query("INSERT INTO users (id, email, password_hash, role) VALUES ($1, $2, 'x', 'owner')")
+        .bind(actor)
+        .bind(format!("{actor}@example.test"))
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let mut tx = state.db.begin().await.unwrap();
+    let created = envs::create(
+        &mut tx,
+        &state.secrets,
+        project,
+        NewEnvironment {
+            name,
+            server,
+            branch: None,
+            copy_from: None,
+            copy_secrets: false,
+            actor,
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    created.id
+}
+
+/// Deploiement manuel de l'environnement `name` par l'API (developer).
+async fn deploy_to(state: &AppState, project: Uuid, name: &str) -> Reply {
+    let dev = login(state, "developer").await;
+    send(
+        state,
+        &dev,
+        "POST",
+        &format!("/api/projects/{project}/deployments"),
+        Some(json!({ "environment": name })),
+    )
+    .await
+}
+
+fn reply_id(r: &Reply) -> Uuid {
+    Uuid::parse_str(r.json()["id"].as_str().unwrap()).unwrap()
+}
+
+async fn deployment_server(state: &AppState, id: Uuid) -> Option<Uuid> {
+    sqlx::query_scalar("SELECT server_id FROM deployments WHERE id = $1")
+        .bind(id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap()
+}
+
+async fn deployment_count(state: &AppState, environment: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM deployments WHERE environment_id = $1")
+        .bind(environment)
+        .fetch_one(&state.db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn deployment_runs_on_the_environment_server() {
+    let mut env = Env::new().await;
+    let (p, _) = image_project(&env.state, "web").await;
+    let (remote, mut remote_rx) = remote_server(&env).await;
+    add_environment(&env.state, p, "staging", remote).await;
+
+    let r = deploy_to(&env.state, p, "staging").await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+    let id = reply_id(&r);
+    env.run_jobs().await;
+    assert_eq!(deployment_server(&env.state, id).await, Some(remote));
+    assert!(
+        builds(&env.orders()).is_empty(),
+        "rien sur le serveur local"
+    );
+    assert_eq!(builds(&drain(&mut remote_rx)), vec![id]);
+
+    // La production reste sur le serveur local.
+    let prod = deploy(&env.state, p).await;
+    env.run_jobs().await;
+    assert_eq!(deployment_server(&env.state, prod).await, Some(env.server));
+}
+
+#[tokio::test]
+async fn drained_server_keeps_deploying_its_environments() {
+    let mut env = Env::new().await;
+    let (p, _) = image_project(&env.state, "web").await;
+    let (remote, mut remote_rx) = remote_server(&env).await;
+    add_environment(&env.state, p, "staging", remote).await;
+    sqlx::query("UPDATE servers SET draining_at = now() WHERE id = $1")
+        .bind(remote)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+
+    let r = deploy_to(&env.state, p, "staging").await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+    let id = reply_id(&r);
+    env.run_jobs().await;
+    assert_eq!(deployment_server(&env.state, id).await, Some(remote));
+    assert_eq!(builds(&drain(&mut remote_rx)), vec![id]);
+    assert!(builds(&env.orders()).is_empty());
+}
+
+#[tokio::test]
+async fn revoked_server_fails_the_deployment_with_a_reason() {
+    let mut env = Env::new().await;
+    let (p, _) = image_project(&env.state, "web").await;
+    let (remote, mut remote_rx) = remote_server(&env).await;
+    let staging = add_environment(&env.state, p, "staging", remote).await;
+
+    // Mis en file avant la revocation.
+    let r = deploy_to(&env.state, p, "staging").await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+    let id = reply_id(&r);
+    sqlx::query("UPDATE servers SET revoked_at = now() WHERE id = $1")
+        .bind(remote)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    env.run_jobs().await;
+    let d = env.get(id).await;
+    assert_eq!(d["status"], "failed");
+    assert_eq!(
+        d["error"],
+        "Le serveur de cet environnement a été révoqué : déplacez l'environnement."
+    );
+    assert!(
+        drain(&mut remote_rx).is_empty(),
+        "aucun ordre au serveur revoque"
+    );
+    assert!(
+        builds(&env.orders()).is_empty(),
+        "jamais replie sur le local"
+    );
+
+    // Une nouvelle demande est refusee tout de suite.
+    let r = deploy_to(&env.state, p, "staging").await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.code(), "server_revoked");
+    assert_eq!(deployment_count(&env.state, staging).await, 1);
+}
+
+#[tokio::test]
+async fn manual_deploy_to_offline_server_is_refused() {
+    let mut env = Env::new().await;
+    let (p, prod) = image_project(&env.state, "web").await;
+    let (remote, _remote_rx) = remote_server(&env).await;
+    let staging = add_environment(&env.state, p, "staging", remote).await;
+    env.state.agents.disconnect(ServerId(remote));
+
+    let r = deploy_to(&env.state, p, "staging").await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.code(), "server_offline");
+    assert_eq!(deployment_count(&env.state, staging).await, 0);
+
+    // Redeploiement de la production, serveur local hors ligne : refuse.
+    env.state.agents.disconnect(ServerId(env.server));
+    let dev = login(&env.state, "developer").await;
+    let r = send(
+        &env.state,
+        &dev,
+        "POST",
+        &format!("/api/projects/{p}/redeploy"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.code(), "server_offline");
+    assert_eq!(deployment_count(&env.state, prod).await, 0);
+
+    // Agent revenu : accepte.
+    env.agent = env.state.agents.attach_channel(ServerId(env.server));
+    let id = deploy(&env.state, p).await;
+    env.run_jobs().await;
+    assert_eq!(builds(&env.orders()), vec![id]);
+}
+
+#[tokio::test]
+async fn rollback_to_an_image_on_the_old_server_is_refused() {
+    let mut env = Env::new().await;
+    let (p, prod) = image_project(&env.state, "web").await;
+    let v1 = successful_deploy(&mut env, p).await;
+    env.run_jobs().await;
+    env.orders();
+    // L'environnement a change de serveur : l'image de v1 est restee sur
+    // l'ancien.
+    let (remote, mut remote_rx) = remote_server(&env).await;
+    sqlx::query("UPDATE environments SET server_id = $2 WHERE id = $1")
+        .bind(prod)
+        .bind(remote)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let before = deployment_count(&env.state, prod).await;
+
+    let dev = login(&env.state, "developer").await;
+    let r = send(
+        &env.state,
+        &dev,
+        "POST",
+        &format!("/api/deployments/{v1}/rollback"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.code(), "rollback_other_server");
+    assert_eq!(deployment_count(&env.state, prod).await, before);
+    env.run_jobs().await;
+    assert!(env.orders().is_empty(), "rien renvoye a l'ancien serveur");
+    assert!(drain(&mut remote_rx).is_empty());
+}
+
+#[tokio::test]
+async fn restart_targets_the_requested_environment() {
+    let mut env = Env::new().await;
+    let (p, _) = image_project(&env.state, "web").await;
+    let staging = add_environment(&env.state, p, "staging", env.server).await;
+    let prod_v1 = successful_deploy(&mut env, p).await;
+    env.run_jobs().await;
+    env.orders();
+
+    let r = deploy_to(&env.state, p, "staging").await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+    let staging_v1 = reply_id(&r);
+    env.run_jobs().await;
+    assert_eq!(builds(&env.orders()), vec![staging_v1]);
+    env.build_ok(staging_v1).await;
+    assert_eq!(deploys(&env.orders()), vec![staging_v1]);
+    env.deploy_ok(staging_v1).await;
+    assert_eq!(env.status(staging_v1).await, "success");
+    env.run_jobs().await;
+    env.orders();
+
+    let actor: Uuid = sqlx::query_scalar("SELECT id FROM users LIMIT 1")
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let target = services::act(
+        &env.state,
+        actor,
+        p,
+        Target::Environment(staging),
+        Action::Restart,
+    )
+    .await
+    .unwrap();
+    assert_eq!(target, staging_v1);
+    let restarts: Vec<Uuid> = env
+        .orders()
+        .iter()
+        .filter_map(|o| match o {
+            ControlToAgent::Restart { deployment_id } => Some(deployment_id.0),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(restarts, vec![staging_v1]);
+
+    // Un environnement d'un autre projet : introuvable.
+    let (other, _) = image_project(&env.state, "api").await;
+    assert!(matches!(
+        services::act(
+            &env.state,
+            actor,
+            other,
+            Target::Environment(staging),
+            Action::Restart
+        )
+        .await,
+        Err(services::ActionError::NotFound)
+    ));
+
+    // La route sans environnement vise toujours la production.
+    let dev = login(&env.state, "developer").await;
+    let r = send(
+        &env.state,
+        &dev,
+        "POST",
+        &format!("/api/projects/{p}/restart"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    assert_eq!(r.json()["deployment_id"], prod_v1.to_string());
 }

@@ -14,7 +14,6 @@ use shared::ids::{DeploymentId, ServerId};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::store::PRODUCTION;
 use crate::domain::deployments::lock_environment;
 use crate::domain::metrics;
 use crate::state::AppState;
@@ -215,10 +214,11 @@ pub async fn serving(
     .await
 }
 
-/// Ce qu'un ordre vise : la production du projet, ou un de ses services.
+/// Ce qu'un ordre vise : un environnement du projet (tous ses services), ou
+/// un de ses services.
 #[derive(Clone, Copy, Debug)]
 pub enum Target {
-    Project,
+    Environment(Uuid),
     Service(Uuid),
 }
 
@@ -247,8 +247,8 @@ impl From<sqlx::Error> for ActionError {
 
 fn audit_action(target: Target, action: Action) -> &'static str {
     match (target, action) {
-        (Target::Project, Action::Restart) => "project.restart",
-        (Target::Project, Action::Stop) => "project.stop",
+        (Target::Environment(_), Action::Restart) => "project.restart",
+        (Target::Environment(_), Action::Stop) => "project.stop",
         (Target::Service(_), Action::Restart) => "service.restart",
         (Target::Service(_), Action::Stop) => "service.stop",
     }
@@ -270,10 +270,10 @@ pub async fn act(
 ) -> Result<Uuid, ActionError> {
     let mut tx = state.db.begin().await?;
     let environment: Option<Uuid> = match target {
-        Target::Project => {
-            sqlx::query_scalar("SELECT id FROM environments WHERE project_id = $1 AND name = $2")
+        Target::Environment(environment) => {
+            sqlx::query_scalar("SELECT id FROM environments WHERE id = $1 AND project_id = $2")
+                .bind(environment)
                 .bind(project)
-                .bind(PRODUCTION)
                 .fetch_optional(&mut *tx)
                 .await?
         }
@@ -311,7 +311,7 @@ pub async fn act(
         .await?;
     let service = match target {
         Target::Service(s) => Some(s),
-        Target::Project => None,
+        Target::Environment(_) => None,
     };
     sqlx::query(
         "INSERT INTO audit_events (id, actor_id, action, target, detail) VALUES ($1, $2, $3, $4, $5)",
@@ -320,7 +320,10 @@ pub async fn act(
     .bind(actor)
     .bind(audit_action(target, action))
     .bind(if service.is_some() { "service" } else { "project" })
-    .bind(json!({ "project_id": project, "service_id": service, "deployment_id": deployment }))
+    .bind(json!({
+        "project_id": project, "environment_id": environment,
+        "service_id": service, "deployment_id": deployment,
+    }))
     .execute(&mut *tx)
     .await?;
     let deployment_id = DeploymentId(deployment);

@@ -71,6 +71,21 @@ pub(super) fn request_error(context: &str, e: RequestError) -> ApiError {
             "too_many_queued",
             "Trop de déploiements en file pour cet environnement (10 au plus) : attendez la fin des précédents.",
         ),
+        RequestError::ServerOffline => ApiError::new(
+            409,
+            "server_offline",
+            "Le serveur de cet environnement est hors ligne : rien n'a été lancé. Réessayez une fois le serveur reconnecté.",
+        ),
+        RequestError::ServerRevoked => ApiError::new(
+            409,
+            "server_revoked",
+            "Le serveur de cet environnement a été révoqué : déplacez l'environnement.",
+        ),
+        RequestError::OtherServer => ApiError::new(
+            409,
+            "rollback_other_server",
+            "Cette version est restée sur l'ancien serveur de l'environnement : retour arrière impossible.",
+        ),
         RequestError::Db(e) => internal(context, e),
     }
 }

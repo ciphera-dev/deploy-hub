@@ -36,7 +36,7 @@ use super::{
 use crate::agents::registry::SendError;
 use crate::connectors::github;
 use crate::domain::notifications::{self, Event};
-use crate::domain::{build_args, domains, variables};
+use crate::domain::{build_args, domains, environments, variables};
 use crate::jobs::worker::{HandlerError, Handlers};
 use crate::jobs::{self, Job, JobKind};
 use crate::secrets::labels;
@@ -125,14 +125,20 @@ async fn create_push(
 ) -> sqlx::Result<()> {
     let mut tx = state.db.begin().await?;
     lock_environment(&mut tx, environment).await?;
-    let branch: Option<String> = sqlx::query_scalar(
-        "SELECT g.branch FROM environments e JOIN git_sources g ON g.project_id = e.project_id \
-         WHERE e.id = $1 AND e.project_id = $2",
+    let git: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM environments e JOIN git_sources g ON g.project_id = e.project_id \
+         WHERE e.id = $1 AND e.project_id = $2)",
     )
     .bind(environment)
     .bind(project)
-    .fetch_optional(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
+    // Branche suivie par l'environnement (production : celle du projet).
+    let branch = if git {
+        environments::effective_branch(&mut tx, environment).await?
+    } else {
+        None
+    };
     let Some(branch) = branch else {
         tracing::info!(%project, "push ignore : projet supprime ou sans source Git");
         return Ok(());
@@ -182,6 +188,14 @@ pub enum RequestError {
     InProgress,
     /// Deja `MAX_QUEUED` deploiements en file sur l'environnement.
     TooManyQueued,
+    /// Agent du serveur de l'environnement deconnecte (deploiement manuel,
+    /// D7) : 409 `server_offline`.
+    ServerOffline,
+    /// Serveur de l'environnement revoque : 409 `server_revoked`.
+    ServerRevoked,
+    /// Rollback vers une image restee sur un autre serveur que celui de
+    /// l'environnement : 409 `rollback_other_server`.
+    OtherServer,
     Db(sqlx::Error),
 }
 
@@ -272,17 +286,20 @@ pub async fn request(
     guard: Guard,
 ) -> Result<Requested, RequestError> {
     let mut tx = state.db.begin().await?;
-    let env: Option<(Uuid, Option<String>)> = sqlx::query_as(
-        "SELECT e.id, g.branch FROM environments e \
-         LEFT JOIN git_sources g ON g.project_id = e.project_id \
-         WHERE e.project_id = $1 AND e.name = $2",
-    )
-    .bind(project)
-    .bind(environment)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let (env, branch) = env.ok_or(RequestError::NotFound)?;
+    let env: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM environments WHERE project_id = $1 AND name = $2")
+            .bind(project)
+            .bind(environment)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let env = env.ok_or(RequestError::NotFound)?;
     lock_environment(&mut tx, env).await?;
+    let branch = environments::effective_branch(&mut tx, env).await?;
+    if matches!(origin, Origin::Manual(_)) {
+        // Un clic sans effet pendant 10 min est pire qu'un refus explique
+        // (D7) ; un deploy hook reste en file comme un push.
+        check_server_reachable(state, &mut tx, env).await?;
+    }
     if guard != Guard::None {
         // Refus : tout deploiement en file ou en cours. Reutilisation : un
         // deploiement en file qui resoudra la branche a son demarrage
@@ -355,6 +372,36 @@ pub async fn request(
     Ok(Requested::Created(id))
 }
 
+/// Serveur de l'environnement pour un deploiement manuel : ni revoque
+/// (`ServerRevoked`), ni hors ligne (`ServerOffline`, aussi sans serveur du
+/// tout). Un serveur en drainage deploie toujours ses environnements (D2).
+async fn check_server_reachable(
+    state: &AppState,
+    conn: &mut PgConnection,
+    environment: Uuid,
+) -> Result<(), RequestError> {
+    let Some(server) = environments::placed_server(conn, environment).await? else {
+        return Err(RequestError::ServerOffline);
+    };
+    if server_revoked(conn, server).await? {
+        return Err(RequestError::ServerRevoked);
+    }
+    if !state.agents.is_connected(ServerId(server)) {
+        return Err(RequestError::ServerOffline);
+    }
+    Ok(())
+}
+
+/// Le serveur est revoque (ou n'existe plus).
+async fn server_revoked(conn: &mut PgConnection, server: Uuid) -> sqlx::Result<bool> {
+    let revoked: Option<bool> =
+        sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM servers WHERE id = $1")
+            .bind(server)
+            .fetch_optional(conn)
+            .await?;
+    Ok(revoked.unwrap_or(true))
+}
+
 async fn enqueue_deployment(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<()> {
     jobs::enqueue_in(
         conn,
@@ -368,7 +415,10 @@ async fn enqueue_deployment(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<(
 }
 
 /// Rollback vers `source` : nouveau deploiement qui reutilise son image
-/// (l'ensemble Compose pour un projet Compose), sur le meme serveur.
+/// (l'ensemble Compose pour un projet Compose), sur le meme serveur. Refuse
+/// (`OtherServer`) si ce serveur n'est plus celui de l'environnement
+/// (image restee sur l'ancien serveur apres un deplacement) : le rollback
+/// ne repart jamais sur l'ancien noeud.
 pub async fn rollback(state: &AppState, source: Uuid, actor: Uuid) -> Result<Uuid, RequestError> {
     let mut tx = state.db.begin().await?;
     let env: Option<Uuid> =
@@ -406,6 +456,10 @@ pub async fn rollback(state: &AppState, source: Uuid, actor: Uuid) -> Result<Uui
     .await?;
     if !src.rollbackable {
         return Err(RequestError::NotRollbackable);
+    }
+    let placed = environments::placed_server(&mut tx, env).await?;
+    if placed.is_none() || src.server_id != placed {
+        return Err(RequestError::OtherServer);
     }
     if queue_full(&mut tx, env).await? {
         return Err(RequestError::TooManyQueued);
@@ -743,18 +797,6 @@ async fn enqueue_cleanup(conn: &mut PgConnection, environment: Uuid) -> sqlx::Re
     Ok(())
 }
 
-/// Serveur des nouveaux deploiements : l'agent local (v0.1, un seul
-/// serveur), sinon le plus ancien serveur ni revoque ni en drainage. Un
-/// deploiement deja place garde son serveur, meme draine.
-pub async fn pick_server(conn: &mut PgConnection) -> sqlx::Result<Option<Uuid>> {
-    sqlx::query_scalar(
-        "SELECT id FROM servers WHERE revoked_at IS NULL AND draining_at IS NULL \
-         ORDER BY (kind = 'local') DESC, created_at LIMIT 1",
-    )
-    .fetch_optional(conn)
-    .await
-}
-
 /// Fait avancer un environnement : demarre le plus ancien deploiement en
 /// file si aucun ne tourne, et envoie l'ordre attendu par celui qui tourne.
 pub async fn advance(state: &AppState, environment: Uuid) -> Result<(), HandlerError> {
@@ -768,8 +810,10 @@ pub async fn advance(state: &AppState, environment: Uuid) -> Result<(), HandlerE
 }
 
 /// Sous le verrou de l'environnement : le deploiement en cours, ou le plus
-/// ancien en file, passe `running` (serveur choisi, horloge des nouvelles
-/// demarree).
+/// ancien en file, passe `running` (horloge des nouvelles demarree) sur le
+/// serveur de l'environnement (`environments::placed_server`), meme en
+/// drainage (D2) ; un rollback garde son serveur preregle. Serveur revoque
+/// ou absent : le deploiement echoue avec la raison, sans repli ailleurs.
 async fn start_next(state: &AppState, environment: Uuid) -> sqlx::Result<Option<Uuid>> {
     let mut tx = state.db.begin().await?;
     lock_environment(&mut tx, environment).await?;
@@ -797,17 +841,24 @@ async fn start_next(state: &AppState, environment: Uuid) -> sqlx::Result<Option<
         };
         let server = match server {
             Some(s) => Some(s),
-            None => pick_server(&mut tx).await?,
+            None => environments::placed_server(&mut tx, environment).await?,
         };
         let at = now(state);
-        let Some(server) = server else {
+        let refusal = match server {
+            None => Some("Aucun serveur enregistré pour exécuter le déploiement."),
+            Some(s) if server_revoked(&mut tx, s).await? => {
+                Some("Le serveur de cet environnement a été révoqué : déplacez l'environnement.")
+            }
+            Some(_) => None,
+        };
+        let (Some(server), None) = (server, refusal) else {
             sqlx::query(
                 "UPDATE deployments SET status = 'failed', started_at = to_timestamp($2::float8), \
                  finished_at = to_timestamp($2::float8), error = $3 WHERE id = $1",
             )
             .bind(id)
             .bind(at)
-            .bind("Aucun serveur enregistré pour exécuter le déploiement.")
+            .bind(refusal)
             .execute(&mut *tx)
             .await?;
             notifications::enqueue(&mut tx, state, Event::DeployFailed { deployment_id: id })
@@ -885,7 +936,9 @@ async fn info(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<Option<Info>> {
                 d.build_sent_at IS NOT NULL AS build_sent, d.deploy_sent_at IS NOT NULL AS deploy_sent, \
                 d.commit_sha, d.branch, d.compose_service, p.name AS project_name, p.source_kind, \
                 p.image_ref, p.build_kind, p.build_path, p.build_service, g.repository, \
-                g.github_repo_id, coalesce(g.via_app, false) AS via_app, g.branch AS git_branch, g.root_directory, e.name AS environment, s.id AS service_id, \
+                g.github_repo_id, coalesce(g.via_app, false) AS via_app, \
+                COALESCE(e.branch, CASE WHEN e.name = 'production' THEN g.branch END) AS git_branch, \
+                g.root_directory, e.name AS environment, s.id AS service_id, \
                 s.name AS service_name, s.internal_port, s.healthcheck_path, s.run_as, s.read_only_rootfs \
          FROM deployments d \
          JOIN projects p ON p.id = d.project_id \

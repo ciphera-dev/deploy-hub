@@ -138,7 +138,16 @@ async fn restart(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let id = parse_id(&id)?;
-    let deployment = services::act(&state, auth.user.id, id, Target::Project, Action::Restart)
+    let production: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM environments WHERE project_id = $1 AND name = $2")
+            .bind(id)
+            .bind(PRODUCTION)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| internal("lecture de l'environnement", e))?;
+    let production = production.ok_or_else(not_found)?;
+    let target = Target::Environment(production);
+    let deployment = services::act(&state, auth.user.id, id, target, Action::Restart)
         .await
         .map_err(|e| {
             action_error(
