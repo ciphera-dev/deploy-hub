@@ -56,8 +56,6 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
 use proto::{MAX_OUTCOME_TEXT, MAX_SSH_KEY_LEN, ServerOp, ServerOpOutcome};
 use rand::TryRng;
 use rand::rngs::SysRng;
@@ -145,14 +143,6 @@ const PASSWORD_ALPHABET: &[u8; 64] =
 const BEGIN: &str = "# BEGIN CIPHERA";
 const END: &str = "# END CIPHERA";
 const AUTHORIZED_KEYS: &str = "authorized_keys";
-const KEY_TYPES: [&str; 5] = [
-    "ssh-ed25519",
-    "ecdsa-sha2-nistp256",
-    "ecdsa-sha2-nistp384",
-    "ecdsa-sha2-nistp521",
-    "ssh-rsa",
-];
-const MIN_RSA_BITS: usize = 3072;
 
 const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
@@ -1517,104 +1507,13 @@ pub fn truncate_detail(text: &str) -> &str {
 
 // --- cles SSH ----------------------------------------------------------------
 
-/// Cle publique SSH admise dans `authorized_keys` : une seule ligne
-/// `<type> <base64> [commentaire]`, type `ssh-ed25519`,
-/// `ecdsa-sha2-nistp256/384/521` ou `ssh-rsa` (3072 bits au moins), aucune
-/// option avant le type, base64 dont le contenu (type interne, tailles) est
-/// celui du type annonce, aucun caractere de controle ni de mise en forme.
-pub fn validate_ssh_key(line: &str) -> Result<(), &'static str> {
-    if line.is_empty() || line.len() > MAX_SSH_KEY_LEN {
-        return Err("clé vide ou trop longue");
-    }
-    if line.chars().any(forbidden_char) {
-        return Err("caractère de contrôle, de mise en forme ou retour à la ligne");
-    }
-    let mut parts = line.splitn(3, ' ');
-    let kind = parts.next().unwrap_or("");
-    if !KEY_TYPES.contains(&kind) {
-        return Err("type de clé non admis, ou options avant le type");
-    }
-    let b64 = parts.next().ok_or("clé incomplète")?;
-    let blob = STANDARD.decode(b64).map_err(|_| "base64 invalide")?;
-    check_blob(kind, &blob)
-}
+/// Cle publique SSH admise dans `authorized_keys` : regle commune avec le
+/// panneau (`shared::ssh_key::validate`), revalidee ici avant toute
+/// ecriture.
+pub use shared::ssh_key::validate as validate_ssh_key;
 
-fn forbidden_char(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
-        )
-}
-
-/// Lecteur des chaines `uint32 + octets` du format de cle d'OpenSSH.
-struct Blob<'a>(&'a [u8]);
-
-impl<'a> Blob<'a> {
-    fn string(&mut self) -> Result<&'a [u8], &'static str> {
-        const BAD: &str = "contenu de la clé tronqué";
-        let (len, rest) = self.0.split_first_chunk::<4>().ok_or(BAD)?;
-        let len = usize::try_from(u32::from_be_bytes(*len)).map_err(|_| BAD)?;
-        if rest.len() < len {
-            return Err(BAD);
-        }
-        let (s, rest) = rest.split_at(len);
-        self.0 = rest;
-        Ok(s)
-    }
-}
-
-fn check_blob(kind: &str, blob: &[u8]) -> Result<(), &'static str> {
-    let mut b = Blob(blob);
-    if b.string()? != kind.as_bytes() {
-        return Err("type interne différent du type annoncé");
-    }
-    match kind {
-        "ssh-ed25519" => {
-            if b.string()?.len() != 32 {
-                return Err("clé ed25519 invalide");
-            }
-        }
-        "ssh-rsa" => {
-            let e = b.string()?;
-            let n = b.string()?;
-            if e.is_empty() || e.len() > 8 || n.first().is_some_and(|x| x & 0x80 != 0) {
-                return Err("clé RSA invalide");
-            }
-            if rsa_bits(n) < MIN_RSA_BITS {
-                return Err("clé RSA de moins de 3072 bits");
-            }
-        }
-        _ => {
-            let curve = kind.strip_prefix("ecdsa-sha2-").unwrap_or("");
-            if b.string()? != curve.as_bytes() {
-                return Err("courbe différente du type annoncé");
-            }
-            let point = b.string()?;
-            let want = match curve {
-                "nistp256" => 65,
-                "nistp384" => 97,
-                _ => 133,
-            };
-            if point.len() != want || point[0] != 4 {
-                return Err("clé ECDSA invalide");
-            }
-        }
-    }
-    if !b.0.is_empty() {
-        return Err("octets en trop dans la clé");
-    }
-    Ok(())
-}
-
-fn rsa_bits(n: &[u8]) -> usize {
-    let start = n.iter().position(|&x| x != 0).unwrap_or(n.len());
-    let n = &n[start..];
-    match n.first() {
-        None => 0,
-        Some(&top) => (n.len() - 1) * 8 + (8 - top.leading_zeros() as usize),
-    }
-}
+// Meme borne que le protocole (`ServerOp::SetSshKeys`).
+const _: () = assert!(shared::ssh_key::MAX_LEN == MAX_SSH_KEY_LEN);
 
 /// `existing` sans le bloc `# BEGIN CIPHERA` ... `# END CIPHERA` (ni un
 /// marqueur orphelin, seul retire : aucune ligne de l'administrateur n'est

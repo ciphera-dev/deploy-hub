@@ -43,7 +43,7 @@
 //!   action serveur (`agents::ops`). `reboot`, `system_update`,
 //!   `agent_update` (version `vX.Y.Z`) et `renew_cert` : `Servers` admin ;
 //!   `reset_root_password` : proprietaire ; `ssh_keys` : refuse ici (route
-//!   des cles SSH). Controles (404, 409 `server_revoked`, `local_server`,
+//!   des cles SSH, `http::ssh_keys`). Controles (404, 409 `server_revoked`, `local_server`,
 //!   `agent_offline`, `agent_outdated`, `ops_signer_unavailable`,
 //!   `op_in_progress`, `already_on_version`…) avant le step-up (echec
 //!   audite `server.op.failure` ; non-proprietaire sur
@@ -108,7 +108,7 @@ pub fn routes() -> Router<AppState> {
 
 // --- Serveurs -------------------------------------------------------------
 
-fn server_not_found() -> ApiError {
+pub(super) fn server_not_found() -> ApiError {
     ApiError::new(404, "not_found", "Serveur introuvable.")
 }
 
@@ -421,7 +421,7 @@ fn op_not_found() -> ApiError {
     ApiError::new(404, "not_found", "Action introuvable.")
 }
 
-fn op_error(e: OpError) -> ApiError {
+pub(super) fn op_error(e: OpError) -> ApiError {
     let conflict = |code, message: &str| ApiError::new(409, code, message);
     match e {
         OpError::NotFound => server_not_found(),

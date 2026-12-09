@@ -40,7 +40,7 @@ serde_json = { workspace = true }
 serde_norway = "0.9.42"
 # Empreinte des specs de conteneurs (meme version que pki et control-plane).
 sha2 = "0.11.1"
-shared = { path = "../shared", features = ["compose", "tls", "join", "owner", "opsig"] }
+shared = { path = "../shared", features = ["compose", "tls", "join", "owner", "opsig", "ssh-key"] }
 # Plan de `railpack prepare` lu par l'API d'archive de Docker (meme version
 # que le cli ; sans xattr, jamais `unpack`).
 tar = { version = "0.4.46", default-features = false }
@@ -53,12 +53,11 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 zeroize = "1.9.2"
 # Assistant root du noeud (`nodeop`) : demandes JSON (serde, uuid du
 # workspace), mot de passe root tire de SysRng (meme version et features que
-# pki et control-plane), cles SSH decodees (meme version que shared). Aucune
-# crate nouvelle dans Cargo.lock.
+# pki et control-plane) ; cles SSH validees par `shared::ssh_key` (regle
+# commune avec le panneau). Aucune crate nouvelle dans Cargo.lock.
 serde = { workspace = true }
 uuid = { workspace = true }
 rand = { version = "0.10.4", default-features = false, features = ["sys_rng"] }
-base64 = "0.23.1"
 
 # Arret du groupe de processus d'un outil de build (killpg, API sure) ;
 # drapeaux d'ouverture O_NOFOLLOW et O_NONBLOCK (`build::repo_files`).
@@ -67,6 +66,8 @@ rustix = { version = "1.1.6", default-features = false, features = ["process", "
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+# Cles SSH de test construites octet par octet (meme version que shared).
+base64 = "0.23.1"
 
 [target.'cfg(unix)'.dev-dependencies]
 tempfile = "3.27.0"

@@ -15,6 +15,8 @@ pub mod opsig;
 pub mod owner;
 #[cfg(feature = "age")]
 pub mod secretbox;
+#[cfg(feature = "ssh-key")]
+pub mod ssh_key;
 pub mod text;
 #[cfg(feature = "tls")]
 pub mod tls;

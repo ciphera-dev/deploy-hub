@@ -143,6 +143,10 @@ const MATRIX: &[(&str, &str, Guard)] = &[
     ("POST", "/api/servers/{id}/ops", R(Servers, A)),
     ("GET", "/api/servers/{id}/ops", R(Servers, Rd)),
     ("GET", "/api/servers/{id}/ops/{opId}", R(Servers, Rd)),
+    // Cles SSH de l'instance ; suppression avec confirmation renforcee.
+    ("GET", "/api/ssh-keys", R(Servers, Rd)),
+    ("POST", "/api/ssh-keys", R(Servers, A)),
+    ("DELETE", "/api/ssh-keys/{id}", R(Servers, A)),
     ("GET", "/api/projects", R(Projects, Rd)),
     ("POST", "/api/projects", R(Projects, W)),
     ("GET", "/api/projects/{id}", R(Projects, Rd)),
@@ -277,6 +281,9 @@ const MATRIX: &[(&str, &str, Guard)] = &[
     ("GET", "/api/servers/join-tokens/{id}", Owner),
     // Revocation : proprietaire, confirmation renforcee.
     ("DELETE", "/api/servers/{id}", Owner),
+    // Depot des cles SSH sur un serveur : proprietaire, confirmation
+    // renforcee.
+    ("PUT", "/api/servers/{id}/ssh-keys", Owner),
 ];
 
 /// Routes du routeur absentes de `openapi()` : aucune depuis que le flux de

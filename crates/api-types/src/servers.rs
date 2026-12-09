@@ -1,6 +1,7 @@
 //! Serveurs : liste, detail, renommage, drainage, revocation
-//! (`/api/servers…`) et jetons de jonction des serveurs distants
-//! (`/api/servers/join-tokens…`, proprietaire seulement).
+//! (`/api/servers…`), jetons de jonction des serveurs distants
+//! (`/api/servers/join-tokens…`, proprietaire seulement) et cles SSH
+//! publiques (`/api/ssh-keys…`, `/api/servers/{id}/ssh-keys`).
 
 use std::fmt;
 
@@ -510,6 +511,199 @@ pub fn list_server_ops() {}
 )]
 #[allow(dead_code)]
 pub fn get_server_op() {}
+
+/// Cle publique SSH de l'instance (jamais de cle privee). Deposee par le
+/// panneau dans un bloc delimite de `/root/.ssh/authorized_keys` des
+/// serveurs choisis, pour l'acces de secours de l'administrateur ; Ciphera
+/// ne se connecte jamais en SSH.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SshKey {
+    pub id: String,
+    /// Nom donne par l'utilisateur (1 a 64 caracteres, sans caractere de
+    /// controle ni invisible) : a afficher comme du texte.
+    pub name: String,
+    /// Type de cle : `ssh-ed25519`, `ecdsa-sha2-nistp256/384/521` ou
+    /// `ssh-rsa`.
+    pub key_type: String,
+    /// Ligne OpenSSH `<type> <base64> [commentaire]`, telle que deposee.
+    pub public_key: String,
+    /// Empreinte SHA-256 au format OpenSSH (`SHA256:` + base64 sans `=`),
+    /// comme `ssh-keygen -lf`.
+    pub fingerprint: String,
+    /// Compte qui l'a ajoutee (`null` s'il a ete supprime).
+    pub created_by: Option<String>,
+    /// RFC 3339.
+    pub created_at: String,
+    /// Serveurs sur lesquels elle est deposee (non revoques).
+    pub server_ids: Vec<String>,
+}
+
+/// Corps de `POST /api/ssh-keys`.
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewSshKey {
+    /// 1 a 64 caracteres (espaces de bord retires), sans caractere de
+    /// controle ni invisible.
+    #[schema(max_length = 64)]
+    pub name: String,
+    /// Une seule ligne OpenSSH, sans option avant le type, au plus 1024
+    /// octets (espaces et retour a la ligne de bord retires). Une cle
+    /// privee (`-----BEGIN…`) est refusee sans etre recopiee.
+    #[schema(max_length = 1024)]
+    pub public_key: String,
+}
+
+impl fmt::Debug for NewSshKey {
+    // Une cle privee collee par erreur ne doit jamais apparaitre dans un
+    // journal : seule sa longueur est montree.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewSshKey")
+            .field("name", &self.name)
+            .field("public_key_len", &self.public_key.len())
+            .finish()
+    }
+}
+
+/// Corps de `DELETE /api/ssh-keys/{id}` (confirmation renforcee).
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteSshKey {
+    /// Mot de passe du compte (re-authentification).
+    #[schema(value_type = String, format = Password, max_length = 1024)]
+    pub password: Zeroizing<String>,
+    /// Code du second facteur : exige si le compte en a un.
+    #[serde(default)]
+    #[schema(value_type = Option<String>, format = Password, max_length = 64)]
+    pub code: Option<Zeroizing<String>>,
+}
+
+impl fmt::Debug for DeleteSshKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeleteSshKey")
+            .field("password", &"<masque>")
+            .field("code", &self.code.as_ref().map(|_| "<masque>"))
+            .finish()
+    }
+}
+
+/// Reponse de `DELETE /api/ssh-keys/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DeletedSshKey {
+    /// Serveurs (non revoques) qui portaient la cle, lus avant la
+    /// suppression : la cle reste dans leur `authorized_keys` tant qu'on
+    /// n'y redepose pas la liste (`PUT /api/servers/{id}/ssh-keys`).
+    pub resync_server_ids: Vec<String>,
+}
+
+/// Corps de `PUT /api/servers/{id}/ssh-keys` (proprietaire, confirmation
+/// renforcee) : la liste complete des cles du serveur.
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AssignSshKeys {
+    /// Cles de l'instance a deposer (au plus 20, doublons ignores ; vide :
+    /// retire toutes les cles deposees par Ciphera).
+    pub key_ids: Vec<String>,
+    /// Mot de passe du compte (re-authentification).
+    #[schema(value_type = String, format = Password, max_length = 1024)]
+    pub password: Zeroizing<String>,
+    /// Code du second facteur : exige si le compte en a un.
+    #[serde(default)]
+    #[schema(value_type = Option<String>, format = Password, max_length = 64)]
+    pub code: Option<Zeroizing<String>>,
+}
+
+impl fmt::Debug for AssignSshKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AssignSshKeys")
+            .field("key_ids", &self.key_ids)
+            .field("password", &"<masque>")
+            .field("code", &self.code.as_ref().map(|_| "<masque>"))
+            .finish()
+    }
+}
+
+/// Cles SSH de l'instance (au plus 50), de la plus ancienne a la plus
+/// recente.
+#[utoipa::path(
+    get,
+    path = "/api/ssh-keys",
+    tag = "servers",
+    responses(
+        (status = 200, description = "Cles", body = Vec<SshKey>),
+        (status = 403, description = "Role insuffisant"),
+    )
+)]
+#[allow(dead_code)]
+pub fn list_ssh_keys() {}
+
+/// Ajoute une cle publique (audite `ssh_key.create`).
+#[utoipa::path(
+    post,
+    path = "/api/ssh-keys",
+    tag = "servers",
+    request_body = NewSshKey,
+    params(("X-CSRF-Token" = Option<String>, Header, description = "Jeton CSRF de la session (obligatoire)")),
+    responses(
+        (status = 201, description = "Cle ajoutee", body = SshKey),
+        (status = 400, description = "`invalid_key` (format, options, type, taille RSA), `key_too_long` (plus de 1024 octets), `private_key` (cle privee collee par erreur, jamais recopiee)"),
+        (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
+        (status = 409, description = "`duplicate_key` (meme empreinte), `too_many_keys` (50 par instance)"),
+        (status = 422, description = "Corps invalide ou nom refuse"),
+    )
+)]
+#[allow(dead_code)]
+pub fn create_ssh_key() {}
+
+/// Supprime une cle (confirmation renforcee ; audite `ssh_key.delete`) et
+/// rend les serveurs a resynchroniser. Aucun ordre n'est envoye.
+#[utoipa::path(
+    delete,
+    path = "/api/ssh-keys/{id}",
+    tag = "servers",
+    request_body = DeleteSshKey,
+    params(
+        ("id" = String, Path, description = "Identifiant de la cle"),
+        ("X-CSRF-Token" = Option<String>, Header, description = "Jeton CSRF de la session (obligatoire)"),
+    ),
+    responses(
+        (status = 200, description = "Cle supprimee", body = DeletedSshKey),
+        (status = 401, description = "`invalid_credentials`, `second_factor_required` ou `invalid_code`"),
+        (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
+        (status = 404, description = "Cle introuvable"),
+        (status = 409, description = "`second_factor_unavailable`"),
+        (status = 422, description = "Corps invalide"),
+        (status = 429, description = "Trop de tentatives de mot de passe"),
+    )
+)]
+#[allow(dead_code)]
+pub fn delete_ssh_key() {}
+
+/// Remplace les cles deposees sur un serveur et envoie l'ordre signe
+/// `SetSshKeys` (proprietaire, confirmation renforcee ; audite
+/// `server.ssh_keys.assign` et `server.op.ssh_keys`). Association et action
+/// enregistrees ensemble ; ordre non transmis : association precedente
+/// remise, action `failed`.
+#[utoipa::path(
+    put,
+    path = "/api/servers/{id}/ssh-keys",
+    tag = "servers",
+    request_body = AssignSshKeys,
+    params(
+        ("id" = String, Path, description = "Identifiant du serveur"),
+        ("X-CSRF-Token" = Option<String>, Header, description = "Jeton CSRF de la session (obligatoire)"),
+    ),
+    responses(
+        (status = 202, description = "Cles enregistrees, ordre envoye (suivre `GET /api/servers/{id}/ops/{opId}`)", body = CreatedServerOp),
+        (status = 401, description = "`invalid_credentials`, `second_factor_required` ou `invalid_code`"),
+        (status = 403, description = "Pas proprietaire, ou jeton CSRF absent ou invalide"),
+        (status = 404, description = "Serveur introuvable"),
+        (status = 409, description = "`op_in_progress` (une action a la fois par serveur ; rien n'est enregistre), `agent_offline`, `agent_outdated`, `agent_busy`, `local_server`, `server_revoked`, `ops_signer_unavailable`, `second_factor_unavailable`"),
+        (status = 422, description = "Corps invalide, `too_many_keys` (20 par serveur), `unknown_key`"),
+        (status = 429, description = "Trop de tentatives de mot de passe"),
+    )
+)]
+#[allow(dead_code)]
+pub fn assign_server_ssh_keys() {}
 
 /// Corps de `POST /v1/agents/enroll` (agent distant, sans session).
 #[derive(Deserialize, ToSchema)]

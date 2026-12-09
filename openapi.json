@@ -5236,6 +5236,84 @@
         ]
       }
     },
+    "/api/servers/{id}/ssh-keys": {
+      "put": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Remplace les cles deposees sur un serveur et envoie l'ordre signe\n`SetSshKeys` (proprietaire, confirmation renforcee ; audite\n`server.ssh_keys.assign` et `server.op.ssh_keys`). Association et action\nenregistrees ensemble ; ordre non transmis : association precedente\nremise, action `failed`.",
+        "operationId": "assign_server_ssh_keys",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant du serveur",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Jeton CSRF de la session (obligatoire)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AssignSshKeys"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Cles enregistrees, ordre envoye (suivre `GET /api/servers/{id}/ops/{opId}`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatedServerOp"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`invalid_credentials`, `second_factor_required` ou `invalid_code`"
+          },
+          "403": {
+            "description": "Pas proprietaire, ou jeton CSRF absent ou invalide"
+          },
+          "404": {
+            "description": "Serveur introuvable"
+          },
+          "409": {
+            "description": "`op_in_progress` (une action a la fois par serveur ; rien n'est enregistre), `agent_offline`, `agent_outdated`, `agent_busy`, `local_server`, `server_revoked`, `ops_signer_unavailable`, `second_factor_unavailable`"
+          },
+          "422": {
+            "description": "Corps invalide, `too_many_keys` (20 par serveur), `unknown_key`"
+          },
+          "429": {
+            "description": "Trop de tentatives de mot de passe"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/api/settings/danger": {
       "get": {
         "tags": [
@@ -6041,6 +6119,177 @@
           }
         },
         "security": []
+      }
+    },
+    "/api/ssh-keys": {
+      "get": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Cles SSH de l'instance (au plus 50), de la plus ancienne a la plus\nrecente.",
+        "operationId": "list_ssh_keys",
+        "responses": {
+          "200": {
+            "description": "Cles",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SshKey"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role insuffisant"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Ajoute une cle publique (audite `ssh_key.create`).",
+        "operationId": "create_ssh_key",
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Jeton CSRF de la session (obligatoire)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewSshKey"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Cle ajoutee",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SshKey"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`invalid_key` (format, options, type, taille RSA), `key_too_long` (plus de 1024 octets), `private_key` (cle privee collee par erreur, jamais recopiee)"
+          },
+          "403": {
+            "description": "Role insuffisant, ou jeton CSRF absent ou invalide"
+          },
+          "409": {
+            "description": "`duplicate_key` (meme empreinte), `too_many_keys` (50 par instance)"
+          },
+          "422": {
+            "description": "Corps invalide ou nom refuse"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/api/ssh-keys/{id}": {
+      "delete": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Supprime une cle (confirmation renforcee ; audite `ssh_key.delete`) et\nrend les serveurs a resynchroniser. Aucun ordre n'est envoye.",
+        "operationId": "delete_ssh_key",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant de la cle",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Jeton CSRF de la session (obligatoire)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeleteSshKey"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Cle supprimee",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletedSshKey"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`invalid_credentials`, `second_factor_required` ou `invalid_code`"
+          },
+          "403": {
+            "description": "Role insuffisant, ou jeton CSRF absent ou invalide"
+          },
+          "404": {
+            "description": "Cle introuvable"
+          },
+          "409": {
+            "description": "`second_factor_unavailable`"
+          },
+          "422": {
+            "description": "Corps invalide"
+          },
+          "429": {
+            "description": "Trop de tentatives de mot de passe"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ]
       }
     },
     "/api/system/update": {
@@ -7501,6 +7750,39 @@
           }
         }
       },
+      "AssignSshKeys": {
+        "type": "object",
+        "description": "Corps de `PUT /api/servers/{id}/ssh-keys` (proprietaire, confirmation\nrenforcee) : la liste complete des cles du serveur.",
+        "required": [
+          "key_ids",
+          "password"
+        ],
+        "properties": {
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "password",
+            "description": "Code du second facteur : exige si le compte en a un.",
+            "maxLength": 64
+          },
+          "key_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Cles de l'instance a deposer (au plus 20, doublons ignores ; vide :\nretire toutes les cles deposees par Ciphera)."
+          },
+          "password": {
+            "type": "string",
+            "format": "password",
+            "description": "Mot de passe du compte (re-authentification).",
+            "maxLength": 1024
+          }
+        },
+        "additionalProperties": false
+      },
       "AvatarUpdated": {
         "type": "object",
         "description": "Reponse de `PUT /api/me/avatar`.",
@@ -8554,6 +8836,31 @@
         },
         "additionalProperties": false
       },
+      "DeleteSshKey": {
+        "type": "object",
+        "description": "Corps de `DELETE /api/ssh-keys/{id}` (confirmation renforcee).",
+        "required": [
+          "password"
+        ],
+        "properties": {
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "password",
+            "description": "Code du second facteur : exige si le compte en a un.",
+            "maxLength": 64
+          },
+          "password": {
+            "type": "string",
+            "format": "password",
+            "description": "Mot de passe du compte (re-authentification).",
+            "maxLength": 1024
+          }
+        },
+        "additionalProperties": false
+      },
       "DeleteWebauthn": {
         "type": "object",
         "description": "Corps de `DELETE /api/me/webauthn/{id}` : mot de passe redemande.",
@@ -8565,6 +8872,22 @@
             "type": "string",
             "format": "password",
             "maxLength": 1024
+          }
+        }
+      },
+      "DeletedSshKey": {
+        "type": "object",
+        "description": "Reponse de `DELETE /api/ssh-keys/{id}`.",
+        "required": [
+          "resync_server_ids"
+        ],
+        "properties": {
+          "resync_server_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Serveurs (non revoques) qui portaient la cle, lus avant la\nsuppression : la cle reste dans leur `authorized_keys` tant qu'on\nn'y redepose pas la liste (`PUT /api/servers/{id}/ssh-keys`)."
           }
         }
       },
@@ -10380,6 +10703,27 @@
             "description": "Version visee, exigee par `agent_update` seulement : `vX.Y.Z`.",
             "maxLength": 32,
             "pattern": "^v[0-9]{1,9}\\.[0-9]{1,9}\\.[0-9]{1,9}$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "NewSshKey": {
+        "type": "object",
+        "description": "Corps de `POST /api/ssh-keys`.",
+        "required": [
+          "name",
+          "public_key"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "1 a 64 caracteres (espaces de bord retires), sans caractere de\ncontrole ni invisible.",
+            "maxLength": 64
+          },
+          "public_key": {
+            "type": "string",
+            "description": "Une seule ligne OpenSSH, sans option avant le type, au plus 1024\noctets (espaces et retour a la ligne de bord retires). Une cle\nprivee (`-----BEGIN…`) est refusee sans etre recopiee.",
+            "maxLength": 1024
           }
         },
         "additionalProperties": false
@@ -12203,6 +12547,58 @@
               "null"
             ],
             "format": "double"
+          }
+        }
+      },
+      "SshKey": {
+        "type": "object",
+        "description": "Cle publique SSH de l'instance (jamais de cle privee). Deposee par le\npanneau dans un bloc delimite de `/root/.ssh/authorized_keys` des\nserveurs choisis, pour l'acces de secours de l'administrateur ; Ciphera\nne se connecte jamais en SSH.",
+        "required": [
+          "id",
+          "name",
+          "key_type",
+          "public_key",
+          "fingerprint",
+          "created_at",
+          "server_ids"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "description": "RFC 3339."
+          },
+          "created_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Compte qui l'a ajoutee (`null` s'il a ete supprime)."
+          },
+          "fingerprint": {
+            "type": "string",
+            "description": "Empreinte SHA-256 au format OpenSSH (`SHA256:` + base64 sans `=`),\ncomme `ssh-keygen -lf`."
+          },
+          "id": {
+            "type": "string"
+          },
+          "key_type": {
+            "type": "string",
+            "description": "Type de cle : `ssh-ed25519`, `ecdsa-sha2-nistp256/384/521` ou\n`ssh-rsa`."
+          },
+          "name": {
+            "type": "string",
+            "description": "Nom donne par l'utilisateur (1 a 64 caracteres, sans caractere de\ncontrole ni invisible) : a afficher comme du texte."
+          },
+          "public_key": {
+            "type": "string",
+            "description": "Ligne OpenSSH `<type> <base64> [commentaire]`, telle que deposee."
+          },
+          "server_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Serveurs sur lesquels elle est deposee (non revoques)."
           }
         }
       },

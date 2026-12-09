@@ -45,6 +45,10 @@ opsig-types = ["dep:base64"]
 # Signature et verification Ed25519 (aws-lc-rs) des ordres : plan de
 # controle (signature) et assistant root de l'agent (verification).
 opsig = ["opsig-types", "dep:aws-lc-rs", "dep:zeroize"]
+# Regle des cles publiques SSH deposees sur les noeuds et empreinte SHA-256
+# au format OpenSSH, sans cryptographie : plan de controle (ajout d'une cle)
+# et assistant root de l'agent (revalidation avant ecriture).
+ssh-key = ["dep:base64", "dep:sha2"]
 
 [dependencies]
 # aws-lc-rs (decision D1) : seul fournisseur rustls qui offre l'echange de

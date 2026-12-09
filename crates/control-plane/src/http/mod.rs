@@ -27,6 +27,7 @@ pub mod security_headers;
 pub mod servers;
 pub mod settings;
 pub mod setup;
+pub mod ssh_keys;
 pub mod team;
 pub mod update;
 pub mod variables;

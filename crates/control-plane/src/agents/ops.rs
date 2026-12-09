@@ -52,7 +52,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use proto::{ServerOp, ServerOpOutcome};
 use serde_json::json;
 use shared::ids::ServerId;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -370,8 +370,24 @@ async fn insert(
     kind: OpKind,
     version: Option<&str>,
 ) -> Result<Uuid, OpError> {
-    let op_id = Uuid::new_v4();
     let mut tx = db.begin().await?;
+    let op_id = record_sent(&mut tx, server, actor, kind, version).await?;
+    tx.commit().await?;
+    Ok(op_id)
+}
+
+/// Ligne `sent` et audit `server.op.<kind>` sur `tx` (dans la
+/// transaction de l'appelant, qui peut y joindre ses propres ecritures :
+/// depot des cles SSH). [`OpError::InProgress`] si une action est deja en
+/// cours (index partiel) : l'appelant annule sa transaction.
+pub async fn record_sent(
+    tx: &mut PgConnection,
+    server: ServerId,
+    actor: Uuid,
+    kind: OpKind,
+    version: Option<&str>,
+) -> Result<Uuid, OpError> {
+    let op_id = Uuid::new_v4();
     let inserted = sqlx::query(
         "INSERT INTO server_ops (id, server_id, kind, actor_id, status, version) \
          VALUES ($1, $2, $3, $4, 'sent', $5)",
@@ -407,7 +423,6 @@ async fn insert(
     .bind(detail)
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
     Ok(op_id)
 }
 
@@ -440,7 +455,7 @@ const FINISH_ATTEMPTS: u32 = 3;
 /// Issue posee par le panneau (envoi impossible, renouvellement) sur une
 /// action encore `sent`, reessayee [`FINISH_ATTEMPTS`] fois. En dernier
 /// recours la ligne reste `sent` et [`expire_stale`] la conclura.
-async fn finish_retrying(db: &PgPool, op_id: Uuid, status: &str, detail: &str) {
+pub(crate) async fn finish_retrying(db: &PgPool, op_id: Uuid, status: &str, detail: &str) {
     for attempt in 1..=FINISH_ATTEMPTS {
         match finish(db, op_id, status, Some(detail)).await {
             Ok(()) => return,
@@ -492,15 +507,41 @@ pub async fn start(
         _ => None,
     };
     check(state, server, kind, version).await?;
-    let signer = state.ops_signer.clone().ok_or(OpError::SignerUnavailable)?;
+    if state.ops_signer.is_none() {
+        return Err(OpError::SignerUnavailable);
+    }
     let op_id = insert(&state.db, server, actor, kind, version).await?;
+    match dispatch(state, server, op_id, &op) {
+        Ok(()) => Ok(op_id),
+        Err(e) => {
+            // L'erreur d'envoi est rendue meme si l'issue n'a pas pu etre
+            // ecrite (voir `finish_retrying`).
+            finish_retrying(&state.db, op_id, "failed", &unsent_detail(&e)).await;
+            Err(e)
+        }
+    }
+}
+
+/// Signe l'action `op` (ligne `op_id` deja `sent`) maintenant et la met
+/// dans la file de l'agent de `server`. En cas d'erreur, l'appelant conclut
+/// la ligne (`failed`, [`unsent_detail`]).
+pub fn dispatch(
+    state: &AppState,
+    server: ServerId,
+    op_id: Uuid,
+    op: &ServerOp,
+) -> Result<(), OpError> {
+    let signer = state
+        .ops_signer
+        .as_ref()
+        .ok_or(OpError::SignerUnavailable)?;
     // Signe a l'envoi, jamais avant : l'echeance court a partir d'ici.
     let now = state
         .clock
         .now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let sent = match signer.order(server.0, op_id, &op, now) {
+    let sent = match signer.order(server.0, op_id, op, now) {
         Ok(msg) => state.agents.send(server, msg).map_err(|e| match e {
             SendError::NotConnected => OpError::Offline,
             SendError::Unsupported => OpError::Outdated,
@@ -508,25 +549,22 @@ pub async fn start(
         }),
         Err(e) => Err(OpError::Sign(e.to_string())),
     };
-    match sent {
-        Ok(()) => {
-            tracing::info!(server_id = %server, %op_id, kind = kind.as_str(), "action serveur envoyee");
-            Ok(op_id)
-        }
-        Err(e) => {
-            tracing::warn!(server_id = %server, %op_id, "action serveur non envoyee : {e}");
-            // L'erreur d'envoi est rendue meme si l'issue n'a pas pu etre
-            // ecrite (voir `finish_retrying`).
-            finish_retrying(
-                &state.db,
-                op_id,
-                "failed",
-                &format!("Ordre non transmis à l'agent : {e}."),
-            )
-            .await;
-            Err(e)
-        }
+    match &sent {
+        Ok(()) => tracing::info!(
+            server_id = %server,
+            %op_id,
+            kind = OpKind::of(op).as_str(),
+            "action serveur envoyee"
+        ),
+        Err(e) => tracing::warn!(server_id = %server, %op_id, "action serveur non envoyee : {e}"),
     }
+    sent
+}
+
+/// Motif d'une action conclue `failed` parce que l'ordre n'a pas pu etre
+/// transmis.
+pub fn unsent_detail(e: &OpError) -> String {
+    format!("Ordre non transmis à l'agent : {e}.")
 }
 
 /// Renouvellement force du certificat de l'agent de `server` : demande au

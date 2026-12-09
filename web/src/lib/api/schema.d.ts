@@ -1491,6 +1491,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/servers/{id}/ssh-keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Remplace les cles deposees sur un serveur et envoie l'ordre signe
+         *     `SetSshKeys` (proprietaire, confirmation renforcee ; audite
+         *     `server.ssh_keys.assign` et `server.op.ssh_keys`). Association et action
+         *     enregistrees ensemble ; ordre non transmis : association precedente
+         *     remise, action `failed`.
+         */
+        put: operations["assign_server_ssh_keys"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/settings/danger": {
         parameters: {
             query?: never;
@@ -1716,6 +1739,47 @@ export interface paths {
         put?: never;
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ssh-keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Cles SSH de l'instance (au plus 50), de la plus ancienne a la plus
+         *     recente.
+         */
+        get: operations["list_ssh_keys"];
+        put?: never;
+        /** Ajoute une cle publique (audite `ssh_key.create`). */
+        post: operations["create_ssh_key"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ssh-keys/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Supprime une cle (confirmation renforcee ; audite `ssh_key.delete`) et
+         *     rend les serveurs a resynchroniser. Aucun ordre n'est envoye.
+         */
+        delete: operations["delete_ssh_key"];
         options?: never;
         head?: never;
         patch?: never;
@@ -2156,6 +2220,27 @@ export interface components {
             credential: unknown;
             /** @description Connexion sans mot de passe : session de 30 jours (sinon 12 heures). */
             remember?: boolean;
+        };
+        /**
+         * @description Corps de `PUT /api/servers/{id}/ssh-keys` (proprietaire, confirmation
+         *     renforcee) : la liste complete des cles du serveur.
+         */
+        AssignSshKeys: {
+            /**
+             * Format: password
+             * @description Code du second facteur : exige si le compte en a un.
+             */
+            code?: string | null;
+            /**
+             * @description Cles de l'instance a deposer (au plus 20, doublons ignores ; vide :
+             *     retire toutes les cles deposees par Ciphera).
+             */
+            key_ids: string[];
+            /**
+             * Format: password
+             * @description Mot de passe du compte (re-authentification).
+             */
+            password: string;
         };
         /** @description Reponse de `PUT /api/me/avatar`. */
         AvatarUpdated: {
@@ -2619,10 +2704,32 @@ export interface components {
              */
             password: string;
         };
+        /** @description Corps de `DELETE /api/ssh-keys/{id}` (confirmation renforcee). */
+        DeleteSshKey: {
+            /**
+             * Format: password
+             * @description Code du second facteur : exige si le compte en a un.
+             */
+            code?: string | null;
+            /**
+             * Format: password
+             * @description Mot de passe du compte (re-authentification).
+             */
+            password: string;
+        };
         /** @description Corps de `DELETE /api/me/webauthn/{id}` : mot de passe redemande. */
         DeleteWebauthn: {
             /** Format: password */
             password: string;
+        };
+        /** @description Reponse de `DELETE /api/ssh-keys/{id}`. */
+        DeletedSshKey: {
+            /**
+             * @description Serveurs (non revoques) qui portaient la cle, lus avant la
+             *     suppression : la cle reste dans leur `authorized_keys` tant qu'on
+             *     n'y redepose pas la liste (`PUT /api/servers/{id}/ssh-keys`).
+             */
+            resync_server_ids: string[];
         };
         /** @description Deploy hook (le secret n'est jamais renvoye apres la creation). */
         DeployHook: {
@@ -3452,6 +3559,20 @@ export interface components {
             /** @description Version visee, exigee par `agent_update` seulement : `vX.Y.Z`. */
             version?: string | null;
         };
+        /** @description Corps de `POST /api/ssh-keys`. */
+        NewSshKey: {
+            /**
+             * @description 1 a 64 caracteres (espaces de bord retires), sans caractere de
+             *     controle ni invisible.
+             */
+            name: string;
+            /**
+             * @description Une seule ligne OpenSSH, sans option avant le type, au plus 1024
+             *     octets (espaces et retour a la ligne de bord retires). Une cle
+             *     privee (`-----BEGIN…`) est refusee sans etre recopiee.
+             */
+            public_key: string;
+        };
         /** @description Preferences de notification du compte : canal e-mail seulement (v0.1). */
         NotificationPrefs: {
             /** @description Certificats (expiration, renouvellement). */
@@ -4223,6 +4344,38 @@ export interface components {
             series: number[];
             /** Format: double */
             value?: number | null;
+        };
+        /**
+         * @description Cle publique SSH de l'instance (jamais de cle privee). Deposee par le
+         *     panneau dans un bloc delimite de `/root/.ssh/authorized_keys` des
+         *     serveurs choisis, pour l'acces de secours de l'administrateur ; Ciphera
+         *     ne se connecte jamais en SSH.
+         */
+        SshKey: {
+            /** @description RFC 3339. */
+            created_at: string;
+            /** @description Compte qui l'a ajoutee (`null` s'il a ete supprime). */
+            created_by?: string | null;
+            /**
+             * @description Empreinte SHA-256 au format OpenSSH (`SHA256:` + base64 sans `=`),
+             *     comme `ssh-keygen -lf`.
+             */
+            fingerprint: string;
+            id: string;
+            /**
+             * @description Type de cle : `ssh-ed25519`, `ecdsa-sha2-nistp256/384/521` ou
+             *     `ssh-rsa`.
+             */
+            key_type: string;
+            /**
+             * @description Nom donne par l'utilisateur (1 a 64 caracteres, sans caractere de
+             *     controle ni invisible) : a afficher comme du texte.
+             */
+            name: string;
+            /** @description Ligne OpenSSH `<type> <base64> [commentaire]`, telle que deposee. */
+            public_key: string;
+            /** @description Serveurs sur lesquels elle est deposee (non revoques). */
+            server_ids: string[];
         };
         /**
          * @description Etat d'une etape.
@@ -9267,6 +9420,78 @@ export interface operations {
             };
         };
     };
+    assign_server_ssh_keys: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Jeton CSRF de la session (obligatoire) */
+                "X-CSRF-Token"?: string | null;
+            };
+            path: {
+                /** @description Identifiant du serveur */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AssignSshKeys"];
+            };
+        };
+        responses: {
+            /** @description Cles enregistrees, ordre envoye (suivre `GET /api/servers/{id}/ops/{opId}`) */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreatedServerOp"];
+                };
+            };
+            /** @description `invalid_credentials`, `second_factor_required` ou `invalid_code` */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Pas proprietaire, ou jeton CSRF absent ou invalide */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Serveur introuvable */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `op_in_progress` (une action a la fois par serveur ; rien n'est enregistre), `agent_offline`, `agent_outdated`, `agent_busy`, `local_server`, `server_revoked`, `ops_signer_unavailable`, `second_factor_unavailable` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Corps invalide, `too_many_keys` (20 par serveur), `unknown_key` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Trop de tentatives de mot de passe */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     get_danger_zone: {
         parameters: {
             query?: never;
@@ -9982,6 +10207,160 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SetupStatus"];
                 };
+            };
+        };
+    };
+    list_ssh_keys: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cles */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SshKey"][];
+                };
+            };
+            /** @description Role insuffisant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    create_ssh_key: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Jeton CSRF de la session (obligatoire) */
+                "X-CSRF-Token"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewSshKey"];
+            };
+        };
+        responses: {
+            /** @description Cle ajoutee */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SshKey"];
+                };
+            };
+            /** @description `invalid_key` (format, options, type, taille RSA), `key_too_long` (plus de 1024 octets), `private_key` (cle privee collee par erreur, jamais recopiee) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Role insuffisant, ou jeton CSRF absent ou invalide */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `duplicate_key` (meme empreinte), `too_many_keys` (50 par instance) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Corps invalide ou nom refuse */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    delete_ssh_key: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Jeton CSRF de la session (obligatoire) */
+                "X-CSRF-Token"?: string | null;
+            };
+            path: {
+                /** @description Identifiant de la cle */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeleteSshKey"];
+            };
+        };
+        responses: {
+            /** @description Cle supprimee */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeletedSshKey"];
+                };
+            };
+            /** @description `invalid_credentials`, `second_factor_required` ou `invalid_code` */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Role insuffisant, ou jeton CSRF absent ou invalide */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Cle introuvable */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `second_factor_unavailable` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Corps invalide */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Trop de tentatives de mot de passe */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
