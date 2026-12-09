@@ -668,3 +668,15 @@ Chaque entrée indique l'agent qui l'a écrite.
     - 50 clés par instance (sous verrou consultatif), 20 par serveur.
   - **Transaction :** l'association et la ligne `sent` sont écrites dans la même transaction. L'ordre est signé et envoyé après le commit ; s'il ne part pas, l'ancienne association est restaurée.
   - **Déroulé :** une revue approuvée, puis une finition. Les deux commits ont été fusionnés en un seul parce que gitleaks scanne l'historique : le premier commit contenait des en-têtes factices de clé privée dans les tests.
+
+- 2026-12-09 (claude) — v0.2 T15 intégrée (9454327..8c49269, PR #17, CI entièrement verte). C'est la page Serveurs du panneau, avec une entrée de navigation vers `/servers`.
+  - **Liste des serveurs :**
+    - pour chaque serveur : état, adresse (« local » pour une adresse de boucle locale) et badge « agent à mettre à jour » ;
+    - les champs que l'agent déclare sont affichés en texte dans `<bdi>`, avec la mention « déclaré par l'agent ».
+  - **Ajout d'un serveur (propriétaire) :**
+    - étapes : nom, puis confirmation (step-up), puis commande à copier avec compte à rebours, puis sondage toutes les 2 s ;
+    - la fermeture demande confirmation tant que le jeton est valide ;
+    - le sondage continue pendant `connecting` au-delà de l'échéance, et s'arrête au plus tard à l'échéance + 605 s ;
+    - le jeton et le mot de passe restent dans l'état de la fenêtre : jamais de stockage, d'URL ni de cache de mutation.
+  - **Revues :** trois tours, dont une régression R1 (sondage arrêté pendant `connecting`) corrigée au tour 2.
+  - **CI :** l'orchestrateur a corrigé un test e2e `shell.spec.ts` qui attendait encore « Serveurs » désactivé.

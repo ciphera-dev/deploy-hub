@@ -364,3 +364,11 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - **M4** : le step-up est consommé avant le second contrôle, comme dans T13.
 - **M6** : `restore` duplique `ops::finish`.
 - **gitleaks** : il scanne tout l'historique d'une PR. Une chaîne factice qui ressemble à un secret doit être construite à l'exécution dès le premier commit, sinon il faut réécrire la branche.
+
+## 2026-12-09 — Suivis de v0.2 T15, non bloquants
+- **T16, lien vers le serveur :** remplacer le `RoutePath` forcé de « Voir le serveur » par `to="/servers/$serverId"` avec `params`.
+- **N1, focus :** à l'échéance, le focus n'est pas replacé. Ajouter `late` à `focusKey` et `data-autofocus` sur « Fermer la fenêtre ».
+- **N2, libellé périmé :** pendant au plus 5 s après l'échéance, « En attente du serveur » reste affiché au-dessus d'un corps vide.
+- **Tâche transverse :** borner la longueur du code du second facteur dans `useStepUp` (partagé avec Paramètres).
+- **Design system :** créer un jeton de thème `--warning` pour remplacer `--srv-warn`, défini localement sur `.r-modal`.
+- **Docs et vue d'ensemble :** `docs/operations/serveurs.md` n'existe pas encore (prévu en T17). `OverviewPage.tsx:261` affiche encore « Serveurs » comme « Disponible en v0.2 ».
