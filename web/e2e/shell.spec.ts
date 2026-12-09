@@ -43,12 +43,12 @@ test("Ctrl+B replie et deplie la sidebar", async ({ page }) => {
 
 test("une entree v0.2 est desactivee avec « Bientôt » et son infobulle", async ({ page }) => {
   await page.goto("/");
-  const servers = nav(page).getByRole("link", { name: /Serveurs/ });
-  await expect(servers).toHaveAttribute("aria-disabled", "true");
-  await expect(servers).toContainText("Bientôt");
-  await servers.hover();
+  const containers = nav(page).getByRole("link", { name: /Conteneurs/ });
+  await expect(containers).toHaveAttribute("aria-disabled", "true");
+  await expect(containers).toContainText("Bientôt");
+  await containers.hover();
   await expect(page.getByRole("tooltip").getByText("Disponible en v0.2")).toBeVisible();
-  await servers.click({ force: true });
+  await containers.click({ force: true });
   await expect(page).toHaveURL(/\/$/);
 });
 
