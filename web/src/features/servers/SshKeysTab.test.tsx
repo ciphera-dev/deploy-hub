@@ -209,7 +209,7 @@ it("dépôt refusé : serveur désynchronisé, redépôt proposé au propriétai
   mount(`/servers/${DRAINING_ID}`);
   const keys = await screen.findByRole("region", { name: "Clés SSH du serveur" });
   expect(await within(keys).findByRole("checkbox", { name: "Portable de Lina" })).toBeChecked();
-  expect(within(keys).getByText("refusé par la politique du serveur", { exact: false })).toBeInTheDocument();
+  expect(within(keys).getByText("refusé par le serveur", { exact: false })).toBeInTheDocument();
   expect(within(keys).getAllByText(/désynchronisé/).length).toBeGreaterThan(0);
   expect(within(keys).getByText(/à resynchroniser/)).toBeInTheDocument();
   // Clés cochées : celles enregistrées pour ce serveur.

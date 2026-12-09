@@ -47,7 +47,8 @@ export const OP_KIND_LABEL: Record<ServerOpKind, string> = {
 };
 
 /**
- * Issue d'une action, telle que le panneau la connaît. `refused` vient de la politique du nœud,
+ * Issue d'une action, telle que le panneau la connaît. `refused` vient de l'assistant root du nœud
+ * (politique du serveur, système non pris en charge, clé refusée : le motif est dans `detail`),
  * `no_reply` du délai dépassé côté panneau ; pour `renew_cert`, `done` veut dire que le
  * renouvellement a été demandé (le panneau ne voit pas l'installation du certificat).
  */
@@ -58,7 +59,7 @@ export function opOutcome(op: Pick<ServerOperation, "kind" | "status">): string 
     case "done":
       return op.kind === "renew_cert" ? "renouvellement demandé" : "terminé";
     case "refused":
-      return "refusé par la politique du serveur";
+      return "refusé par le serveur";
     case "failed":
       return "échoué";
     case "no_reply":

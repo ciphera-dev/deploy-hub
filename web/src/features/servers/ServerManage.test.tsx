@@ -100,7 +100,8 @@ it("une action sans réponse est affichée comme telle", async () => {
   expect(reboot).toHaveTextContent("Redémarrage");
   expect(reboot).toHaveTextContent("sans réponse");
   expect(reboot).not.toHaveTextContent("rapporté par le serveur");
-  expect(update).toHaveTextContent("refusé par la politique du serveur");
+  expect(update).toHaveTextContent("refusé par le serveur");
+  expect(update).not.toHaveTextContent("politique du serveur");
   expect(update).toHaveTextContent("rapporté par le serveur");
   // Motif du serveur : texte isolé.
   expect(within(update!).getByText("Mises à jour du système désactivées sur ce nœud.").tagName).toBe("BDI");
