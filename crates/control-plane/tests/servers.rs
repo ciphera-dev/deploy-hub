@@ -389,6 +389,27 @@ async fn announced_ip_must_be_ipv4_and_covered_by_the_link() {
     }
 }
 
+/// Sans cle de signature des ordres, un serveur enrole n'aurait pas la cle
+/// publique des ordres (`ops_public_key` absent) : toute action root y
+/// serait refusee jusqu'a un nouvel enrolement. Le jeton est donc refuse
+/// avant d'etre cree (409 explicite, aucun essai de step-up consomme).
+#[tokio::test]
+async fn refused_without_ops_signing_key() {
+    let mut inst = instance().await;
+    let owner = login(&inst.state, "owner").await;
+    let signer = inst.state.ops_signer.take();
+    let r = create(&inst.state, &owner, "web-1").await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.code(), "ops_signer_unavailable");
+    assert_eq!(
+        count(&inst.state, "SELECT count(*) FROM join_tokens").await,
+        0
+    );
+    inst.state.ops_signer = signer;
+    let r = create(&inst.state, &owner, "web-1").await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+}
+
 #[tokio::test]
 async fn created_while_direct_access_is_closed() {
     let inst = instance().await;

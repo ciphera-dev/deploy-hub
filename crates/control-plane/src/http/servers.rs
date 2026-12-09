@@ -31,7 +31,7 @@
 //!   jeton a usage unique valable 1 h (`agents::enroll`). Ordre : role
 //!   (proprietaire), corps et nom (422), lien agent et IP publique (409
 //!   `link_not_reachable`, `public_ip_unknown`, `public_ip_not_ipv4`,
-//!   `link_family_mismatch`),
+//!   `link_family_mismatch`), cle des ordres (409 `ops_signer_unavailable`),
 //!   epingle du panneau, controles en base sans verrou (409 `name_taken`,
 //!   `too_many_pending`), puis step-up (mot de passe, plus le code du second
 //!   facteur si le compte en a un ; echec audite
@@ -56,7 +56,7 @@
 //! - `GET /api/servers/{id}/ops` (`Servers` lecture) : 50 dernieres
 //!   actions ; `GET /api/servers/{id}/ops/{opId}` : une action
 //!   (`Cache-Control: no-store`), avec le mot de passe root une seule fois
-//!   pour le compte qui l'a demande (lecture auditee
+//!   pour le compte qui l'a demande, s'il est encore proprietaire (lecture auditee
 //!   `server.op.root_password.read`, sans le secret). Issues marquees
 //!   `reported_by_server` : rapportees par l'agent, non authentifiees.
 
@@ -719,7 +719,12 @@ async fn get_op(
         // Une seule fois, au seul compte qui l'a demande ; efface ensuite.
         // Lecture auditee (sans le secret) avant d'etre rendue ; audit
         // impossible : le mot de passe est remis en garde, pas rendu.
-        if let Some(password) = state.root_passwords.take(op_id, auth.user.id) {
+        // Role relu a chaque requete : un demandeur qui n'est plus
+        // proprietaire ne le recoit pas (et ne le consomme pas).
+        let password = (auth.role == Role::Owner)
+            .then(|| state.root_passwords.take(op_id, auth.user.id))
+            .flatten();
+        if let Some(password) = password {
             let audited = ops::audit(
                 &state.db,
                 auth.user.id,
@@ -782,6 +787,11 @@ async fn create(
     let name = enroll::clean_server_name(&input.name)
         .map_err(|e: NameError| ApiError::new(422, "validation_failed", e.explanation()))?;
     let public_ip = enroll::check_link(&state.cfg).map_err(link_refused)?;
+    // Sans cle des ordres, l'enrolement ne rendrait pas `ops_public_key` :
+    // le serveur refuserait toute action jusqu'a un nouvel enrolement.
+    if state.ops_signer.is_none() {
+        return Err(op_error(OpError::SignerUnavailable));
+    }
     let pin = enroll::panel_pin(&state.cfg.config_dir)
         .map_err(|e| internal("certificat du panneau", e))?;
     // Controles d'abord, sur une connexion rendue avant le step-up : une

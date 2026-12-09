@@ -398,6 +398,49 @@ async fn root_password_is_shown_once_to_the_requester_only() {
     assert!(!r.raw.contains(secret));
 }
 
+/// Le role est reverifie a la lecture (revue T17, suivi M2 de T13) : un
+/// demandeur qui n'est plus proprietaire ne recoit pas le mot de passe, et
+/// sa lecture ne le consomme pas.
+#[tokio::test]
+async fn root_password_needs_the_owner_role_at_reading() {
+    let (state, _pg) = common::state().await;
+    let _stop = tracker(&state);
+    let (owner, owner_id) = login_with_id(&state, "owner").await;
+    let sid = node(&state).await;
+    let mut rx = state.agents.attach_channel(sid);
+    let op = op_id(&start(&state, &owner, sid, op_body("reset_root_password")).await);
+    received(&state, &mut rx, sid);
+    let secret = format!("racine-{}", Uuid::new_v4().simple());
+    state.agents.publish(
+        sid,
+        AgentToControl::ServerOpResult {
+            op_id: op,
+            outcome: ServerOpOutcome::RootPassword(Zeroizing::new(secret.clone())),
+        },
+    );
+    // Attente par un autre compte : la lecture du demandeur consommerait.
+    let admin = login(&state, "admin").await;
+    settled(&state, &admin, sid, op).await;
+    let set_role = |role: &'static str| {
+        let db = state.db.clone();
+        async move {
+            sqlx::query("UPDATE users SET role = $2 WHERE id = $1")
+                .bind(owner_id)
+                .bind(role)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+    };
+    set_role("admin").await;
+    let demoted = view(&state, &owner, sid, op).await;
+    assert!(demoted["root_password"].is_null(), "role reverifie");
+    assert_eq!(reads(&state, op).await, 0, "rien lu, rien audite");
+    set_role("owner").await;
+    assert_eq!(view(&state, &owner, sid, op).await["root_password"], secret);
+    assert_eq!(reads(&state, op).await, 1);
+}
+
 /// Lectures auditees du mot de passe root de l'action `op`.
 async fn reads(state: &AppState, op: Uuid) -> i64 {
     sqlx::query_scalar(
