@@ -52,8 +52,8 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::agents::certs::PANEL_CRT;
-use crate::agents::signer;
 use crate::agents::transport::{LINK_CRT, TrustedCas};
+use crate::agents::{servers, signer};
 use crate::auth::session::hash_token;
 use crate::state::AppState;
 
@@ -814,7 +814,18 @@ async fn audit(
 /// ligne `servers` d'un certificat emis y est creee avant qu'il soit servi
 /// (jamais de 200 sans ligne `servers`), et une erreur avant la validation
 /// annule la consommation du jeton.
-pub async fn enroll(state: &AppState, token: &str, csr_pem: &str) -> Result<Enrolled, EnrollError> {
+///
+/// `observed` : adresse du client (`ClientIp`). Si c'est une IPv4 publique
+/// ([`servers::suggested_public_ip`]), elle devient l'IP publique proposee
+/// du serveur (`servers.public_ipv4`, encore vide seulement) quand le
+/// certificat est servi, que la ligne `servers` vienne de ce sondage ou de
+/// la releve.
+pub async fn enroll(
+    state: &AppState,
+    token: &str,
+    csr_pem: &str,
+    observed: IpAddr,
+) -> Result<Enrolled, EnrollError> {
     let hash = hash_token(token);
     let spki = pki::csr_public_key(csr_pem).map_err(|_| EnrollError::InvalidCsr)?;
     let key = pki::fingerprint_sha256(&spki);
@@ -877,6 +888,9 @@ pub async fn enroll(state: &AppState, token: &str, csr_pem: &str) -> Result<Enro
             )
             .await?
         };
+        if registration != Registration::Failed {
+            suggest_public_ipv4(&mut tx, claimed.server_id, observed).await?;
+        }
         tx.commit().await?;
         // Certificat servi seulement avec sa ligne `servers` (creee ici ou
         // deja la) et apres verification (CA, identifiant, cle).
@@ -913,6 +927,26 @@ pub async fn enroll(state: &AppState, token: &str, csr_pem: &str) -> Result<Enro
         tracing::info!(server_id = %claimed.server_id, "enrolement : demande deposee au signataire");
     }
     Ok(Enrolled::Pending)
+}
+
+/// IP publique proposee a l'enrolement : `observed` si c'est une IPv4
+/// unicast globale, ecrite seulement si le serveur n'en a pas encore (une
+/// adresse deja connue n'est jamais remplacee par celle du lien, qui peut
+/// etre celle d'un NAT).
+async fn suggest_public_ipv4(
+    conn: &mut PgConnection,
+    server: ServerId,
+    observed: IpAddr,
+) -> sqlx::Result<()> {
+    let Some(IpAddr::V4(v4)) = servers::suggested_public_ip(observed) else {
+        return Ok(());
+    };
+    sqlx::query("UPDATE servers SET public_ipv4 = $2::inet WHERE id = $1 AND public_ipv4 IS NULL")
+        .bind(server)
+        .bind(v4.to_string())
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 /// Issue de l'enregistrement d'un serveur enrole.

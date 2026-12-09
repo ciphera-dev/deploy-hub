@@ -109,13 +109,22 @@ pub async fn create(
         .execute(&mut *conn)
         .await?;
     }
+    // Production placee des sa creation (v0.2, tranche 2) : serveur local,
+    // sinon le plus ancien serveur placable ; aucun : placee au premier
+    // deploiement (`environments::placed_server`).
+    let server = crate::domain::environments::default_server(&mut *conn).await?;
     let env_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO environments (id, project_id, name) VALUES ($1, $2, $3)")
-        .bind(env_id)
-        .bind(id)
-        .bind(PRODUCTION)
-        .execute(&mut *conn)
-        .await?;
+    sqlx::query(
+        "INSERT INTO environments (id, project_id, name, server_id, created_by) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(env_id)
+    .bind(id)
+    .bind(PRODUCTION)
+    .bind(server)
+    .bind(created_by)
+    .execute(&mut *conn)
+    .await?;
     sqlx::query("INSERT INTO services (id, environment_id, name) VALUES ($1, $2, $3)")
         .bind(Uuid::new_v4())
         .bind(env_id)

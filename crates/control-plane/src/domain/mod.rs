@@ -3,6 +3,7 @@
 pub mod build_args;
 pub mod deployments;
 pub mod domains;
+pub mod environments;
 pub mod logs;
 pub mod metrics;
 pub mod monitoring;

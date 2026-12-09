@@ -1154,6 +1154,9 @@ async fn start_agent_link(
                 .display()
         ),
     }
+    // IP publiques du serveur local : celles de la configuration (DNS des
+    // domaines places sur ce serveur).
+    agents::servers::sync_local_public_ips(db, cfg).await?;
     let tls = match agents::transport::LinkTls::load(&cfg.config_dir) {
         Ok(tls) => tls,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

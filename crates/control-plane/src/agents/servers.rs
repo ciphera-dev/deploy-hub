@@ -4,13 +4,14 @@
 //! `ciphera admin`.
 
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
 use proto::NodeInfo;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 use serde_json::json;
+use shared::config::Config;
 use shared::ids::ServerId;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -361,6 +362,76 @@ pub async fn record_connection(
     .execute(db)
     .await?;
     Ok(())
+}
+
+/// IP publiques du serveur `server` (adresses que le DNS de ses domaines
+/// doit viser) ; `(None, None)` pour un serveur inconnu.
+pub async fn public_ips(
+    conn: &mut PgConnection,
+    server: Uuid,
+) -> sqlx::Result<(Option<Ipv4Addr>, Option<Ipv6Addr>)> {
+    let row: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT host(public_ipv4), host(public_ipv6) FROM servers WHERE id = $1")
+            .bind(server)
+            .fetch_optional(conn)
+            .await?;
+    let Some((v4, v6)) = row else {
+        return Ok((None, None));
+    };
+    let bad = |e: std::net::AddrParseError| sqlx::Error::Decode(Box::new(e));
+    Ok((
+        v4.map(|a| a.parse::<Ipv4Addr>()).transpose().map_err(bad)?,
+        v6.map(|a| a.parse::<Ipv6Addr>()).transpose().map_err(bad)?,
+    ))
+}
+
+/// IP publiques du serveur local recopiees de la configuration
+/// (`Config::node_ips`, `CIPHERA_PUBLIC_IP` et `CIPHERA_PUBLIC_IP6`) : au
+/// demarrage, apres l'enregistrement du serveur local. Une adresse absente
+/// de la configuration est effacee.
+pub async fn sync_local_public_ips(db: &PgPool, cfg: &Config) -> sqlx::Result<()> {
+    let (v4, v6) = cfg.node_ips();
+    let v4 = v4.map(|ip| ip.to_canonical()).filter(IpAddr::is_ipv4);
+    let v6 = v6.filter(IpAddr::is_ipv6);
+    sqlx::query(
+        "UPDATE servers SET public_ipv4 = $1::inet, public_ipv6 = $2::inet \
+         WHERE kind = 'local' \
+           AND (public_ipv4 IS DISTINCT FROM $1::inet OR public_ipv6 IS DISTINCT FROM $2::inet)",
+    )
+    .bind(v4.map(|ip| ip.to_string()))
+    .bind(v6.map(|ip| ip.to_string()))
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Adresse vue sur le lien proposee comme IP publique d'un serveur :
+/// unicast globale seulement (ni privee, ni CGNAT `100.64.0.0/10`, ni
+/// boucle locale, lien local, multidiffusion, diffusion, plages reservees ;
+/// en IPv6, `2000::/3` seulement). Une IPv4 vue en `::ffff:a.b.c.d` est
+/// rendue sous sa forme IPv4. Derriere un NAT, l'adresse du lien n'est pas
+/// celle que le DNS doit viser : un administrateur la corrige.
+pub fn suggested_public_ip(observed: IpAddr) -> Option<IpAddr> {
+    match observed.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            let reserved = v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                // 0.0.0.0/8, CGNAT 100.64.0.0/10, IETF 192.0.0.0/24,
+                // bancs d'essai 198.18.0.0/15, reserve 240.0.0.0/4.
+                || a == 0
+                || (a == 100 && (b & 0xc0) == 64)
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (b & 0xfe) == 18)
+                || a >= 240;
+            (!reserved).then_some(IpAddr::V4(v4))
+        }
+        IpAddr::V6(v6) => ((v6.segments()[0] & 0xe000) == 0x2000).then_some(IpAddr::V6(v6)),
+    }
 }
 
 /// Fin de la connexion de `id` : `last_seen_at` mis a jour.

@@ -121,7 +121,7 @@ async fn enroll_agent(
             Err(e) => return internal("enrolement d'un agent", e).into_response(),
         }
     }
-    let outcome = enroll::enroll(&state, &input.token, &input.csr_pem).await;
+    let outcome = enroll::enroll(&state, &input.token, &input.csr_pem, ip).await;
     if matches!(outcome, Err(EnrollError::Refused | EnrollError::InvalidCsr)) {
         limits.enroll_failed();
     }

@@ -1304,3 +1304,53 @@ async fn enroll_listener_serves_only_the_enroll_route() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
+
+/// IP publique proposee a l'enrolement (v0.2, tranche 2) : l'IPv4 publique
+/// vue sur la requete qui rend le certificat, que la ligne `servers` vienne
+/// du sondage ou de la releve ; jamais une adresse privee.
+async fn public_ipv4(inst: &Inst, server: ServerId) -> Option<String> {
+    sqlx::query_scalar("SELECT host(public_ipv4) FROM servers WHERE id = $1")
+        .bind(server)
+        .fetch_one(&inst.state.db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn enrollment_suggests_the_observed_public_ipv4() {
+    let inst = instance().await;
+    // Ligne creee par le sondage.
+    let t = inst.token("web-1").await;
+    let (_, csr1) = csr();
+    enrolled(&inst, &t, &csr1).await;
+    assert_eq!(
+        public_ipv4(&inst, t.server).await.as_deref(),
+        Some("198.51.100.20")
+    );
+    // Ligne creee par la releve, avant le sondage qui rend le certificat.
+    let t = inst.token("web-2").await;
+    let (_, csr2) = csr();
+    assert_eq!(inst.post(&t.token, &csr2).await.status, 202);
+    assert_eq!(inst.sign().await.signed.len(), 1);
+    assert_eq!(enroll::collect_enrollments(&inst.state).await.unwrap(), 1);
+    assert_eq!(public_ipv4(&inst, t.server).await, None);
+    let r = inst.post_from("198.51.100.21:40000", &t.token, &csr2).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(
+        public_ipv4(&inst, t.server).await.as_deref(),
+        Some("198.51.100.21")
+    );
+    // Adresse privee : rien de propose.
+    let t = inst.token("web-3").await;
+    let (_, csr3) = csr();
+    assert_eq!(
+        inst.post_from("10.0.0.5:40000", &t.token, &csr3)
+            .await
+            .status,
+        202
+    );
+    assert_eq!(inst.sign().await.signed.len(), 1);
+    let r = inst.post_from("10.0.0.5:40000", &t.token, &csr3).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(public_ipv4(&inst, t.server).await, None);
+}
