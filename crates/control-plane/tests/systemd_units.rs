@@ -80,6 +80,33 @@ fn proxy_is_hardened_and_may_only_bind_low_ports() {
     assert_eq!(values(&text, "PrivateIPC"), vec!["yes"]);
 }
 
+/// Surcharge du proxy d'un noeud (`install.sh` en mode noeud et l'updater
+/// du noeud la posent en `ciphera-proxy.service.d/10-node.conf`) : une seule
+/// directive, qui coupe la redirection des hotes IP vers l'acces direct du
+/// panneau (absent d'un noeud) ; rien d'autre du service n'est change. Le
+/// service lui-meme garde le defaut (`on`, plan de controle).
+#[test]
+fn node_proxy_dropin_sets_redirect_off() {
+    let text = unit("ciphera-proxy-node.conf");
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with(';'))
+        .collect();
+    assert_eq!(
+        lines,
+        vec!["[Service]", "Environment=CIPHERA_PROXY_PANEL_REDIRECT=off"],
+        "{text}"
+    );
+    let service = unit("ciphera-proxy.service");
+    assert!(
+        !values(&service, "Environment")
+            .iter()
+            .any(|e| e.contains("CIPHERA_PROXY_PANEL_REDIRECT")),
+        "le plan de controle garde la redirection par defaut"
+    );
+}
+
 #[test]
 fn proxy_control_socket_is_created_by_systemd_for_the_agent_only() {
     let socket = unit("ciphera-proxy.socket");

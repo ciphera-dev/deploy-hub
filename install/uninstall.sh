@@ -26,6 +26,10 @@ BINARIES='ciphera ciphera-agent ciphera-proxy ciphera-cli'
 UNITS='ciphera-nodeop.path ciphera-nodeop.service ciphera-certsign.path ciphera-certsign.service ciphera-egress-check.timer ciphera-egress-check.service ciphera-updater.path ciphera-updater.service ciphera-updater-recover.service ciphera-agent.service ciphera-proxy.service ciphera-proxy.socket ciphera.service'
 USERS='ciphera ciphera-proxy ciphera-agent ciphera-postgres ciphera-build'
 TMPFILES_DEST=/etc/tmpfiles.d/ciphera.conf
+# Surcharge du proxy d'un noeud (install.sh, ciphera-cli updater) ; le
+# dossier n'est retire que vide (surcharges de l'administrateur gardees).
+PROXY_DROPIN_DIR=$UNIT_DIR/ciphera-proxy.service.d
+PROXY_DROPIN_DEST=$PROXY_DROPIN_DIR/10-node.conf
 # Marqueur root d'un serveur distant (install.sh --join) et identite de
 # son agent.
 NODE_ROLE_FILE=/etc/ciphera-updater/role
@@ -183,6 +187,8 @@ main() {
 		systemctl disable --now "$u" >/dev/null 2>&1 || true
 		rm -f "$UNIT_DIR/$u"
 	done
+	rm -f "$PROXY_DROPIN_DEST"
+	rmdir "$PROXY_DROPIN_DIR" 2>/dev/null || true
 	systemctl daemon-reload
 	for b in $BINARIES; do
 		rm -f "$BIN_DIR/$b"

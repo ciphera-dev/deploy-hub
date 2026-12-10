@@ -74,6 +74,14 @@ NODE_BINARIES='ciphera-agent ciphera-proxy ciphera-cli'
 NODE_UNITS='ciphera-proxy.socket ciphera-proxy.service ciphera-agent.service ciphera-updater.service ciphera-updater.path ciphera-updater-recover.service ciphera-egress-check.service ciphera-egress-check.timer ciphera-nodeop.service ciphera-nodeop.path'
 NODE_TMPFILES=ciphera-node.tmpfiles.conf
 NODE_USERS='ciphera-proxy ciphera-agent ciphera-build'
+# Surcharge du proxy d'un noeud (root 0644) : pas de panneau sur un noeud,
+# donc aucune redirection des hotes IP vers l'acces direct
+# (CIPHERA_PROXY_PANEL_REDIRECT=off). Installee en mode noeud seulement
+# (select_mode), remplacee par ciphera-cli updater, retiree par uninstall.sh.
+NODE_PROXY_DROPIN=ciphera-proxy-node.conf
+PROXY_DROPIN_DIR=$UNIT_DIR/ciphera-proxy.service.d
+PROXY_DROPIN_DEST=$PROXY_DROPIN_DIR/10-node.conf
+PROXY_DROPIN=
 # Identite de l'agent (cle, certificat, CA, agent.env ecrits par
 # `ciphera-agent join`) et son compte.
 AGENT_DIR=/etc/ciphera-agent
@@ -886,7 +894,7 @@ download_and_verify() {
 	for f in $BINARIES; do
 		regular_file "$pkg_dir/bin/$f" || die "archive incomplete ($f) : rien n'est installe"
 	done
-	for f in $UNITS $TMPFILES; do
+	for f in $UNITS $TMPFILES $PROXY_DROPIN; do
 		regular_file "$pkg_dir/systemd/$f" || die "archive incomplete ($f) : rien n'est installe"
 	done
 	for f in $APPARMOR_PROFILE $APPARMOR_PROFILE_ABI3; do
@@ -1069,6 +1077,11 @@ install_files() {
 	done >"$SHARE_DIR/.units.list.new"
 	chmod 0644 "$SHARE_DIR/.units.list.new"
 	mv -f "$SHARE_DIR/.units.list.new" "$SHARE_DIR/units.list"
+	if [ -n "$PROXY_DROPIN" ]; then
+		install -d -m 0755 -o root -g root "$PROXY_DROPIN_DIR"
+		install -m 0644 -o root -g root "$pkg_dir/systemd/$PROXY_DROPIN" "$PROXY_DROPIN_DIR/.10-node.conf.new"
+		mv -f "$PROXY_DROPIN_DIR/.10-node.conf.new" "$PROXY_DROPIN_DEST"
+	fi
 	install -m 0644 -o root -g root "$pkg_dir/systemd/$TMPFILES" "$TMPFILES_DEST"
 	systemd-tmpfiles --create "$TMPFILES_DEST" || die "creation des dossiers de sockets impossible"
 	write_updater_config
@@ -1452,6 +1465,7 @@ select_mode() {
 		UNITS=$NODE_UNITS
 		TMPFILES=$NODE_TMPFILES
 		USERS=$NODE_USERS
+		PROXY_DROPIN=$NODE_PROXY_DROPIN
 	fi
 }
 

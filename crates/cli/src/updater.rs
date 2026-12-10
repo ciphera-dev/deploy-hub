@@ -139,6 +139,13 @@ pub const NODE_REQUIRED_UNITS: [&str; 5] = [
 /// Dossiers des sockets d'un serveur distant (sans PostgreSQL ni compte du
 /// plan de controle), installes sous le meme nom que [`TMPFILES`].
 pub const NODE_TMPFILES: &str = "ciphera-node.tmpfiles.conf";
+/// Surcharge du proxy d'un serveur distant (`systemd/` de l'archive) : coupe
+/// la redirection des hotes IP vers l'acces direct du panneau, absent d'un
+/// noeud (`CIPHERA_PROXY_PANEL_REDIRECT=off`). Jamais une unite du registre.
+pub const NODE_PROXY_DROPIN: &str = "ciphera-proxy-node.conf";
+/// Destination de [`NODE_PROXY_DROPIN`] sous [`Paths::unit_dir`] (comme
+/// `install.sh`), root 0644.
+pub const NODE_PROXY_DROPIN_DEST: &str = "ciphera-proxy.service.d/10-node.conf";
 
 /// Role de la machine, lu dans le marqueur root [`Paths::role`] (pose par
 /// `install.sh --join`), jamais dans `agent.env`, que le compte de l'agent
@@ -174,6 +181,15 @@ impl Role {
         match self {
             Role::Control => TMPFILES,
             Role::Node => NODE_TMPFILES,
+        }
+    }
+
+    /// Surcharges systemd exigees dans l'archive et installees pour ce role :
+    /// (fichier de `systemd/`, destination sous [`Paths::unit_dir`]).
+    pub fn dropins(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Role::Control => &[],
+            Role::Node => &[(NODE_PROXY_DROPIN, NODE_PROXY_DROPIN_DEST)],
         }
     }
 
@@ -2144,6 +2160,15 @@ fn plan(
         paths.tmpfiles.clone(),
         0o644,
     ));
+    // Surcharges du role (noeud : proxy sans redirection vers le panneau),
+    // remplacees a chaque mise a jour et remises par le retour arriere.
+    plan.extend(role.dropins().iter().map(|(src, dest)| {
+        file(
+            staged.pkg.join("systemd").join(src),
+            paths.unit_dir.join(dest),
+            0o644,
+        )
+    }));
     // Profil AppArmor remplace seulement s'il est installe (AppArmor actif,
     // voir install.sh), par la variante du parser de la machine.
     if let Some(src) = apparmor {

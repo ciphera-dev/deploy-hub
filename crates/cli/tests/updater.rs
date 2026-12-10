@@ -153,7 +153,11 @@ fn publish_with(
             updater::UNITS
                 .iter()
                 .chain(&updater::NODE_ONLY_UNITS)
-                .chain(&[updater::TMPFILES, updater::NODE_TMPFILES])
+                .chain(&[
+                    updater::TMPFILES,
+                    updater::NODE_TMPFILES,
+                    updater::NODE_PROXY_DROPIN,
+                ])
                 .filter(|u| !skip.contains(u))
                 .map(|u| {
             let mut unit = format!("# {u} {version}");
@@ -826,6 +830,11 @@ fn node_mock(env: &Env) -> Mock {
     }
 }
 
+/// Surcharge du proxy du noeud (`ciphera-proxy.service.d/10-node.conf`).
+fn proxy_dropin(env: &Env) -> std::path::PathBuf {
+    env.paths.unit_dir.join(updater::NODE_PROXY_DROPIN_DEST)
+}
+
 /// Binaires du noeud en `version`, et toujours sans `ciphera`.
 fn assert_node_binaries(env: &Env, version: &str) {
     for b in updater::NODE_BINARIES {
@@ -882,6 +891,26 @@ fn node_update_installs_only_node_files() {
         std::fs::read_to_string(&env.paths.tmpfiles).unwrap(),
         "# ciphera-node.tmpfiles.conf v0.2.0"
     );
+    // Proxy du noeud sans redirection vers le panneau : surcharge posee
+    // (root 0644), jamais comptee comme une unite.
+    assert_eq!(
+        std::fs::read_to_string(proxy_dropin(&env)).unwrap(),
+        format!("# {} v0.2.0", updater::NODE_PROXY_DROPIN)
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(proxy_dropin(&env))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o644);
+    }
+    let list = std::fs::read_to_string(env.paths.share_dir.join("units.list")).unwrap();
+    assert!(
+        !list.contains(updater::NODE_PROXY_DROPIN),
+        "surcharge au registre des unites : {list}"
+    );
     let events = sys.events();
     for absent in ["pg_dump", "health", "restart", "stop", "restore_db"] {
         assert!(!events.iter().any(|e| e == absent), "{absent} : {events:?}");
@@ -916,6 +945,10 @@ fn control_plane_never_installs_node_units() {
         std::fs::read_to_string(&env.paths.tmpfiles).unwrap(),
         "# ciphera.tmpfiles.conf v0.2.0"
     );
+    assert!(
+        !proxy_dropin(&env).exists(),
+        "redirection du panneau coupee sur le plan de controle"
+    );
     assert_eq!(env.bin("ciphera"), binary("ciphera", v("v0.2.0")));
 }
 
@@ -939,10 +972,63 @@ fn unstable_node_services_roll_back() {
         std::fs::read_to_string(&env.paths.tmpfiles).unwrap(),
         "# ciphera-node.tmpfiles.conf v0.1.0"
     );
+    assert!(!proxy_dropin(&env).exists(), "surcharge de v0.2.0 gardee");
     assert_no_control_plane_unit(&env, &sys);
     assert_eq!(sys.count("restart_node"), 2, "{:?}", sys.events());
     assert_eq!(sys.count("restore_db"), 0);
     assert!(!env.journal().exists());
+}
+
+/// Serveur distant : la surcharge du proxy deja posee (par `install.sh`) est
+/// remplacee par celle de l'archive, et remise telle quelle par un retour
+/// arriere.
+#[test]
+fn node_update_keeps_the_proxy_dropin() {
+    for settled in [true, false] {
+        let env = node_env();
+        let dropin = proxy_dropin(&env);
+        std::fs::create_dir_all(dropin.parent().unwrap()).unwrap();
+        std::fs::write(&dropin, "# 10-node.conf v0.1.0").unwrap();
+        let sys = Mock {
+            unsettled: (!settled).then(|| "ciphera-proxy.service instable".into()),
+            ..node_mock(&env)
+        };
+        let r = updater::run(manual("v0.2.0"), &sys, &env.paths, &env.sources);
+        let want = if settled {
+            assert!(matches!(r, Ok(Outcome::Updated { .. })), "{r:?}");
+            format!("# {} v0.2.0", updater::NODE_PROXY_DROPIN)
+        } else {
+            assert!(matches!(&r, Err(UpdateError::RolledBack(_))), "{r:?}");
+            "# 10-node.conf v0.1.0".to_string()
+        };
+        assert_eq!(std::fs::read_to_string(&dropin).unwrap(), want);
+    }
+}
+
+/// Serveur distant : une archive sans la surcharge du proxy est refusee
+/// avant tout changement (le proxy du noeud renverrait vers un panneau
+/// absent).
+#[test]
+fn node_archive_without_proxy_dropin_is_refused() {
+    let mut env = node_env();
+    let k = keys();
+    env.sources.pubkeys = vec![k.pk.to_base64()];
+    publish_with(
+        &mut env.files,
+        &k,
+        v("v0.2.0"),
+        &[],
+        &[updater::NODE_PROXY_DROPIN],
+    );
+    let sys = node_mock(&env);
+    let r = updater::run(manual("v0.2.0"), &sys, &env.paths, &env.sources);
+    assert!(
+        format!("{r:?}").contains(&format!("systemd/{}", updater::NODE_PROXY_DROPIN)),
+        "{r:?}"
+    );
+    assert_node_binaries(&env, "v0.1.0");
+    assert_eq!(env.installed(), "v0.1.0");
+    assert!(!proxy_dropin(&env).exists());
 }
 
 /// Serveur distant : une mise a jour interrompue est reprise (au demarrage

@@ -11,6 +11,10 @@
 //!   direct (comme les hotes IP) tant que le domaine du panneau n'est pas
 //!   confirme ; ensuite, 404 sans nom ;
 //! - `CIPHERA_PANEL_PORT` : port HTTPS du panneau (defaut 8443) ;
+//! - `CIPHERA_PROXY_PANEL_REDIRECT` : `on` (defaut, plan de controle) ou
+//!   `off` (noeud, pose par `ciphera-proxy.service.d/10-node.conf`) : sans
+//!   redirection, un hote IP sans route recoit le 404 sobre ; toute autre
+//!   valeur arrete le demarrage ;
 //! - `CIPHERA_PROXY_STATE_DIR` : dossier d'etat (certificats chiffres, compte
 //!   ACME, identite age `age.key` en 0600) ; defaut `STATE_DIRECTORY` de
 //!   systemd, sinon `/var/lib/ciphera-proxy` ;
@@ -55,7 +59,7 @@ mod unix {
     use ciphera_proxy::acme::{self, AcmeConfig, AcmeIssuer, CertStore, Challenges};
     use ciphera_proxy::conn_limit::ConnLimits;
     use ciphera_proxy::control;
-    use ciphera_proxy::forward::{ProxyConfig, TlsAssets};
+    use ciphera_proxy::forward::{ProxyConfig, TlsAssets, parse_panel_redirect};
     use ciphera_proxy::routes::{RouteTable, parse_host};
 
     const DEFAULT_HTTP: &str = "0.0.0.0:80,[::]:80";
@@ -127,6 +131,7 @@ mod unix {
             https: addresses("CIPHERA_PROXY_HTTPS", DEFAULT_HTTPS),
             panel_host,
             panel_port,
+            panel_redirect: parse_panel_redirect(env("CIPHERA_PROXY_PANEL_REDIRECT").as_deref())?,
             threads,
             limits: ConnLimits::default(),
             io: Default::default(),
@@ -193,10 +198,11 @@ mod unix {
             }
         };
         tracing::info!(
-            "ecoute HTTP {:?}, HTTPS {:?}, panneau sur le port {}",
+            "ecoute HTTP {:?}, HTTPS {:?}, panneau sur le port {} (redirection des hotes IP : {})",
             cfg.http,
             cfg.https,
-            cfg.panel_port
+            cfg.panel_port,
+            if cfg.panel_redirect { "on" } else { "off" }
         );
         let table = Arc::new(RouteTable::new());
         ciphera_proxy::build_server(

@@ -16,7 +16,7 @@ use shared::update::Version;
 
 use super::{
     APPARMOR_PROFILE, APPARMOR_PROFILE_ABI3, ARCHIVE_LIMIT, BINARIES, Limit, METADATA_LIMIT,
-    NODE_TMPFILES, Role, Sources, System, TMPFILES, is_unit_name,
+    NODE_PROXY_DROPIN, NODE_TMPFILES, Role, Sources, System, TMPFILES, is_unit_name,
 };
 
 /// Nombre maximal d'unites systemd dans une archive.
@@ -295,7 +295,9 @@ fn wanted_release_file(rel: &str) -> bool {
     match rel.split_once('/') {
         None => rel == "tools.manifest" || rel == "migration",
         Some(("bin", b)) => BINARIES.contains(&b),
-        Some(("systemd", u)) => is_unit_name(u) || u == TMPFILES || u == NODE_TMPFILES,
+        Some(("systemd", u)) => {
+            is_unit_name(u) || u == TMPFILES || u == NODE_TMPFILES || u == NODE_PROXY_DROPIN
+        }
         Some(("apparmor", a)) => a == APPARMOR_PROFILE || a == APPARMOR_PROFILE_ABI3,
         Some(("containers", c)) => is_name(c) && c.ends_with(".digest"),
         _ => false,
@@ -359,6 +361,7 @@ fn extract_release(
             role.required_units()
                 .iter()
                 .chain(&tmpfiles)
+                .chain(role.dropins().iter().map(|(src, _)| src))
                 .map(|u| format!("systemd/{u}")),
         )
         .chain(["tools.manifest".to_string(), "migration".to_string()]);
@@ -375,7 +378,7 @@ fn extract_release(
     let mut units: Vec<String> = seen
         .iter()
         .filter_map(|r| r.strip_prefix("systemd/"))
-        .filter(|u| *u != TMPFILES && *u != NODE_TMPFILES)
+        .filter(|u| *u != TMPFILES && *u != NODE_TMPFILES && *u != NODE_PROXY_DROPIN)
         .map(str::to_string)
         .collect();
     if units.len() > MAX_UNITS {

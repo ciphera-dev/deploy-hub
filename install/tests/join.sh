@@ -184,6 +184,7 @@ cp_install() {
 
 host_nothing_installed() {
 	test ! -e /usr/local/bin/ciphera-agent && test ! -e /usr/local/share/ciphera &&
+		test ! -e /etc/systemd/system/ciphera-proxy.service.d/10-node.conf &&
 		test ! -e /etc/ciphera-agent && test ! -e /etc/ciphera-updater &&
 		test ! -e /etc/ciphera-nodeop && test ! -e /var/lib/ciphera-nodeop &&
 		! id -u ciphera-agent >/dev/null 2>&1
@@ -196,6 +197,22 @@ host_not_installed_after_join_failure() {
 		test ! -e /etc/ciphera-updater/role && test ! -e /etc/ciphera-agent/agent.crt &&
 		[ -z "$(find /run -maxdepth 1 -name 'ciphera-join.*' 2>/dev/null)" ] &&
 		[ -z "$(find /tmp /var/tmp -path '*/tmp.*/join' 2>/dev/null)" ]
+}
+
+# Proxy du noeud joint par une adresse IP (aucune route) : 404 sobre, sans
+# `Location` vers l'acces direct d'un panneau (absent d'un noeud). Quelques
+# essais : le proxy vient de demarrer.
+node_ip_host_bare_404() {
+	local reply i
+	for i in $(seq 1 10); do
+		if reply=$(curl -si --max-time 5 http://127.0.0.1/); then
+			printf '%s\n' "$reply" | head -n 1 | grep -q '^HTTP/1\.1 404' &&
+				! printf '%s\n' "$reply" | grep -qi '^location:'
+			return
+		fi
+		[ "$i" -lt 10 ] && sleep 2
+	done
+	return 1
 }
 
 # Echec venu de `ciphera-agent join` (join_node), avec la cause exacte
@@ -266,6 +283,7 @@ else
 	check "--join refuse sur le plan de controle installe" grep -q 'deja installe sur cette machine' "$out"
 fi
 check "plan de controle intact apres le refus" in_cp 'test "$(systemctl is-active ciphera)" = active && test ! -e /etc/ciphera-updater/role'
+check "plan de controle : proxy sans surcharge du noeud (redirection gardee)" in_cp 'test ! -e /etc/systemd/system/ciphera-proxy.service.d/10-node.conf'
 
 # --- jeton par ciphera admin --------------------------------------------------------
 printf '== jeton de jonction\n'
@@ -330,6 +348,11 @@ check "dossiers des sockets du noeud (sans PostgreSQL)" \
 check "chaine absente de la sortie, des journaux et du disque" no_trace_of "$join" "$out"
 check "jeton absent de la sortie, des journaux et du disque" no_trace_of "${join#cj1_}" "$out"
 check "proxy actif" sh -c 'test "$(systemctl is-active ciphera-proxy)" = active'
+check "surcharge du proxy du noeud en root 0644" \
+	sh -c 'test "$(stat -c %a:%U:%G /etc/systemd/system/ciphera-proxy.service.d/10-node.conf)" = 644:root:root'
+check "proxy du noeud sans redirection vers le panneau" \
+	sh -c 'systemctl show -p Environment ciphera-proxy | grep -q CIPHERA_PROXY_PANEL_REDIRECT=off'
+check "hote IP du noeud : 404 sans Location" node_ip_host_bare_404
 check "agent actif" wait_for 60 'test "$(systemctl is-active ciphera-agent)" = active'
 check "ciphera-updater.path non active sur un noeud" sh -c '! systemctl is-enabled ciphera-updater.path >/dev/null 2>&1'
 check "assistant root du noeud surveille ses demandes" sh -c 'test "$(systemctl is-active ciphera-nodeop.path)" = active'

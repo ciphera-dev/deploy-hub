@@ -120,6 +120,7 @@ fn issue_and_redirect(host: &str) {
         https: vec![format!("127.0.0.1:{}", free_port())],
         panel_host: None,
         panel_port: 8443,
+        panel_redirect: true,
         threads: 2,
         limits: ConnLimits::default(),
         io: Default::default(),

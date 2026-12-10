@@ -12,7 +12,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use ciphera_proxy::conn_limit::ConnLimits;
 use ciphera_proxy::control::ControlAccess;
-use ciphera_proxy::forward::{IoTimeouts, ProxyConfig, TlsAssets};
+use ciphera_proxy::forward::{IoTimeouts, ProxyConfig, TlsAssets, parse_panel_redirect};
 use ciphera_proxy::routes::RouteTable;
 use pingora::server::{RunArgs, ShutdownSignal, ShutdownSignalWatch};
 use proto::{Route, TlsMode};
@@ -88,17 +88,33 @@ fn start_server_with(
     limits: ConnLimits,
     io: IoTimeouts,
 ) -> (SocketAddr, SocketAddr) {
+    start_server_configured(table, tls, |cfg| {
+        cfg.limits = limits;
+        cfg.io = io;
+    })
+}
+
+/// Demarre un proxy dont la configuration de test (panneau
+/// `panel.example.com:8443`, redirection des hotes IP active) est d'abord
+/// ajustee par `adjust`.
+fn start_server_configured(
+    table: Arc<RouteTable>,
+    tls: &TlsAssets,
+    adjust: impl FnOnce(&mut ProxyConfig),
+) -> (SocketAddr, SocketAddr) {
     let http: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
     let https: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
-    let cfg = ProxyConfig {
+    let mut cfg = ProxyConfig {
         http: vec![http.to_string()],
         https: vec![https.to_string()],
         panel_host: Some("panel.example.com".into()),
         panel_port: 8443,
+        panel_redirect: true,
         threads: 2,
-        limits,
-        io,
+        limits: ConnLimits::default(),
+        io: IoTimeouts::default(),
     };
+    adjust(&mut cfg);
     let server =
         ciphera_proxy::build_server(&cfg, table, tls, None, None, ControlAccess::new([])).unwrap();
     thread::spawn(move || {
@@ -306,6 +322,86 @@ fn ip_or_panel_host_without_route_redirects_301_to_the_panel() {
     let r = send_raw(b"OPTIONS * HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
     assert_eq!(r.status, 301);
     assert_eq!(r.header("location"), Some("https://127.0.0.1:8443/"));
+}
+
+/// Plan de controle (reglage par defaut) : un hote IP sans route est
+/// toujours renvoye vers l'acces direct du panneau.
+#[test]
+fn ip_host_still_redirects_on_the_control_plane() {
+    assert_eq!(parse_panel_redirect(None), Ok(true), "defaut : on");
+    assert_eq!(parse_panel_redirect(Some("on")), Ok(true));
+    let r = get("198.51.100.4", "/login?next=%2F", "");
+    assert_eq!(r.status, 301);
+    assert_eq!(
+        r.header("location"),
+        Some("https://198.51.100.4:8443/login?next=%2F")
+    );
+}
+
+/// Noeud (`CIPHERA_PROXY_PANEL_REDIRECT=off`) : aucun panneau a joindre. Un
+/// hote IP (ou l'hote du panneau configure) sans route recoit le 404 sobre,
+/// sans `Location` ni port du panneau ; les routes restent servies.
+#[test]
+fn ip_host_gets_bare_404_when_panel_redirect_is_off() {
+    assert_eq!(parse_panel_redirect(Some("off")), Ok(false));
+    let table = Arc::new(RouteTable::with_loopback_upstreams());
+    let tls = TlsAssets::memory();
+    let (http, https) = start_server_configured(table.clone(), &tls, |cfg| {
+        cfg.panel_redirect = false;
+    });
+    let host = "app.node.example";
+    table.apply(vec![upstream_route(host)]).unwrap();
+    let get_at = |h: &str, target: &str| {
+        send_to(
+            http,
+            format!("GET {target} HTTP/1.1\r\nHost: {h}\r\nConnection: close\r\n\r\n").as_bytes(),
+            Duration::from_secs(10),
+        )
+    };
+    for h in [
+        "203.0.113.7",
+        "203.0.113.7:80",
+        "[2001:db8::1]",
+        "[2001:db8::1]:8080",
+        "panel.example.com",
+    ] {
+        let r = get_at(h, "/setup?step=2");
+        assert_eq!(r.status, 404, "{h}");
+        assert_eq!(r.header("location"), None, "{h}");
+        assert_eq!(r.body_text(), "Not Found\n", "{h}");
+        let all = format!("{:?} {}", r.headers, r.body_text());
+        assert!(!all.contains("8443"), "{h} : {all}");
+    }
+    // Meme reponse en HTTPS (SNI du domaine servi, `Host` IP).
+    let ck = rcgen::generate_simple_self_signed(vec![host.to_string()]).unwrap();
+    let cert_pem = ck.cert.pem();
+    tls.certs
+        .install(host, &cert_pem, &ck.signing_key.serialize_pem())
+        .unwrap();
+    let reply = tls_request_at(https, host, "203.0.113.7", cert_pem.as_bytes())
+        .expect("poignee de main TLS");
+    assert!(reply.starts_with("HTTP/1.1 404"), "{reply}");
+    let (head, _) = reply.split_once("\r\n\r\n").unwrap_or((&reply, ""));
+    assert!(!head.to_lowercase().contains("location"), "{reply}");
+    // Le domaine servi par ce noeud reste transmis a son amont.
+    let reply = tls_request_at(https, host, host, cert_pem.as_bytes()).expect("domaine servi");
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+}
+
+/// Toute valeur autre que `on` ou `off` arrete le demarrage, avec le nom de
+/// la variable dans le message (jamais un repli silencieux).
+#[test]
+fn invalid_panel_redirect_value_is_refused() {
+    for bad in [
+        "yes", "no", "ON", "Off", "1", "0", "true", "false", "of", "on,off",
+    ] {
+        let err = parse_panel_redirect(Some(bad)).expect_err(bad);
+        assert!(
+            err.contains("CIPHERA_PROXY_PANEL_REDIRECT"),
+            "{bad} : {err}"
+        );
+        assert!(err.contains("on") && err.contains("off"), "{bad} : {err}");
+    }
 }
 
 #[test]

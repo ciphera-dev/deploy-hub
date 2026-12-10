@@ -15,8 +15,9 @@
 //! - aucune route : un hote IP litteral (ou l'hote du panneau configure)
 //!   recoit 301 vers `https://<hote>:<port du panneau>` + chemin et requete,
 //!   corps vide, tant que le domaine du panneau n'est pas confirme. Une fois
-//!   confirme (`Route::panel_confirmed`), ces hotes recoivent le 404 sobre,
-//!   sans `Location` ni nom ; tout autre hote recoit le 404 sobre.
+//!   confirme (`Route::panel_confirmed`), ou sur un noeud (redirection
+//!   coupee, `ProxyConfig::panel_redirect`), ces hotes recoivent le 404
+//!   sobre, sans `Location` ni nom ; tout autre hote recoit le 404 sobre.
 //!
 //! Vers l'amont, `X-Forwarded-For`, `Forwarded`, `X-Real-IP`,
 //! `X-Forwarded-*` et les en-tetes d'IP de CDN (`True-Client-IP`,
@@ -156,11 +157,27 @@ pub struct ProxyConfig {
     pub panel_host: Option<String>,
     /// Port HTTPS du panneau.
     pub panel_port: u16,
+    /// Redirection des hotes IP (et de `panel_host`) sans route vers l'acces
+    /// direct du panneau : `true` sur le plan de controle ; `false` sur un
+    /// noeud, qui n'a pas de panneau (404 sobre). Voir
+    /// [`parse_panel_redirect`].
+    pub panel_redirect: bool,
     pub threads: usize,
     /// Plafonds de connexions et delai du premier octet.
     pub limits: ConnLimits,
     /// Delais d'ecriture et de corps de requete.
     pub io: IoTimeouts,
+}
+
+/// Valeur de `CIPHERA_PROXY_PANEL_REDIRECT` : absente ou `on` (defaut, plan
+/// de controle) donne `true`, `off` (noeud) donne `false` ; toute autre
+/// valeur est refusee (le proxy ne demarre pas), jamais interpretee.
+pub fn parse_panel_redirect(value: Option<&str>) -> Result<bool, String> {
+    match value {
+        None | Some("on") => Ok(true),
+        Some("off") => Ok(false),
+        Some(_) => Err("CIPHERA_PROXY_PANEL_REDIRECT invalide (on ou off attendu)".into()),
+    }
 }
 
 /// Certificats et defis ACME partages par les services HTTP et HTTPS.
@@ -185,6 +202,8 @@ pub struct Forwarder {
     table: Arc<RouteTable>,
     panel_host: Option<String>,
     panel_port: u16,
+    /// Redirection vers l'acces direct du panneau (`false` sur un noeud).
+    panel_redirect: bool,
     tls: TlsAssets,
     /// Service HTTPS (sinon HTTP clair).
     secure: bool,
@@ -244,6 +263,7 @@ impl Forwarder {
             table,
             panel_host,
             panel_port,
+            panel_redirect: true,
             tls,
             secure,
             limiter: None,
@@ -464,13 +484,15 @@ impl ProxyHttp for Forwarder {
                 }
             }
             None if self.is_panel_host(&host) => {
-                // Domaine du panneau confirme (acces direct ferme) : 404
-                // neutre, jamais le nom du domaine (qui balaie les adresses IP,
-                // ou un nom qui s'en deduit, ne l'apprend pas). Avant la
-                // confirmation : l'acces direct, sous le meme hote.
-                if table
-                    .routes()
-                    .any(|r| is_panel_route(r) && r.panel_confirmed)
+                // Domaine du panneau confirme (acces direct ferme), ou noeud
+                // sans panneau : 404 neutre, jamais le nom du domaine (qui
+                // balaie les adresses IP, ou un nom qui s'en deduit, ne
+                // l'apprend pas). Avant la confirmation : l'acces direct, sous
+                // le meme hote.
+                if !self.panel_redirect
+                    || table
+                        .routes()
+                        .any(|r| is_panel_route(r) && r.panel_confirmed)
                 {
                     respond(session, 404, None, Bytes::from_static(NOT_FOUND_BODY)).await?;
                     return Ok(true);
@@ -645,6 +667,7 @@ fn capped_service(
     );
     forwarder.limiter = Some(limiter.clone());
     forwarder.io = cfg.io;
+    forwarder.panel_redirect = cfg.panel_redirect;
     let mut proxy = http_proxy(conf, forwarder);
     let mut options = HttpServerOptions::default();
     options.keepalive_request_limit = Some(KEEPALIVE_REQUEST_LIMIT);
