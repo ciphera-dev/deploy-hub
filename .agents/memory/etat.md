@@ -43,7 +43,7 @@ Task 35b : Domaine get.ciphera.ch, clé de production, tri CodeQL, SECURITY.md e
 - Task bump011 : Version 0.1.1
 
 ## Prochaine étape exacte
-Tranche 2 (placement des environnements), plan docs/superpowers/plans/2026-12-09-ciphera-v0.2-tranche-2-placement.md (13 tâches, choix D1–D7 dans decisions.md) : P01 à P09 intégrées ; tâche P10 (jonction durcie : clé des ordres obligatoire, chaîne hors de la ligne de commande) en cours. Registre : .superpowers/sdd/v0.2-t2/progress.md (non versionné). Autres chantiers : Compose C3–C5, C7 ; PQ2–PQ7.
+Tranche 2 (placement des environnements), plan docs/superpowers/plans/2026-12-09-ciphera-v0.2-tranche-2-placement.md (13 tâches, choix D1–D7 dans decisions.md) : P01 à P10 intégrées ; tâche P11 (panneau : sélecteur d'environnement et nouvel environnement) en cours. Registre : .superpowers/sdd/v0.2-t2/progress.md (non versionné). Autres chantiers : Compose C3–C5, C7 ; PQ2–PQ7.
 
 ## Action en cours au moment de l'arrêt (si applicable)
 - Commande / modification : aucune

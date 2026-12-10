@@ -315,7 +315,7 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - T17 : documenter dans le modèle de menaces la lecture de `agent.env` par l'agent, la vérification du nom du lien, et que l'empreinte du jeton n'est pas un secret utilisable.
 
 ## 2026-12-08 — Suivis de v0.2 T10, non bloquants
-- La chaîne de jonction reste dans l'argv d'install.sh et le journal de sudo pendant l'installation (interface du plan `curl … | sh -s -- --join <chaîne>`) : ajouter `--join-prompt` (lecture sur /dev/tty sans écho) et `--join-file` (T13 ou T17).
+- La chaîne de jonction reste dans l'argv d'install.sh et le journal de sudo pendant l'installation (interface du plan `curl … | sh -s -- --join <chaîne>`) : ajouter `--join-prompt` (lecture sur /dev/tty sans écho) et `--join-file` (T13 ou T17). **Résolu par v0.2 T2 P10 (2026-12-10).**
 - Garde `set +x` : `--join=cj1_…` (syntaxe invalide) n'est pas reconnu, la ligne `+ main --join=…` s'affiche sous `sh -x` ; motif `*" --join"*`.
 - `updater::Paths::under` est public : le réserver aux tests.
 - T12 : rôle nœud réel dans l'updater (REQUIRED_UNITS, tmpfiles du nœud, `ReadWritePaths=/etc/ciphera` facultatif, reprise `Recover`), unités `ciphera-nodeop.*` dans `NODE_UNITS`.
@@ -386,7 +386,7 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 ## 2026-12-09 — Suivis de v0.2 T17 et de la revue de sécurité de la tranche 1, non bloquants
 
 **Exigences encore ouvertes**
-- `install.sh` n'a ni `--join-prompt` ni `--join-file` : la chaîne de jonction reste visible dans argv pendant l'installation.
+- `install.sh` n'a ni `--join-prompt` ni `--join-file` : la chaîne de jonction reste visible dans argv pendant l'installation. **Résolu par v0.2 T2 P10 (2026-12-10).**
 - Pas de CRL.
 - Pas de rotation de la clé des ordres.
 - Les résultats des actions ne sont pas signés.

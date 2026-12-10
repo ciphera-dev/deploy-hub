@@ -796,3 +796,9 @@ Chaque entrée indique l'agent qui l'a écrite.
   - **Nœud :** drop-in `ciphera-proxy.service.d/10-node.conf` (root 0644) posé par `install.sh` et l'updater (exigé dans l'archive d'un nœud, remis au retour arrière), retiré par `uninstall.sh`.
   - **Tests :** les tests du proxy ne compilent que sous Unix ; vérifiés par la CI Linux (PR brouillon), `join.sh` dans `install-docker`.
   - **Suivis :** reportés dans le plan (tâche 13).
+
+- 2026-12-10 (claude) — Tranche 2 : P10 intégrée (d2fc8eb..f9a5fa9, PR #29, CI 27/27, revue : un seul point, shellcheck, corrigé par l'orchestrateur).
+  - **Enrôlement :** sans clé des ordres, `503 enroll_unavailable` avant toute lecture du jeton (aucun oracle) ; `ciphera admin create-join-token` refuse (`ops_signer_unavailable`).
+  - **Agent :** `MissingOpsKey` avant toute écriture ; `ops.pub` et `server-id` toujours réécrits de façon atomique ; en root, compte `ciphera-agent` exigé et chown obligatoire ; `CIPHERA_AGENT_TRUST_DIR` ignorée en root.
+  - **install.sh :** `--join-file` (contrôles sur le descripteur ouvert, effacé une fois la chaîne reconnue, jamais un fichier refusé), `--join-prompt`, avertissement pour `--join <chaîne>`, `--join=` refusé, trace `set -x` coupée.
+  - **Suivis couverts :** T09 (compte, chown), T10 (`--join-prompt`, `--join-file`, `set +x`, `--join=`), T17, m1, T12. Restants reportés dans le plan (tâches 11 et 13).
