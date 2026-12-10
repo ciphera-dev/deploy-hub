@@ -427,3 +427,6 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - **Constat** (implémenteur et relecteur de P02, vérifié sur PostgreSQL 17.11) : l'expression régulière de la contrainte contient `{0,1023}`. PostgreSQL limite les répétitions à 255 et renvoie l'erreur « invalid repetition count(s) » (2201B). **Toute valeur non nulle est donc refusée**, et le PATCH du chemin de healthcheck (`domains/mod.rs:401`) échoue en 500.
 - **Correction prévue :** une migration additive qui remplace la contrainte par `char_length(healthcheck_path) <= 1024 AND healthcheck_path ~ '^/[!-~]*$'`, avec un test d'écriture réussie. À traiter avec la tâche 7 de la tranche 2, ou dans une petite tâche à part.
 - **Suivi mineur de P02 :** `updated_at` des variables copiées vient de `now()` côté base et non de l'horloge de l'application.
+
+## 2026-12-10 — Suivis de v0.2 T2 P12, non bloquants
+- `GET /api/projects/{id}/environments/{env}/move` : aucune limite de débit, alors qu'un viewer peut l'appeler et qu'elle lance jusqu'à 20 résolutions DNS (6 s au plus) ; les résolutions abandonnées continuent dans `getaddrinfo`. Prévu en tâche 13 : cache par environnement ou plafond global.

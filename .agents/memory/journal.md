@@ -809,3 +809,9 @@ Chaque entrée indique l'agent qui l'a écrite.
   - **API :** `ProjectSummary.environments` (additif) ; onglets Tous / Production / Staging / autres dans la liste des projets.
   - **Jonction :** `enroll.rs` produit `command` en `--join-prompt`, sans la chaîne (restée dans `join`).
   - **Revue :** I1 (aucun test ne vérifiait que Redémarrer et Redéployer visent l'environnement choisi) corrigé. Suivis reportés dans le plan (tâches 12 et 13).
+
+- 2026-12-10 (claude) — Tranche 2 : P12 intégrée (87a9f3c..b6a43a4, PR #31, CI 27/27, revue en 2 tours). Le premier implémenteur a été coupé trois fois par le réseau ; un second a repris son ébauche.
+  - **Panneau :** onglet « Environnements » (branche, Déplacer et Supprimer réservés à admin et propriétaire, pas de Supprimer pour production, nom exact, case volumes décochée), bandeau de déplacement (Terminer, Annuler, Annuler le déploiement), page serveur (environnements hébergés, IP publiques, refus de révocation détaillé).
+  - **API :** `GET /api/projects/{id}/environments/{env}/move` (`MoveStatus`, `MoveDns`), résolution DNS bornée (20 noms, 6 s), 409 `not_moving` sans résolution.
+  - **Droits :** `canAdministerServers` (propriétaire, admin, ops) reprend `Servers:Admin` pour le formulaire des IP.
+  - **Revue :** I1 (environnement visé par Déplacer, Terminer et Annuler non testé) corrigé. Suivis reportés dans le plan (tâche 13).
