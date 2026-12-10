@@ -25,6 +25,22 @@ function mswScenario(key: string): string | null {
 }
 
 const NOT_FOUND = { error: { code: "not_found", message: "Déploiement introuvable." } };
+const FORBIDDEN = { error: { code: "forbidden", message: "Accès refusé." } };
+
+// Rôle de la session simulee : scenario `ciphera.msw.role` (owner, admin, developer, ops, viewer),
+// proprietaire par defaut comme la session des e2e. `GET /api/me` n'est pas simule (session des
+// e2e ou du serveur) : le scenario doit lui correspondre. Les droits sont ceux de la matrice de
+// l'API (`authz/matrix.rs`) pour les routes simulees qui en dependent ; un role inconnu n'a aucun droit.
+const ROLES = ["owner", "admin", "developer", "ops", "viewer"] as const;
+type MockRole = (typeof ROLES)[number];
+function sessionRole(): MockRole | null {
+  const role = mswScenario("ciphera.msw.role") ?? "owner";
+  return (ROLES as readonly string[]).includes(role) ? (role as MockRole) : null;
+}
+/** `Projects` en ecriture (creer un environnement) : developpeur et plus (D5). */
+const canWriteProjects = (role: MockRole | null) => role === "owner" || role === "admin" || role === "developer";
+/** `Variables` en administration (copier les secrets, D3) : administrateur et proprietaire. */
+const canAdministerVariables = (role: MockRole | null) => role === "owner" || role === "admin";
 
 // Flux en direct simule : une mesure a l'ouverture puis toutes les 10 s (serveur local
 // seulement ; le serveur distant a des mesures perimees, son flux reste muet).
@@ -244,7 +260,11 @@ export const handlers: AnyHandler[] = [
   http.post("*/api/projects/:id/environments", async ({ params, request }) => {
     const found = PROJECT_SUMMARIES.find((p) => p.id === params.id);
     if (!found) return HttpResponse.json({ error: { code: "not_found", message: "Projet introuvable." } }, { status: 404 });
+    // Ordre de l'API : droit de creation, puis copie des secrets (403 avant toute ecriture).
+    const role = sessionRole();
+    if (!canWriteProjects(role)) return HttpResponse.json(FORBIDDEN, { status: 403 });
     const body = (await request.json()) as { name: string; server_id: string; branch?: string | null; copy_secrets?: boolean };
+    if (body.copy_secrets && !canAdministerVariables(role)) return HttpResponse.json({ error: { code: "copy_secrets_forbidden", message: "Copier les secrets demande le rôle administrateur ou propriétaire." } }, { status: 403 });
     const list = environmentsOf(found.id);
     if (list.some((e) => e.name === body.name)) return HttpResponse.json({ error: { code: "name_taken", message: "Ce nom d'environnement est déjà pris dans ce projet." } }, { status: 409 });
     if (body.branch && list.some((e) => e.branch === body.branch)) return HttpResponse.json({ error: { code: "branch_in_use", message: "Cette branche est déjà suivie par un autre environnement du projet." } }, { status: 409 });
