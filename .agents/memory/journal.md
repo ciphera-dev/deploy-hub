@@ -759,3 +759,18 @@ Chaque entrée indique l'agent qui l'a écrite.
     - un seul retrait à la fois, opérations de l'environnement refusées pendant le retrait ;
     - état local v8 avec la colonne `environment_id`.
   - **Suivis :** reportés dans le plan (tâches 6 et 8).
+
+- 2026-12-10 (claude) — Tranche 2, P06 intégrée (24498fa..c90c85d, PR #25, CI 27/27, revue en 2 tours).
+  - **Routes :** API des environnements, `GET` et `POST /api/projects/{id}/environments`, `PATCH .../{env}` pour la branche.
+  - **Droits :** D5 ; la copie des secrets exige `Variables:Admin` et passe par l'audit (D3).
+  - **Création :**
+    - `check_caps` vérifié dans la même transaction, 422 en cas de dépassement ;
+    - domaine généré, puis `push_routes` ;
+    - identifiant tiré à nouveau tant que son préfixe Compose est pris.
+  - **Lectures :** elles n'écrivent plus en base (`SERVER_OR_LOCAL`).
+  - **Push :** la branche est portée par la charge utile, et le push est sérialisé avec le changement de branche (`FOR SHARE` sur le projet).
+  - **Branche de production :** 409 `branch_in_use` si elle est déjà prise par un autre environnement.
+  - **Corrections faites par l'orchestrateur :**
+    - CodeQL : mot de passe de test généré à l'exécution (c90c85d) ;
+    - dépendance p521 0.14.1 (c59c0c3).
+  - **Revue :** l'alerte « Security Weaken » venait des essais par neutralisation demandés au relecteur. Le worktree a été vérifié propre et `_target/p06r` supprimé.
