@@ -19,7 +19,7 @@ const PASSWORD = ["mdp", "factice", "move"].join("-");
 let role = "owner";
 let environments = WEB_ENVIRONMENTS;
 let status = moveStatus("running");
-let posts: { path: string; body: unknown; csrf: string | null }[] = [];
+let posts: { path: string; env?: string; body: unknown; csrf: string | null }[] = [];
 let moveReply: () => Response = () => HttpResponse.json(movingEnvironments(false)[1], { status: 202 });
 
 const server = setupServer(
@@ -31,19 +31,19 @@ const server = setupServer(
   http.get("*/api/projects/:id/overview", () => HttpResponse.json(emptyOverview(WEB_SERVICES[0]!))),
   http.get("*/api/deployments", () => HttpResponse.json([])),
   http.get("*/api/servers", () => HttpResponse.json(SERVERS)),
-  http.post("*/api/projects/:id/environments/:env/move", async ({ request }) => {
-    posts.push({ path: "move", body: await request.json(), csrf: request.headers.get("x-csrf-token") });
+  http.post("*/api/projects/:id/environments/:env/move", async ({ request, params }) => {
+    posts.push({ path: "move", env: String(params.env), body: await request.json(), csrf: request.headers.get("x-csrf-token") });
     const reply = moveReply();
     if (reply.status === 202) environments = movingEnvironments(false);
     return reply;
   }),
-  http.post("*/api/projects/:id/environments/:env/move/finish", async ({ request }) => {
-    posts.push({ path: "finish", body: await request.json(), csrf: request.headers.get("x-csrf-token") });
+  http.post("*/api/projects/:id/environments/:env/move/finish", async ({ request, params }) => {
+    posts.push({ path: "finish", env: String(params.env), body: await request.json(), csrf: request.headers.get("x-csrf-token") });
     environments = WEB_ENVIRONMENTS.map((e) => (e.name === "staging" ? { ...e, server: movingEnvironments(true)[1]!.server, volumes_left_on: ["srv-fra-01"] } : e));
     return new HttpResponse(null, { status: 204 });
   }),
-  http.delete("*/api/projects/:id/environments/:env/move", async ({ request }) => {
-    posts.push({ path: "cancel", body: await request.json(), csrf: request.headers.get("x-csrf-token") });
+  http.delete("*/api/projects/:id/environments/:env/move", async ({ request, params }) => {
+    posts.push({ path: "cancel", env: String(params.env), body: await request.json(), csrf: request.headers.get("x-csrf-token") });
     return new HttpResponse(null, { status: 204 });
   }),
   http.post("*/api/deployments/:id/cancel", ({ params }) => {
@@ -99,7 +99,7 @@ it("déplacer demande le step-up puis affiche le bandeau", async () => {
   await waitFor(() => expect(go).toBeEnabled());
   fireEvent.click(go);
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-  expect(posts).toEqual([{ path: "move", body: { server_id: LOCAL_SERVER_ID, password: PASSWORD }, csrf: "csrf-1" }]);
+  expect(posts).toEqual([{ path: "move", env: "staging", body: { server_id: LOCAL_SERVER_ID, password: PASSWORD }, csrf: "csrf-1" }]);
 
   const region = await banner();
   expect(within(region).getByText(/srv-fra-01 → local/)).toBeInTheDocument();
@@ -114,6 +114,26 @@ it("déplacer demande le step-up puis affiche le bandeau", async () => {
   expect(JSON.stringify({ ...localStorage, ...sessionStorage })).not.toContain(PASSWORD);
 }, 30_000);
 
+it("les gestes visent la ligne ou le bandeau, pas l'environnement choisi en haut de la page", async () => {
+  status = moveStatus("success");
+  mount(`/projects/${WEB.id}/environments?env=qa`);
+  const table = await screen.findByRole("table", { name: "Environnements du projet" }, { timeout: 15_000 });
+  fireEvent.click(within(within(table).getByRole("row", { name: /^staging\b/ })).getByRole("button", { name: "Déplacer staging" }));
+  const dialog = await screen.findByRole("dialog", { name: "Déplacer staging" }, { timeout: 5000 });
+  fireEvent.change(within(dialog).getByLabelText("Votre mot de passe"), { target: { value: PASSWORD } });
+  await waitFor(() => expect(within(dialog).getByRole("button", { name: "Déplacer" })).toBeEnabled());
+  fireEvent.click(within(dialog).getByRole("button", { name: "Déplacer" }));
+  await waitFor(() => expect(posts.map((p) => [p.path, p.env])).toEqual([["move", "staging"]]));
+  // Le bandeau de staging, sur ?env=qa : Annuler vise staging.
+  const region = await banner();
+  await waitFor(() => expect(within(region).getByRole("button", { name: "Annuler" })).toBeEnabled());
+  fireEvent.click(within(region).getByRole("button", { name: "Annuler" }));
+  const cancelDialog = await screen.findByRole("dialog", { name: "Annuler le déplacement de staging ?" }, { timeout: 5000 });
+  fireEvent.change(within(cancelDialog).getByLabelText("Votre mot de passe"), { target: { value: PASSWORD } });
+  fireEvent.click(within(cancelDialog).getByRole("button", { name: "Annuler le déplacement" }));
+  await waitFor(() => expect(posts.map((p) => [p.path, p.env])).toEqual([["move", "staging"], ["cancel", "staging"]]));
+}, 30_000);
+
 it("le bandeau suit le projet sur ses autres pages", async () => {
   environments = movingEnvironments(false);
   mount(`/projects/${WEB.id}`);
@@ -126,6 +146,10 @@ it("« Terminer » reste inactif avant un déploiement réussi", async () => {
   const region = await banner();
   expect(within(region).getByRole("button", { name: "Terminer le déplacement" })).toBeDisabled();
   expect(within(region).getByText(/Terminer devient possible après un déploiement réussi sur local/)).toBeInTheDocument();
+  // « Déplacer » inactif : la raison est un texte visible de la ligne, relié au bouton.
+  const move = screen.getByRole("button", { name: "Déplacer staging" });
+  expect(move).toBeDisabled();
+  expect(move).toHaveAccessibleDescription("En déplacement depuis srv-fra-01 : terminez-le ou annulez-le depuis le bandeau.");
 }, 30_000);
 
 it("la case volumes est décochée par défaut", async () => {
@@ -141,7 +165,7 @@ it("la case volumes est décochée par défaut", async () => {
   expect(volumes).not.toBeChecked();
   fireEvent.change(within(dialog).getByLabelText("Votre mot de passe"), { target: { value: PASSWORD } });
   fireEvent.click(within(dialog).getByRole("button", { name: "Terminer le déplacement" }));
-  await waitFor(() => expect(posts).toEqual([{ path: "finish", body: { purge_volumes: false, password: PASSWORD }, csrf: "csrf-1" }]));
+  await waitFor(() => expect(posts).toEqual([{ path: "finish", env: "staging", body: { purge_volumes: false, password: PASSWORD }, csrf: "csrf-1" }]));
   await waitFor(() => expect(screen.queryByRole("region", { name: "Déplacement de staging" })).toBeNull());
 }, 30_000);
 
@@ -159,7 +183,15 @@ it("annuler un déplacement dont le déploiement est en file propose d'annuler c
   const dialog = await screen.findByRole("dialog", { name: "Annuler le déplacement de staging ?" }, { timeout: 5000 });
   fireEvent.change(within(dialog).getByLabelText("Votre mot de passe"), { target: { value: PASSWORD } });
   fireEvent.click(within(dialog).getByRole("button", { name: "Annuler le déplacement" }));
-  await waitFor(() => expect(posts.at(-1)).toEqual({ path: "cancel", body: { password: PASSWORD }, csrf: "csrf-1" }));
+  await waitFor(() => expect(posts.at(-1)).toEqual({ path: "cancel", env: "staging", body: { password: PASSWORD }, csrf: "csrf-1" }));
+}, 30_000);
+
+it("sans déploiement, le bandeau nomme l'environnement à redéployer", async () => {
+  environments = movingEnvironments(false);
+  status = moveStatus(null);
+  mount(`/projects/${WEB.id}/environments?env=production`);
+  const region = await banner();
+  expect(await within(region).findByText("Aucun déploiement sur local pour l'instant : choisissez staging en haut de la page, puis lancez « Redéployer ».")).toBeInTheDocument();
 }, 30_000);
 
 it("un développeur voit le bandeau sans ses boutons", async () => {
@@ -197,6 +229,8 @@ describe("messages des refus", () => {
     expect(msg(401, "invalid_credentials")).toBe("Mot de passe incorrect.");
     expect(msg(401, "second_factor_required")).toMatch(/code de votre application/);
     expect(msg(401, "invalid_code")).toBe("Code de vérification incorrect.");
+    // Session expirée : pas « Mot de passe incorrect ».
+    expect(msg(401, "unauthenticated")).toBe("Session expirée : reconnectez-vous, puis recommencez.");
     expect(msg(429, "")).toMatch(/Trop de tentatives/);
     expect(msg(403, "")).toMatch(/administrateur/);
     expect(msg(0, "unreachable")).toMatch(/injoignable/);

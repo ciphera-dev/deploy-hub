@@ -12,7 +12,7 @@ import { diskPercent, formatBytes, formatPercent, pointLabel, SERIES_COLOR } fro
 import { MultiChart } from "@/features/monitoring/MultiChart";
 import { ApiError } from "@/lib/api/errors";
 
-import { isRunning, LOCAL_SERVER_IPS, serverQueryKey, SERVERS_QUERY_KEY, setPublicIps, useServer, useServerEnvironments, useServerOps, type Server, type ServerOperation, type ServerStatus } from "./api";
+import { canAdministerServers, isRunning, LOCAL_SERVER_IPS, serverQueryKey, SERVERS_QUERY_KEY, setPublicIps, useServer, useServerEnvironments, useServerOps, type Server, type ServerOperation, type ServerStatus } from "./api";
 import { dateTime, displayAddress, NONE, OP_KIND_LABEL, opOutcome, REPORTED, STATUS_LABEL } from "./format";
 import { ROOT_PASSWORD_WINDOW_MS, RootPasswordModal, ServerActions, type Role } from "./ServerActions";
 import { ServerSshKeys } from "./SshKeysTab";
@@ -38,11 +38,11 @@ const STATUS_ICON: Record<ServerStatus, [IconName, string]> = {
 };
 
 /** Rôle (affichage seulement) et identifiant du compte connecté. */
-function useAccount(): { role: Role; id: string | null } {
+function useAccount(): { role: Role; id: string | null; serversAdmin: boolean } {
   const me = useQuery({ queryKey: ME_QUERY_KEY, queryFn: fetchMe, retryOnMount: false, refetchOnMount: false });
   const account = me.data && me.data !== MFA_PENDING ? me.data : null;
   const role = account?.role;
-  return { role: role === "owner" || role === "admin" ? role : "other", id: account?.id ?? null };
+  return { role: role === "owner" || role === "admin" ? role : "other", id: account?.id ?? null, serversAdmin: canAdministerServers(role) };
 }
 
 /**
@@ -161,7 +161,7 @@ function HostedEnvironments({ server }: { server: Server }) {
 
 /**
  * IP publiques : celles que visent les enregistrements DNS des domaines de ses environnements.
- * Modifiables par un administrateur pour un serveur distant ; le serveur local les prend dans la
+ * Modifiables avec le droit « Servers » administrateur (propriétaire, administrateur, ops) pour un serveur distant ; le serveur local les prend dans la
  * configuration du panneau. Le panneau refait chaque contrôle (adresse publique, rôle).
  */
 function PublicIps({ server: s, admin }: { server: Server; admin: boolean }) {
@@ -209,7 +209,7 @@ function PublicIps({ server: s, admin }: { server: Server; admin: boolean }) {
               <span className="srv-mono">{s.public_ipv6 ?? NONE}</span>
             </Row>
           </dl>
-          {s.kind === "local" ? <p className="srv-sub">{LOCAL_SERVER_IPS}</p> : !admin && <p className="srv-sub">Seul un administrateur change ces adresses.</p>}
+          {s.kind === "local" ? <p className="srv-sub">{LOCAL_SERVER_IPS}</p> : !admin && <p className="srv-sub">Seuls le propriétaire, les administrateurs et les comptes ops changent ces adresses.</p>}
         </>
       )}
     </section>
@@ -385,7 +385,7 @@ export function ServerManage({ serverId }: { serverId: string }) {
 
       <div className="srv-grid">
         <HostedEnvironments server={s} />
-        <PublicIps key={s.id} server={s} admin={role === "owner" || role === "admin"} />
+        <PublicIps key={s.id} server={s} admin={account.serversAdmin} />
       </div>
 
       <section aria-label="Historique des actions" className="srv-card srv-section">

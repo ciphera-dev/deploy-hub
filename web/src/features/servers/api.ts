@@ -234,6 +234,15 @@ export function setDraining(id: string, draining: boolean): Promise<Result<Serve
 /** Messages des refus des IP publiques (PATCH /api/servers/{id}). */
 export const IP_NOT_PUBLIC =
   "Cette adresse n'est pas une adresse publique. Une IP publique est l'adresse que vos enregistrements DNS visent : une adresse privée (10.x, 172.16–31.x, 192.168.x), partagée par l'opérateur (CGNAT, 100.64.x), de boucle locale ou de lien local n'est pas joignable depuis Internet.";
+/**
+ * Droit « Servers » au niveau administrateur, tel que l'accorde la matrice de l'API
+ * (`crates/control-plane/src/authz/matrix.rs`, colonne srv : propriétaire, administrateur, ops).
+ * Affichage seulement : le serveur refait le contrôle et fait foi.
+ */
+export function canAdministerServers(role: string | null | undefined): boolean {
+  return role === "owner" || role === "admin" || role === "ops";
+}
+
 export const LOCAL_SERVER_IPS = "Le serveur local prend ses IP publiques dans la configuration du panneau : elles ne se changent pas ici.";
 
 /**

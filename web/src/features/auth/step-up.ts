@@ -22,6 +22,8 @@ export function errorCode(error: unknown): string | undefined {
 export function stepUpRefusal(code: string | undefined): string {
   if (code === "second_factor_required") return "Saisissez aussi le code de votre application d'authentification ou un code de secours.";
   if (code === "invalid_code") return "Code de vérification incorrect.";
+  // Session expirée (pas un mauvais mot de passe) : ressaisir le mot de passe ne servirait à rien.
+  if (code === "unauthenticated") return "Session expirée : reconnectez-vous, puis recommencez.";
   return "Mot de passe incorrect.";
 }
 

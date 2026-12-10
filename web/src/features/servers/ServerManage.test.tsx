@@ -331,6 +331,13 @@ it("IP publiques : lecture seule hors administrateur et pour le serveur local", 
   const section = await screen.findByRole("region", { name: "Adresses IP publiques" });
   expect(within(section).queryByRole("textbox")).toBeNull();
   expect(within(section).getByText("203.0.113.24")).toBeInTheDocument();
+  expect(section).toHaveTextContent("Seuls le propriétaire, les administrateurs et les comptes ops changent ces adresses.");
+  cleanup();
+  // ops a le droit « Servers » administrateur de l'API : le formulaire lui est proposé.
+  me = { ...owner, role: "ops" };
+  mount(NODE_ID);
+  const forOps = await screen.findByRole("region", { name: "Adresses IP publiques" });
+  expect(within(forOps).getByRole("textbox", { name: "IPv4 publique" })).toBeInTheDocument();
   cleanup();
   me = owner;
   mount(LOCAL_SERVER_ID);

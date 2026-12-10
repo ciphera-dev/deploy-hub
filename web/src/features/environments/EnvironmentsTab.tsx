@@ -136,6 +136,8 @@ export function EnvironmentsTab({ project }: { project: Project }) {
                         {env.name}
                       </Link>
                       {env.volumes_left_on.length > 0 && <span className="env-note">{`Volumes restés sur ${env.volumes_left_on.join(", ")}`}</span>}
+                      {/* Raison visible (et lue avec la ligne) de « Déplacer » inactif : un bouton désactivé ne prend pas le focus. */}
+                      {env.moving && <span id={`env-moving-${env.id}`} className="env-note">{`En déplacement depuis ${env.moving.from.name} : terminez-le ou annulez-le depuis le bandeau.`}</span>}
                     </span>
                   </th>
                   <td>
@@ -152,7 +154,7 @@ export function EnvironmentsTab({ project }: { project: Project }) {
                   <td>
                     {rights.admin && (
                       <span className="env-cell env-cell--end">
-                        <Button size="sm" icon="ArrowRightLeft" aria-label={`Déplacer ${env.name}`} disabled={!!env.moving} title={env.moving ? "Déplacement en cours : terminez-le ou annulez-le depuis le bandeau" : undefined} onClick={() => setDialog({ kind: "move", env })}>
+                        <Button size="sm" icon="ArrowRightLeft" aria-label={`Déplacer ${env.name}`} disabled={!!env.moving} aria-describedby={env.moving ? `env-moving-${env.id}` : undefined} onClick={() => setDialog({ kind: "move", env })}>
                           Déplacer
                         </Button>
                         {env.name !== PRODUCTION && (

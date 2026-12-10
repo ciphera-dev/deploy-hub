@@ -55,8 +55,8 @@ afterEach(() => {
   server.resetHandlers();
 }, 30_000);
 
-function mount() {
-  const router = createAppRouter(createMemoryHistory({ initialEntries: [`/projects/${WEB.id}/environments`] }));
+function mount(search = "") {
+  const router = createAppRouter(createMemoryHistory({ initialEntries: [`/projects/${WEB.id}/environments${search}`] }));
   const client = createAppQueryClient(router);
   render(<AppProviders router={router} client={client} />);
   return { router, client };
@@ -134,6 +134,22 @@ it("supprimer exige le nom exact", async () => {
   expect(JSON.stringify({ ...localStorage })).not.toContain(PASSWORD);
   expect(JSON.stringify({ ...sessionStorage })).not.toContain(PASSWORD);
   expect(JSON.stringify(client.getMutationCache().getAll().map((m) => m.state))).not.toContain(PASSWORD);
+}, 30_000);
+
+it("supprimer l'environnement choisi ramène l'URL sur production", async () => {
+  const { router } = mount("?env=staging");
+  const staging = await row("staging");
+  fireEvent.click(within(staging).getByRole("button", { name: "Supprimer staging" }));
+  const dialog = await screen.findByRole("dialog", { name: "Supprimer staging ?" }, { timeout: 5000 });
+  fireEvent.change(within(dialog).getByRole("textbox", { name: "Nom de l'environnement" }), { target: { value: "staging" } });
+  fireEvent.change(within(dialog).getByLabelText("Votre mot de passe"), { target: { value: PASSWORD } });
+  deleteReply = () => new HttpResponse(null, { status: 204 });
+  environments = WEB_ENVIRONMENTS.filter((e) => e.name !== "staging");
+  await waitFor(() => expect(within(dialog).getByRole("button", { name: "Supprimer" })).toBeEnabled());
+  fireEvent.click(within(dialog).getByRole("button", { name: "Supprimer" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  await waitFor(() => expect(router.state.location.search).toEqual({}));
+  expect(router.state.location.pathname).toBe(`/projects/${WEB.id}/environments`);
 }, 30_000);
 
 it("les volumes restés sur un ancien serveur sont signalés", async () => {

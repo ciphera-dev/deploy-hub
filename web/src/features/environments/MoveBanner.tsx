@@ -28,10 +28,13 @@ const DNS_TEXT: Record<MoveDns, string> = {
 
 const DEPLOY_TEXT = { queued: "en file", running: "en cours", success: "réussi", failed: "en échec", cancelled: "annulé" } as const;
 
-function deploymentLine(status: MoveStatus | undefined, to: string): string {
+// Le bandeau s'affiche quel que soit l'environnement choisi en haut de la page, alors que
+// « Redéployer » vise ce dernier : le texte nomme l'environnement à choisir d'abord.
+function deploymentLine(status: MoveStatus | undefined, to: string, env: string): string {
   const d = status?.deployment;
-  if (!d) return `Aucun déploiement sur ${to} pour l'instant : lancez « Redéployer ».`;
-  const tail = d.status === "failed" || d.status === "cancelled" ? " Relancez un déploiement de cet environnement." : "";
+  const redeploy = `choisissez ${env} en haut de la page, puis lancez « Redéployer »`;
+  if (!d) return `Aucun déploiement sur ${to} pour l'instant : ${redeploy}.`;
+  const tail = d.status === "failed" || d.status === "cancelled" ? ` Pour relancer : ${redeploy}.` : "";
   return `Déploiement #${d.number} sur ${to} : ${DEPLOY_TEXT[d.status]}.${tail}`;
 }
 
@@ -85,7 +88,7 @@ export function MoveBanner({ project, env }: { project: Project; env: Environmen
           </span>
         </div>
       </div>
-      <p className="env-banner__text">{status.isError && !status.data ? "État du déplacement indisponible pour le moment." : status.data ? deploymentLine(status.data, to) : "Lecture de l'état du déplacement…"}</p>
+      <p className="env-banner__text">{status.isError && !status.data ? "État du déplacement indisponible pour le moment." : status.data ? deploymentLine(status.data, to, env.name) : "Lecture de l'état du déplacement…"}</p>
       <p className="env-banner__text env-note">Jusqu'à la fin du déplacement, Redémarrer et Arrêter visent le serveur de la version la plus récente : l'autre serveur continue de servir jusqu'à la fin du déplacement. Les données des volumes ne sont pas copiées.</p>
       {status.data && status.data.domains.length > 0 && (
         <ul aria-label="Domaines" className="env-dns">

@@ -4,7 +4,8 @@ import { TextField, useToast } from "@/design-system";
 import type { Project } from "@/features/projects/api";
 import { StepUpDialog } from "@/features/servers/ServerActions";
 
-import { useDeleteEnvironment, type EnvironmentView } from "./api";
+import { PRODUCTION, useDeleteEnvironment, type EnvironmentView } from "./api";
+import { useEnvironment } from "./useEnvironment";
 import "./environments.css";
 
 // « Supprimer » un environnement autre que production (administrateur et
@@ -15,6 +16,7 @@ import "./environments.css";
 export function DeleteEnvironmentModal({ project, env, onClose }: { project: Project; env: EnvironmentView; onClose: () => void }) {
   const { flash } = useToast();
   const remove = useDeleteEnvironment(project.id);
+  const current = useEnvironment();
   const [typed, setTyped] = useState("");
   const [purge, setPurge] = useState(false);
   return (
@@ -32,6 +34,8 @@ export function DeleteEnvironmentModal({ project, env, onClose }: { project: Pro
       onClose={onClose}
       onDone={() => {
         onClose();
+        // L'environnement supprimé était celui de l'URL : retour sur production.
+        if (current.env === env.name) current.setEnv(PRODUCTION);
         flash(`Environnement ${env.name} supprimé`);
       }}
     >

@@ -1359,7 +1359,8 @@ pub fn move_pending(
 /// si la bascule n'est pas finie ([`move_pending`] : au moins une adresse de
 /// l'ancien, aucune etrangere), `Elsewhere` sinon (aucune adresse, ou une
 /// adresse ni a l'un ni a l'autre), `Unknown` si l'IP du nouveau serveur
-/// est inconnue.
+/// est inconnue, ou si celle de l'ancien l'est et que le DNS ne vise pas
+/// deja le nouveau.
 pub fn move_dns(
     target: (Option<IpAddr>, Option<IpAddr>),
     old: (Option<IpAddr>, Option<IpAddr>),
@@ -1371,6 +1372,11 @@ pub fn move_dns(
     let news = [target.0, target.1];
     if !found.is_empty() && found.iter().all(|ip| news.contains(&Some(*ip))) {
         return MoveDns::New;
+    }
+    // IP de l'ancien serveur inconnue : une adresse etrangere au nouveau peut
+    // etre la sienne, on ne sait pas trancher entre `Old` et `Elsewhere`.
+    if old == (None, None) {
+        return MoveDns::Unknown;
     }
     if move_pending(target, old, found) {
         MoveDns::Old
@@ -1421,6 +1427,21 @@ mod tests {
         assert_eq!(
             move_dns((None, None), old, &[ip("198.51.100.9")]),
             MoveDns::Unknown
+        );
+        // IP de l'ancien serveur inconnue : une adresse qui n'est pas du nouveau
+        // peut etre celle de l'ancien, le verdict reste inconnu (jamais `Elsewhere`).
+        assert_eq!(
+            move_dns(new, (None, None), &[ip("198.51.100.9")]),
+            MoveDns::Unknown
+        );
+        assert_eq!(
+            move_dns(new, (None, None), &[ip("198.51.100.9"), ip("203.0.113.20")]),
+            MoveDns::Unknown
+        );
+        assert_eq!(move_dns(new, (None, None), &[]), MoveDns::Unknown);
+        assert_eq!(
+            move_dns(new, (None, None), &[ip("203.0.113.20")]),
+            MoveDns::New
         );
     }
 
