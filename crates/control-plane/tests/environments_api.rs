@@ -9,6 +9,7 @@
 
 mod common;
 
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use common::api::{Req, call};
@@ -20,7 +21,7 @@ use serde_json::{Value, json};
 use shared::ids::ServerId;
 use uuid::Uuid;
 
-const PASSWORD: &str = "correct horse battery staple";
+static PASSWORD: LazyLock<String> = LazyLock::new(|| format!("essai-{}", Uuid::new_v4().simple()));
 
 async fn user(state: &AppState, email: &str, role: &str) {
     sqlx::query(
@@ -29,7 +30,7 @@ async fn user(state: &AppState, email: &str, role: &str) {
     )
     .bind(Uuid::new_v4())
     .bind(email)
-    .bind(password::hash(PASSWORD).unwrap())
+    .bind(password::hash(&PASSWORD).unwrap())
     .bind(role)
     .execute(&state.db)
     .await
@@ -45,7 +46,7 @@ async fn login(state: &AppState, role: &str) -> (String, String) {
         "POST",
         "/api/auth/login",
         Req {
-            body: Some(json!({ "email": email, "password": PASSWORD })),
+            body: Some(json!({ "email": email, "password": PASSWORD.as_str() })),
             ..Req::default()
         },
     )
