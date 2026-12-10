@@ -1621,3 +1621,8 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
   - `cargo audit` : aucune vulnérabilité, seulement les 7 avertissements « non maintenu » déjà admis ;
   - `cargo deny check advisories` : ok.
 - **À retenir :** les crates RustCrypto en pré-version (famille 0.14 et 0.17) sont souvent retirées de crates.io puis republiées. Un `error[yanked]` de cargo-deny se corrige par un `cargo update -p <crate>` sur main, suivi d'un rebase de la branche.
+
+## 2026-12-10 — Deploy hooks et environnements
+- **Contexte :** P07 a rendu les routes sensibles à l'environnement. Les deploy hooks visent toujours la production, car leur table n'a pas de colonne d'environnement.
+- **Décision :** l'environnement d'un hook se fixe à sa création. Il est stocké dans une colonne `deploy_hooks.environment_id`, ajoutée par une migration additive (tâche 13). L'URL publique du hook ne peut jamais choisir l'environnement.
+- **Pourquoi :** si l'URL choisissait l'environnement, le secret du hook servirait à déployer n'importe quel environnement du projet.

@@ -774,3 +774,11 @@ Chaque entrée indique l'agent qui l'a écrite.
     - CodeQL : mot de passe de test généré à l'exécution (c90c85d) ;
     - dépendance p521 0.14.1 (c59c0c3).
   - **Revue :** l'alerte « Security Weaken » venait des essais par neutralisation demandés au relecteur. Le worktree a été vérifié propre et `_target/p06r` supprimé.
+
+- 2026-12-10 (claude) — Tranche 2 : P07 intégrée (7ab9442..b849103, PR #26, CI 27/27). La revue a approuvé, et le tour 2 court a été relu par l'orchestrateur.
+  - **Paramètres d'environnement :** `?env=` sur overview, services, restart et redeploy, production par défaut ; `?environment=` sur `GET /api/deployments`.
+  - **Erreurs :** 404 `environment_not_found`.
+  - **Statut :** le statut d'un projet est celui de sa production, et chaque environnement a désormais son propre statut.
+  - **Push ignoré :** enregistré comme ligne `cancelled`, exclue des statistiques par `deployments::LAUNCHED`.
+  - **Dates :** `started_at` est désormais en millisecondes.
+  - **Décision :** les deploy hooks auront une colonne `environment_id`, fixée à la création du hook (tâche 13).
