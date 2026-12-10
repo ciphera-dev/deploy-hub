@@ -1613,3 +1613,11 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 - **Pourquoi :**
   - Un clic de l'utilisateur doit recevoir une réponse immédiate et exacte, et non un déploiement bloqué qui échoue 10 minutes plus tard.
   - Un serveur révoqué ne reviendra pas.
+
+## 2026-12-10 — p521 0.14.1
+- **Contexte :** p521 0.14.0 a été retiré de crates.io, et cargo-deny bloque la CI (PR #25). C'est le même cas que serde 1.0.230 et ecdsa 0.17.1.
+- **Décision :** passage à 0.14.1 avec `cargo update -p p521`. Seule cette ligne change dans le lock.
+- **Vérification :**
+  - `cargo audit` : aucune vulnérabilité, seulement les 7 avertissements « non maintenu » déjà admis ;
+  - `cargo deny check advisories` : ok.
+- **À retenir :** les crates RustCrypto en pré-version (famille 0.14 et 0.17) sont souvent retirées de crates.io puis republiées. Un `error[yanked]` de cargo-deny se corrige par un `cargo update -p <crate>` sur main, suivi d'un rebase de la branche.
