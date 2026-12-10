@@ -1131,6 +1131,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{id}/environments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Environnements du projet, du plus ancien au plus recent (viewer et
+         *     plus).
+         */
+        get: operations["list_environments"];
+        put?: never;
+        /**
+         * Cree un environnement sur le serveur choisi (developer et plus ;
+         *     `copy_secrets` : admin et proprietaire). Services et variables publiques
+         *     sont copies depuis `copy_from` ; un domaine genere lui est donne avec
+         *     l'IP publique de son serveur. Audit `environment.create` (nombre de
+         *     secrets copies, jamais de cle ni de valeur).
+         */
+        post: operations["create_environment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{id}/environments/{env}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Change la branche suivie par un environnement (developer et plus).
+         *     Production suit la branche des reglages Git du projet. Audit
+         *     `environment.update`.
+         */
+        patch: operations["update_environment"];
+        trace?: never;
+    };
     "/api/projects/{id}/git": {
         parameters: {
             query?: never;
@@ -2957,8 +3005,63 @@ export interface components {
             server_id: string;
         };
         Environment: {
+            /**
+             * @description Branche suivie ; `null` pour production (branche de `source`) et
+             *     pour un projet image.
+             */
+            branch?: string | null;
             id: string;
             name: string;
+            /**
+             * @description Serveur de l'environnement ; `null` si aucun n'a encore pu lui etre
+             *     attribue (instance sans serveur local).
+             */
+            server_id?: string | null;
+        };
+        /** @description Reponse de `POST /api/projects/{id}/environments`. */
+        EnvironmentCreated: {
+            environment: components["schemas"]["EnvironmentView"];
+            /** @description Cles des secrets non copies, a fournir (triees). Jamais de valeur. */
+            secrets_to_provide: string[];
+        };
+        /** @description Serveur d'un environnement. */
+        EnvironmentServer: {
+            /**
+             * @description En drainage : ne recoit plus de nouvel environnement, ceux qui y
+             *     sont deja places continuent d'etre deployes.
+             */
+            draining: boolean;
+            id: string;
+            name: string;
+            /** @description Agent du serveur connecte au plan de controle. */
+            online: boolean;
+            /** @description Revoque : plus aucun deploiement n'y part. */
+            revoked: boolean;
+        };
+        /** @description Environnement d'un projet. */
+        EnvironmentView: {
+            /**
+             * @description Branche suivie ; `null` pour production (branche des reglages Git
+             *     du projet) et pour un projet image.
+             */
+            branch?: string | null;
+            /**
+             * Format: int32
+             * @description Nombre de domaines (domaine genere compris).
+             */
+            domains: number;
+            id: string;
+            /** @description Date du dernier deploiement (RFC 3339), absente s'il n'y en a aucun. */
+            last_deployment_at?: string | null;
+            moving?: components["schemas"]["MoveView"] | null;
+            name: string;
+            server?: components["schemas"]["EnvironmentServer"] | null;
+            status: components["schemas"]["ProjectStatus"];
+            /**
+             * @description Noms des serveurs ou des volumes de cet environnement sont restes
+             *     (deplacement termine sans purge).
+             */
+            volumes_left_on: string[];
         };
         /** @description Corps de `POST /api/auth/password/forgot`. */
         ForgotPassword: {
@@ -3393,6 +3496,18 @@ export interface components {
         MfaVerified: {
             csrf_token: string;
         };
+        /** @description Deplacement en cours d'un environnement. */
+        MoveView: {
+            /** @description Serveur quitte (il sert encore jusqu'a la fin du deplacement). */
+            from: components["schemas"]["EnvironmentServer"];
+            /**
+             * @description Un deploiement a reussi sur le nouveau serveur depuis le debut du
+             *     deplacement : il peut etre termine.
+             */
+            ready_to_finish: boolean;
+            /** @description RFC 3339. */
+            started_at: string;
+        };
         /**
          * @description Couple (argument de build, variable secrete source) confirme a la
          *     creation du projet.
@@ -3453,6 +3568,30 @@ export interface components {
             /** @description Ajoute aussi `www.<domaine>` (domaine apex), redirige en 308. */
             www?: boolean;
         };
+        /** @description Corps de `POST /api/projects/{id}/environments`. */
+        NewEnvironmentBody: {
+            /**
+             * @description Obligatoire pour un projet Git (unique dans le projet, differente de
+             *     la branche de production), interdite pour un projet image.
+             */
+            branch?: string | null;
+            /**
+             * @description Nom de l'environnement du projet dont services et variables sont
+             *     copies (defaut : `production`).
+             */
+            copy_from?: string | null;
+            /**
+             * @description Copier aussi les secrets (rechiffres pour le nouvel environnement) ;
+             *     demande le droit d'administration des variables (admin,
+             *     proprietaire), operation auditee. Sinon les secrets sont « a
+             *     fournir ».
+             */
+            copy_secrets?: boolean;
+            /** @description `^[a-z0-9][a-z0-9-]{0,62}$`, autre que `production`. */
+            name: string;
+            /** @description Serveur ni revoque ni en drainage. */
+            server_id: string;
+        };
         /** @description Corps de `POST /api/variables`. */
         NewGlobalVariable: {
             /** @description Tous les projets : refuse (422) pour un secret, qui nomme ses projets. */
@@ -3508,6 +3647,11 @@ export interface components {
             internal_port?: number | null;
             /** @description `^[a-z0-9][a-z0-9-]{0,62}$`. */
             name: string;
+            /**
+             * @description Serveur de l'environnement `production` (ni revoque ni en
+             *     drainage) ; defaut : le serveur local.
+             */
+            server_id?: string | null;
             source: components["schemas"]["Source"];
             /**
              * @description Variables de l'environnement `production`, ecrites avec le projet
@@ -4516,6 +4660,11 @@ export interface components {
             internal_port?: number | null;
             path_prefix?: string | null;
             service_id?: string | null;
+        };
+        /** @description Corps de `PATCH /api/projects/{id}/environments/{env}`. */
+        UpdateEnvironmentBody: {
+            /** @description Nouvelle branche suivie (unique dans le projet). */
+            branch: string;
         };
         /** @description Corps de `PATCH /api/settings/general` (champs absents : inchanges). */
         UpdateGeneralSettings: {
@@ -7750,14 +7899,14 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description `name_taken` : nom deja utilise */
+            /** @description `name_taken` : nom deja utilise ; `server_draining`, `server_revoked` : serveur choisi refuse */
             409: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
             };
-            /** @description Nom, depot, branche, chemin ou image invalide */
+            /** @description Nom, depot, branche, chemin ou image invalide ; `unknown_server` */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -7886,7 +8035,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description `name_taken` : nom deja utilise */
+            /** @description `name_taken` : nom deja utilise ; `branch_in_use` : branche suivie par un autre environnement */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -8322,6 +8471,168 @@ export interface operations {
             };
         };
     };
+    list_environments: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant du projet */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Environnements */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnvironmentView"][];
+                };
+            };
+            /** @description Pas de session */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Role insuffisant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Projet introuvable */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    create_environment: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Jeton CSRF de la session (obligatoire) */
+                "X-CSRF-Token"?: string | null;
+            };
+            path: {
+                /** @description Identifiant du projet */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewEnvironmentBody"];
+            };
+        };
+        responses: {
+            /** @description Environnement cree */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnvironmentCreated"];
+                };
+            };
+            /** @description Role insuffisant, jeton CSRF absent ou invalide, ou `copy_secrets_forbidden` : copier les secrets demande le droit d'administration des variables */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Projet introuvable */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `name_taken`, `too_many_environments` (10 au plus), `branch_in_use`, `server_draining`, `server_revoked` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `invalid_name`, `invalid_branch`, `unknown_server`, `unknown_copy_source`, `validation_failed` (plafond des variables du projet depasse) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    update_environment: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Jeton CSRF de la session (obligatoire) */
+                "X-CSRF-Token"?: string | null;
+            };
+            path: {
+                /** @description Identifiant du projet */
+                id: string;
+                /** @description Nom de l'environnement */
+                env: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateEnvironmentBody"];
+            };
+        };
+        responses: {
+            /** @description Environnement modifie */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnvironmentView"];
+                };
+            };
+            /** @description Role insuffisant, ou jeton CSRF absent ou invalide */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Projet ou environnement introuvable */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `production_branch_in_git_settings`, `branch_in_use` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `invalid_branch` (ou projet image, sans branche) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     get_git_settings: {
         parameters: {
             query?: never;
@@ -8408,7 +8719,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description `not_git` : projet a source image */
+            /** @description `not_git` : projet a source image ; `branch_in_use` : branche suivie par un autre environnement */
             409: {
                 headers: {
                     [name: string]: unknown;

@@ -34,6 +34,7 @@ use crate::authz::{Level, Require, Resource, allowed, forbidden, lvl, res};
 use crate::connectors::github::app::{RepoLink, resolve_link};
 use crate::domain::build_args;
 use crate::domain::deployments::orchestrator;
+use crate::domain::environments;
 use crate::domain::projects::store::{self, Draft, PRODUCTION, StoreError};
 use crate::domain::projects::validate;
 use crate::domain::secret_gen;
@@ -388,12 +389,24 @@ async fn create(
         return Err(forbidden());
     }
     let draft = valid_draft(input.name, input.source, input.build)?;
+    let server = input
+        .server_id
+        .as_deref()
+        .map(super::environments::parse_server)
+        .transpose()?;
     let link = match &draft.source {
         Source::Git(git) => resolve_link(&state, &git.repository).await?,
         Source::Image(_) => RepoLink::default(),
     };
     let mut tx = begin(&state).await?;
-    let id = store::create(&mut tx, &draft, auth.user.id, link)
+    // Serveur choisi pour la production : ni revoque ni en drainage (D2),
+    // verrouille jusqu'a la fin de la transaction.
+    if let Some(server) = server {
+        environments::check_placeable(&mut tx, server)
+            .await
+            .map_err(super::environments::server_refusal)?;
+    }
+    let id = store::create(&mut tx, &draft, auth.user.id, link, server)
         .await
         .map_err(|e| store_error("creation du projet", e))?;
     audit(&mut tx, auth.user.id, "project.create", id, &draft.name).await?;
@@ -481,7 +494,18 @@ async fn update(
         .ok_or_else(not_found)?;
     if let Some(new_branch) = input.branch {
         match &mut source {
-            Source::Git(git) => git.branch = new_branch,
+            Source::Git(git) => {
+                // D4 : jamais la branche d'un autre environnement (projet
+                // verrouille par `store::lock`).
+                if new_branch != git.branch
+                    && environments::branch_taken(&mut tx, id, &new_branch)
+                        .await
+                        .map_err(|e| internal("branches du projet", e))?
+                {
+                    return Err(super::environments::branch_in_use());
+                }
+                git.branch = new_branch;
+            }
             Source::Image(_) => return Err(invalid("Une image n'a pas de branche.")),
         }
     }

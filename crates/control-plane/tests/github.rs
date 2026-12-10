@@ -300,6 +300,7 @@ async fn webhook_push_enqueues_deploy() {
             "project_id": project_id,
             "environment_id": env_id,
             "commit_sha": COMMIT,
+            "branch": "main",
         })
     );
     assert_eq!(dedupe, Some(format!("d-ok:{project_id}:{env_id}")));
@@ -374,6 +375,7 @@ async fn uppercase_sha_normalized() {
             "project_id": project_id,
             "environment_id": env_id,
             "commit_sha": COMMIT,
+            "branch": "main",
         })
     );
 }
@@ -2662,4 +2664,47 @@ async fn push_on_staging_branch_does_not_deploy_production() {
             .await
             .unwrap();
     assert_eq!(in_prod, 0);
+}
+
+/// La branche poussee voyage dans la charge utile de la tache : si
+/// l'environnement suit une autre branche quand la tache s'execute (branche
+/// changee entre-temps), le commit n'est pas deploye sous la nouvelle
+/// etiquette.
+#[tokio::test]
+async fn push_job_carries_its_branch() {
+    use control_plane::domain::deployments::orchestrator;
+    use control_plane::domain::environments as envs;
+    let (state, _pg) = common::state().await;
+    install_app(&state).await;
+    let (web, _prod) = project(&state, "web", "ciphera/web", "main").await;
+    let (staging, _server) = add_environment(&state, web, "staging", "develop").await;
+    let body = push_body("ciphera/web", "develop");
+    let r = webhook(
+        &state,
+        body.clone(),
+        Some(sign(WEBHOOK_SECRET, &body)),
+        "d-branch",
+    )
+    .await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    let payload: Value = sqlx::query_scalar("SELECT payload FROM jobs WHERE kind = 'deploy'")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(payload["branch"], "develop");
+
+    // La branche de staging change avant l'execution de la tache.
+    let mut tx = state.db.begin().await.unwrap();
+    envs::set_branch(&mut tx, staging, "feature").await.unwrap();
+    tx.commit().await.unwrap();
+    let job = control_plane::jobs::claim(&state.db, &state.clock, "test")
+        .await
+        .unwrap()
+        .expect("tache deploy");
+    orchestrator::handle_deploy(&state, job).await.unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM deployments")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(count, 0, "commit de develop jamais deploye comme feature");
 }

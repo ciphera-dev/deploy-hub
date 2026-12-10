@@ -291,7 +291,7 @@ async fn create_copies_services_and_public_variables() {
         .unwrap();
     assert_eq!(staging.id, created.id);
     assert_eq!(staging.project_id, project);
-    assert_eq!(staging.server_id, remote);
+    assert_eq!(staging.server_id, Some(remote));
     assert_eq!(staging.branch.as_deref(), Some("develop"));
     assert_eq!(staging.moving_from, None);
     assert_eq!(staging.move_started_at, None);
@@ -737,8 +737,20 @@ async fn null_server_is_lazily_set_to_local() {
     let (db, _pg) = common::database().await;
     let remote = add_server(&db, "remote").await;
     // Aucun serveur local : rien a placer, la ligne reste vide.
-    let (_, unplaced) = add_project(&db, true, None).await;
+    let (project, unplaced) = add_project(&db, true, None).await;
     let mut conn = db.acquire().await.unwrap();
+    // Liste : l'environnement sans serveur reste visible (il compte dans le
+    // plafond), sans serveur.
+    let listed = envs::list(&mut conn, project).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!((listed[0].id, listed[0].server_id), (unplaced, None));
+    assert_eq!(
+        envs::by_name(&mut conn, project, "production")
+            .await
+            .unwrap()
+            .map(|e| e.server_id),
+        Some(None)
+    );
     assert_eq!(
         envs::placed_server(&mut conn, unplaced).await.unwrap(),
         None
@@ -795,6 +807,7 @@ async fn new_project_production_is_placed() {
             via_app: false,
             repo_id: None,
         },
+        None,
     )
     .await
     .unwrap();
@@ -812,6 +825,7 @@ async fn new_project_production_is_placed() {
             via_app: false,
             repo_id: None,
         },
+        None,
     )
     .await
     .unwrap();

@@ -89,13 +89,21 @@ pub async fn handle_deploy(state: &AppState, job: Job) -> Result<(), HandlerErro
             project_id,
             environment_id,
             commit_sha,
+            branch,
         } => {
             if shared::validate::commit_sha(&commit_sha).is_err() {
                 return Err(HandlerError::fatal("commit invalide"));
             }
-            create_push(state, job.id.0, project_id, environment_id, &commit_sha)
-                .await
-                .map_err(|e| db_error("creation du deploiement", e))?;
+            create_push(
+                state,
+                job.id.0,
+                project_id,
+                environment_id,
+                &commit_sha,
+                branch.as_deref(),
+            )
+            .await
+            .map_err(|e| db_error("creation du deploiement", e))?;
             Some(environment_id)
         }
         DeployJob::Deployment { deployment_id } => {
@@ -114,14 +122,17 @@ pub async fn handle_deploy(state: &AppState, job: Job) -> Result<(), HandlerErro
     }
 }
 
-/// Deploiement `push` d'un webhook, sauf si cette tache l'a deja cree ou si
-/// le meme commit est deja en file ou en cours sur l'environnement.
+/// Deploiement `push` d'un webhook, sauf si cette tache l'a deja cree, si
+/// le meme commit est deja en file ou en cours sur l'environnement, ou si
+/// l'environnement ne suit plus la branche poussee (`pushed`, changee
+/// depuis la reception du push).
 async fn create_push(
     state: &AppState,
     job: Uuid,
     project: Uuid,
     environment: Uuid,
     commit: &str,
+    pushed: Option<&str>,
 ) -> sqlx::Result<()> {
     let mut tx = state.db.begin().await?;
     lock_environment(&mut tx, environment).await?;
@@ -143,6 +154,11 @@ async fn create_push(
         tracing::info!(%project, "push ignore : projet supprime ou sans source Git");
         return Ok(());
     };
+    if pushed.is_some_and(|p| p != branch) {
+        tracing::info!(%project, environment_id = %environment,
+            "push ignore : l'environnement suit une autre branche depuis le push");
+        return Ok(());
+    }
     let existing: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM deployments WHERE job_id = $1 \
          OR (environment_id = $2 AND commit_sha = $3 AND status IN ('queued', 'running')) LIMIT 1",

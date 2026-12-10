@@ -3123,10 +3123,10 @@
             "description": "Role insuffisant, ou jeton CSRF absent ou invalide"
           },
           "409": {
-            "description": "`name_taken` : nom deja utilise"
+            "description": "`name_taken` : nom deja utilise ; `server_draining`, `server_revoked` : serveur choisi refuse"
           },
           "422": {
-            "description": "Nom, depot, branche, chemin ou image invalide"
+            "description": "Nom, depot, branche, chemin ou image invalide ; `unknown_server`"
           }
         },
         "security": [
@@ -3292,7 +3292,7 @@
             "description": "Projet introuvable"
           },
           "409": {
-            "description": "`name_taken` : nom deja utilise"
+            "description": "`name_taken` : nom deja utilise ; `branch_in_use` : branche suivie par un autre environnement"
           },
           "422": {
             "description": "Valeur invalide, aucun champ, ou champ sans objet pour une image"
@@ -3861,6 +3861,206 @@
         ]
       }
     },
+    "/api/projects/{id}/environments": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Environnements du projet, du plus ancien au plus recent (viewer et\nplus).",
+        "operationId": "list_environments",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Environnements",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/EnvironmentView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Pas de session"
+          },
+          "403": {
+            "description": "Role insuffisant"
+          },
+          "404": {
+            "description": "Projet introuvable"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Cree un environnement sur le serveur choisi (developer et plus ;\n`copy_secrets` : admin et proprietaire). Services et variables publiques\nsont copies depuis `copy_from` ; un domaine genere lui est donne avec\nl'IP publique de son serveur. Audit `environment.create` (nombre de\nsecrets copies, jamais de cle ni de valeur).",
+        "operationId": "create_environment",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Jeton CSRF de la session (obligatoire)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewEnvironmentBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Environnement cree",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentCreated"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role insuffisant, jeton CSRF absent ou invalide, ou `copy_secrets_forbidden` : copier les secrets demande le droit d'administration des variables"
+          },
+          "404": {
+            "description": "Projet introuvable"
+          },
+          "409": {
+            "description": "`name_taken`, `too_many_environments` (10 au plus), `branch_in_use`, `server_draining`, `server_revoked`"
+          },
+          "422": {
+            "description": "`invalid_name`, `invalid_branch`, `unknown_server`, `unknown_copy_source`, `validation_failed` (plafond des variables du projet depasse)"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/api/projects/{id}/environments/{env}": {
+      "patch": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Change la branche suivie par un environnement (developer et plus).\nProduction suit la branche des reglages Git du projet. Audit\n`environment.update`.",
+        "operationId": "update_environment",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "env",
+            "in": "path",
+            "description": "Nom de l'environnement",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Jeton CSRF de la session (obligatoire)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateEnvironmentBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Environnement modifie",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role insuffisant, ou jeton CSRF absent ou invalide"
+          },
+          "404": {
+            "description": "Projet ou environnement introuvable"
+          },
+          "409": {
+            "description": "`production_branch_in_git_settings`, `branch_in_use`"
+          },
+          "422": {
+            "description": "`invalid_branch` (ou projet image, sans branche)"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/api/projects/{id}/git": {
       "get": {
         "tags": [
@@ -3963,7 +4163,7 @@
             "description": "Projet introuvable"
           },
           "409": {
-            "description": "`not_git` : projet a source image"
+            "description": "`not_git` : projet a source image ; `branch_in_use` : branche suivie par un autre environnement"
           },
           "422": {
             "description": "Valeur invalide"
@@ -9452,11 +9652,146 @@
           "name"
         ],
         "properties": {
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Branche suivie ; `null` pour production (branche de `source`) et\npour un projet image."
+          },
           "id": {
             "type": "string"
           },
           "name": {
             "type": "string"
+          },
+          "server_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Serveur de l'environnement ; `null` si aucun n'a encore pu lui etre\nattribue (instance sans serveur local)."
+          }
+        }
+      },
+      "EnvironmentCreated": {
+        "type": "object",
+        "description": "Reponse de `POST /api/projects/{id}/environments`.",
+        "required": [
+          "environment",
+          "secrets_to_provide"
+        ],
+        "properties": {
+          "environment": {
+            "$ref": "#/components/schemas/EnvironmentView"
+          },
+          "secrets_to_provide": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Cles des secrets non copies, a fournir (triees). Jamais de valeur."
+          }
+        }
+      },
+      "EnvironmentServer": {
+        "type": "object",
+        "description": "Serveur d'un environnement.",
+        "required": [
+          "id",
+          "name",
+          "online",
+          "draining",
+          "revoked"
+        ],
+        "properties": {
+          "draining": {
+            "type": "boolean",
+            "description": "En drainage : ne recoit plus de nouvel environnement, ceux qui y\nsont deja places continuent d'etre deployes."
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "online": {
+            "type": "boolean",
+            "description": "Agent du serveur connecte au plan de controle."
+          },
+          "revoked": {
+            "type": "boolean",
+            "description": "Revoque : plus aucun deploiement n'y part."
+          }
+        }
+      },
+      "EnvironmentView": {
+        "type": "object",
+        "description": "Environnement d'un projet.",
+        "required": [
+          "id",
+          "name",
+          "domains",
+          "status",
+          "volumes_left_on"
+        ],
+        "properties": {
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Branche suivie ; `null` pour production (branche des reglages Git\ndu projet) et pour un projet image."
+          },
+          "domains": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Nombre de domaines (domaine genere compris).",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string"
+          },
+          "last_deployment_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Date du dernier deploiement (RFC 3339), absente s'il n'y en a aucun."
+          },
+          "moving": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MoveView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "server": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EnvironmentServer",
+                "description": "Serveur ou partent ses deploiements ; `null` si aucun serveur n'a\nencore pu lui etre attribue (instance sans serveur local) : il\ncompte tout de meme dans le plafond de 10 environnements."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/ProjectStatus"
+          },
+          "volumes_left_on": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Noms des serveurs ou des volumes de cet environnement sont restes\n(deplacement termine sans purge)."
           }
         }
       },
@@ -10407,6 +10742,29 @@
           }
         }
       },
+      "MoveView": {
+        "type": "object",
+        "description": "Deplacement en cours d'un environnement.",
+        "required": [
+          "from",
+          "started_at",
+          "ready_to_finish"
+        ],
+        "properties": {
+          "from": {
+            "$ref": "#/components/schemas/EnvironmentServer",
+            "description": "Serveur quitte (il sert encore jusqu'a la fin du deplacement)."
+          },
+          "ready_to_finish": {
+            "type": "boolean",
+            "description": "Un deploiement a reussi sur le nouveau serveur depuis le debut du\ndeplacement : il peut etre termine."
+          },
+          "started_at": {
+            "type": "string",
+            "description": "RFC 3339."
+          }
+        }
+      },
       "NewBuildArgConfirmation": {
         "type": "object",
         "description": "Couple (argument de build, variable secrete source) confirme a la\ncreation du projet.",
@@ -10529,6 +10887,43 @@
         },
         "additionalProperties": false
       },
+      "NewEnvironmentBody": {
+        "type": "object",
+        "description": "Corps de `POST /api/projects/{id}/environments`.",
+        "required": [
+          "name",
+          "server_id"
+        ],
+        "properties": {
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Obligatoire pour un projet Git (unique dans le projet, differente de\nla branche de production), interdite pour un projet image."
+          },
+          "copy_from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Nom de l'environnement du projet dont services et variables sont\ncopies (defaut : `production`)."
+          },
+          "copy_secrets": {
+            "type": "boolean",
+            "description": "Copier aussi les secrets (rechiffres pour le nouvel environnement) ;\ndemande le droit d'administration des variables (admin,\nproprietaire), operation auditee. Sinon les secrets sont « a\nfournir »."
+          },
+          "name": {
+            "type": "string",
+            "description": "`^[a-z0-9][a-z0-9-]{0,62}$`, autre que `production`."
+          },
+          "server_id": {
+            "type": "string",
+            "description": "Serveur ni revoque ni en drainage."
+          }
+        },
+        "additionalProperties": false
+      },
       "NewGlobalVariable": {
         "type": "object",
         "description": "Corps de `POST /api/variables`.",
@@ -10642,6 +11037,13 @@
           "name": {
             "type": "string",
             "description": "`^[a-z0-9][a-z0-9-]{0,62}$`."
+          },
+          "server_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Serveur de l'environnement `production` (ni revoque ni en\ndrainage) ; defaut : le serveur local."
           },
           "source": {
             "$ref": "#/components/schemas/Source"
@@ -12917,6 +13319,20 @@
               "string",
               "null"
             ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "UpdateEnvironmentBody": {
+        "type": "object",
+        "description": "Corps de `PATCH /api/projects/{id}/environments/{env}`.",
+        "required": [
+          "branch"
+        ],
+        "properties": {
+          "branch": {
+            "type": "string",
+            "description": "Nouvelle branche suivie (unique dans le projet)."
           }
         },
         "additionalProperties": false

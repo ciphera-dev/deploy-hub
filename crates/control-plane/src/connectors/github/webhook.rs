@@ -414,7 +414,9 @@ async fn receive(
         return Err(bad_request("Commit invalide."));
     }
     // Cle par environnement : deux environnements d'un projet ne se
-    // marchent pas dessus, et la meme livraison rejouee ne cree rien.
+    // marchent pas dessus, et la meme livraison rejouee ne cree rien. La
+    // branche poussee voyage avec la tache : un environnement qui en change
+    // avant l'execution n'est pas deploye avec ce commit.
     for (project, environment) in &targets {
         jobs::enqueue_in(
             &mut tx,
@@ -423,6 +425,7 @@ async fn receive(
                 "project_id": project,
                 "environment_id": environment,
                 "commit_sha": commit,
+                "branch": branch,
             }),
             Some(format!("{delivery}:{project}:{environment}")),
         )

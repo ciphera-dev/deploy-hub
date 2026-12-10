@@ -31,7 +31,9 @@ use crate::secrets::SecretBox;
 /// Environnements au plus par projet, production comprise.
 pub const MAX_PER_PROJECT: i64 = 10;
 
-/// Environnement place. `move_started_at` : `jiff::Timestamp` (le plan
+/// Environnement d'un projet. `server_id` vide : aucun serveur n'a pu lui
+/// etre attribue (base sans serveur local) ; il compte tout de meme dans
+/// [`MAX_PER_PROJECT`]. `move_started_at` : `jiff::Timestamp` (le plan
 /// ecrit `DateTime<Utc>` ; chrono n'est pas une dependance du plan de
 /// controle, jiff l'est deja).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,7 +41,7 @@ pub struct Environment {
     pub id: Uuid,
     pub project_id: Uuid,
     pub name: String,
-    pub server_id: Uuid,
+    pub server_id: Option<Uuid>,
     pub branch: Option<String>,
     pub moving_from: Option<Uuid>,
     pub move_started_at: Option<Timestamp>,
@@ -149,17 +151,14 @@ struct Row {
 }
 
 impl Row {
-    /// Environnement place ; ligne sans serveur placee d'abord.
-    async fn placed(self, conn: &mut PgConnection) -> sqlx::Result<Option<Environment>> {
+    /// Environnement ; ligne sans serveur placee d'abord sur le serveur
+    /// local (sans serveur local, `server_id` reste vide).
+    async fn placed(self, conn: &mut PgConnection) -> sqlx::Result<Environment> {
         let server_id = match self.server_id {
-            Some(s) => s,
-            None => match placed_server(conn, self.id).await? {
-                Some(s) => s,
-                // Aucun serveur local : environnement pas encore placable.
-                None => return Ok(None),
-            },
+            Some(s) => Some(s),
+            None => placed_server(conn, self.id).await?,
         };
-        Ok(Some(Environment {
+        Ok(Environment {
             id: self.id,
             project_id: self.project_id,
             name: self.name,
@@ -171,13 +170,13 @@ impl Row {
                 .map(Timestamp::from_microsecond)
                 .transpose()
                 .map_err(|e| sqlx::Error::Decode(Box::new(e)))?,
-        }))
+        })
     }
 }
 
-/// Environnements du projet, du plus ancien au plus recent. Une ligne sans
-/// serveur est placee sur le serveur local ; sans serveur local, elle est
-/// omise (rien ne peut y etre deploye).
+/// Environnements du projet, du plus ancien au plus recent, tous rendus.
+/// Une ligne sans serveur est placee sur le serveur local ; sans serveur
+/// local, elle est rendue sans serveur (elle compte dans le plafond).
 pub async fn list(conn: &mut PgConnection, project: Uuid) -> sqlx::Result<Vec<Environment>> {
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM environments WHERE project_id = $1 ORDER BY created_at, name"
@@ -187,9 +186,7 @@ pub async fn list(conn: &mut PgConnection, project: Uuid) -> sqlx::Result<Vec<En
     .await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        if let Some(env) = row.placed(conn).await? {
-            out.push(env);
-        }
+        out.push(row.placed(conn).await?);
     }
     Ok(out)
 }
@@ -209,7 +206,7 @@ pub async fn by_name(
     .fetch_optional(&mut *conn)
     .await?;
     match row {
-        Some(row) => row.placed(conn).await,
+        Some(row) => row.placed(conn).await.map(Some),
         None => Ok(None),
     }
 }
@@ -318,7 +315,7 @@ pub async fn create(
     };
     let source = source.ok_or(EnvError::NotFound)?;
 
-    let id = Uuid::new_v4();
+    let id = fresh_id(conn, project).await?;
     // Point de reprise : un nom ou une branche deja pris est rendu comme
     // tel, la transaction de l'appelant reste utilisable.
     sqlx::query("SAVEPOINT environment_insert")
@@ -371,6 +368,40 @@ pub async fn create(
         copied_variables: copied,
         secrets_to_provide,
     })
+}
+
+/// Caracteres de l'identifiant d'un environnement repris dans le nom de
+/// son projet Compose sur un noeud (`agent::docker::compose_project_name`).
+const COMPOSE_PREFIX_LEN: usize = 8;
+
+/// Debut de l'identifiant repris par le projet Compose de l'environnement.
+fn compose_prefix(id: Uuid) -> String {
+    let mut s = id.simple().to_string();
+    s.truncate(COMPOSE_PREFIX_LEN);
+    s
+}
+
+/// Premier identifiant tire par `draw` dont le debut n'est pas deja pris
+/// par un environnement du projet (`taken`) : deux environnements d'un
+/// projet n'ont jamais le meme projet Compose sur un noeud.
+fn distinct_id(taken: &[String], mut draw: impl FnMut() -> Uuid) -> Uuid {
+    loop {
+        let id = draw();
+        if !taken.contains(&compose_prefix(id)) {
+            return id;
+        }
+    }
+}
+
+/// Identifiant d'un nouvel environnement du projet (verrouille par
+/// l'appelant) : voir [`distinct_id`].
+async fn fresh_id(conn: &mut PgConnection, project: Uuid) -> sqlx::Result<Uuid> {
+    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM environments WHERE project_id = $1")
+        .bind(project)
+        .fetch_all(&mut *conn)
+        .await?;
+    let taken: Vec<String> = ids.into_iter().map(compose_prefix).collect();
+    Ok(distinct_id(&taken, Uuid::new_v4))
 }
 
 /// Variable d'un environnement telle qu'en base.
@@ -490,6 +521,23 @@ pub async fn set_branch(
         return Err(EnvError::NotFound);
     }
     Ok(())
+}
+
+/// La branche est-elle suivie par un environnement du projet autre que
+/// production (D4) ? A verifier, projet verrouille, avant de changer la
+/// branche de production (`git_sources.branch`).
+pub async fn branch_taken(
+    conn: &mut PgConnection,
+    project: Uuid,
+    branch: &str,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM environments WHERE project_id = $1 AND branch = $2)",
+    )
+    .bind(project)
+    .bind(branch)
+    .fetch_one(conn)
+    .await
 }
 
 /// Branche suivie : `environments.branch`, sinon `git_sources.branch` pour
@@ -653,5 +701,35 @@ pub async fn check_placeable(conn: &mut PgConnection, server: Uuid) -> Result<()
             tracing::error!(server_id = %server, "lecture du serveur de placement : {e}");
             Err(ServerRefusal::Unknown)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compose_prefix_is_the_start_of_the_uuid() {
+        let id = Uuid::parse_str("0123abcd-ef45-4789-8abc-def012345678").unwrap();
+        assert_eq!(compose_prefix(id), "0123abcd");
+    }
+
+    /// Un identifiant dont le debut est deja pris dans le projet est
+    /// retire jusqu'a en trouver un libre.
+    #[test]
+    fn identifier_with_a_taken_prefix_is_drawn_again() {
+        let taken_id = Uuid::parse_str("0123abcd-0000-4000-8000-000000000001").unwrap();
+        let clash = Uuid::parse_str("0123abcd-ffff-4fff-8fff-ffffffffffff").unwrap();
+        let free = Uuid::parse_str("99990000-0000-4000-8000-000000000002").unwrap();
+        let mut draws = vec![free, clash, clash];
+        let mut calls = 0;
+        let id = distinct_id(&[compose_prefix(taken_id)], || {
+            calls += 1;
+            draws.pop().unwrap()
+        });
+        assert_eq!(id, free);
+        assert_eq!(calls, 3);
+        // Rien de pris : le premier tirage.
+        assert_eq!(distinct_id(&[], || clash), clash);
     }
 }

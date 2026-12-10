@@ -1,0 +1,501 @@
+//! Environnements d'un projet (v0.2, tranche 2) :
+//! `GET|POST /api/projects/{id}/environments`,
+//! `PATCH /api/projects/{id}/environments/{env}` (`{env}` : nom).
+//!
+//! - Lecture : `Projects` lecture (viewer et plus). Tous les environnements
+//!   du projet sont rendus, meme sans serveur (base sans serveur local) :
+//!   ils comptent dans le plafond de 10.
+//! - Creation : `Projects` ecriture (developer et plus, D5). `copy_secrets`
+//!   exige en plus `Variables` administration (admin, proprietaire, D3),
+//!   sinon 403 `copy_secrets_forbidden` avant toute ecriture. Dans une
+//!   transaction : `environments::create` (serveur ni revoque ni en
+//!   drainage, branche unique, copie des reglages), plafonds des variables
+//!   du projet (`variables::check_caps`, 422 en cas de depassement), domaine
+//!   genere avec l'IP du serveur de l'environnement, audit
+//!   `environment.create` (nombre de secrets copies, jamais de cle ni de
+//!   valeur). Apres validation, la table des routes est renvoyee aux agents.
+//! - Branche : `Projects` ecriture ; production suit la branche des
+//!   reglages Git du projet (409 `production_branch_in_git_settings`).
+//!   Audit `environment.update`.
+//!
+//! Controle d'acces objet : un environnement n'est jamais cherche que dans
+//! le projet du chemin (`environments::by_name`), une source de copie de
+//! meme ; l'instance n'a qu'une organisation.
+
+use api_types::environments::{
+    EnvironmentCreated, EnvironmentServer, EnvironmentView, MoveView, NewEnvironmentBody,
+    UpdateEnvironmentBody,
+};
+use api_types::projects::ProjectStatus;
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, patch};
+use axum::{Json, Router};
+use serde_json::json;
+use shared::error::ApiError;
+use shared::ids::ServerId;
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use crate::auth::internal;
+use crate::authz::{Level, Require, Resource, allowed, lvl, res};
+use crate::domain::domains;
+use crate::domain::environments::{
+    self as envs, EnvError, Environment, NewEnvironment, ServerRefusal,
+};
+use crate::domain::projects::store::{self, PRODUCTION, Production};
+use crate::domain::variables::{self as vars, VarError};
+use crate::state::AppState;
+
+const MAX_BODY: usize = 4 * 1024;
+
+/// Format RFC 3339 des dates (`to_char`), comme les autres reponses.
+const TS: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'";
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/projects/{id}/environments", get(list).post(create))
+        .route("/api/projects/{id}/environments/{env}", patch(update))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+}
+
+fn invalid(message: &str) -> ApiError {
+    ApiError::new(422, "validation_failed", message)
+}
+
+fn project_not_found() -> ApiError {
+    ApiError::new(404, "not_found", "Projet introuvable.")
+}
+
+fn environment_not_found() -> ApiError {
+    ApiError::new(404, "not_found", "Environnement introuvable.")
+}
+
+fn unknown_server() -> ApiError {
+    ApiError::new(422, "unknown_server", "Serveur introuvable.")
+}
+
+/// 409 `branch_in_use` (D4), aussi pour la branche de production.
+pub(super) fn branch_in_use() -> ApiError {
+    ApiError::new(
+        409,
+        "branch_in_use",
+        "Cette branche est déjà suivie par un autre environnement du projet.",
+    )
+}
+
+/// Serveur refuse pour un nouvel environnement (D2).
+pub(super) fn server_refusal(r: ServerRefusal) -> ApiError {
+    match r {
+        ServerRefusal::Unknown => unknown_server(),
+        ServerRefusal::Revoked => ApiError::new(
+            409,
+            "server_revoked",
+            "Ce serveur est révoqué : choisissez-en un autre.",
+        ),
+        ServerRefusal::Draining => ApiError::new(
+            409,
+            "server_draining",
+            "Ce serveur est en drainage : il ne reçoit plus de nouvel environnement.",
+        ),
+    }
+}
+
+/// Identifiant de serveur du corps : un identifiant illisible est un
+/// serveur inconnu.
+pub(super) fn parse_server(id: &str) -> Result<Uuid, ApiError> {
+    Uuid::parse_str(id).map_err(|_| unknown_server())
+}
+
+fn env_error(context: &str, e: EnvError) -> ApiError {
+    match e {
+        EnvError::NotFound => environment_not_found(),
+        EnvError::InvalidName => ApiError::new(
+            422,
+            "invalid_name",
+            "Nom invalide : lettres minuscules, chiffres et tirets (63 caractères au plus).",
+        ),
+        EnvError::InvalidBranch => ApiError::new(
+            422,
+            "invalid_branch",
+            "Branche invalide (obligatoire pour un projet Git, sans objet pour une image).",
+        ),
+        EnvError::NameTaken => ApiError::new(
+            409,
+            "name_taken",
+            "Ce nom d'environnement est déjà utilisé dans le projet.",
+        ),
+        EnvError::TooMany => ApiError::new(
+            409,
+            "too_many_environments",
+            format!(
+                "{} environnements au plus par projet, production comprise.",
+                envs::MAX_PER_PROJECT
+            ),
+        ),
+        EnvError::BranchInUse => branch_in_use(),
+        EnvError::Server(r) => server_refusal(r),
+        EnvError::Production => production_branch(),
+        other => internal(context, other),
+    }
+}
+
+fn production_branch() -> ApiError {
+    ApiError::new(
+        409,
+        "production_branch_in_git_settings",
+        "La branche de production se change dans les réglages Git du projet.",
+    )
+}
+
+fn parse_project(id: &str) -> Result<Uuid, ApiError> {
+    Uuid::parse_str(id).map_err(|_| project_not_found())
+}
+
+async fn project_exists(conn: &mut PgConnection, project: Uuid) -> Result<(), ApiError> {
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM projects WHERE id = $1)")
+        .bind(project)
+        .fetch_one(conn)
+        .await
+        .map_err(|e| internal("lecture du projet", e))?;
+    if exists {
+        Ok(())
+    } else {
+        Err(project_not_found())
+    }
+}
+
+/// Serveur tel que vu par le panneau (`None` : serveur disparu).
+async fn server_view(
+    state: &AppState,
+    conn: &mut PgConnection,
+    server: Uuid,
+) -> sqlx::Result<Option<EnvironmentServer>> {
+    let row: Option<(String, bool, bool)> = sqlx::query_as(
+        "SELECT name, draining_at IS NOT NULL, revoked_at IS NOT NULL FROM servers WHERE id = $1",
+    )
+    .bind(server)
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(|(name, draining, revoked)| EnvironmentServer {
+        id: server.to_string(),
+        name,
+        online: state.agents.is_connected(ServerId(server)),
+        draining,
+        revoked,
+    }))
+}
+
+/// Etat des deploiements d'un environnement (memes regles que le statut
+/// d'un projet, `store::project_status` et `store::refine`).
+#[derive(sqlx::FromRow)]
+struct Activity {
+    serving: bool,
+    active: bool,
+    last_finished: Option<String>,
+    served: Option<Uuid>,
+    served_server: Option<Uuid>,
+    served_stopped: bool,
+    served_running: Option<bool>,
+    last_at: Option<String>,
+    domains: i64,
+}
+
+async fn activity(conn: &mut PgConnection, environment: Uuid) -> sqlx::Result<Activity> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT 1 FROM deployments d WHERE d.environment_id = $1 AND d.status = 'success') AS serving, \
+                EXISTS (SELECT 1 FROM deployments d WHERE d.environment_id = $1 \
+                        AND d.status IN ('queued', 'running')) AS active, \
+                (SELECT d.status FROM deployments d WHERE d.environment_id = $1 \
+                 AND d.status IN ('success', 'failed') \
+                 ORDER BY d.finished_at DESC NULLS LAST, d.number DESC LIMIT 1) AS last_finished, \
+                srv.id AS served, srv.server_id AS served_server, \
+                EXISTS (SELECT 1 FROM services s WHERE s.environment_id = $1 \
+                        AND s.stopped_deployment = srv.id) AS served_stopped, \
+                srv.container_running AS served_running, \
+                (SELECT to_char(max(d.created_at) AT TIME ZONE 'UTC', {TS}) \
+                 FROM deployments d WHERE d.environment_id = $1) AS last_at, \
+                (SELECT count(*) FROM domains m WHERE m.environment_id = $1) AS domains \
+         FROM (SELECT 1) one \
+         LEFT JOIN LATERAL (SELECT c.id, c.server_id, c.container_running FROM deployments c \
+              WHERE c.environment_id = $1 AND c.status = 'success' \
+              ORDER BY c.finished_at DESC, c.number DESC LIMIT 1) srv ON true"
+    )))
+    .bind(environment)
+    .fetch_one(conn)
+    .await
+}
+
+/// Vue d'un environnement.
+async fn view(
+    state: &AppState,
+    conn: &mut PgConnection,
+    env: Environment,
+) -> sqlx::Result<EnvironmentView> {
+    let server = match env.server_id {
+        Some(s) => server_view(state, conn, s).await?,
+        None => None,
+    };
+    let moving = match (env.moving_from, env.move_started_at) {
+        (Some(from), Some(started)) => match server_view(state, conn, from).await? {
+            Some(from) => Some(MoveView {
+                from,
+                started_at: started.to_string(),
+                ready_to_finish: envs::succeeded_on_target(conn, env.id).await?,
+            }),
+            None => None,
+        },
+        _ => None,
+    };
+    let a = activity(conn, env.id).await?;
+    let served = a.served.map(|_| Production {
+        stopped: a.served_stopped,
+        connected: a
+            .served_server
+            .is_some_and(|s| state.agents.is_connected(ServerId(s))),
+        running: a.served_running,
+    });
+    let status: ProjectStatus = store::refine(
+        store::project_status(a.serving, a.active, a.last_finished.as_deref()),
+        served,
+    );
+    let volumes_left_on: Vec<String> = sqlx::query_scalar(
+        "SELECT s.name FROM environment_leftovers l JOIN servers s ON s.id = l.server_id \
+         WHERE l.environment_id = $1 AND l.purged_at IS NULL ORDER BY s.name",
+    )
+    .bind(env.id)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(EnvironmentView {
+        id: env.id.to_string(),
+        name: env.name,
+        server,
+        branch: env.branch,
+        moving,
+        domains: u32::try_from(a.domains).unwrap_or(u32::MAX),
+        status,
+        last_deployment_at: a.last_at,
+        volumes_left_on,
+    })
+}
+
+/// `GET /api/projects/{id}/environments`
+async fn list(
+    State(state): State<AppState>,
+    _auth: Require<res::Projects, lvl::Read>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let project = parse_project(&id)?;
+    let mut conn = state
+        .db
+        .acquire()
+        .await
+        .map_err(|e| internal("connexion a la base", e))?;
+    project_exists(&mut conn, project).await?;
+    let environments = envs::list(&mut conn, project)
+        .await
+        .map_err(|e| internal("environnements du projet", e))?;
+    let mut out = Vec::with_capacity(environments.len());
+    for env in environments {
+        out.push(
+            view(&state, &mut conn, env)
+                .await
+                .map_err(|e| internal("vue d'un environnement", e))?,
+        );
+    }
+    Ok(Json(out).into_response())
+}
+
+/// `POST /api/projects/{id}/environments`
+async fn create(
+    State(state): State<AppState>,
+    auth: Require<res::Projects, lvl::Write>,
+    Path(id): Path<String>,
+    body: Result<Json<NewEnvironmentBody>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let project = parse_project(&id)?;
+    let Json(input) = body.map_err(|_| invalid("Requête invalide."))?;
+    // D3 : copier les secrets demande l'administration des variables.
+    if input.copy_secrets && !allowed(auth.role, Resource::Variables, Level::Admin) {
+        return Err(ApiError::new(
+            403,
+            "copy_secrets_forbidden",
+            "Copier les secrets demande le rôle administrateur ou propriétaire.",
+        ));
+    }
+    let server = parse_server(&input.server_id)?;
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| internal("transaction des environnements", e))?;
+    project_exists(&mut tx, project).await?;
+    // Source de la copie : un environnement de ce projet seulement.
+    let copy_from = match input.copy_from.as_deref() {
+        None => None,
+        Some(name) => {
+            let found: Option<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM environments WHERE project_id = $1 AND name = $2",
+            )
+            .bind(project)
+            .bind(name)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| internal("source de la copie", e))?;
+            Some(found.ok_or_else(|| {
+                ApiError::new(
+                    422,
+                    "unknown_copy_source",
+                    "Environnement à copier introuvable dans ce projet.",
+                )
+            })?)
+        }
+    };
+    let created = envs::create(
+        &mut tx,
+        &state.secrets,
+        project,
+        NewEnvironment {
+            name: &input.name,
+            server,
+            branch: input.branch.as_deref(),
+            copy_from,
+            copy_secrets: input.copy_secrets,
+            actor: auth.user.id,
+        },
+    )
+    .await
+    .map_err(|e| match e {
+        // Projet verifie plus haut : seule la source par defaut
+        // (production) peut manquer.
+        EnvError::NotFound => ApiError::new(
+            422,
+            "unknown_copy_source",
+            "Environnement à copier introuvable dans ce projet.",
+        ),
+        e => env_error("creation d'un environnement", e),
+    })?;
+    // Plafonds des variables (copie des secrets comprise), dans la meme
+    // transaction : sinon toute ecriture de variable du projet serait
+    // ensuite refusee.
+    vars::check_caps(
+        &mut tx,
+        &state.secrets,
+        project,
+        &[(created.id, input.name.clone())],
+    )
+    .await
+    .map_err(|e| match e {
+        VarError::Invalid(m) => invalid(&m),
+        other => internal("plafonds des variables", other),
+    })?;
+    // Domaine genere `<env>.<projet>.<ip>.sslip.io`, IP du serveur choisi.
+    domains::ensure_generated(&mut tx, &state.cfg, created.id, true)
+        .await
+        .map_err(|e| internal("domaine genere", e))?;
+    let copied_secrets: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM project_variables WHERE environment_id = $1 AND secret",
+    )
+    .bind(created.id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| internal("secrets copies", e))?;
+    sqlx::query(
+        "INSERT INTO audit_events (id, actor_id, action, target, detail) \
+         VALUES ($1, $2, 'environment.create', 'environment', $3)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(auth.user.id)
+    .bind(json!({
+        "project_id": project,
+        "environment_id": created.id,
+        "environment": input.name,
+        "server_id": server,
+        "branch": input.branch,
+        "copied_variables": created.copied_variables,
+        // Nombre seulement : ni cle ni valeur.
+        "copied_secrets": copied_secrets,
+    }))
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| internal("audit des environnements", e))?;
+    let env = envs::by_name(&mut tx, project, &input.name)
+        .await
+        .map_err(|e| internal("lecture de l'environnement", e))?
+        .ok_or_else(environment_not_found)?;
+    let environment = view(&state, &mut tx, env)
+        .await
+        .map_err(|e| internal("vue d'un environnement", e))?;
+    tx.commit()
+        .await
+        .map_err(|e| internal("transaction des environnements", e))?;
+    if created.copied_variables > 0 {
+        state.logs.invalidate(project);
+    }
+    domains::push_routes(&state).await;
+    Ok((
+        StatusCode::CREATED,
+        Json(EnvironmentCreated {
+            environment,
+            secrets_to_provide: created.secrets_to_provide,
+        }),
+    )
+        .into_response())
+}
+
+/// `PATCH /api/projects/{id}/environments/{env}`
+async fn update(
+    State(state): State<AppState>,
+    auth: Require<res::Projects, lvl::Write>,
+    Path((id, name)): Path<(String, String)>,
+    body: Result<Json<UpdateEnvironmentBody>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let project = parse_project(&id)?;
+    let Json(input) = body.map_err(|_| invalid("Requête invalide."))?;
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| internal("transaction des environnements", e))?;
+    project_exists(&mut tx, project).await?;
+    // Cherche dans ce projet seulement.
+    let env = envs::by_name(&mut tx, project, &name)
+        .await
+        .map_err(|e| internal("lecture de l'environnement", e))?
+        .ok_or_else(environment_not_found)?;
+    if env.name == PRODUCTION {
+        return Err(production_branch());
+    }
+    envs::set_branch(&mut tx, env.id, &input.branch)
+        .await
+        .map_err(|e| env_error("branche d'un environnement", e))?;
+    sqlx::query(
+        "INSERT INTO audit_events (id, actor_id, action, target, detail) \
+         VALUES ($1, $2, 'environment.update', 'environment', $3)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(auth.user.id)
+    .bind(json!({
+        "project_id": project,
+        "environment_id": env.id,
+        "environment": env.name,
+        "previous_branch": env.branch,
+        "branch": input.branch,
+    }))
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| internal("audit des environnements", e))?;
+    let updated = envs::by_name(&mut tx, project, &name)
+        .await
+        .map_err(|e| internal("lecture de l'environnement", e))?
+        .ok_or_else(environment_not_found)?;
+    let view = view(&state, &mut tx, updated)
+        .await
+        .map_err(|e| internal("vue d'un environnement", e))?;
+    tx.commit()
+        .await
+        .map_err(|e| internal("transaction des environnements", e))?;
+    Ok(Json(view).into_response())
+}

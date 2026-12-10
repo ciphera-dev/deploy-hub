@@ -21,6 +21,7 @@ use super::project_overview::action_error;
 use crate::auth::internal;
 use crate::authz::{Require, lvl, res};
 use crate::domain::deployments::orchestrator::{self, Guard, Origin, Requested};
+use crate::domain::environments;
 use crate::domain::projects::git::{self, GitError};
 use crate::domain::projects::services::{self, Action, Target};
 use crate::domain::projects::store::PRODUCTION;
@@ -104,7 +105,17 @@ async fn update(
     let current = git::get(&mut tx, id, true)
         .await
         .map_err(|e| git_error("lecture des reglages Git", e))?;
+    let previous_branch = current.branch.clone();
     let settings = git::apply(current, input).map_err(invalid)?;
+    // D4 : jamais la branche d'un autre environnement (projet verrouille
+    // par `git::get`).
+    if settings.branch != previous_branch
+        && environments::branch_taken(&mut tx, id, &settings.branch)
+            .await
+            .map_err(|e| internal("branches du projet", e))?
+    {
+        return Err(super::environments::branch_in_use());
+    }
     git::save(&mut tx, id, &settings)
         .await
         .map_err(|e| internal("ecriture des reglages Git", e))?;

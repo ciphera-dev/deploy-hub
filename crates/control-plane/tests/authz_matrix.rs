@@ -152,6 +152,13 @@ const MATRIX: &[(&str, &str, Guard)] = &[
     ("GET", "/api/projects/{id}", R(Projects, Rd)),
     ("PATCH", "/api/projects/{id}", R(Projects, W)),
     ("DELETE", "/api/projects/{id}", R(Projects, A)),
+    ("GET", "/api/projects/{id}/environments", R(Projects, Rd)),
+    ("POST", "/api/projects/{id}/environments", R(Projects, W)),
+    (
+        "PATCH",
+        "/api/projects/{id}/environments/{env}",
+        R(Projects, W),
+    ),
     ("GET", "/api/projects/{id}/git", R(Projects, Rd)),
     ("PATCH", "/api/projects/{id}/git", R(Projects, W)),
     ("GET", "/api/projects/{id}/deploy-hooks", R(Projects, A)),

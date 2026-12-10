@@ -5,6 +5,7 @@ pub mod deployments;
 pub mod domains;
 pub mod email_verification;
 pub mod enroll;
+pub mod environments;
 pub mod health;
 pub mod invitations;
 pub mod ip_allowlist;

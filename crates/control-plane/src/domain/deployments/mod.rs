@@ -59,6 +59,11 @@ pub enum DeployJob {
         project_id: Uuid,
         environment_id: Uuid,
         commit_sha: String,
+        /// Branche poussee. A l'execution, l'environnement doit la suivre
+        /// encore : sinon (branche changee entre-temps) le push est ignore.
+        /// Absente des taches mises en file avant la v0.2 : branche relue.
+        #[serde(default)]
+        branch: Option<String>,
     },
     /// Deploiement deja enregistre (manuel, rollback) : fait avancer son
     /// environnement.
@@ -269,7 +274,14 @@ mod tests {
             "project_id": p, "environment_id": e, "commit_sha": "ab"
         }))
         .unwrap();
-        assert!(matches!(push, DeployJob::Push { .. }));
+        assert!(matches!(push, DeployJob::Push { branch: None, .. }));
+        let with_branch: DeployJob = serde_json::from_value(serde_json::json!({
+            "project_id": p, "environment_id": e, "commit_sha": "ab", "branch": "develop"
+        }))
+        .unwrap();
+        assert!(
+            matches!(with_branch, DeployJob::Push { branch: Some(ref b), .. } if b == "develop")
+        );
         let env: DeployJob =
             serde_json::from_value(serde_json::json!({ "environment_id": e })).unwrap();
         assert_eq!(env, DeployJob::Environment { environment_id: e });

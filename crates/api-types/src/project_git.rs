@@ -182,7 +182,7 @@ pub fn get_git_settings() {}
         (status = 200, description = "Reglages enregistres", body = GitSettings),
         (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
         (status = 404, description = "Projet introuvable"),
-        (status = 409, description = "`not_git` : projet a source image"),
+        (status = 409, description = "`not_git` : projet a source image ; `branch_in_use` : branche suivie par un autre environnement"),
         (status = 422, description = "Valeur invalide"),
     )
 )]

@@ -60,11 +60,16 @@ fn build_columns(build: Option<&Build>) -> (Option<&'static str>, Option<&str>, 
     }
 }
 
+/// Cree le projet et son environnement `production`, place sur `server`
+/// (choisi par l'appelant, qui l'a verifie et verrouille avec
+/// `environments::check_placeable` dans la meme transaction) ou, sans
+/// choix, sur le serveur par defaut.
 pub async fn create(
     conn: &mut PgConnection,
     draft: &Draft,
     created_by: Uuid,
     link: RepoLink,
+    server: Option<Uuid>,
 ) -> Result<Uuid, StoreError> {
     let id = Uuid::new_v4();
     let (kind, path, service) = build_columns(draft.build.as_ref());
@@ -109,10 +114,13 @@ pub async fn create(
         .execute(&mut *conn)
         .await?;
     }
-    // Production placee des sa creation (v0.2, tranche 2) : serveur local,
-    // sinon le plus ancien serveur placable ; aucun : placee au premier
-    // deploiement (`environments::placed_server`).
-    let server = crate::domain::environments::default_server(&mut *conn).await?;
+    // Production placee des sa creation (v0.2, tranche 2) : serveur choisi,
+    // sinon serveur local, sinon le plus ancien serveur placable ; aucun :
+    // placee au premier deploiement (`environments::placed_server`).
+    let server = match server {
+        Some(s) => Some(s),
+        None => crate::domain::environments::default_server(&mut *conn).await?,
+    };
     let env_id = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO environments (id, project_id, name, server_id, created_by) \
@@ -335,8 +343,8 @@ pub async fn get(
     let Some(r) = row else {
         return Ok(None);
     };
-    let environments: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT id, name FROM environments WHERE project_id = $1 ORDER BY created_at, name",
+    let environments: Vec<(Uuid, String, Option<Uuid>, Option<String>)> = sqlx::query_as(
+        "SELECT id, name, server_id, branch FROM environments WHERE project_id = $1          ORDER BY created_at, name",
     )
     .bind(id)
     .fetch_all(&mut *conn)
@@ -357,9 +365,11 @@ pub async fn get(
         build: r.build()?,
         environments: environments
             .into_iter()
-            .map(|(id, name)| Environment {
+            .map(|(id, name, server, branch)| Environment {
                 id: id.to_string(),
                 name,
+                server_id: server.map(|s| s.to_string()),
+                branch,
             })
             .collect(),
         services: services

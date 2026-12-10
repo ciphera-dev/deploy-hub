@@ -5,6 +5,7 @@ pub mod auth;
 pub mod deployments;
 pub mod domains;
 pub mod email_verification;
+pub mod environments;
 pub mod github;
 pub mod health;
 pub mod invitations;
@@ -89,6 +90,9 @@ use utoipa::OpenApi;
         projects::get_project,
         projects::update_project,
         projects::delete_project,
+        environments::list_environments,
+        environments::create_environment,
+        environments::update_environment,
         github::github_status,
         github::github_manifest,
         github::github_callback,
@@ -253,6 +257,12 @@ use utoipa::OpenApi;
         projects::Environment,
         projects::Service,
         projects::Project,
+        environments::EnvironmentServer,
+        environments::MoveView,
+        environments::EnvironmentView,
+        environments::NewEnvironmentBody,
+        environments::EnvironmentCreated,
+        environments::UpdateEnvironmentBody,
         github::GithubManifestRequest,
         github::GithubManifest,
         github::GithubAppInfo,

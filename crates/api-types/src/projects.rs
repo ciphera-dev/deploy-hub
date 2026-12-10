@@ -99,6 +99,10 @@ pub struct NewProject {
     /// de l'assistant. Demande aussi le droit d'ecriture des variables.
     #[serde(default)]
     pub build_arg_confirmations: Vec<NewBuildArgConfirmation>,
+    /// Serveur de l'environnement `production` (ni revoque ni en
+    /// drainage) ; defaut : le serveur local.
+    #[serde(default)]
+    pub server_id: Option<String>,
 }
 
 /// Couple (argument de build, variable secrete source) confirme a la
@@ -242,6 +246,12 @@ pub struct ProjectSummary {
 pub struct Environment {
     pub id: String,
     pub name: String,
+    /// Serveur de l'environnement ; `null` si aucun n'a encore pu lui etre
+    /// attribue (instance sans serveur local).
+    pub server_id: Option<String>,
+    /// Branche suivie ; `null` pour production (branche de `source`) et
+    /// pour un projet image.
+    pub branch: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -292,8 +302,8 @@ pub fn list_projects() {}
     responses(
         (status = 201, description = "Projet cree", body = Project),
         (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
-        (status = 409, description = "`name_taken` : nom deja utilise"),
-        (status = 422, description = "Nom, depot, branche, chemin ou image invalide"),
+        (status = 409, description = "`name_taken` : nom deja utilise ; `server_draining`, `server_revoked` : serveur choisi refuse"),
+        (status = 422, description = "Nom, depot, branche, chemin ou image invalide ; `unknown_server`"),
     )
 )]
 #[allow(dead_code)]
@@ -327,7 +337,7 @@ pub fn get_project() {}
         (status = 200, description = "Projet modifie", body = Project),
         (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
         (status = 404, description = "Projet introuvable"),
-        (status = 409, description = "`name_taken` : nom deja utilise"),
+        (status = 409, description = "`name_taken` : nom deja utilise ; `branch_in_use` : branche suivie par un autre environnement"),
         (status = 422, description = "Valeur invalide, aucun champ, ou champ sans objet pour une image"),
     )
 )]
