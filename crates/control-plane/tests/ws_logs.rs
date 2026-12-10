@@ -762,6 +762,45 @@ async fn last_unsubscribe_sends_stop_logs() {
     assert!(env.orders().is_empty());
 }
 
+/// Revue I2 (P08) : un succes plus recent sur un serveur quitte
+/// (deplacement annule) ne recoit pas l'abonnement aux journaux ; il part
+/// vers le serveur de l'environnement, qui sert (P05 : rien vers un
+/// serveur en cours de retrait).
+#[tokio::test]
+async fn service_logs_follow_the_serving_server_not_an_abandoned_one() {
+    let mut env = Env::new().await;
+    let viewer = login(&env.state, "viewer").await;
+    let abandoned = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO servers (id, name, kind, role, cert_fingerprint) \
+         VALUES ($1, 'quitte', 'remote', 'node', $1::text)",
+    )
+    .bind(abandoned)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    let mut rx = env.state.agents.attach_channel(ServerId(abandoned));
+    seed_deployment(&env.state, env.project, env.environment, Some(abandoned)).await;
+    let ws = env
+        .ws(
+            &format!("service={}&tail=10", env.service),
+            Some(&viewer),
+            Some(&env.origin()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        logs_orders(&env.wait_orders().await),
+        vec![(LogTarget::Service(ServiceId(env.service)), 10, true)]
+    );
+    let mut sent = Vec::new();
+    while let Ok(m) = rx.try_recv() {
+        sent.push(m);
+    }
+    assert!(logs_orders(&sent).is_empty(), "rien vers le serveur quitte");
+    ws.close().await;
+}
+
 #[tokio::test]
 async fn service_without_serving_deployment_opens_without_follow() {
     let mut env = Env::new().await;

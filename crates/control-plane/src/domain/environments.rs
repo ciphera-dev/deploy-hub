@@ -635,20 +635,34 @@ pub const SUCCEEDED_ON_TARGET: &str = "EXISTS (SELECT 1 FROM deployments x \
        AND x.status = 'success' \
        AND x.created_at >= e.move_started_at)";
 
-/// Condition SQL (alias `d` : la ligne `deployments`, `e` : son
-/// environnement) : le deploiement peut encore servir l'environnement. Il
-/// n'est pas nettoye, et il a ete fait sur le serveur courant de
-/// l'environnement ([`SERVER_OR_LOCAL`]) ou, pendant un deplacement, sur le
-/// serveur quitte (`moving_from`, qui sert jusqu'a la fin du deplacement).
-/// Un succes sans serveur (enregistre avant la v0.2) compte pour le serveur
-/// courant, comme dans la retention. Un succes sur un serveur quitte
-/// (deplacement termine ou annule) ne compte plus : ses conteneurs sont
-/// retires ou en cours de retrait.
-pub const SERVES: &str = "(d.cleaned_at IS NULL \
-     AND (d.server_id IS NULL OR d.server_id = e.moving_from \
-          OR d.server_id = COALESCE(e.server_id, \
-             (SELECT l.id FROM servers l WHERE l.kind = 'local' AND l.revoked_at IS NULL \
-              ORDER BY l.created_at LIMIT 1))))";
+/// Sous-requete SQL : identifiant du deploiement qui sert l'environnement
+/// designe par l'expression SQL `environment` (`$1`, `e.id`…, toujours une
+/// expression fixe du code, jamais une donnee), ou `NULL`. Seule source de
+/// verite du « deploiement servi » : statut, services, badge « actuel »,
+/// journaux, variables non appliquees, Redemarrer et Arreter.
+///
+/// C'est le dernier succes (par `finished_at`) qui n'est pas nettoye et a
+/// ete fait sur le serveur courant de l'environnement ([`SERVER_OR_LOCAL`])
+/// ou, pendant un deplacement, sur le serveur quitte (`moving_from`, qui
+/// sert jusqu'a la fin du deplacement). Un succes sans serveur (enregistre
+/// avant la v0.2) compte pour le serveur courant, comme dans la retention.
+/// Un succes sur un serveur quitte (deplacement termine ou annule) ne
+/// compte plus : ses conteneurs sont retires ou en cours de retrait.
+///
+/// Alias internes prefixes `sv_` : l'expression peut viser les alias de la
+/// requete englobante (`d`, `e`, `s`…) sans etre masquee.
+pub fn served(environment: &str) -> String {
+    let current = SERVER_OR_LOCAL.replace("e.server_id", "sv_e.server_id");
+    format!(
+        "(SELECT sv_d.id FROM deployments sv_d \
+          JOIN environments sv_e ON sv_e.id = sv_d.environment_id \
+          WHERE sv_d.environment_id = {environment} AND sv_d.status = 'success' \
+            AND sv_d.cleaned_at IS NULL \
+            AND (sv_d.server_id IS NULL OR sv_d.server_id = sv_e.moving_from \
+                 OR sv_d.server_id = {current}) \
+          ORDER BY sv_d.finished_at DESC, sv_d.number DESC LIMIT 1)"
+    )
+}
 
 /// L'environnement, en cours de deplacement, a-t-il reussi un deploiement
 /// sur son nouveau serveur depuis le debut du deplacement ? `false` hors
@@ -1517,6 +1531,17 @@ pub async fn hosted(conn: &mut PgConnection, server: Uuid) -> sqlx::Result<Vec<H
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`served`] reprend [`SERVER_OR_LOCAL`] en renommant son alias : le
+    /// renommage doit toucher l'unique reference a l'environnement.
+    #[test]
+    fn served_reuses_server_or_local() {
+        assert_eq!(SERVER_OR_LOCAL.matches("e.server_id").count(), 1);
+        let sql = served("$1");
+        assert!(sql.contains("COALESCE(sv_e.server_id,"), "{sql}");
+        assert!(!sql.contains(" e."), "{sql}");
+        assert!(!sql.contains("(e."), "{sql}");
+    }
 
     #[test]
     fn compose_prefix_is_the_start_of_the_uuid() {

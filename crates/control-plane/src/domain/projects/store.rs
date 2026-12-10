@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::agents::registry::AgentRegistry;
 use crate::connectors::github::app::RepoLink;
+use crate::domain::environments;
 
 /// Environnement cree avec chaque projet (le seul de la v0.1).
 pub const PRODUCTION: &str = "production";
@@ -180,8 +181,7 @@ fn select() -> String {
                 g.repository, g.branch, \
                 (SELECT e.name FROM environments e WHERE e.project_id = p.id ORDER BY e.created_at, e.name LIMIT 1) AS environment, \
                 (SELECT count(*) FROM services s JOIN environments e ON e.id = s.environment_id WHERE e.project_id = p.id) AS services, \
-                EXISTS (SELECT 1 FROM deployments d JOIN environments e ON e.id = d.environment_id \
-                        WHERE d.project_id = p.id AND e.name = '{PRODUCTION}' AND d.status = 'success') AS serving, \
+                prod.id IS NOT NULL AS serving, \
                 EXISTS (SELECT 1 FROM deployments d JOIN environments e ON e.id = d.environment_id \
                         WHERE d.project_id = p.id AND e.name = '{PRODUCTION}' \
                         AND d.status IN ('queued', 'running')) AS active, \
@@ -201,9 +201,10 @@ fn select() -> String {
               AND d.status IN ('success', 'failed') \
               ORDER BY d.finished_at DESC NULLS LAST, d.number DESC LIMIT 1) fin ON true \
          LEFT JOIN LATERAL (SELECT c.id, c.server_id, c.environment_id, c.container_running \
-              FROM deployments c JOIN environments e ON e.id = c.environment_id \
-              WHERE c.project_id = p.id AND e.name = '{PRODUCTION}' AND c.status = 'success' \
-              ORDER BY c.finished_at DESC, c.number DESC LIMIT 1) prod ON true"
+              FROM deployments c WHERE c.id = {prod_served}) prod ON true",
+        prod_served = environments::served(&format!(
+            "(SELECT pe.id FROM environments pe WHERE pe.project_id = p.id AND pe.name = '{PRODUCTION}')"
+        ))
     )
 }
 
@@ -329,9 +330,9 @@ pub async fn environment_status(
     agents: &AgentRegistry,
     environment: Uuid,
 ) -> sqlx::Result<ProjectStatus> {
-    let a: EnvironmentActivity = sqlx::query_as(
-        "SELECT EXISTS (SELECT 1 FROM deployments d WHERE d.environment_id = $1 \
-                        AND d.status = 'success') AS serving, \
+    // Requete fixe : `served` ne recoit qu'une expression du code.
+    let a: EnvironmentActivity = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT srv.id IS NOT NULL AS serving, \
                 EXISTS (SELECT 1 FROM deployments d WHERE d.environment_id = $1 \
                         AND d.status IN ('queued', 'running')) AS active, \
                 (SELECT d.status FROM deployments d WHERE d.environment_id = $1 \
@@ -343,9 +344,9 @@ pub async fn environment_status(
                 srv.container_running AS served_running \
          FROM (SELECT 1) one \
          LEFT JOIN LATERAL (SELECT c.id, c.server_id, c.container_running FROM deployments c \
-              WHERE c.environment_id = $1 AND c.status = 'success' \
-              ORDER BY c.finished_at DESC, c.number DESC LIMIT 1) srv ON true",
-    )
+              WHERE c.id = {}) srv ON true",
+        environments::served("$1")
+    )))
     .bind(environment)
     .fetch_one(&mut *conn)
     .await?;

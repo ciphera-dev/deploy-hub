@@ -2185,6 +2185,37 @@ async fn cancel_then_restart_targets_the_old_server() {
         "rien vers le serveur abandonne"
     );
 
+    // Revue I2 : la liste des services et le badge « actuel » designent
+    // aussi le deploiement d'A.
+    let r = send(
+        &p.state,
+        &p.admin,
+        "GET",
+        &format!("/api/projects/{}/services?env=staging", p.project),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(r.json()[0]["deployment_id"], on_a.to_string(), "{}", r.raw);
+    let r = send(
+        &p.state,
+        &p.admin,
+        "GET",
+        &format!("/api/deployments?project={}&environment=staging", p.project),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let current: Vec<String> = r
+        .json()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["current"] == true)
+        .map(|d| d["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(current, vec![on_a.to_string()], "{}", r.raw);
+
     let r = p.stop_service().await;
     assert_eq!(r.status, 202, "{}", r.raw);
     assert_eq!(r.json()["deployment_id"], on_a.to_string());
@@ -2196,6 +2227,83 @@ async fn cancel_then_restart_targets_the_old_server() {
     // Le statut decrit le serveur qui sert : A.
     let view = view_of(&p.state, &p.admin, &p.project, "staging").await;
     assert_eq!(view["status"], "stopped", "{view}");
+    // Revue I2 : meme statut dans l'apercu et dans la fiche du projet.
+    let r = send(
+        &p.state,
+        &p.admin,
+        "GET",
+        &format!("/api/projects/{}/overview?env=staging", p.project),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(r.json()["status"], "stopped", "{}", r.raw);
+    let r = send(
+        &p.state,
+        &p.admin,
+        "GET",
+        &format!("/api/projects/{}", p.project),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let staging = r.json()["environments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "staging")
+        .cloned()
+        .unwrap();
+    assert_eq!(staging["status"], "stopped", "{staging}");
+}
+
+/// Revue I2 : statut d'un projet (sa production) quand le dernier succes
+/// a ete fait sur un serveur quitte (deplacement annule) : il decrit le
+/// deploiement d'A, qui sert, pas celui de B.
+#[tokio::test]
+async fn project_status_ignores_a_success_on_an_abandoned_server() {
+    let p = placement_setup().await;
+    let production: Uuid = sqlx::query_scalar(
+        "SELECT id FROM environments WHERE project_id = $1::uuid AND name = 'production'",
+    )
+    .bind(&p.project)
+    .fetch_one(&p.state.db)
+    .await
+    .unwrap();
+    let on_a = past_deployment(&p.state, production, p.a).await;
+    // Succes plus recent sur B, serveur quitte (la production est sur A).
+    sqlx::query(
+        "INSERT INTO deployments (id, project_id, environment_id, trigger, server_id, status, \
+         created_at, started_at, finished_at, deploy_sent_at) \
+         SELECT $1, project_id, id, 'manual', $2, 'success', now(), now(), now(), now() \
+         FROM environments WHERE id = $3",
+    )
+    .bind(Uuid::new_v4())
+    .bind(p.b)
+    .bind(production)
+    .execute(&p.state.db)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE services SET stopped_deployment = $1 WHERE environment_id = $2")
+        .bind(on_a)
+        .bind(production)
+        .execute(&p.state.db)
+        .await
+        .unwrap();
+    let r = send(
+        &p.state,
+        &p.admin,
+        "GET",
+        &format!("/api/projects/{}", p.project),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(r.json()["status"], "stopped", "{}", r.raw);
+    let r = send(&p.state, &p.admin, "GET", "/api/projects", None).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let listed = r.json().as_array().unwrap()[0].clone();
+    assert_eq!(listed["status"], "stopped", "{listed}");
 }
 
 /// Revue m9 (decision) : pendant un deplacement, Redemarrer et Arreter

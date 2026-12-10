@@ -253,17 +253,18 @@ async fn open_service(
     tail: u32,
 ) -> Result<Opened, ApiError> {
     let id = Uuid::parse_str(id).map_err(|_| not_found())?;
-    // Serveur du deploiement actuel de l'environnement (dernier reussi).
-    let row: Option<(Uuid, String, Option<Uuid>)> = sqlx::query_as(
+    // Serveur du deploiement servi de l'environnement (`served` : jamais
+    // un serveur quitte, P05). Requete fixe : `served` ne recoit qu'une
+    // expression du code.
+    let row: Option<(Uuid, String, Option<Uuid>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT p.id, s.name, \
-                (SELECT d.server_id FROM deployments d \
-                 WHERE d.environment_id = s.environment_id AND d.status = 'success' \
-                 ORDER BY d.finished_at DESC, d.number DESC LIMIT 1) \
+                (SELECT c.server_id FROM deployments c WHERE c.id = {}) \
          FROM services s \
          JOIN environments e ON e.id = s.environment_id \
          JOIN projects p ON p.id = e.project_id \
          WHERE s.id = $1",
-    )
+        crate::domain::environments::served("s.environment_id")
+    )))
     .bind(id)
     .fetch_optional(&state.db)
     .await

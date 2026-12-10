@@ -101,7 +101,8 @@ pub async fn list(
     if exists.is_none() {
         return Ok(None);
     }
-    let rows: Vec<Row> = sqlx::query_as(
+    // Requete fixe : `served` ne recoit qu'une expression du code.
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT s.id, s.name, e.name AS environment, s.internal_port, s.stopped_deployment, \
                 cur.id AS serving, cur.server_id, cur.number, cur.image, cur.container_running, \
                 s.run_as, s.read_only_rootfs, cur.runs_as_root, \
@@ -112,10 +113,10 @@ pub async fn list(
                           ORDER BY l.finished_at DESC NULLS LAST, l.number DESC LIMIT 1), false) AS last_failed \
          FROM services s JOIN environments e ON e.id = s.environment_id \
          LEFT JOIN LATERAL (SELECT c.id, c.server_id, c.number, c.image, c.container_running, c.runs_as_root FROM deployments c \
-              WHERE c.environment_id = e.id AND c.status = 'success' \
-              ORDER BY c.finished_at DESC, c.number DESC LIMIT 1) cur ON true \
+              WHERE c.id = {}) cur ON true \
          WHERE e.project_id = $1 ORDER BY e.created_at, e.name, s.name",
-    )
+        environments::served("e.id")
+    )))
     .bind(project)
     .fetch_all(&mut *conn)
     .await?;
@@ -202,7 +203,7 @@ pub async fn update_security(
 }
 
 /// Deploiement servi d'un environnement et son serveur (s'il en a un) :
-/// le dernier succes qui sert encore ([`environments::SERVES`]). Pendant un
+/// le dernier succes qui sert encore ([`environments::served`]). Pendant un
 /// deplacement, c'est celui de l'ancien serveur jusqu'au premier succes sur
 /// le nouveau, puis celui du nouveau ; apres une annulation, de nouveau
 /// celui de l'ancien serveur.
@@ -210,13 +211,10 @@ pub async fn serving(
     conn: &mut PgConnection,
     environment: Uuid,
 ) -> sqlx::Result<Option<(Uuid, Option<Uuid>)>> {
-    // Requete fixe : `SERVES` est une constante.
+    // Requete fixe : `served` ne recoit qu'une expression du code.
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT d.id, d.server_id FROM deployments d \
-         JOIN environments e ON e.id = d.environment_id \
-         WHERE d.environment_id = $1 AND d.status = 'success' AND {SERVES} \
-         ORDER BY d.finished_at DESC, d.number DESC LIMIT 1",
-        SERVES = environments::SERVES
+        "SELECT d.id, d.server_id FROM deployments d WHERE d.id = {}",
+        environments::served("$1")
     )))
     .bind(environment)
     .fetch_optional(conn)

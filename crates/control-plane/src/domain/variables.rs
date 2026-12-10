@@ -28,6 +28,7 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::domain::environments;
 use crate::domain::logs::redact::{
     self, MAX_FRAGMENTS, SecretValues, SecretsResult, SecretsUnavailable,
 };
@@ -424,11 +425,16 @@ struct Row {
     pending_apply: bool,
 }
 
-/// Variables lues par le dernier deploiement reussi de l'environnement `$1`
-/// (sous-requete) : heure de lecture, pas d'envoi (une modification faite
-/// entre les deux n'a pas ete envoyee).
-const LAST_APPLIED: &str = "(SELECT max(COALESCE(d.variables_resolved_at, d.deploy_sent_at)) \
-     FROM deployments d WHERE d.environment_id = $1 AND d.status = 'success')";
+/// Variables lues par le deploiement servi de l'environnement `$1`
+/// (sous-requete, [`environments::served`]) : heure de lecture, pas
+/// d'envoi (une modification faite entre les deux n'a pas ete envoyee).
+fn last_applied() -> String {
+    format!(
+        "(SELECT COALESCE(c.variables_resolved_at, c.deploy_sent_at) \
+          FROM deployments c WHERE c.id = {})",
+        environments::served("$1")
+    )
+}
 
 /// Variables de l'environnement modifiees (ajout, changement ou
 /// suppression) : « non appliquees » jusqu'au prochain deploiement.
@@ -497,7 +503,8 @@ pub async fn environment_pending(conn: &mut PgConnection, environment: Uuid) -> 
     sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COALESCE(e.variables_changed_at > {LAST_APPLIED}, \
                 e.variables_changed_at IS NOT NULL) \
-         FROM environments e WHERE e.id = $1"
+         FROM environments e WHERE e.id = $1",
+        LAST_APPLIED = last_applied()
     )))
     .bind(environment)
     .fetch_one(conn)
@@ -511,7 +518,8 @@ async fn own_rows(conn: &mut PgConnection, environment: Uuid) -> sqlx::Result<Ve
                 u.name AS updated_by, \
                 COALESCE(v.updated_at > {LAST_APPLIED}, true) AS pending_apply \
          FROM project_variables v LEFT JOIN users u ON u.id = v.updated_by \
-         WHERE v.environment_id = $1 ORDER BY v.key"
+         WHERE v.environment_id = $1 ORDER BY v.key",
+        LAST_APPLIED = last_applied()
     )))
     .bind(environment)
     .fetch_all(conn)
@@ -535,7 +543,8 @@ async fn global_rows(
          WHERE $3 = ANY (g.environments) \
            AND (g.all_projects OR EXISTS (SELECT 1 FROM global_variable_projects p \
                 WHERE p.variable_id = g.id AND p.project_id = $2)) \
-         ORDER BY g.key, cardinality(g.environments), g.all_projects, g.updated_at DESC, g.id"
+         ORDER BY g.key, cardinality(g.environments), g.all_projects, g.updated_at DESC, g.id",
+        LAST_APPLIED = last_applied()
     )))
     .bind(environment)
     .bind(project)

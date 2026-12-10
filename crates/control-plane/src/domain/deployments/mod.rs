@@ -148,9 +148,8 @@ fn select() -> String {
          JOIN projects p ON p.id = d.project_id \
          JOIN environments e ON e.id = d.environment_id \
          LEFT JOIN users u ON u.id = d.created_by \
-         LEFT JOIN LATERAL (SELECT c.id FROM deployments c \
-              WHERE c.environment_id = d.environment_id AND c.status = 'success' \
-              ORDER BY c.finished_at DESC, c.number DESC LIMIT 1) cur ON true",
+         LEFT JOIN LATERAL (SELECT {served} AS id) cur ON true",
+        served = crate::domain::environments::served("d.environment_id"),
         created = ts("d.created_at"),
         started = ts("d.started_at"),
         finished = ts("d.finished_at"),

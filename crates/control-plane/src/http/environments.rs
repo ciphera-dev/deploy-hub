@@ -64,7 +64,7 @@ use crate::authz::{Level, Require, Resource, allowed, lvl, res};
 use crate::domain::deployments::LAUNCHED;
 use crate::domain::domains;
 use crate::domain::environments::{
-    self as envs, EnvError, Environment, NewEnvironment, SERVES, ServerRefusal,
+    self as envs, EnvError, Environment, NewEnvironment, ServerRefusal,
 };
 use crate::domain::projects::store::{self, PRODUCTION, Production};
 use crate::domain::variables::{self as vars, VarError};
@@ -269,8 +269,7 @@ struct Activity {
 
 async fn activity(conn: &mut PgConnection, environment: Uuid) -> sqlx::Result<Activity> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT EXISTS (SELECT 1 FROM deployments d WHERE d.environment_id = $1 \
-                        AND d.status = 'success' AND {SERVES}) AS serving, \
+        "SELECT srv.id IS NOT NULL AS serving, \
                 EXISTS (SELECT 1 FROM deployments d WHERE d.environment_id = $1 \
                         AND d.status IN ('queued', 'running')) AS active, \
                 (SELECT d.status FROM deployments d WHERE d.environment_id = $1 \
@@ -284,10 +283,9 @@ async fn activity(conn: &mut PgConnection, environment: Uuid) -> sqlx::Result<Ac
                  FROM deployments d WHERE d.environment_id = $1 AND {LAUNCHED}) AS last_at, \
                 (SELECT count(*) FROM domains m WHERE m.environment_id = $1) AS domains \
          FROM (SELECT 1) one \
-         LEFT JOIN environments e ON e.id = $1 \
-         LEFT JOIN LATERAL (SELECT d.id, d.server_id, d.container_running FROM deployments d \
-              WHERE d.environment_id = $1 AND d.status = 'success' AND {SERVES} \
-              ORDER BY d.finished_at DESC, d.number DESC LIMIT 1) srv ON true"
+         LEFT JOIN LATERAL (SELECT c.id, c.server_id, c.container_running FROM deployments c \
+              WHERE c.id = {served}) srv ON true",
+        served = envs::served("$1")
     )))
     .bind(environment)
     .fetch_one(conn)
