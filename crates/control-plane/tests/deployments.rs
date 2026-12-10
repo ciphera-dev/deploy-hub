@@ -32,7 +32,9 @@ use uuid::Uuid;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-const PASSWORD: &str = "correct horse battery staple";
+/// Mot de passe de test tire a l'execution (aucun secret dans le code).
+static PASSWORD: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("essai-{}", Uuid::new_v4().simple()));
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 const HEAD: &str = "89abcdef0123456789abcdef0123456789abcdef";
 const INSTALLATION_TOKEN: &str = "ghs_DeployTokenNeverStored0042";
@@ -201,7 +203,7 @@ async fn login(state: &AppState, role: &str) -> (String, String) {
     )
     .bind(Uuid::new_v4())
     .bind(&email)
-    .bind(password::hash(PASSWORD).unwrap())
+    .bind(password::hash(&PASSWORD).unwrap())
     .bind(role)
     .execute(&state.db)
     .await
@@ -211,7 +213,7 @@ async fn login(state: &AppState, role: &str) -> (String, String) {
         "POST",
         "/api/auth/login",
         Req {
-            body: Some(json!({ "email": email, "password": PASSWORD })),
+            body: Some(json!({ "email": email, "password": PASSWORD.as_str() })),
             ..Req::default()
         },
     )
@@ -3296,4 +3298,131 @@ async fn routes_reach_the_new_server_after_its_first_success() {
         })
         .unwrap_or_else(|| panic!("table envoyee apres le succes : {after:?}"));
     assert!(last.iter().any(|r| r.host == host), "{last:?}");
+}
+
+// ---------------------------------------------------------------------------
+// v0.2, tranche 2, tache 7 : routes existantes par environnement.
+
+#[tokio::test]
+async fn redeploy_staging_does_not_touch_production() {
+    let mut env = Env::new().await;
+    let (p, prod) = image_project(&env.state, "web").await;
+    let staging = add_environment(&env.state, p, "staging", env.server).await;
+    let dev = login(&env.state, "developer").await;
+
+    let r = send(
+        &env.state,
+        &dev,
+        "POST",
+        &format!("/api/projects/{p}/redeploy?env=staging"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+    assert_eq!(r.json()["environment"], "staging");
+    let id = reply_id(&r);
+    let environment: Uuid =
+        sqlx::query_scalar("SELECT environment_id FROM deployments WHERE id = $1")
+            .bind(id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(environment, staging);
+    assert_eq!(deployment_count(&env.state, prod).await, 0);
+    env.run_jobs().await;
+    assert_eq!(builds(&env.orders()), vec![id]);
+
+    // Un second redeploiement de staging est refuse (deja en cours) ; la
+    // production, elle, reste libre.
+    let r = send(
+        &env.state,
+        &dev,
+        "POST",
+        &format!("/api/projects/{p}/redeploy?env=staging"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.code(), "deployment_in_progress");
+    let r = send(
+        &env.state,
+        &dev,
+        "POST",
+        &format!("/api/projects/{p}/redeploy"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+    assert_eq!(r.json()["environment"], "production");
+
+    // Serveur de staging revoque : 409 `server_revoked`, rien de cree.
+    let (remote, _rx) = remote_server(&env).await;
+    let qa = add_environment(&env.state, p, "qa", remote).await;
+    sqlx::query("UPDATE servers SET revoked_at = now() WHERE id = $1")
+        .bind(remote)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let r = send(
+        &env.state,
+        &dev,
+        "POST",
+        &format!("/api/projects/{p}/redeploy?env=qa"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.code(), "server_revoked");
+    assert_eq!(deployment_count(&env.state, qa).await, 0);
+}
+
+#[tokio::test]
+async fn deployments_are_filtered_by_environment() {
+    let mut env = Env::new().await;
+    let (p, _) = image_project(&env.state, "web").await;
+    add_environment(&env.state, p, "staging", env.server).await;
+    let prod = successful_deploy(&mut env, p).await;
+    let r = deploy_to(&env.state, p, "staging").await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+    let staging = reply_id(&r);
+    let viewer = login(&env.state, "viewer").await;
+    let list = |q: String| {
+        let state = env.state.clone();
+        let viewer = viewer.clone();
+        async move {
+            send(
+                &state,
+                &viewer,
+                "GET",
+                &format!("/api/deployments{q}"),
+                None,
+            )
+            .await
+        }
+    };
+    let ids = |v: Value| -> Vec<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    let r = list(format!("?project={p}&environment=staging")).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(ids(r.json()), vec![staging.to_string()]);
+    let r = list(format!("?project={p}&environment=production")).await;
+    assert_eq!(ids(r.json()), vec![prod.to_string()]);
+    // Sans environnement : tout le projet, comme avant.
+    let r = list(format!("?project={p}")).await;
+    assert_eq!(ids(r.json()), vec![staging.to_string(), prod.to_string()]);
+    // Environnement sans projet : filtre invalide ; inconnu : 404.
+    assert_eq!(list("?environment=staging".into()).await.status, 422);
+    let r = list(format!("?project={p}&environment=nope")).await;
+    assert_eq!(r.status, 404, "{}", r.raw);
+    assert_eq!(r.code(), "environment_not_found");
+    // Environnement d'un autre projet : jamais atteint.
+    let (other, _) = image_project(&env.state, "api").await;
+    let r = list(format!("?project={other}&environment=staging")).await;
+    assert_eq!(r.status, 404, "{}", r.raw);
 }

@@ -105,17 +105,20 @@ pub struct OverviewMetrics {
 /// Reponse de `GET /api/projects/{id}/overview`.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ProjectOverview {
+    /// Etat de l'environnement demande.
     pub status: ProjectStatus,
-    /// Deploiement servi de la production (absent : rien en ligne).
+    /// Deploiement servi de l'environnement demande (`production` par
+    /// defaut ; absent : rien en ligne). Nom garde pour la compatibilite.
     pub production: Option<Deployment>,
-    /// Domaine principal de la production (absent : aucun domaine).
+    /// Domaine principal de l'environnement (absent : aucun domaine).
     pub domain: Option<String>,
     pub metrics: OverviewMetrics,
-    /// Absent sans la lecture des serveurs.
+    /// Services de l'environnement ; absent sans la lecture des serveurs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub services: Option<Vec<ProjectService>>,
-    /// Activite recente : les 4 derniers deploiements, le plus recent d'abord.
+    /// Activite recente : les 4 derniers deploiements de l'environnement, le
+    /// plus recent d'abord.
     /// Absente sans la lecture des deploiements.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
@@ -134,11 +137,14 @@ pub struct ServiceActionAccepted {
     get,
     path = "/api/projects/{id}/overview",
     tag = "projects",
-    params(("id" = String, Path, description = "Identifiant du projet")),
+    params(
+        ("id" = String, Path, description = "Identifiant du projet"),
+        ("env" = Option<String>, Query, description = "Nom de l'environnement (defaut : production)"),
+    ),
     responses(
-        (status = 200, description = "Apercu", body = ProjectOverview),
+        (status = 200, description = "Apercu de l'environnement", body = ProjectOverview),
         (status = 403, description = "Role insuffisant"),
-        (status = 404, description = "Projet introuvable"),
+        (status = 404, description = "`not_found` : projet introuvable ; `environment_not_found` : environnement inconnu dans ce projet"),
     )
 )]
 #[allow(dead_code)]
@@ -149,11 +155,14 @@ pub fn get_project_overview() {}
     get,
     path = "/api/projects/{id}/services",
     tag = "projects",
-    params(("id" = String, Path, description = "Identifiant du projet")),
+    params(
+        ("id" = String, Path, description = "Identifiant du projet"),
+        ("env" = Option<String>, Query, description = "Nom de l'environnement (defaut : production)"),
+    ),
     responses(
-        (status = 200, description = "Services", body = Vec<ProjectService>),
+        (status = 200, description = "Services de l'environnement", body = Vec<ProjectService>),
         (status = 403, description = "Role insuffisant"),
-        (status = 404, description = "Projet introuvable"),
+        (status = 404, description = "`not_found` : projet introuvable ; `environment_not_found` : environnement inconnu dans ce projet"),
     )
 )]
 #[allow(dead_code)]

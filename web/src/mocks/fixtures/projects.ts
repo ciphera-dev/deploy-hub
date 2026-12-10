@@ -36,7 +36,7 @@ export function projectDetail(summary: ProjectSummary): Project {
     last_failure: summary.last_failure,
     source: summary.source,
     build: summary.build,
-    environments: [{ id: summary.id.replace(/1$/, "a"), name: summary.environment, server_id: null, branch: null }],
+    environments: [{ id: summary.id.replace(/1$/, "a"), name: summary.environment, server_id: null, branch: null, status: summary.status }],
     services: [{ id: summary.id.replace(/1$/, "b"), name: summary.build?.kind === "compose" ? summary.build.service : summary.name, environment: summary.environment }],
     created_at: summary.created_at,
     updated_at: summary.updated_at,

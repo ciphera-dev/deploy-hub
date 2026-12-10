@@ -243,6 +243,8 @@ pub async fn get(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<Option<Deplo
 #[derive(Clone, Debug, Default)]
 pub struct Filter {
     pub project: Option<Uuid>,
+    /// Environnement (de `project`, verifie par l'appelant).
+    pub environment: Option<Uuid>,
     pub status: Option<DeploymentStatus>,
     pub limit: i64,
 }
@@ -251,12 +253,14 @@ pub struct Filter {
 pub async fn list(db: &PgPool, filter: &Filter) -> sqlx::Result<Vec<Deployment>> {
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "{} WHERE ($1::uuid IS NULL OR d.project_id = $1) AND ($2::text IS NULL OR d.status = $2) \
+         AND ($4::uuid IS NULL OR d.environment_id = $4) \
          ORDER BY d.created_at DESC, d.number DESC LIMIT $3",
         select()
     )))
     .bind(filter.project)
     .bind(filter.status.map(DeploymentStatus::as_str))
     .bind(filter.limit)
+    .bind(filter.environment)
     .fetch_all(db)
     .await?;
     rows.into_iter().map(Row::into_api).collect()

@@ -252,6 +252,9 @@ pub struct Environment {
     /// Branche suivie ; `null` pour production (branche de `source`) et
     /// pour un projet image.
     pub branch: Option<String>,
+    /// Etat de l'environnement (memes regles que celui du projet, qui est
+    /// celui de la production).
+    pub status: ProjectStatus,
 }
 
 #[derive(Debug, Serialize, ToSchema)]

@@ -6,8 +6,8 @@
 //! (`Deployments` en ecriture). Ecritures sous CSRF et auditees.
 
 use api_types::project_git::{RestartRequested, UpdateGitSettings};
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -17,14 +17,14 @@ use shared::error::ApiError;
 use uuid::Uuid;
 
 use super::deployments::{read, request_error};
-use super::project_overview::action_error;
+use super::project_overview::{EnvQuery, action_error};
 use crate::auth::internal;
 use crate::authz::{Require, lvl, res};
 use crate::domain::deployments::orchestrator::{self, Guard, Origin, Requested};
 use crate::domain::environments;
 use crate::domain::projects::git::{self, GitError};
 use crate::domain::projects::services::{self, Action, Target};
-use crate::domain::projects::store::PRODUCTION;
+use crate::domain::projects::store;
 use crate::state::AppState;
 
 const MAX_BODY: usize = 16 * 1024;
@@ -140,24 +140,25 @@ async fn update(
     Ok(Json(settings).into_response())
 }
 
-/// `POST /api/projects/{id}/restart` : conteneurs du deploiement servi de
-/// la production redemarres par l'agent (sans rebuild) ; relance un service
-/// arrete.
+/// `POST /api/projects/{id}/restart[?env=]` : conteneurs du deploiement
+/// servi de l'environnement (production par defaut) redemarres par l'agent
+/// (sans rebuild) ; relance un service arrete.
 async fn restart(
     State(state): State<AppState>,
     auth: Require<res::Deployments, lvl::Write>,
     Path(id): Path<String>,
+    query: Result<Query<EnvQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let id = parse_id(&id)?;
-    let production: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM environments WHERE project_id = $1 AND name = $2")
-            .bind(id)
-            .bind(PRODUCTION)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|e| internal("lecture de l'environnement", e))?;
-    let production = production.ok_or_else(not_found)?;
-    let target = Target::Environment(production);
+    let env = EnvQuery::name(query)?;
+    let mut conn = state
+        .db
+        .acquire()
+        .await
+        .map_err(|e| internal("connexion a la base", e))?;
+    let environment = super::environments::requested(&mut conn, id, env.as_deref()).await?;
+    drop(conn);
+    let target = Target::Environment(environment);
     let deployment = services::act(&state, auth.user.id, id, target, Action::Restart)
         .await
         .map_err(|e| {
@@ -177,18 +178,32 @@ async fn restart(
         .into_response())
 }
 
-/// `POST /api/projects/{id}/redeploy` : deploiement manuel de la
-/// production, refuse si un deploiement est deja en file ou en cours.
+/// `POST /api/projects/{id}/redeploy[?env=]` : deploiement manuel de
+/// l'environnement (production par defaut), refuse si un deploiement y est
+/// deja en file ou en cours, ou si son serveur est hors ligne, revoque ou
+/// absent (409 `server_offline`, `server_revoked`, `no_server`).
 async fn redeploy(
     State(state): State<AppState>,
     auth: Require<res::Deployments, lvl::Write>,
     Path(id): Path<String>,
+    query: Result<Query<EnvQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let id = parse_id(&id)?;
+    let env = EnvQuery::name(query)?;
+    let mut conn = state
+        .db
+        .acquire()
+        .await
+        .map_err(|e| internal("connexion a la base", e))?;
+    // Nom valide, environnement de ce projet : 404 explicites avant la
+    // demande (qui relit l'environnement sous son verrou).
+    super::environments::requested(&mut conn, id, env.as_deref()).await?;
+    drop(conn);
+    let name = env.as_deref().unwrap_or(store::PRODUCTION);
     let requested = orchestrator::request(
         &state,
         id,
-        PRODUCTION,
+        name,
         Origin::Manual(auth.user.id),
         Guard::RefuseActive,
     )

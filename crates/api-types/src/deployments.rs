@@ -250,13 +250,15 @@ pub fn create_deployment() {}
     tag = "deployments",
     params(
         ("project" = Option<String>, Query, description = "Identifiant du projet"),
+        ("environment" = Option<String>, Query, description = "Nom d'un environnement du projet (exige `project`) ; absent : tous les environnements"),
         ("status" = Option<DeploymentStatus>, Query, description = "Filtre sur l'etat"),
         ("limit" = Option<u32>, Query, description = "Nombre maximal (50 par defaut, 200 au plus)"),
     ),
     responses(
         (status = 200, description = "Deploiements", body = Vec<Deployment>),
         (status = 403, description = "Role insuffisant"),
-        (status = 422, description = "Filtre invalide"),
+        (status = 404, description = "`environment_not_found` : environnement inconnu dans ce projet ; `not_found` : projet inconnu"),
+        (status = 422, description = "Filtre invalide (dont `environment` sans `project`)"),
     )
 )]
 #[allow(dead_code)]

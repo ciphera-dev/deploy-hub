@@ -899,6 +899,17 @@ async fn reading_environments_does_not_place_them() {
     .await;
     assert_eq!(p.status, 200, "{}", p.raw);
     assert_eq!(p.json()["environments"][0]["server_id"], local.to_string());
+    // Apercu, services, deploiements et domaines de l'environnement :
+    // lectures, elles non plus n'ecrivent rien.
+    for path in [
+        format!("/api/projects/{project}/overview?env=production"),
+        format!("/api/projects/{project}/services?env=production"),
+        format!("/api/deployments?project={project}&environment=production"),
+        format!("/api/domains?project={project}&environment=production"),
+    ] {
+        let r = send(&state, &viewer, "GET", &path, None).await;
+        assert_eq!(r.status, 200, "{path} : {}", r.raw);
+    }
     let stored: Option<Uuid> = sqlx::query_scalar(
         "SELECT server_id FROM environments WHERE project_id = $1::uuid AND name = 'production'",
     )
@@ -953,4 +964,54 @@ async fn audit_keeps_the_branch_seen_under_the_lock() {
     assert_eq!(audit.len(), 1);
     assert_eq!(audit[0]["previous_branch"], "concurrent");
     assert_eq!(audit[0]["branch"], "next");
+}
+
+/// Debut d'un deplacement : meme format que les autres dates de l'API
+/// (millisecondes, `Z`), pas les microsecondes de jiff (m5 de P06).
+#[tokio::test]
+async fn move_start_is_in_milliseconds_like_other_dates() {
+    let (state, _pg) = common::state().await;
+    let viewer = login(&state, "viewer").await;
+    let dev = login(&state, "developer").await;
+    let project = git_project(&state, &dev, "web").await;
+    let old = add_server(&state, "ancien", Some("198.51.100.20")).await;
+    let new = add_server(&state, "nouveau", Some("198.51.100.21")).await;
+    let r = send(
+        &state,
+        &dev,
+        "POST",
+        &format!("/api/projects/{project}/environments"),
+        Some(staging(new, "develop")),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+    sqlx::query(
+        "UPDATE environments SET moving_from = $2,          move_started_at = '2026-12-10 08:09:10.123456+00'          WHERE project_id = $1::uuid AND name = 'staging'",
+    )
+    .bind(&project)
+    .bind(old)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let list = send(
+        &state,
+        &viewer,
+        "GET",
+        &format!("/api/projects/{project}/environments"),
+        None,
+    )
+    .await;
+    assert_eq!(list.status, 200, "{}", list.raw);
+    let staging = list
+        .json()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "staging")
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        staging["moving"]["started_at"], "2026-12-10T08:09:10.123Z",
+        "{staging}"
+    );
 }

@@ -25,7 +25,9 @@ use shared::ids::ServerId;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-const PASSWORD: &str = "correct horse battery staple";
+/// Mot de passe de test tire a l'execution (aucun secret dans le code).
+static PASSWORD: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("essai-{}", Uuid::new_v4().simple()));
 const NODE_IP: &str = "203.0.113.7";
 
 type Session = (String, String);
@@ -167,7 +169,7 @@ async fn login(state: &AppState, role: &str) -> Session {
     )
     .bind(Uuid::new_v4())
     .bind(&email)
-    .bind(password::hash(PASSWORD).unwrap())
+    .bind(password::hash(&PASSWORD).unwrap())
     .bind(role)
     .execute(&state.db)
     .await
@@ -177,7 +179,7 @@ async fn login(state: &AppState, role: &str) -> Session {
         "POST",
         "/api/auth/login",
         Req {
-            body: Some(json!({ "email": email, "password": PASSWORD })),
+            body: Some(json!({ "email": email, "password": PASSWORD.as_str() })),
             ..Req::default()
         },
     )
@@ -2695,7 +2697,10 @@ async fn domain_created_in_staging_belongs_to_staging() {
     )
     .await;
     assert_eq!(domain(&r.json(), "staging.example.com")["primary"], true);
+    // La liste nomme son environnement.
+    assert_eq!(r.json()["environment"], "staging");
     let prod = list(&env.state, &dev, p).await;
+    assert_eq!(prod["environment"], "production");
     assert!(
         prod["domains"]
             .as_array()

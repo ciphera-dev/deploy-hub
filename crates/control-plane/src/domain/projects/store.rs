@@ -155,12 +155,12 @@ struct Row {
     branch: Option<String>,
     environment: Option<String>,
     services: i64,
-    /// Un deploiement reussi du projet sert (dernier reussi de son
-    /// environnement).
+    /// Un deploiement reussi de la production sert.
     serving: bool,
-    /// Un deploiement du projet est en file ou en cours.
+    /// Un deploiement de la production est en file ou en cours.
     active: bool,
-    /// Statut du dernier deploiement termine (`success` ou `failed`).
+    /// Statut du dernier deploiement termine de la production (`success`
+    /// ou `failed`).
     last_finished: Option<String>,
     /// Etape en echec de ce dernier deploiement termine.
     last_stage: Option<String>,
@@ -180,8 +180,11 @@ fn select() -> String {
                 g.repository, g.branch, \
                 (SELECT e.name FROM environments e WHERE e.project_id = p.id ORDER BY e.created_at, e.name LIMIT 1) AS environment, \
                 (SELECT count(*) FROM services s JOIN environments e ON e.id = s.environment_id WHERE e.project_id = p.id) AS services, \
-                EXISTS (SELECT 1 FROM deployments d WHERE d.project_id = p.id AND d.status = 'success') AS serving, \
-                EXISTS (SELECT 1 FROM deployments d WHERE d.project_id = p.id AND d.status IN ('queued', 'running')) AS active, \
+                EXISTS (SELECT 1 FROM deployments d JOIN environments e ON e.id = d.environment_id \
+                        WHERE d.project_id = p.id AND e.name = '{PRODUCTION}' AND d.status = 'success') AS serving, \
+                EXISTS (SELECT 1 FROM deployments d JOIN environments e ON e.id = d.environment_id \
+                        WHERE d.project_id = p.id AND e.name = '{PRODUCTION}' \
+                        AND d.status IN ('queued', 'running')) AS active, \
                 fin.status AS last_finished, \
                 (SELECT st.stage FROM deployment_stages st WHERE st.deployment_id = fin.id \
                  AND st.status = 'failed' ORDER BY st.started_at DESC LIMIT 1) AS last_stage, \
@@ -193,7 +196,9 @@ fn select() -> String {
                 to_char(p.updated_at AT TIME ZONE 'UTC', {TS}) AS updated_at \
          FROM projects p LEFT JOIN git_sources g ON g.project_id = p.id \
          LEFT JOIN LATERAL (SELECT d.id, d.status, d.finished_at FROM deployments d \
-              WHERE d.project_id = p.id AND d.status IN ('success', 'failed') \
+              JOIN environments e ON e.id = d.environment_id \
+              WHERE d.project_id = p.id AND e.name = '{PRODUCTION}' \
+              AND d.status IN ('success', 'failed') \
               ORDER BY d.finished_at DESC NULLS LAST, d.number DESC LIMIT 1) fin ON true \
          LEFT JOIN LATERAL (SELECT c.id, c.server_id, c.environment_id, c.container_running \
               FROM deployments c JOIN environments e ON e.id = c.environment_id \
@@ -304,6 +309,59 @@ impl Row {
     }
 }
 
+/// Etat des deploiements d'un environnement (voir [`environment_status`]).
+#[derive(sqlx::FromRow)]
+struct EnvironmentActivity {
+    serving: bool,
+    active: bool,
+    last_finished: Option<String>,
+    served: Option<Uuid>,
+    served_server: Option<Uuid>,
+    served_stopped: bool,
+    served_running: Option<bool>,
+}
+
+/// Etat d'un environnement, selon les regles du projet ([`project_status`]
+/// precise par [`refine`] sur son deploiement servi) ; celui du projet est
+/// celui de sa production. Environnement inconnu : jamais deploye.
+pub async fn environment_status(
+    conn: &mut PgConnection,
+    agents: &AgentRegistry,
+    environment: Uuid,
+) -> sqlx::Result<ProjectStatus> {
+    let a: EnvironmentActivity = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM deployments d WHERE d.environment_id = $1 \
+                        AND d.status = 'success') AS serving, \
+                EXISTS (SELECT 1 FROM deployments d WHERE d.environment_id = $1 \
+                        AND d.status IN ('queued', 'running')) AS active, \
+                (SELECT d.status FROM deployments d WHERE d.environment_id = $1 \
+                 AND d.status IN ('success', 'failed') \
+                 ORDER BY d.finished_at DESC NULLS LAST, d.number DESC LIMIT 1) AS last_finished, \
+                srv.id AS served, srv.server_id AS served_server, \
+                EXISTS (SELECT 1 FROM services s WHERE s.environment_id = $1 \
+                        AND s.stopped_deployment = srv.id) AS served_stopped, \
+                srv.container_running AS served_running \
+         FROM (SELECT 1) one \
+         LEFT JOIN LATERAL (SELECT c.id, c.server_id, c.container_running FROM deployments c \
+              WHERE c.environment_id = $1 AND c.status = 'success' \
+              ORDER BY c.finished_at DESC, c.number DESC LIMIT 1) srv ON true",
+    )
+    .bind(environment)
+    .fetch_one(&mut *conn)
+    .await?;
+    let served = a.served.map(|_| Production {
+        stopped: a.served_stopped,
+        connected: a
+            .served_server
+            .is_some_and(|s| agents.is_connected(ServerId(s))),
+        running: a.served_running,
+    });
+    Ok(refine(
+        project_status(a.serving, a.active, a.last_finished.as_deref()),
+        served,
+    ))
+}
+
 pub async fn list(
     pool: &PgPool,
     agents: &AgentRegistry,
@@ -343,17 +401,27 @@ pub async fn get(
     let Some(r) = row else {
         return Ok(None);
     };
-    let environments: Vec<(Uuid, String, Option<Uuid>, Option<String>)> =
+    let rows: Vec<(Uuid, String, Option<Uuid>, Option<String>)> =
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
             // Lecture seule : serveur ou serveur local (sans ecrire le
             // placement), comme `environments::list`.
-            "SELECT id, name, {} AS server_id, branch FROM environments \
-             WHERE project_id = $1 ORDER BY created_at, name",
+            "SELECT e.id, e.name, {} AS server_id, e.branch FROM environments e \
+             WHERE e.project_id = $1 ORDER BY e.created_at, e.name",
             crate::domain::environments::SERVER_OR_LOCAL
         )))
         .bind(id)
         .fetch_all(&mut *conn)
         .await?;
+    let mut environments = Vec::with_capacity(rows.len());
+    for (env, name, server, branch) in rows {
+        environments.push(Environment {
+            id: env.to_string(),
+            name,
+            server_id: server.map(|s| s.to_string()),
+            branch,
+            status: environment_status(conn, agents, env).await?,
+        });
+    }
     let services: Vec<(Uuid, String, String)> = sqlx::query_as(
         "SELECT s.id, s.name, e.name FROM services s JOIN environments e ON e.id = s.environment_id \
          WHERE e.project_id = $1 ORDER BY e.created_at, e.name, s.name",
@@ -368,15 +436,7 @@ pub async fn get(
         last_failure: r.last_failure(),
         source: r.source()?,
         build: r.build()?,
-        environments: environments
-            .into_iter()
-            .map(|(id, name, server, branch)| Environment {
-                id: id.to_string(),
-                name,
-                server_id: server.map(|s| s.to_string()),
-                branch,
-            })
-            .collect(),
+        environments,
         services: services
             .into_iter()
             .map(|(id, name, environment)| Service {

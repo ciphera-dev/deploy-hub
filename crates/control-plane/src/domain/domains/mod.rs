@@ -317,15 +317,15 @@ pub async fn list(
     project: Uuid,
     environment: Uuid,
 ) -> sqlx::Result<Option<ProjectDomains>> {
-    let generated: Option<bool> = sqlx::query_scalar(
-        "SELECT p.generated_domain FROM projects p \
+    let found: Option<(bool, String)> = sqlx::query_as(
+        "SELECT p.generated_domain, e.name FROM projects p \
          JOIN environments e ON e.project_id = p.id WHERE p.id = $1 AND e.id = $2",
     )
     .bind(project)
     .bind(environment)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some(generated_domain) = generated else {
+    let Some((generated_domain, environment_name)) = found else {
         return Ok(None);
     };
     // Requete fixe : `select()` ne contient aucune donnee.
@@ -340,6 +340,7 @@ pub async fn list(
     .await?;
     let (v4, v6) = target_ips(conn, cfg, Some(environment)).await?;
     Ok(Some(ProjectDomains {
+        environment: environment_name,
         // Cible principale : l'IPv4, sinon l'IPv6 ; seconde cible (AAAA)
         // quand `node_ip` est une IPv4.
         node_ip: v4.or(v6).map(|ip| ip.to_string()),
@@ -362,16 +363,18 @@ pub async fn environment_id(
         .await
 }
 
-/// Domaine principal de la production du projet (sinon le domaine genere
-/// en ligne), pour l'apercu.
-pub async fn primary_host(conn: &mut PgConnection, project: Uuid) -> sqlx::Result<Option<String>> {
+/// Domaine principal de l'environnement (sinon son domaine genere en
+/// ligne), pour l'apercu.
+pub async fn primary_host(
+    conn: &mut PgConnection,
+    environment: Uuid,
+) -> sqlx::Result<Option<String>> {
     sqlx::query_scalar(
-        "SELECT d.host FROM domains d JOIN environments e ON e.id = d.environment_id \
-         WHERE d.project_id = $1 AND e.name = $2 AND (d.is_primary OR (d.generated AND d.dns_status = 'ok')) \
+        "SELECT d.host FROM domains d \
+         WHERE d.environment_id = $1 AND (d.is_primary OR (d.generated AND d.dns_status = 'ok')) \
          ORDER BY d.is_primary DESC LIMIT 1",
     )
-    .bind(project)
-    .bind(PRODUCTION)
+    .bind(environment)
     .fetch_optional(conn)
     .await
 }
@@ -1218,14 +1221,11 @@ pub async fn active_server(conn: &mut PgConnection, server: Uuid) -> sqlx::Resul
 /// ([`server_of`]). Les lectures (liste, verification DNS) n'ecrivent
 /// jamais le placement ; seuls les ordres (deploiement, emission) le font.
 async fn placed_or_local(conn: &mut PgConnection, environment: Uuid) -> sqlx::Result<Option<Uuid>> {
-    let found: Option<Option<Uuid>> = sqlx::query_scalar(
-        "SELECT COALESCE(e.server_id, \
-           (SELECT l.id FROM servers l \
-             WHERE l.kind = 'local' AND l.revoked_at IS NULL \
-             ORDER BY l.created_at LIMIT 1)) \
-         FROM environments e \
-         WHERE e.id = $1",
-    )
+    // Requete fixe : `SERVER_OR_LOCAL` est une constante.
+    let found: Option<Option<Uuid>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT {} FROM environments e WHERE e.id = $1",
+        crate::domain::environments::SERVER_OR_LOCAL
+    )))
     .bind(environment)
     .fetch_optional(conn)
     .await?;

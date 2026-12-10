@@ -1,5 +1,5 @@
 //! Deploiements : `POST /api/projects/{id}/deployments`,
-//! `GET /api/deployments[?project=&status=&limit=]`, `GET /api/deployments/{id}`,
+//! `GET /api/deployments[?project=&environment=&status=&limit=]`, `GET /api/deployments/{id}`,
 //! `POST /api/deployments/{id}/cancel` et `POST /api/deployments/{id}/rollback`.
 //!
 //! Lecture : viewer et plus ; creation, annulation et rollback : developer
@@ -142,6 +142,8 @@ async fn create(
 #[serde(deny_unknown_fields)]
 struct ListQuery {
     project: Option<String>,
+    /// Nom d'un environnement du projet (exige `project`) ; absent : tous.
+    environment: Option<String>,
     status: Option<String>,
     limit: Option<i64>,
 }
@@ -168,10 +170,23 @@ async fn list(
     if !(1..=MAX_LIMIT).contains(&limit) {
         return Err(invalid("Limite invalide (1 à 200)."));
     }
+    let environment = match (q.environment.as_deref(), project) {
+        (None, _) => None,
+        (Some(_), None) => return Err(invalid("Environnement sans projet.")),
+        (Some(name), Some(project)) => {
+            let mut conn = state
+                .db
+                .acquire()
+                .await
+                .map_err(|e| internal("connexion a la base", e))?;
+            Some(super::environments::requested(&mut conn, project, Some(name)).await?)
+        }
+    };
     let rows = deployments::list(
         &state.db,
         &Filter {
             project,
+            environment,
             status,
             limit,
         },

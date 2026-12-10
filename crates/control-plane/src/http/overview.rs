@@ -176,6 +176,7 @@ async fn overview(
         &state.db,
         &Filter {
             project: None,
+            environment: None,
             status: None,
             limit: RECENT,
         },

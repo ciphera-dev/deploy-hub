@@ -68,6 +68,8 @@ pub struct Domain {
 /// Domaines d'un projet et ce qu'il faut pour configurer le DNS.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
 pub struct ProjectDomains {
+    /// Environnement liste (`production` sans parametre `environment`).
+    pub environment: String,
     /// IP publique du serveur de l'environnement (cible des enregistrements
     /// A/AAAA) ; absente si elle est inconnue (`CIPHERA_PUBLIC_IP` pour le
     /// serveur local, reglage du serveur pour un serveur distant).

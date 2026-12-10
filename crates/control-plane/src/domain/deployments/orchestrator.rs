@@ -163,10 +163,35 @@ async fn create_push(
         tracing::info!(%project, "push ignore : projet supprime ou sans source Git");
         return Ok(());
     };
-    if pushed.is_some_and(|p| p != branch) {
+    if let Some(pushed) = pushed.filter(|p| *p != branch) {
         tracing::info!(%project, environment_id = %environment,
             "push ignore : l'environnement suit une autre branche depuis le push");
-        return Ok(());
+        // Trace visible dans les deploiements de l'environnement : une
+        // ligne `cancelled` (ni notification, ni effet sur son etat), une
+        // seule par tache meme rejouee (`job_id` unique).
+        let reason = format!(
+            "Push ignoré : cet environnement suit maintenant la branche « {branch} » \
+             (push sur « {pushed} »)."
+        );
+        let at = now(state);
+        sqlx::query(
+            "INSERT INTO deployments (id, project_id, environment_id, trigger, commit_sha, branch, \
+             job_id, created_at, status, error, finished_at) \
+             VALUES ($1, $2, $3, 'push', $4, $5, $6, to_timestamp($7::float8), 'cancelled', $8, \
+                     to_timestamp($7::float8)) \
+             ON CONFLICT (job_id) DO NOTHING",
+        )
+        .bind(Uuid::new_v4())
+        .bind(project)
+        .bind(environment)
+        .bind(commit)
+        .bind(pushed)
+        .bind(job)
+        .bind(at)
+        .bind(&reason)
+        .execute(&mut *tx)
+        .await?;
+        return tx.commit().await;
     }
     let existing: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM deployments WHERE job_id = $1 \

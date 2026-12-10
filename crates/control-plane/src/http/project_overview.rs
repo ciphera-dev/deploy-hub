@@ -11,12 +11,13 @@
 use api_types::project_overview::{
     OverviewMetrics, ProjectOverview, ServiceActionAccepted, Sparkline, UpdateService,
 };
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
+use serde::Deserialize;
 use shared::error::ApiError;
 use uuid::Uuid;
 
@@ -25,7 +26,7 @@ use crate::authz::{Reads, Require, lvl, res};
 use crate::domain::deployments::{self, Filter};
 use crate::domain::metrics;
 use crate::domain::projects::services::{self, Action, ActionError, Target};
-use crate::domain::projects::store::{self, PRODUCTION};
+use crate::domain::projects::store;
 use crate::state::AppState;
 
 /// Deploiements de l'activite recente.
@@ -49,6 +50,24 @@ fn parse_id(id: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(id).map_err(|_| not_found())
 }
 
+/// `?env=` des routes d'un projet qui visent un environnement (absent :
+/// production, comme en v0.1).
+#[derive(Deserialize, Default)]
+pub(super) struct EnvQuery {
+    env: Option<String>,
+}
+
+impl EnvQuery {
+    /// Nom demande ; requete illisible : 422.
+    pub(super) fn name(
+        query: Result<Query<EnvQuery>, QueryRejection>,
+    ) -> Result<Option<String>, ApiError> {
+        let Query(q) =
+            query.map_err(|_| ApiError::new(422, "validation_failed", "Paramètres invalides."))?;
+        Ok(q.env)
+    }
+}
+
 /// Erreurs d'un ordre envoye a l'agent (redemarrage, arret), communes au
 /// projet et a ses services.
 pub(super) fn action_error(
@@ -69,13 +88,36 @@ pub(super) fn action_error(
     }
 }
 
-/// `GET /api/projects/{id}/overview`
+/// Services de l'environnement `environment` du projet ; `None` : projet
+/// introuvable.
+async fn environment_services(
+    state: &AppState,
+    conn: &mut sqlx::PgConnection,
+    project: Uuid,
+    environment: Uuid,
+) -> Result<Vec<api_types::project_overview::ProjectService>, ApiError> {
+    let name: String = sqlx::query_scalar("SELECT name FROM environments WHERE id = $1")
+        .bind(environment)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| internal("lecture de l'environnement", e))?;
+    let all = services::list(state, conn, project)
+        .await
+        .map_err(|e| internal("lecture des services", e))?
+        .ok_or_else(not_found)?;
+    Ok(all.into_iter().filter(|s| s.environment == name).collect())
+}
+
+/// `GET /api/projects/{id}/overview[?env=]` : apercu d'un environnement
+/// (production par defaut).
 async fn overview(
     State(state): State<AppState>,
     auth: Require<res::Projects, lvl::Read>,
     Path(id): Path<String>,
+    query: Result<Query<EnvQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let id = parse_id(&id)?;
+    let env = EnvQuery::name(query)?;
     // Deploiements et services : seulement aux roles qui les lisent.
     let reads = Reads::of(auth.role);
     let mut conn = state
@@ -83,26 +125,15 @@ async fn overview(
         .acquire()
         .await
         .map_err(|e| internal("connexion a la base", e))?;
-    let project = store::get(&mut conn, &state.agents, id)
+    let environment = super::environments::requested(&mut conn, id, env.as_deref()).await?;
+    let status = store::environment_status(&mut conn, &state.agents, environment)
         .await
-        .map_err(|e| internal("lecture du projet", e))?
-        .ok_or_else(not_found)?;
-    let services = services::list(&state, &mut conn, id)
+        .map_err(|e| internal("etat de l'environnement", e))?;
+    let services = environment_services(&state, &mut conn, id, environment).await?;
+    let served = services::serving(&mut conn, environment)
         .await
-        .map_err(|e| internal("lecture des services", e))?
-        .ok_or_else(not_found)?;
-    let production = match project
-        .environments
-        .iter()
-        .find(|e| e.name == PRODUCTION)
-        .and_then(|e| Uuid::parse_str(&e.id).ok())
-    {
-        Some(env) => services::serving(&mut conn, env)
-            .await
-            .map_err(|e| internal("lecture du deploiement servi", e))?,
-        None => None,
-    };
-    let production = match production.filter(|_| reads.deployments) {
+        .map_err(|e| internal("lecture du deploiement servi", e))?;
+    let production = match served.filter(|_| reads.deployments) {
         Some((deployment, _)) => deployments::get(&mut conn, deployment)
             .await
             .map_err(|e| internal("lecture du deploiement servi", e))?,
@@ -112,26 +143,25 @@ async fn overview(
         &state.db,
         &Filter {
             project: Some(id),
+            environment: Some(environment),
             status: None,
             limit: ACTIVITY,
         },
     )
     .await
     .map_err(|e| internal("activite du projet", e))?;
-    let domain = crate::domain::domains::primary_host(&mut conn, id)
+    let domain = crate::domain::domains::primary_host(&mut conn, environment)
         .await
         .map_err(|e| internal("domaine du projet", e))?;
-    let production_services: Vec<Uuid> = services
+    let service_ids: Vec<Uuid> = services
         .iter()
-        .filter(|s| s.environment == PRODUCTION)
         .filter_map(|s| Uuid::parse_str(&s.id).ok())
         .collect();
-    let (uptime, uptime_series) =
-        metrics::uptime(&mut conn, &production_services, state.clock.unix_secs())
-            .await
-            .map_err(|e| internal("disponibilite du projet", e))?;
+    let (uptime, uptime_series) = metrics::uptime(&mut conn, &service_ids, state.clock.unix_secs())
+        .await
+        .map_err(|e| internal("disponibilite du projet", e))?;
     Ok(Json(ProjectOverview {
-        status: project.status,
+        status,
         production,
         domain,
         metrics: OverviewMetrics {
@@ -147,22 +177,23 @@ async fn overview(
     .into_response())
 }
 
-/// `GET /api/projects/{id}/services`
+/// `GET /api/projects/{id}/services[?env=]` : services d'un environnement
+/// (production par defaut).
 async fn list(
     State(state): State<AppState>,
     _auth: Require<res::Projects, lvl::Read>,
     Path(id): Path<String>,
+    query: Result<Query<EnvQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let id = parse_id(&id)?;
+    let env = EnvQuery::name(query)?;
     let mut conn = state
         .db
         .acquire()
         .await
         .map_err(|e| internal("connexion a la base", e))?;
-    let services = services::list(&state, &mut conn, id)
-        .await
-        .map_err(|e| internal("lecture des services", e))?
-        .ok_or_else(not_found)?;
+    let environment = super::environments::requested(&mut conn, id, env.as_deref()).await?;
+    let services = environment_services(&state, &mut conn, id, environment).await?;
     Ok(Json(services).into_response())
 }
 

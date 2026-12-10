@@ -3017,6 +3017,11 @@ export interface components {
              *     attribue (instance sans serveur local).
              */
             server_id?: string | null;
+            /**
+             * @description Etat de l'environnement (memes regles que celui du projet, qui est
+             *     celui de la production).
+             */
+            status: components["schemas"]["ProjectStatus"];
         };
         /** @description Reponse de `POST /api/projects/{id}/environments`. */
         EnvironmentCreated: {
@@ -3927,6 +3932,8 @@ export interface components {
         /** @description Domaines d'un projet et ce qu'il faut pour configurer le DNS. */
         ProjectDomains: {
             domains: components["schemas"]["Domain"][];
+            /** @description Environnement liste (`production` sans parametre `environment`). */
+            environment: string;
             /** @description Domaine genere active pour ce projet. */
             generated_domain: boolean;
             /**
@@ -3944,16 +3951,18 @@ export interface components {
         /** @description Reponse de `GET /api/projects/{id}/overview`. */
         ProjectOverview: {
             /**
-             * @description Activite recente : les 4 derniers deploiements, le plus recent d'abord.
+             * @description Activite recente : les 4 derniers deploiements de l'environnement, le
+             *     plus recent d'abord.
              *     Absente sans la lecture des deploiements.
              */
             activity?: components["schemas"]["Deployment"][];
-            /** @description Domaine principal de la production (absent : aucun domaine). */
+            /** @description Domaine principal de l'environnement (absent : aucun domaine). */
             domain?: string | null;
             metrics: components["schemas"]["OverviewMetrics"];
             production?: components["schemas"]["Deployment"] | null;
-            /** @description Absent sans la lecture des serveurs. */
+            /** @description Services de l'environnement ; absent sans la lecture des serveurs. */
             services?: components["schemas"]["ProjectService"][];
+            /** @description Etat de l'environnement demande. */
             status: components["schemas"]["ProjectStatus"];
         };
         /** @description Service d'un projet, tel que l'apercu et l'onglet Services l'affichent. */
@@ -5903,6 +5912,8 @@ export interface operations {
             query?: {
                 /** @description Identifiant du projet */
                 project?: string;
+                /** @description Nom d'un environnement du projet (exige `project`) ; absent : tous les environnements */
+                environment?: string;
                 /** @description Filtre sur l'etat */
                 status?: components["schemas"]["DeploymentStatus"];
                 /** @description Nombre maximal (50 par defaut, 200 au plus) */
@@ -5930,7 +5941,14 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Filtre invalide */
+            /** @description `environment_not_found` : environnement inconnu dans ce projet ; `not_found` : projet inconnu */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Filtre invalide (dont `environment` sans `project`) */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -8737,7 +8755,10 @@ export interface operations {
     };
     get_project_overview: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Nom de l'environnement (defaut : production) */
+                env?: string;
+            };
             header?: never;
             path: {
                 /** @description Identifiant du projet */
@@ -8747,7 +8768,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Apercu */
+            /** @description Apercu de l'environnement */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -8763,7 +8784,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Projet introuvable */
+            /** @description `not_found` : projet introuvable ; `environment_not_found` : environnement inconnu dans ce projet */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -8774,7 +8795,10 @@ export interface operations {
     };
     redeploy_project: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Nom de l'environnement (defaut : production) */
+                env?: string;
+            };
             header?: {
                 /** @description Jeton CSRF de la session (obligatoire) */
                 "X-CSRF-Token"?: string | null;
@@ -8803,14 +8827,14 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Projet introuvable */
+            /** @description `not_found` : projet introuvable ; `environment_not_found` : environnement inconnu dans ce projet */
             404: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
             };
-            /** @description `deployment_in_progress` : un deploiement est deja en file ou en cours ; `server_offline` : serveur de la production hors ligne ; `server_revoked` : serveur de la production revoque ; `no_server` : aucun serveur attribue a la production */
+            /** @description `deployment_in_progress` : un deploiement est deja en file ou en cours ; `server_offline` : serveur de l'environnement hors ligne ; `server_revoked` : serveur de l'environnement revoque ; `no_server` : aucun serveur attribue a l'environnement */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -8821,7 +8845,10 @@ export interface operations {
     };
     restart_project: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Nom de l'environnement (defaut : production) */
+                env?: string;
+            };
             header?: {
                 /** @description Jeton CSRF de la session (obligatoire) */
                 "X-CSRF-Token"?: string | null;
@@ -8850,7 +8877,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Projet introuvable */
+            /** @description `not_found` : projet introuvable ; `environment_not_found` : environnement inconnu dans ce projet */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -8875,7 +8902,10 @@ export interface operations {
     };
     list_project_services: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Nom de l'environnement (defaut : production) */
+                env?: string;
+            };
             header?: never;
             path: {
                 /** @description Identifiant du projet */
@@ -8885,7 +8915,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Services */
+            /** @description Services de l'environnement */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -8901,7 +8931,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Projet introuvable */
+            /** @description `not_found` : projet introuvable ; `environment_not_found` : environnement inconnu dans ce projet */
             404: {
                 headers: {
                     [name: string]: unknown;

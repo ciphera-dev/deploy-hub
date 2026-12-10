@@ -22,7 +22,9 @@ use uuid::Uuid;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-const PASSWORD: &str = "correct horse battery staple";
+/// Mot de passe de test tire a l'execution (aucun secret dans le code).
+static PASSWORD: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("essai-{}", Uuid::new_v4().simple()));
 const WEBHOOK_SECRET: &str = "whsec-test-value-0123456789";
 const INSTALLATION_TOKEN: &str = "ghs_InstallationTokenNeverStored42";
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -69,7 +71,7 @@ async fn login(state: &AppState, role: &str) -> (String, String) {
     )
     .bind(Uuid::new_v4())
     .bind(&email)
-    .bind(password::hash(PASSWORD).unwrap())
+    .bind(password::hash(&PASSWORD).unwrap())
     .bind(role)
     .execute(&state.db)
     .await
@@ -79,7 +81,7 @@ async fn login(state: &AppState, role: &str) -> (String, String) {
         "POST",
         "/api/auth/login",
         Req {
-            body: Some(json!({ "email": email, "password": PASSWORD })),
+            body: Some(json!({ "email": email, "password": PASSWORD.as_str() })),
             ..Req::default()
         },
     )
@@ -2705,12 +2707,54 @@ async fn push_job_carries_its_branch() {
     // tenterait d'appeler GitHub (injoignable ici), et l'echec doit se lire
     // sur l'assertion du comptage.
     let result = orchestrator::handle_deploy(&state, job).await;
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM deployments")
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM deployments WHERE status <> 'cancelled'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(count, 0, "commit de develop jamais deploye comme feature");
+    assert!(result.is_ok(), "push ignore sans erreur");
+    // Visible dans les deploiements de staging : push annule, avec la raison.
+    assert_ignored_push(&state, staging).await;
+}
+
+/// Push ignore apres un changement de branche : une ligne `cancelled` de
+/// l'environnement (branche et commit du push), raison lisible, aucun
+/// ordre ni notification.
+async fn assert_ignored_push(state: &AppState, staging: Uuid) {
+    type Row = (
+        Uuid,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT environment_id, status, trigger, branch, commit_sha, error FROM deployments",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let (environment, status, trigger, branch, commit, error) = rows[0].clone();
+    assert_eq!(environment, staging);
+    assert_eq!(status, "cancelled");
+    assert_eq!(trigger, "push");
+    assert_eq!(branch.as_deref(), Some("develop"));
+    assert_eq!(commit.as_deref(), Some(COMMIT));
+    assert_eq!(
+        error.as_deref(),
+        Some(
+            "Push ignoré : cet environnement suit maintenant la branche « feature » \
+             (push sur « develop »)."
+        )
+    );
+    let notify: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE kind = 'notify'")
         .fetch_one(&state.db)
         .await
         .unwrap();
-    assert_eq!(count, 0, "commit de develop jamais deploye comme feature");
-    assert!(result.is_ok(), "push ignore sans erreur");
+    assert_eq!(notify, 0);
 }
 
 /// Un changement de branche en cours quand la tache s'execute : la tache
@@ -2746,10 +2790,129 @@ async fn push_waits_for_a_branch_change_in_progress() {
         tokio::time::sleep(Duration::from_millis(300)).await;
         change.commit().await.unwrap();
     });
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM deployments")
-        .fetch_one(&state.db)
-        .await
-        .unwrap();
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM deployments WHERE status <> 'cancelled'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
     assert_eq!(count, 0, "branche relue apres le changement en cours");
     assert!(result.is_ok(), "push ignore sans erreur");
+    assert_ignored_push(&state, staging).await;
+}
+
+/// La meme tache rejouee (reprise apres une erreur) n'ajoute pas une
+/// seconde trace du push ignore.
+#[tokio::test]
+async fn ignored_push_is_recorded_once() {
+    use control_plane::domain::deployments::orchestrator;
+    use control_plane::domain::environments as envs;
+    let (state, _pg) = common::state().await;
+    install_app(&state).await;
+    let (web, _prod) = project(&state, "web", "ciphera/web", "main").await;
+    let (staging, _server) = add_environment(&state, web, "staging", "develop").await;
+    let body = push_body("ciphera/web", "develop");
+    let r = webhook(
+        &state,
+        body.clone(),
+        Some(sign(WEBHOOK_SECRET, &body)),
+        "d-twice",
+    )
+    .await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    let mut tx = state.db.begin().await.unwrap();
+    envs::set_branch(&mut tx, staging, "feature").await.unwrap();
+    tx.commit().await.unwrap();
+    let job = control_plane::jobs::claim(&state.db, &state.clock, "test")
+        .await
+        .unwrap()
+        .expect("tache deploy");
+    let again = job.clone();
+    orchestrator::handle_deploy(&state, job).await.unwrap();
+    orchestrator::handle_deploy(&state, again).await.unwrap();
+    assert_ignored_push(&state, staging).await;
+}
+
+/// Push vers un serveur revoque alors qu'un deploiement de l'environnement
+/// est deja en cours : enregistre `failed` tout de suite (jamais mis en
+/// file derriere lui), une seule notification.
+#[tokio::test]
+async fn push_to_a_revoked_server_while_running_fails_at_once() {
+    use control_plane::domain::deployments::orchestrator;
+    let (mut state, _pg) = common::state().await;
+    install_app(&state).await;
+    let (web, _prod) = project(&state, "web", "ciphera/web", "main").await;
+    let (staging, server) = add_environment(&state, web, "staging", "develop").await;
+    let running = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO deployments (id, project_id, environment_id, server_id, status, trigger, \
+         commit_sha, branch, created_at, started_at, build_sent_at, last_event_at) \
+         VALUES ($1, $2, $3, $4, 'running', 'manual', $5, 'develop', now(), now(), now(), now())",
+    )
+    .bind(running)
+    .bind(web)
+    .bind(staging)
+    .bind(server)
+    .bind("fedcba9876543210fedcba9876543210fedcba98")
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let body = push_body("ciphera/web", "develop");
+    let r = webhook(
+        &state,
+        body.clone(),
+        Some(sign(WEBHOOK_SECRET, &body)),
+        "d-revoked",
+    )
+    .await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    sqlx::query("UPDATE servers SET revoked_at = now() WHERE id = $1")
+        .bind(server)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    // Notifications actives (SMTP et origine publique).
+    state.cfg = Arc::new(
+        Config::from_lookup(|name| match name {
+            "CIPHERA_DATABASE_URL" => Some("postgres://u:p@127.0.0.1/c".to_string()),
+            "CIPHERA_PUBLIC_URL" => Some("https://panel.example.com".to_string()),
+            _ => None,
+        })
+        .unwrap(),
+    );
+    sqlx::query(
+        "INSERT INTO smtp_settings (enabled, host, port, tls, from_address, from_name) \
+         VALUES (true, 'smtp.example.com', 587, 'starttls', 'ciphera@example.com', 'Ciphera')",
+    )
+    .execute(&state.db)
+    .await
+    .unwrap();
+
+    let job = control_plane::jobs::claim(&state.db, &state.clock, "test")
+        .await
+        .unwrap()
+        .expect("tache deploy");
+    orchestrator::handle_deploy(&state, job).await.unwrap();
+    let pushed: (Uuid, String, Option<String>, bool) = sqlx::query_as(
+        "SELECT id, status, error, finished_at IS NOT NULL FROM deployments \
+         WHERE trigger = 'push'",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(pushed.1, "failed");
+    assert_eq!(
+        pushed.2.as_deref(),
+        Some("Le serveur de cet environnement a été révoqué : déplacez l'environnement.")
+    );
+    assert!(pushed.3, "termine tout de suite");
+    let notified: Vec<(String, String)> = sqlx::query_as(
+        "SELECT payload->>'event', payload->>'deployment_id' FROM jobs WHERE kind = 'notify'",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        notified,
+        vec![("deploy_failed".to_string(), pushed.0.to_string())]
+    );
 }

@@ -903,6 +903,15 @@
             }
           },
           {
+            "name": "environment",
+            "in": "query",
+            "description": "Nom d'un environnement du projet (exige `project`) ; absent : tous les environnements",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "status",
             "in": "query",
             "description": "Filtre sur l'etat",
@@ -940,8 +949,11 @@
           "403": {
             "description": "Role insuffisant"
           },
+          "404": {
+            "description": "`environment_not_found` : environnement inconnu dans ce projet ; `not_found` : projet inconnu"
+          },
           "422": {
-            "description": "Filtre invalide"
+            "description": "Filtre invalide (dont `environment` sans `project`)"
           }
         },
         "security": [
@@ -4193,11 +4205,20 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "env",
+            "in": "query",
+            "description": "Nom de l'environnement (defaut : production)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "Apercu",
+            "description": "Apercu de l'environnement",
             "content": {
               "application/json": {
                 "schema": {
@@ -4210,7 +4231,7 @@
             "description": "Role insuffisant"
           },
           "404": {
-            "description": "Projet introuvable"
+            "description": "`not_found` : projet introuvable ; `environment_not_found` : environnement inconnu dans ce projet"
           }
         },
         "security": [
@@ -4233,6 +4254,15 @@
             "in": "path",
             "description": "Identifiant du projet",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "env",
+            "in": "query",
+            "description": "Nom de l'environnement (defaut : production)",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -4265,10 +4295,10 @@
             "description": "Role insuffisant, ou jeton CSRF absent ou invalide"
           },
           "404": {
-            "description": "Projet introuvable"
+            "description": "`not_found` : projet introuvable ; `environment_not_found` : environnement inconnu dans ce projet"
           },
           "409": {
-            "description": "`deployment_in_progress` : un deploiement est deja en file ou en cours ; `server_offline` : serveur de la production hors ligne ; `server_revoked` : serveur de la production revoque ; `no_server` : aucun serveur attribue a la production"
+            "description": "`deployment_in_progress` : un deploiement est deja en file ou en cours ; `server_offline` : serveur de l'environnement hors ligne ; `server_revoked` : serveur de l'environnement revoque ; `no_server` : aucun serveur attribue a l'environnement"
           }
         },
         "security": [
@@ -4292,6 +4322,15 @@
             "in": "path",
             "description": "Identifiant du projet",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "env",
+            "in": "query",
+            "description": "Nom de l'environnement (defaut : production)",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -4324,7 +4363,7 @@
             "description": "Role insuffisant, ou jeton CSRF absent ou invalide"
           },
           "404": {
-            "description": "Projet introuvable"
+            "description": "`not_found` : projet introuvable ; `environment_not_found` : environnement inconnu dans ce projet"
           },
           "409": {
             "description": "`nothing_serving` : aucun deploiement servi"
@@ -4357,11 +4396,20 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "env",
+            "in": "query",
+            "description": "Nom de l'environnement (defaut : production)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "Services",
+            "description": "Services de l'environnement",
             "content": {
               "application/json": {
                 "schema": {
@@ -4377,7 +4425,7 @@
             "description": "Role insuffisant"
           },
           "404": {
-            "description": "Projet introuvable"
+            "description": "`not_found` : projet introuvable ; `environment_not_found` : environnement inconnu dans ce projet"
           }
         },
         "security": [
@@ -9649,7 +9697,8 @@
         "type": "object",
         "required": [
           "id",
-          "name"
+          "name",
+          "status"
         ],
         "properties": {
           "branch": {
@@ -9671,6 +9720,10 @@
               "null"
             ],
             "description": "Serveur de l'environnement ; `null` si aucun n'a encore pu lui etre\nattribue (instance sans serveur local)."
+          },
+          "status": {
+            "$ref": "#/components/schemas/ProjectStatus",
+            "description": "Etat de l'environnement (memes regles que celui du projet, qui est\ncelui de la production)."
           }
         }
       },
@@ -11669,6 +11722,7 @@
         "type": "object",
         "description": "Domaines d'un projet et ce qu'il faut pour configurer le DNS.",
         "required": [
+          "environment",
           "generated_domain",
           "domains"
         ],
@@ -11678,6 +11732,10 @@
             "items": {
               "$ref": "#/components/schemas/Domain"
             }
+          },
+          "environment": {
+            "type": "string",
+            "description": "Environnement liste (`production` sans parametre `environment`)."
           },
           "generated_domain": {
             "type": "boolean",
@@ -11712,14 +11770,14 @@
             "items": {
               "$ref": "#/components/schemas/Deployment"
             },
-            "description": "Activite recente : les 4 derniers deploiements, le plus recent d'abord.\nAbsente sans la lecture des deploiements."
+            "description": "Activite recente : les 4 derniers deploiements de l'environnement, le\nplus recent d'abord.\nAbsente sans la lecture des deploiements."
           },
           "domain": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Domaine principal de la production (absent : aucun domaine)."
+            "description": "Domaine principal de l'environnement (absent : aucun domaine)."
           },
           "metrics": {
             "$ref": "#/components/schemas/OverviewMetrics"
@@ -11728,7 +11786,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/Deployment",
-                "description": "Deploiement servi de la production (absent : rien en ligne)."
+                "description": "Deploiement servi de l'environnement demande (`production` par\ndefaut ; absent : rien en ligne). Nom garde pour la compatibilite."
               },
               {
                 "type": "null"
@@ -11740,10 +11798,11 @@
             "items": {
               "$ref": "#/components/schemas/ProjectService"
             },
-            "description": "Absent sans la lecture des serveurs."
+            "description": "Services de l'environnement ; absent sans la lecture des serveurs."
           },
           "status": {
-            "$ref": "#/components/schemas/ProjectStatus"
+            "$ref": "#/components/schemas/ProjectStatus",
+            "description": "Etat de l'environnement demande."
           }
         }
       },

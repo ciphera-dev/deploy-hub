@@ -151,10 +151,10 @@ struct Row {
 }
 
 /// Expression SQL du serveur d'un environnement en lecture seule (colonne
-/// `server_id` de la ligne courante) : son serveur, sinon le serveur local
-/// ou il sera place (voir [`placed_server`]). Les lectures n'ecrivent
-/// jamais le placement.
-pub const SERVER_OR_LOCAL: &str = "COALESCE(server_id, \
+/// `e.server_id` : la table `environments` doit porter l'alias `e`) : son
+/// serveur, sinon le serveur local ou il sera place (voir
+/// [`placed_server`]). Les lectures n'ecrivent jamais le placement.
+pub const SERVER_OR_LOCAL: &str = "COALESCE(e.server_id, \
      (SELECT l.id FROM servers l WHERE l.kind = 'local' AND l.revoked_at IS NULL \
       ORDER BY l.created_at LIMIT 1))";
 
@@ -193,9 +193,10 @@ impl Row {
 pub async fn list(conn: &mut PgConnection, project: Uuid) -> sqlx::Result<Vec<Environment>> {
     // Requete fixe : `SERVER_OR_LOCAL` est une constante.
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT id, project_id, name, {SERVER_OR_LOCAL} AS server_id, branch, moving_from, \
-                (extract(epoch FROM move_started_at) * 1000000)::int8 AS move_started_us \
-         FROM environments WHERE project_id = $1 ORDER BY created_at, name"
+        "SELECT e.id, e.project_id, e.name, {SERVER_OR_LOCAL} AS server_id, e.branch, \
+                e.moving_from, \
+                (extract(epoch FROM e.move_started_at) * 1000000)::int8 AS move_started_us \
+         FROM environments e WHERE e.project_id = $1 ORDER BY e.created_at, e.name"
     )))
     .bind(project)
     .fetch_all(&mut *conn)
@@ -407,16 +408,19 @@ fn compose_prefix(id: Uuid) -> String {
     s
 }
 
+/// Tirages au plus pour trouver un identifiant libre : avec au plus
+/// [`MAX_PER_PROJECT`] debuts pris sur 2^32, ne pas en trouver trahit un
+/// generateur defaillant, pas la malchance.
+const MAX_DRAWS: usize = 64;
+
 /// Premier identifiant tire par `draw` dont le debut n'est pas deja pris
 /// par un environnement du projet (`taken`) : deux environnements d'un
-/// projet n'ont jamais le meme projet Compose sur un noeud.
-fn distinct_id(taken: &[String], mut draw: impl FnMut() -> Uuid) -> Uuid {
-    loop {
-        let id = draw();
-        if !taken.contains(&compose_prefix(id)) {
-            return id;
-        }
-    }
+/// projet n'ont jamais le meme projet Compose sur un noeud. `None` apres
+/// [`MAX_DRAWS`] tirages tous pris.
+fn distinct_id(taken: &[String], mut draw: impl FnMut() -> Uuid) -> Option<Uuid> {
+    (0..MAX_DRAWS)
+        .map(|_| draw())
+        .find(|id| !taken.contains(&compose_prefix(*id)))
 }
 
 /// Identifiant d'un nouvel environnement du projet (verrouille par
@@ -431,7 +435,11 @@ async fn fresh_id(
         .fetch_all(&mut *conn)
         .await?;
     let taken: Vec<String> = ids.into_iter().map(compose_prefix).collect();
-    Ok(distinct_id(&taken, draw))
+    distinct_id(&taken, draw).ok_or_else(|| {
+        sqlx::Error::Protocol(format!(
+            "aucun identifiant d'environnement libre apres {MAX_DRAWS} tirages"
+        ))
+    })
 }
 
 /// Variable d'un environnement telle qu'en base.
@@ -757,9 +765,24 @@ mod tests {
             calls += 1;
             draws.pop().unwrap()
         });
-        assert_eq!(id, free);
+        assert_eq!(id, Some(free));
         assert_eq!(calls, 3);
         // Rien de pris : le premier tirage.
-        assert_eq!(distinct_id(&[], || clash), clash);
+        assert_eq!(distinct_id(&[], || clash), Some(clash));
+    }
+
+    /// Le tirage est borne : un generateur qui ne rend que des debuts pris
+    /// n'est pas appele sans fin.
+    #[test]
+    fn drawing_gives_up_after_a_bounded_number_of_tries() {
+        let taken_id = Uuid::parse_str("0123abcd-0000-4000-8000-000000000001").unwrap();
+        let clash = Uuid::parse_str("0123abcd-ffff-4fff-8fff-ffffffffffff").unwrap();
+        let mut calls = 0;
+        let id = distinct_id(&[compose_prefix(taken_id)], || {
+            calls += 1;
+            clash
+        });
+        assert_eq!(id, None);
+        assert_eq!(calls, MAX_DRAWS);
     }
 }

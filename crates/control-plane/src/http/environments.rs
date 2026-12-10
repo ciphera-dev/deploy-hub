@@ -154,6 +154,38 @@ fn parse_project(id: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(id).map_err(|_| project_not_found())
 }
 
+/// 404 `environment_not_found` des routes qui visent un environnement par
+/// son nom (`?env=`, `?environment=`).
+pub(super) fn unknown_environment() -> ApiError {
+    ApiError::new(404, "environment_not_found", "Environnement introuvable.")
+}
+
+/// Environnement `name` du projet (absent : production), en lecture seule
+/// (aucun placement ecrit). Nom invalide ou inconnu dans ce projet (meme
+/// s'il existe dans un autre) : 404 `environment_not_found` ; projet
+/// inconnu : 404 `not_found`.
+pub(super) async fn requested(
+    conn: &mut PgConnection,
+    project: Uuid,
+    name: Option<&str>,
+) -> Result<Uuid, ApiError> {
+    let name = name.unwrap_or(PRODUCTION);
+    if shared::validate::name(name).is_ok() {
+        let found: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM environments WHERE project_id = $1 AND name = $2")
+                .bind(project)
+                .bind(name)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(|e| internal("lecture de l'environnement", e))?;
+        if let Some(environment) = found {
+            return Ok(environment);
+        }
+    }
+    project_exists(conn, project).await?;
+    Err(unknown_environment())
+}
+
 async fn project_exists(conn: &mut PgConnection, project: Uuid) -> Result<(), ApiError> {
     let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM projects WHERE id = $1)")
         .bind(project)
@@ -242,7 +274,8 @@ async fn view(
         (Some(from), Some(started)) => match server_view(state, conn, from).await? {
             Some(from) => Some(MoveView {
                 from,
-                started_at: started.to_string(),
+                // Millisecondes, comme les autres dates de l'API (`TS`).
+                started_at: started.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
                 ready_to_finish: envs::succeeded_on_target(conn, env.id).await?,
             }),
             None => None,

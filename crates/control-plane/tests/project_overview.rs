@@ -3,6 +3,8 @@
 
 mod common;
 
+use std::sync::LazyLock;
+
 use common::api::{Reply, Req, call};
 use control_plane::auth::password;
 use control_plane::state::AppState;
@@ -11,7 +13,8 @@ use serde_json::{Value, json};
 use shared::ids::ServerId;
 use uuid::Uuid;
 
-const PASSWORD: &str = "correct horse battery staple";
+/// Mot de passe de test tire a l'execution (aucun secret dans le code).
+static PASSWORD: LazyLock<String> = LazyLock::new(|| format!("essai-{}", Uuid::new_v4().simple()));
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
 async fn login(state: &AppState, role: &str) -> (String, String) {
@@ -21,7 +24,7 @@ async fn login(state: &AppState, role: &str) -> (String, String) {
     )
     .bind(Uuid::new_v4())
     .bind(&email)
-    .bind(password::hash(PASSWORD).unwrap())
+    .bind(password::hash(&PASSWORD).unwrap())
     .bind(role)
     .execute(&state.db)
     .await
@@ -31,7 +34,7 @@ async fn login(state: &AppState, role: &str) -> (String, String) {
         "POST",
         "/api/auth/login",
         Req {
-            body: Some(json!({ "email": email, "password": PASSWORD })),
+            body: Some(json!({ "email": email, "password": PASSWORD.as_str() })),
             ..Req::default()
         },
     )
@@ -670,4 +673,229 @@ async fn restart_order_sent_after_commit() {
         agent.try_recv(),
         Ok(ControlToAgent::Restart { .. })
     ));
+}
+
+/// Environnement `staging` (branche `develop`) cree par l'API sur `server` ;
+/// renvoie (environnement, service).
+async fn add_staging(state: &AppState, project: Uuid, server: Uuid) -> (Uuid, Uuid) {
+    let dev = login(state, "developer").await;
+    let r = call(
+        state,
+        "POST",
+        &format!("/api/projects/{project}/environments"),
+        Req {
+            cookie: Some(&dev.0),
+            csrf: Some(&dev.1),
+            body: Some(json!({ "name": "staging", "server_id": server, "branch": "develop" })),
+            ..Req::default()
+        },
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+    let env = Uuid::parse_str(r.json()["environment"]["id"].as_str().unwrap()).unwrap();
+    let service: Uuid = sqlx::query_scalar("SELECT id FROM services WHERE environment_id = $1")
+        .bind(env)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    (env, service)
+}
+
+#[tokio::test]
+async fn overview_of_staging_shows_staging_services() {
+    let (state, _pg) = common::state().await;
+    let srv = server(&state).await;
+    let _agent = state.agents.attach_channel(ServerId(srv));
+    let (project, prod, prod_service) = git_project(&state, "web").await;
+    let (staging, staging_service) = add_staging(&state, project, srv).await;
+    let served = deployment(&state, project, staging, srv, "success", 600).await;
+    let failed_prod = deployment(&state, project, prod, srv, "failed", 300).await;
+    let viewer = login(&state, "viewer").await;
+
+    let o = send(
+        &state,
+        &viewer,
+        "GET",
+        &format!("/api/projects/{project}/overview?env=staging"),
+        false,
+    )
+    .await;
+    assert_eq!(o.status, 200, "{}", o.raw);
+    let o = o.json();
+    assert_eq!(o["status"], "running", "statut de staging");
+    assert_eq!(o["production"]["id"], served.to_string());
+    let services = o["services"].as_array().unwrap();
+    assert_eq!(services.len(), 1, "{o}");
+    assert_eq!(services[0]["id"], staging_service.to_string());
+    assert_eq!(services[0]["environment"], "staging");
+    assert_eq!(services[0]["state"], "running");
+    let activity: Vec<&Value> = o["activity"].as_array().unwrap().iter().collect();
+    assert_eq!(activity.len(), 1, "{o}");
+    assert_eq!(activity[0]["id"], served.to_string());
+
+    // `GET /services?env=staging` : memes lignes.
+    let s = send(
+        &state,
+        &viewer,
+        "GET",
+        &format!("/api/projects/{project}/services?env=staging"),
+        false,
+    )
+    .await;
+    assert_eq!(s.status, 200, "{}", s.raw);
+    assert_eq!(s.json(), o["services"]);
+
+    // Sans parametre : la production seule (rien de servi, son echec).
+    let o = send(
+        &state,
+        &viewer,
+        "GET",
+        &format!("/api/projects/{project}/overview"),
+        false,
+    )
+    .await
+    .json();
+    assert_eq!(o["status"], "failed", "statut de la production : {o}");
+    assert!(o["production"].is_null(), "{o}");
+    let services = o["services"].as_array().unwrap();
+    assert_eq!(services.len(), 1, "{o}");
+    assert_eq!(services[0]["id"], prod_service.to_string());
+    let activity = o["activity"].as_array().unwrap();
+    assert_eq!(activity.len(), 1, "{o}");
+    assert_eq!(activity[0]["id"], failed_prod.to_string());
+
+    // Liste et detail du projet : statut de la production ; chaque
+    // environnement porte le sien.
+    let list = send(&state, &viewer, "GET", "/api/projects", false)
+        .await
+        .json();
+    assert_eq!(list[0]["status"], "failed", "{list}");
+    let p = send(
+        &state,
+        &viewer,
+        "GET",
+        &format!("/api/projects/{project}"),
+        false,
+    )
+    .await
+    .json();
+    assert_eq!(p["status"], "failed", "{p}");
+    assert_eq!(p["environments"][0]["name"], "production");
+    assert_eq!(p["environments"][0]["status"], "failed", "{p}");
+    assert_eq!(p["environments"][1]["name"], "staging");
+    assert_eq!(p["environments"][1]["status"], "running", "{p}");
+}
+
+#[tokio::test]
+async fn unknown_environment_is_404() {
+    let (state, _pg) = common::state().await;
+    let (project, _, _) = git_project(&state, "web").await;
+    let viewer = login(&state, "viewer").await;
+    let dev = login(&state, "developer").await;
+    for env in ["nope", "Pas%20un%20nom", "production%2F.."] {
+        for path in [
+            format!("/api/projects/{project}/overview?env={env}"),
+            format!("/api/projects/{project}/services?env={env}"),
+            format!("/api/deployments?project={project}&environment={env}"),
+            format!("/api/domains?project={project}&environment={env}"),
+        ] {
+            let r = send(&state, &viewer, "GET", &path, false).await;
+            assert_eq!(r.status, 404, "{path} : {}", r.raw);
+            assert_eq!(r.code(), "environment_not_found", "{path}");
+        }
+        for path in [
+            format!("/api/projects/{project}/restart?env={env}"),
+            format!("/api/projects/{project}/redeploy?env={env}"),
+        ] {
+            let r = send(&state, &dev, "POST", &path, true).await;
+            assert_eq!(r.status, 404, "{path} : {}", r.raw);
+            assert_eq!(r.code(), "environment_not_found", "{path}");
+        }
+    }
+    let deployments: i64 = count(&state, "SELECT count(*) FROM deployments").await;
+    assert_eq!(deployments, 0);
+
+    // L'environnement d'un autre projet n'est jamais atteint par son nom
+    // depuis ce projet ; un projet inconnu reste « Projet introuvable ».
+    let (other, _, _) = git_project(&state, "api").await;
+    let srv = server(&state).await;
+    add_staging(&state, other, srv).await;
+    let r = send(
+        &state,
+        &viewer,
+        "GET",
+        &format!("/api/projects/{project}/overview?env=staging"),
+        false,
+    )
+    .await;
+    assert_eq!(r.status, 404, "{}", r.raw);
+    assert_eq!(r.code(), "environment_not_found");
+    let r = send(
+        &state,
+        &viewer,
+        "GET",
+        &format!("/api/projects/{}/overview?env=staging", Uuid::new_v4()),
+        false,
+    )
+    .await;
+    assert_eq!(r.status, 404, "{}", r.raw);
+    assert_eq!(r.code(), "not_found");
+}
+
+/// Compatibilite v0.1 : sans parametre, les routes visent la production.
+#[tokio::test]
+async fn missing_env_parameter_means_production() {
+    let (state, _pg) = common::state().await;
+    let srv = server(&state).await;
+    let mut agent = state.agents.attach_channel(ServerId(srv));
+    let (project, prod, _) = git_project(&state, "web").await;
+    let (staging, _) = add_staging(&state, project, srv).await;
+    let prod_v1 = deployment(&state, project, prod, srv, "success", 600).await;
+    let staging_v1 = deployment(&state, project, staging, srv, "success", 300).await;
+    let viewer = login(&state, "viewer").await;
+    let dev = login(&state, "developer").await;
+
+    let implicit = send(
+        &state,
+        &viewer,
+        "GET",
+        &format!("/api/projects/{project}/overview"),
+        false,
+    )
+    .await
+    .json();
+    let explicit = send(
+        &state,
+        &viewer,
+        "GET",
+        &format!("/api/projects/{project}/overview?env=production"),
+        false,
+    )
+    .await
+    .json();
+    assert_eq!(implicit, explicit);
+    assert_eq!(implicit["production"]["id"], prod_v1.to_string());
+
+    // Redemarrage sans parametre : la production ; avec : staging.
+    while agent.try_recv().is_ok() {}
+    let r = send(
+        &state,
+        &dev,
+        "POST",
+        &format!("/api/projects/{project}/restart"),
+        true,
+    )
+    .await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    assert_eq!(r.json()["deployment_id"], prod_v1.to_string());
+    let r = send(
+        &state,
+        &dev,
+        "POST",
+        &format!("/api/projects/{project}/restart?env=staging"),
+        true,
+    )
+    .await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    assert_eq!(r.json()["deployment_id"], staging_v1.to_string());
 }

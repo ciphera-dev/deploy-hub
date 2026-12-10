@@ -35,6 +35,7 @@ const d = (n: number, v: Partial<Domain> & Pick<Domain, "host">): Domain => ({
 });
 
 export const WEB_DOMAINS: ProjectDomains = {
+  environment: "production",
   node_ip: NODE_IP,
   node_ip6: null,
   generated_domain: true,
@@ -46,4 +47,4 @@ export const WEB_DOMAINS: ProjectDomains = {
   ],
 };
 
-export const emptyDomains = (): ProjectDomains => ({ node_ip: NODE_IP, node_ip6: null, generated_domain: false, domains: [] });
+export const emptyDomains = (): ProjectDomains => ({ environment: "production", node_ip: NODE_IP, node_ip6: null, generated_domain: false, domains: [] });

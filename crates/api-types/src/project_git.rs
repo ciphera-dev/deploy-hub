@@ -300,12 +300,13 @@ pub fn trigger_deploy_hook() {}
     tag = "projects",
     params(
         ("id" = String, Path, description = "Identifiant du projet"),
+        ("env" = Option<String>, Query, description = "Nom de l'environnement (defaut : production)"),
         ("X-CSRF-Token" = Option<String>, Header, description = "Jeton CSRF de la session (obligatoire)"),
     ),
     responses(
         (status = 202, description = "Redemarrage demande a l'agent", body = RestartRequested),
         (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
-        (status = 404, description = "Projet introuvable"),
+        (status = 404, description = "`not_found` : projet introuvable ; `environment_not_found` : environnement inconnu dans ce projet"),
         (status = 409, description = "`nothing_serving` : aucun deploiement servi"),
         (status = 503, description = "`agent_unavailable` : agent du serveur deconnecte"),
     )
@@ -321,13 +322,14 @@ pub fn restart_project() {}
     tag = "projects",
     params(
         ("id" = String, Path, description = "Identifiant du projet"),
+        ("env" = Option<String>, Query, description = "Nom de l'environnement (defaut : production)"),
         ("X-CSRF-Token" = Option<String>, Header, description = "Jeton CSRF de la session (obligatoire)"),
     ),
     responses(
         (status = 201, description = "Deploiement mis en file (`queued`)", body = Deployment),
         (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
-        (status = 404, description = "Projet introuvable"),
-        (status = 409, description = "`deployment_in_progress` : un deploiement est deja en file ou en cours ; `server_offline` : serveur de la production hors ligne ; `server_revoked` : serveur de la production revoque ; `no_server` : aucun serveur attribue a la production"),
+        (status = 404, description = "`not_found` : projet introuvable ; `environment_not_found` : environnement inconnu dans ce projet"),
+        (status = 409, description = "`deployment_in_progress` : un deploiement est deja en file ou en cours ; `server_offline` : serveur de l'environnement hors ligne ; `server_revoked` : serveur de l'environnement revoque ; `no_server` : aucun serveur attribue a l'environnement"),
     )
 )]
 #[allow(dead_code)]
