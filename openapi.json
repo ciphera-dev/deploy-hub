@@ -8181,7 +8181,7 @@
             "description": "Plus de 10 appels par minute depuis cette adresse, ou budget d'echecs de l'instance epuise (60 par minute) pour un jeton qui ne peut pas aboutir (en-tete Retry-After)"
           },
           "503": {
-            "description": "`enroll_unavailable` : lien agent injoignable sur cette instance"
+            "description": "`enroll_unavailable` : cle de signature des ordres indisponible (rendu avant toute lecture du jeton, la meme reponse pour tout jeton) ou lien agent injoignable sur cette instance"
           }
         },
         "security": []
@@ -10079,7 +10079,7 @@
               "string",
               "null"
             ],
-            "description": "Cle publique de verification des actions serveur signees par le\nplan de controle (`ed25519 <base64 de 32 octets>`). `ciphera-agent\njoin` l'ecrit en root dans `/etc/ciphera-nodeop/ops.pub` ; l'assistant\nroot du noeud refuse toute action sans elle. Champ ajoute (v0.2),\nomis si la cle du plan de controle est indisponible ; un agent\nanterieur l'ignore."
+            "description": "Cle publique de verification des actions serveur signees par le\nplan de controle (`ed25519 <base64 de 32 octets>`). `ciphera-agent\njoin` l'ecrit en root dans `/etc/ciphera-nodeop/ops.pub` ; l'assistant\nroot du noeud refuse toute action sans elle. Champ ajoute (v0.2),\ntoujours rendu (sans cle, l'enrolement repond 503) ; `ciphera-agent\njoin` refuse une reponse qui ne l'a pas ; un agent anterieur\nl'ignore."
           },
           "server_id": {
             "type": "string",

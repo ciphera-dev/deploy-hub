@@ -281,6 +281,40 @@ async fn enroll_then_poll_returns_the_certificate() {
     );
 }
 
+/// Sans signataire des ordres (cle illisible au demarrage), l'enrolement
+/// repond 503 `enroll_unavailable` avant toute lecture du jeton qui le
+/// consommerait (suivi m1) : memes octets pour un jeton valide, un jeton
+/// bidon et une CSR invalide ; aucun jeton consomme, aucune demande
+/// deposee, aucun audit. La cle revenue, le meme jeton s'enrole.
+#[tokio::test]
+async fn enroll_without_ops_signer_is_unavailable_and_token_unused() {
+    let mut inst = instance().await;
+    let signer = inst.state.ops_signer.take();
+    let t = inst.token("web-1").await;
+    let (_, csr) = csr();
+
+    let valid = inst.post(&t.token, &csr).await;
+    assert_eq!(valid.status, 503, "{}", valid.raw);
+    assert_eq!(valid.code(), "enroll_unavailable");
+    let bogus = inst.post("cj_x", &csr).await;
+    assert_eq!((bogus.status, &bogus.raw), (503, &valid.raw), "jeton bidon");
+    let bad_csr = inst.post(&t.token, "pas une CSR").await;
+    assert_eq!((bad_csr.status, &bad_csr.raw), (503, &valid.raw), "CSR");
+    let used: i64 = inst
+        .scalar_i64(
+            "SELECT count(*) FROM join_tokens WHERE id = $1 AND used_at IS NOT NULL",
+            t.id,
+        )
+        .await;
+    assert_eq!(used, 0, "jeton intact");
+    assert!(inst.deposited(t.server).is_none(), "aucune demande deposee");
+    assert!(inst.audits("server.join_token.use").await.is_empty());
+
+    inst.state.ops_signer = signer;
+    let r = inst.post(&t.token, &csr).await;
+    assert_eq!(r.status, 202, "cle revenue : {}", r.raw);
+}
+
 /// Reponse perdue, commande relancee avec la meme cle : meme certificat,
 /// un seul serveur ; pas de nouvelle demande au signataire tant qu'une
 /// demande recente attend.

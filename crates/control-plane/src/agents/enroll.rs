@@ -619,9 +619,9 @@ pub struct Certificate {
     pub link_addr: SocketAddrV4,
     pub link_server_name: String,
     /// Cle publique des ordres signes (`ed25519 <base64>`), ecrite en root
-    /// par `ciphera-agent join` ; `None` si la cle du plan de controle est
-    /// illisible.
-    pub ops_public_key: Option<String>,
+    /// par `ciphera-agent join` : toujours rendue (sans signataire, aucun
+    /// certificat n'est servi, voir [`enroll`]).
+    pub ops_public_key: String,
 }
 
 /// Issue d'un appel d'enrolement.
@@ -641,7 +641,8 @@ pub enum EnrollError {
     /// ou revoque, cle deja certifiee, enrolement en echec : une seule
     /// reponse, sans detail.
     Refused,
-    /// Lien agent injoignable, ou certificat du lien sans `localhost`.
+    /// Signataire des ordres absent (cle illisible au demarrage), lien agent
+    /// injoignable, ou certificat du lien sans `localhost`.
     Unavailable(String),
     Internal(String),
 }
@@ -804,6 +805,12 @@ async fn audit(
 /// refus lie au jeton est toujours [`EnrollError::Refused`]. Le jeton et la
 /// CSR ne sont jamais journalises ni audites.
 ///
+/// Sans signataire des ordres (`AppState::ops_signer`), refus
+/// [`EnrollError::Unavailable`] avant tout le reste (suivi m1) : ni la CSR
+/// ni le jeton ne sont lus, rien n'est consomme, et la reponse est la meme
+/// pour tout jeton. Un noeud enrole sans la cle publique des ordres
+/// refuserait toute action root.
+///
 /// Un jeton refuse ne coute qu'une verification de CSR et une lecture par
 /// index ([`claimable`]), sans verrou, avant meme le controle du lien agent
 /// (le 503 est reserve a un jeton qui peut aboutir) : les fichiers
@@ -827,6 +834,11 @@ pub async fn enroll(
     csr_pem: &str,
     observed: IpAddr,
 ) -> Result<Enrolled, EnrollError> {
+    let Some(ops_signer) = state.ops_signer.as_ref() else {
+        return Err(EnrollError::Unavailable(
+            "cle de signature des ordres indisponible (voir le demarrage du service)".into(),
+        ));
+    };
     let hash = hash_token(token);
     let spki = pki::csr_public_key(csr_pem).map_err(|_| EnrollError::InvalidCsr)?;
     let key = pki::fingerprint_sha256(&spki);
@@ -908,7 +920,7 @@ pub async fn enroll(
             ca_pem: cas.pem(),
             link_addr: SocketAddrV4::new(ip, cfg.agent_link_port),
             link_server_name,
-            ops_public_key: state.ops_signer.as_ref().map(|s| s.public_key_text()),
+            ops_public_key: ops_signer.public_key_text(),
         }));
     }
     tx.commit().await?;

@@ -27,8 +27,10 @@ Le script :
 Un serveur supplémentaire rejoint une instance existante avec la chaîne de jonction `cj1_…` (usage unique, valable 1 heure) affichée par le panneau (Serveurs, Ajouter) ou créée sur le plan de contrôle par `sudo ciphera admin create-join-token --name <nom>` :
 
 ```sh
-curl --proto '=https' --tlsv1.2 -fsSL https://get.ciphera.ch/install.sh | sudo sh -s -- --join cj1_…
+curl --proto '=https' --tlsv1.2 -fsSL https://get.ciphera.ch/install.sh | sudo sh -s -- --join-prompt
 ```
+
+`--join-prompt` demande la chaîne sur le terminal, sans écho ; `--join-file <chemin>` la lit dans un fichier de root (0600 au plus, pas un lien, 4 Kio au plus), effacé dès sa lecture ; `--join <chaîne>` reste accepté avec un avertissement (chaîne visible dans `ps`). Détail et précautions : [serveurs.md](serveurs.md#la-chaîne-de-jonction-pendant-linstallation).
 
 Le lien des agents doit être ouvert sur le plan de contrôle (`CIPHERA_AGENT_LINK_BIND`, port UDP 7443 autorisé) et son IP publique connue ; le serveur distant doit joindre le port 8443 (enrôlement) et le port UDP du lien.
 
@@ -36,11 +38,11 @@ En mode serveur distant, l'installeur :
 
 - refuse `--join` si Ciphera est déjà installé sur la machine : plan de contrôle (même désinstallé sans `--purge`) ou autre installation, `sudo sh uninstall.sh --purge` d'abord ; serveur distant déjà enrôlé (marqueur ou certificat d'agent présent), relancer `install.sh` sans `--join`, qui garde son identité ;
 - refuse `--join` sans Docker, avant l'enrôlement (la chaîne n'est pas consommée), sauf avec `--install-docker` ou si l'installeur peut proposer de l'installer : l'agent d'un serveur distant ne démarre qu'avec Docker ;
-- vérifie la forme de la chaîne avant tout téléchargement (`cj1_`, base64 URL, 512 caractères au plus) ; son contenu est vérifié par l'agent ;
+- vérifie la forme de la chaîne avant tout téléchargement (`cj1_`, base64 URL, 512 caractères au plus) ; son contenu est vérifié par l'agent ; avec `--join-file`, le fichier est lu et effacé à la fin des vérifications locales, avant tout téléchargement ;
 - crée les comptes `ciphera-agent`, `ciphera-proxy` et `ciphera-build` (ni `ciphera`, ni `ciphera-postgres`), puis installe `ciphera-agent`, `ciphera-proxy` et `ciphera-cli` ;
-- écrit la chaîne dans un fichier 0600 d'un dossier root 0700 sous `/run` (tmpfs ; dossier temporaire ordinaire seulement sans `/run`), lance `ciphera-agent join --join-file` puis efface ce fichier, que l'enrôlement réussisse ou non (et à l'interruption du script). La chaîne n'est jamais passée à l'agent en argument ni dans l'environnement, n'est écrite dans aucun journal, et la trace de `sh -x` est coupée dès le début du script quand `--join` est donné ;
-- vérifie que l'identité écrite dans `/etc/ciphera-agent` (clé 0600, certificat, CA, `agent.env`) appartient au compte `ciphera-agent` : sinon l'installation échoue ;
-- vérifie la confiance des ordres signés écrite par `ciphera-agent join` (root, jamais au compte de l'agent) : `/etc/ciphera-nodeop` (root, 0755), `ops.pub` (clé publique des ordres du panneau) et `server-id` (identifiant du serveur, celui de son certificat), root 0644, sans lien symbolique ; sans `ops.pub` (panneau antérieur aux ordres signés), un avertissement : toute action serveur sera refusée sur ce nœud ;
+- écrit la chaîne dans un fichier 0600 d'un dossier root 0700 sous `/run` (tmpfs ; dossier temporaire ordinaire seulement sans `/run`), lance `ciphera-agent join --join-file` puis efface ce fichier, que l'enrôlement réussisse ou non (et à l'interruption du script). La chaîne n'est jamais passée à l'agent en argument ni dans l'environnement, n'est écrite dans aucun journal, et la trace de `sh -x` est coupée dès le début du script quand une option `--join…` est donnée ;
+- vérifie que l'identité écrite dans `/etc/ciphera-agent` (clé 0600, certificat, CA, `agent.env`) appartient au compte `ciphera-agent` : sinon l'installation échoue (`ciphera-agent join` échoue déjà de lui-même s'il n'a pas pu la donner à ce compte, et refuse avant tout appel au panneau si le compte manque) ;
+- vérifie la confiance des ordres signés écrite par `ciphera-agent join` (root, jamais au compte de l'agent) : `/etc/ciphera-nodeop` (root, 0755), `ops.pub` (clé publique des ordres du panneau) et `server-id` (identifiant du serveur, celui de son certificat), root 0644, sans lien symbolique ; `ops.pub` est exigé (l'agent refuse un panneau qui ne rend pas sa clé). À la réparation d'un nœud enrôlé par une version antérieure sans `ops.pub`, un avertissement seulement : toute action serveur sera refusée sur ce nœud ;
 - avec `--no-root-access-ops`, écrit la politique `/etc/ciphera-nodeop/policy` (voir plus bas) ;
 - pose le marqueur root `/etc/ciphera-updater/role` (`node`), seule source du rôle pour les composants root (`agent.env` est modifiable par le compte de l'agent) ;
 - installe les unités de l'agent, du proxy, de l'updater, du filtrage de sortie et de l'assistant root du nœud (`ciphera-nodeop.path` activé, `ciphera-nodeop.service`), crée `/root/.ssh` et `/var/lib/ciphera-updater` (0700, root) et les dossiers de sockets sans PostgreSQL (`ciphera-node.tmpfiles.conf`) ; ni `ciphera.service`, ni `ciphera-certsign.*`, ni `ciphera init`. `ciphera-updater.path` n'est pas activé sur un serveur distant.
@@ -61,7 +63,7 @@ L'assistant root n'exécute que les actions signées par le plan de contrôle : 
 
 `/etc/ciphera-nodeop/policy` (facultatif, root 0644) liste les actions root permises sur ce serveur, une par ligne parmi `reboot`, `system_update`, `agent_update`, `set_ssh_keys`, `reset_root_password` ; lignes vides et commentaires `#` admis. Sans ce fichier, toutes sont permises. Une action absente donne `Refused` (« refusé par la politique de ce serveur », état « refusée » dans le panneau) et n'est jamais exécutée. Le fichier est lu sans suivre de lien et doit être à root, non modifiable par d'autres ; illisible ou malformé (nom inconnu, blanc autour d'un nom, doublon), il refuse tout (`Refused`). Vide, il n'en permet aucune.
 
-`install.sh --join <chaîne> --no-root-access-ops` (ou `install.sh --no-root-access-ops` sur un serveur distant déjà installé) écrit une politique sans `set_ssh_keys` ni `reset_root_password` : le panneau peut redémarrer le serveur et le mettre à jour, mais ne touche ni aux clés SSH ni au mot de passe de root. Relancer `install.sh` sans l'option garde la politique en place ; retirer le fichier pour tout permettre à nouveau. L'option est refusée sur le plan de contrôle. `uninstall.sh --purge` retire `/etc/ciphera-nodeop` et `/var/lib/ciphera-nodeop`.
+`install.sh --join-prompt --no-root-access-ops` (ou `install.sh --no-root-access-ops` sur un serveur distant déjà installé) écrit une politique sans `set_ssh_keys` ni `reset_root_password` : le panneau peut redémarrer le serveur et le mettre à jour, mais ne touche ni aux clés SSH ni au mot de passe de root. Relancer `install.sh` sans l'option garde la politique en place ; retirer le fichier pour tout permettre à nouveau. L'option est refusée sur le plan de contrôle. `uninstall.sh --purge` retire `/etc/ciphera-nodeop` et `/var/lib/ciphera-nodeop`.
 
 Si l'enrôlement échoue (panneau injoignable, attente trop longue), relancer la même commande tant que la chaîne est valable : la clé gardée est reprise. Une chaîne refusée (expirée, déjà utilisée) exige un nouveau jeton. La chaîne figure dans la ligne de commande du script pendant l'installation (liste des processus, journal de `sudo`) : elle ne vaut plus rien une fois utilisée.
 
@@ -137,7 +139,7 @@ Sur le serveur, avec la configuration du service (`sudo ciphera admin <commande>
 | `reset-panel-domain` | retire le domaine du panneau ; l'accès direct 8443 se rouvre au redémarrage du service |
 | `clear-ip-allowlist` | vide la liste d'IP autorisées |
 | `renew-certs` | renouvelle tout de suite les certificats de l'instance, même expirés |
-| `create-join-token --name <nom>` | crée un jeton de jonction (1 heure, usage unique) et n'imprime que la chaîne `cj1_…` à passer à `install.sh --join` ; audité `server.join_token.create.cli` |
+| `create-join-token --name <nom>` | crée un jeton de jonction (1 heure, usage unique) et n'imprime que la chaîne `cj1_…` à donner à `install.sh --join-prompt` (ou `--join-file`) ; refusé sans clé des ordres lisible (`ops_signer_unavailable`) ; audité `server.join_token.create.cli` |
 | `list-servers` | liste les serveurs (une ligne par serveur, colonnes séparées par des tabulations) : état `vu` (déjà connecté au lien), `en_attente` ou `revoque`, adresse, version de l'agent, dernier contact ; l'état en ligne se lit dans le panneau |
 | `revoke-agent <id>` | révoque définitivement un serveur distant (le serveur local est refusé : pour lui, `renew-certs`) |
 | `rotate-ca [--status \| --finish]` | rotation de l'autorité de certification de l'instance |

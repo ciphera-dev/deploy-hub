@@ -599,8 +599,7 @@ pub(super) fn op_error(e: OpError) -> ApiError {
         ),
         OpError::SignerUnavailable => conflict(
             "ops_signer_unavailable",
-            "La clé de signature des actions du panneau est indisponible (voir le journal du \
-             service) : aucune action n'est envoyée aux serveurs.",
+            crate::agents::opsign::OPS_SIGNER_UNAVAILABLE,
         ),
         OpError::RenewalUnavailable => conflict(
             "renewal_unavailable",

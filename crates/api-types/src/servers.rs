@@ -823,8 +823,9 @@ pub struct EnrolledAgent {
     /// plan de controle (`ed25519 <base64 de 32 octets>`). `ciphera-agent
     /// join` l'ecrit en root dans `/etc/ciphera-nodeop/ops.pub` ; l'assistant
     /// root du noeud refuse toute action sans elle. Champ ajoute (v0.2),
-    /// omis si la cle du plan de controle est indisponible ; un agent
-    /// anterieur l'ignore.
+    /// toujours rendu (sans cle, l'enrolement repond 503) ; `ciphera-agent
+    /// join` refuse une reponse qui ne l'a pas ; un agent anterieur
+    /// l'ignore.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ops_public_key: Option<String>,
 }
@@ -843,7 +844,7 @@ pub struct EnrolledAgent {
         (status = 403, description = "`enroll_refused` : jeton inconnu, expire, lie a une autre cle ou inutilisable (reponse identique)"),
         (status = 413, description = "Corps de plus de 8 Kio"),
         (status = 429, description = "Plus de 10 appels par minute depuis cette adresse, ou budget d'echecs de l'instance epuise (60 par minute) pour un jeton qui ne peut pas aboutir (en-tete Retry-After)"),
-        (status = 503, description = "`enroll_unavailable` : lien agent injoignable sur cette instance"),
+        (status = 503, description = "`enroll_unavailable` : cle de signature des ordres indisponible (rendu avant toute lecture du jeton, la meme reponse pour tout jeton) ou lien agent injoignable sur cette instance"),
     )
 )]
 #[allow(dead_code)]

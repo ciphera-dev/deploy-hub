@@ -15,7 +15,10 @@
 //!    par index, avant la CSR), les autres recoivent 429 ; l'epuisement est
 //!    journalise en `warn` une fois par minute au plus (nombre d'echecs
 //!    seulement) ;
-//! 3. le reste dans `agents::enroll::enroll` : CSR (400 `invalid_csr`), jeton
+//! 3. le reste dans `agents::enroll::enroll` : signataire des ordres present
+//!    (sinon 503 `enroll_unavailable` avant toute lecture de la CSR ou du
+//!    jeton, la meme reponse pour tout jeton ; aussi quand le budget est
+//!    epuise), CSR (400 `invalid_csr`), jeton
 //!    qui peut aboutir (lecture par index, sinon 403 `enroll_refused`, la
 //!    meme reponse pour un jeton inconnu, expire, lie a une autre cle ou
 //!    inutilisable), lien agent joignable (503 `enroll_unavailable`, jamais
@@ -113,8 +116,10 @@ async fn enroll_agent(
         }
     };
     // Budget epuise : seul un jeton qui peut encore aboutir passe, avant
-    // toute verification de CSR (lecture par l'index du hache).
-    if budget.is_err() {
+    // toute verification de CSR (lecture par l'index du hache). Sans
+    // signataire des ordres, aucun jeton n'est lu : `enroll` repond 503 a
+    // tous, sans rien dire du jeton.
+    if budget.is_err() && state.ops_signer.is_some() {
         match enroll::token_may_enroll(&state.db, &input.token).await {
             Ok(true) => {}
             Ok(false) => return budget_refused(budget),
@@ -140,7 +145,7 @@ async fn enroll_agent(
                 ca_pem: cert.ca_pem,
                 link_addr: cert.link_addr.to_string(),
                 link_server_name: cert.link_server_name,
-                ops_public_key: cert.ops_public_key,
+                ops_public_key: Some(cert.ops_public_key),
             })
             .into_response();
             res.headers_mut()

@@ -16,9 +16,11 @@
 # ligne : un telechargement coupe n'execute rien.
 set -eu
 # Chaine de jonction : jamais dans une trace (sh -x). Coupee ici, avant que
-# main et parse_args ne recoivent les arguments (un `case` n'est pas trace).
+# main et parse_args ne recoivent les arguments (un `case` n'est pas trace),
+# pour toute option qui commence par --join (--join, --join=..., refusee
+# plus loin, --join-file, --join-prompt).
 case " $* " in
-*" --join "*) set +x ;;
+*" --join"*) set +x ;;
 esac
 
 # Cles publiques minisign de confiance des releases, separees par des
@@ -96,6 +98,8 @@ NODE_ROLE_FILE=$UPDATER_CONFIG_DIR/role
 NODEOP_TRUST_DIR=/etc/ciphera-nodeop
 # Longueur maximale d'une chaine de jonction (shared::join::MAX_JOIN_STRING_LEN).
 JOIN_MAX_LEN=512
+# Taille maximale d'un fichier --join-file (octets).
+JOIN_FILE_MAX=4096
 DOCKER_FOR_JOIN="Docker Engine absent : --join refuse avant l'enrolement (chaine non consommee), l'agent d'un serveur distant ne demarre qu'avec Docker. Relancer la meme commande avec --install-docker, ou apres avoir installe Docker"
 # Compte de buildkitd rootless et sa plage de sous-uids/sous-gids.
 BUILD_ACCOUNT=ciphera-build
@@ -561,10 +565,16 @@ Usage : install.sh [options]
   --public-ip IP       adresse IP publique du serveur (defaut : detectee)
   --non-interactive    aucune question ; Docker n'est installe qu'avec --install-docker
   --install-docker     installe Docker Engine (paquet de la distribution) s'il manque
-  --join CHAINE        ajoute ce serveur a une instance existante (serveur distant) :
-                       chaine cj1_... affichee par le panneau (Serveurs > Ajouter) ou
-                       par `sudo ciphera admin create-join-token --name <nom>` ; usage
-                       unique, valable 1 h ; refuse si Ciphera est deja installe ici
+  --join-prompt        ajoute ce serveur a une instance existante (serveur distant) :
+                       la chaine de jonction cj1_... est demandee sur le terminal,
+                       sans echo. Chaine affichee par le panneau (Serveurs > Ajouter)
+                       ou par `sudo ciphera admin create-join-token --name <nom>` ;
+                       usage unique, valable 1 h ; refuse si Ciphera est deja
+                       installe ici
+  --join-file CHEMIN   idem, chaine lue dans un fichier de root (0600 au plus, pas un
+                       lien, 4 Kio au plus), efface des qu'il est lu
+  --join CHAINE        idem, chaine en argument : deconseille, elle reste visible dans
+                       la liste des processus (ps) pendant l'installation
   --no-root-access-ops serveur distant seulement : le panneau ne pourra ni remplacer
                        les cles SSH de root ni changer son mot de passe (politique
                        /etc/ciphera-nodeop/policy : redemarrage et mises a jour
@@ -608,7 +618,9 @@ parse_args() {
 	install_docker=no
 	manifest_target=
 	join_given=no
+	join_source=
 	join_string=
+	join_file=
 	no_root_access_ops=no
 	while [ "$#" -gt 0 ]; do
 		case "$1" in
@@ -633,9 +645,23 @@ parse_args() {
 		--join)
 			# Trace deja coupee en tete du script (sh -x).
 			[ "$#" -ge 2 ] || die "--join attend une chaine de jonction (cj1_...)"
-			join_given=yes
+			set_join_source arg
 			join_string=$2
 			shift 2
+			;;
+		--join-file)
+			[ "$#" -ge 2 ] || die "--join-file attend le chemin d'un fichier de root (0600)"
+			set_join_source file
+			join_file=$2
+			shift 2
+			;;
+		--join-prompt)
+			set_join_source prompt
+			shift
+			;;
+		--join=* | --join-file=* | --join-prompt=*)
+			# Valeur jamais reprise dans le message.
+			die "${1%%=*}=... refuse : separer l'option de sa valeur par une espace (--join-file CHEMIN), ou mieux --join-prompt (chaine saisie sans echo, absente de la ligne de commande)"
 			;;
 		--no-root-access-ops)
 			no_root_access_ops=yes
@@ -659,12 +685,107 @@ parse_args() {
 	fi
 	if [ "$join_given" = yes ]; then
 		[ -z "$public_ip" ] || die "--public-ip est sans objet avec --join (adresse du panneau dans la chaine)"
-		check_join_string
+		if [ "$join_source" = arg ]; then
+			check_join_string
+		fi
 	fi
 	case "${CIPHERA_APP_EGRESS_DENY_PRIVATE:-}" in
 	'' | 0 | 1) ;;
 	*) die "CIPHERA_APP_EGRESS_DENY_PRIVATE : 0 ou 1 attendu" ;;
 	esac
+}
+
+# Une seule source pour la chaine de jonction.
+set_join_source() { # arg | file | prompt
+	[ -z "$join_source" ] ||
+		die "une seule source pour la chaine de jonction : --join-prompt, --join-file ou --join"
+	join_source=$1
+	join_given=yes
+}
+
+# Chaine de jonction donnee en argument (--join CHAINE) : acceptee, mais
+# visible dans la liste des processus et le journal de sudo (suivi T10).
+warn_join_argument() {
+	[ "$join_source" = arg ] || return 0
+	warn "--join CHAINE : la chaine reste visible dans la liste des processus (ps) et le journal de sudo pendant l'installation ; preferer --join-prompt (saisie sans echo) ou --join-file CHEMIN"
+}
+
+# --join-prompt : chaine saisie sur le terminal (/dev/tty, meme quand le
+# script arrive par un tube : curl ... | sudo sh -s -- --join-prompt), sans
+# echo. Un piege retablit l'etat du terminal quelle que soit l'issue
+# (saisie, Ctrl-C, erreur) ; les pieges de l'installation sont poses
+# ensuite. Demandee meme avec --non-interactive : l'option la reclame.
+read_join_prompt() {
+	[ "$join_source" = prompt ] || return 0
+	(: </dev/tty) 2>/dev/null ||
+		die "--join-prompt demande un terminal (/dev/tty) : sans terminal, utiliser --join-file CHEMIN"
+	tty_state=$(stty -g </dev/tty) || die "--join-prompt : etat du terminal illisible (stty)"
+	trap 'stty "$tty_state" </dev/tty 2>/dev/null || :' EXIT
+	trap 'exit 1' HUP INT TERM
+	printf 'Chaine de jonction (cj1_..., rien ne s affiche pendant la saisie) : ' >/dev/tty
+	stty -echo </dev/tty || die "--join-prompt : impossible de couper l'echo du terminal"
+	join_string=
+	read -r join_string </dev/tty || :
+	stty "$tty_state" </dev/tty || :
+	printf '\n' >/dev/tty
+	trap - EXIT HUP INT TERM
+	[ -n "$join_string" ] || die "--join-prompt : aucune chaine saisie"
+	check_join_string
+}
+
+# --join-file CHEMIN : fichier ordinaire de root, au plus 0600, d'au plus
+# JOIN_FILE_MAX octets, jamais un lien. Sans course entre verification et
+# lecture : le fichier est ouvert une fois (descripteur 8) et tout est
+# verifie sur ce descripteur (stat -L de /proc/self/fd/8, qui designe le
+# fichier ouvert, meme si le chemin change ensuite) ; ce qui est lu est ce
+# qui a ete verifie. L'inode du chemin (sans suivre de lien) doit etre celui
+# du descripteur : un lien est refuse, meme vers un fichier de root. Un
+# chemin qui n'est pas un fichier ordinaire (FIFO, peripherique) est refuse
+# avant l'ouverture, qui pourrait bloquer. Une fois la chaine reconnue
+# (forme cj1_...), le fichier est efface, que l'installation reussisse ou
+# non ; un fichier refuse (droits, proprietaire, contenu) n'est jamais
+# efface : ce pourrait etre un autre fichier de root.
+read_join_file() {
+	[ "$join_source" = file ] || return 0
+	jf_path=$join_file
+	if [ -L "$jf_path" ]; then
+		die "--join-file : $jf_path est un lien symbolique, refuse (donner le fichier lui-meme)"
+	fi
+	[ -f "$jf_path" ] || die "--join-file : $jf_path absent ou n'est pas un fichier ordinaire"
+	exec 8<"$jf_path"
+	jf_meta=$(stat -L -c '%d:%i|%u|%a|%s|%F' /proc/self/fd/8) ||
+		die "--join-file : $jf_path illisible (stat)"
+	jf_ident=${jf_meta%%|*}
+	jf_rest=${jf_meta#*|}
+	jf_owner=${jf_rest%%|*}
+	jf_rest=${jf_rest#*|}
+	jf_mode=${jf_rest%%|*}
+	jf_rest=${jf_rest#*|}
+	jf_size=${jf_rest%%|*}
+	jf_kind=${jf_rest#*|}
+	[ "$(stat -c '%d:%i' -- "$jf_path" 2>/dev/null)" = "$jf_ident" ] ||
+		die "--join-file : $jf_path a change pendant la lecture (lien ou remplacement), refuse"
+	case "$jf_kind" in
+	'regular file' | 'regular empty file') ;;
+	*) die "--join-file : $jf_path n'est pas un fichier ordinaire" ;;
+	esac
+	[ "$jf_owner" = 0 ] ||
+		die "--join-file : $jf_path doit appartenir a root (chown root:root, chmod 600), refuse"
+	case "$jf_mode" in
+	0 | [0246]00) ;;
+	*) die "--join-file : $jf_path a des droits trop larges ($jf_mode ; 600 au plus : chmod 600), refuse" ;;
+	esac
+	[ "$jf_size" -le "$JOIN_FILE_MAX" ] ||
+		die "--join-file : $jf_path depasse $JOIN_FILE_MAX octets, refuse"
+	join_string=
+	read -r join_string <&8 || :
+	exec 8<&-
+	check_join_string
+	# Chaine reconnue : fichier efface, s'il est toujours celui qui a ete lu.
+	[ "$(stat -c '%d:%i' -- "$jf_path" 2>/dev/null)" = "$jf_ident" ] ||
+		die "--join-file : $jf_path a change pendant la lecture, non efface : a examiner"
+	rm -f -- "$jf_path" || die "--join-file : effacement de $jf_path impossible"
+	say "chaine de jonction lue dans $jf_path (fichier efface)"
 }
 
 # Forme de la chaine de jonction (le contenu, jamais affiche, est verifie
@@ -1168,19 +1289,22 @@ join_node() {
 	# reprenne ce noeud (et non un plan de controle) si la suite echoue.
 	write_node_role
 	check_agent_identity
-	check_node_trust
+	check_node_trust joined
 }
 
 # Confiance des ordres signes ecrite par `ciphera-agent join` (root) :
 # dossier root 0755, cle publique et identifiant du serveur root 0644, sans
 # lien symbolique, jamais au compte de l'agent (il ne doit pas pouvoir les
-# remplacer). Sans cle (panneau anterieur) : avertissement, l'assistant root
-# refusera toute action serveur.
-check_node_trust() {
+# remplacer). Apres une jonction (`joined`), la cle est exigee :
+# `ciphera-agent join` refuse un panneau qui ne la rend pas. A la reparation
+# d'un noeud enrole par un panneau anterieur aux ordres signes, son absence
+# n'est qu'un avertissement : l'assistant root refusera toute action serveur.
+check_node_trust() { # joined | repair
 	if [ -L "$NODEOP_TRUST_DIR" ]; then
 		die "$NODEOP_TRUST_DIR est un lien symbolique : refuse (a remplacer par un dossier de root)"
 	fi
 	if [ ! -e "$NODEOP_TRUST_DIR/ops.pub" ] && [ ! -L "$NODEOP_TRUST_DIR/ops.pub" ]; then
+		[ "$1" = repair ] || die "$NODEOP_TRUST_DIR/ops.pub absent apres ciphera-agent join"
 		warn "$NODEOP_TRUST_DIR/ops.pub absent (panneau anterieur aux ordres signes) : les actions serveur (redemarrage, mises a jour, cles SSH, mot de passe root) seront refusees sur ce noeud"
 		return 0
 	fi
@@ -1882,7 +2006,10 @@ main() {
 	ui_detect
 	resolve_sources
 	need_root
+	# Saisie avant l'affichage riche (qui prend le terminal).
+	read_join_prompt
 	ui_start "$version"
+	warn_join_argument
 
 	ui_step_begin 1 'Vérification du système' 'Verification du systeme'
 	detect_platform
@@ -1893,6 +2020,9 @@ main() {
 	fi
 	check_existing_install
 	preflight_checks
+	# Fichier lu (et efface) apres les refus locaux (deja installe, Docker
+	# absent) : un refus ici le laisse en place pour la relance.
+	read_join_file
 	ui_step_end
 
 	tmp=$(mktemp -d)
@@ -1932,7 +2062,7 @@ main() {
 		join_node
 	elif [ "$node" = yes ]; then
 		check_agent_identity
-		check_node_trust
+		check_node_trust repair
 	fi
 	install_files
 	if [ "$node" = no ]; then

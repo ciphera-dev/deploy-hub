@@ -23,9 +23,11 @@
 //!
 //! `ciphera admin create-join-token --name <nom>` : jeton de jonction d'un
 //! serveur distant (1 h, usage unique), memes controles et meme jeton que
-//! la route du panneau (`agents::enroll`) ; seule la chaine `cj1_...` est
-//! rendue, pour `install.sh --join`. Audite `server.join_token.create.cli`,
-//! sans acteur ni jeton.
+//! la route du panneau (`agents::enroll`), cle des ordres comprise
+//! (`ops_signer_unavailable` si `tls/ops-sign.key` est absente ou
+//! illisible) ; seule la chaine `cj1_...` est rendue, pour
+//! `install.sh --join-prompt`. Audite `server.join_token.create.cli`, sans
+//! acteur ni jeton.
 //!
 //! `ciphera admin list-servers` : serveurs enregistres (local, distants,
 //! revoques) avec ce que la base sait de leur lien ; l'etat en ligne est
@@ -48,6 +50,7 @@ use sqlx::PgPool;
 use zeroize::Zeroizing;
 
 use crate::agents::enroll;
+use crate::agents::opsign::{OPS_KEY_FILE, OPS_SIGNER_UNAVAILABLE, OpSigner};
 use crate::agents::servers::{self, ManageError, Revocation};
 use crate::connectors::github::{self, app::GithubClient};
 use crate::domain::domains::panel::{self, PanelSwitch};
@@ -411,6 +414,15 @@ pub async fn create_join_token(
     let name =
         enroll::clean_server_name(raw_name).map_err(|e| AdminError(e.explanation().into()))?;
     let public_ip = enroll::check_link(cfg).map_err(|r| AdminError(r.explanation().into()))?;
+    // Comme la route : sans cle des ordres lisible par le service, le noeud
+    // ne recevrait pas sa cle publique (l'enrolement repondrait d'ailleurs
+    // 503 sans consommer le jeton).
+    if let Err(e) = OpSigner::check_key(&cfg.config_dir) {
+        return Err(AdminError(format!(
+            "{OPS_SIGNER_UNAVAILABLE} (ops_signer_unavailable : {} : {e})",
+            cfg.config_dir.join(OPS_KEY_FILE).display()
+        )));
+    }
     let pin = enroll::panel_pin(&cfg.config_dir)
         .map_err(|e| AdminError(format!("certificat du panneau : {e}")))?;
     let mut tx = db.begin().await.map_err(database)?;

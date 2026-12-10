@@ -24,6 +24,10 @@ use zeroize::Zeroizing;
 
 /// Cle privee de signature des ordres, relative au dossier de configuration.
 pub const OPS_KEY_FILE: &str = "tls/ops-sign.key";
+/// Message du refus `ops_signer_unavailable` (signataire absent), le meme
+/// pour le panneau et `ciphera admin create-join-token`.
+pub const OPS_SIGNER_UNAVAILABLE: &str = "La clé de signature des actions du panneau est \
+     indisponible (voir le journal du service) : aucune action n'est envoyée aux serveurs.";
 
 /// Signature d'un ordre impossible.
 #[derive(Debug)]
@@ -61,7 +65,7 @@ impl OpSigner {
     /// Cle de [`OPS_KEY_FILE`] sous `config_dir`, creee si elle manque.
     pub fn load_or_create(config_dir: &Path) -> io::Result<OpSigner> {
         let path = config_dir.join(OPS_KEY_FILE);
-        match read_key(&path) {
+        match read_key(&path, Owner::Current) {
             Ok(key) => return Ok(OpSigner { key }),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
@@ -71,10 +75,20 @@ impl OpSigner {
             Ok(()) => Ok(OpSigner { key }),
             // Creee entre-temps (autre demarrage) : c'est elle qui compte.
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                read_key(&path).map(|key| OpSigner { key })
+                read_key(&path, Owner::Current).map(|key| OpSigner { key })
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Verifie, sans la creer ni la garder, que la cle de [`OPS_KEY_FILE`]
+    /// sous `config_dir` est lisible par le service : memes controles qu'au
+    /// demarrage (fichier ordinaire sans lien, ferme au groupe et aux
+    /// autres, PKCS#8 Ed25519). Lance en root (`ciphera admin
+    /// create-join-token`), le proprietaire n'est pas compare au compte
+    /// courant : c'est celui du service, qui le verifie a son demarrage.
+    pub fn check_key(config_dir: &Path) -> io::Result<()> {
+        read_key(&config_dir.join(OPS_KEY_FILE), Owner::ServiceOrRoot).map(drop)
     }
 
     /// Cle jetable, en memoire seulement (tests).
@@ -127,9 +141,19 @@ impl OpSigner {
     }
 }
 
-/// Cle relue sans suivre de lien : fichier ordinaire du compte courant,
-/// ferme au groupe et aux autres, PKCS#8 Ed25519.
-fn read_key(path: &Path) -> io::Result<SigningKey> {
+/// Proprietaire admis de la cle.
+#[derive(Clone, Copy)]
+enum Owner {
+    /// Le compte courant (le service).
+    Current,
+    /// Le compte courant ; tout compte si c'est root (verification par la
+    /// ligne de commande, la cle restant au compte du service).
+    ServiceOrRoot,
+}
+
+/// Cle relue sans suivre de lien : fichier ordinaire du compte courant
+/// (voir [`Owner`]), ferme au groupe et aux autres, PKCS#8 Ed25519.
+fn read_key(path: &Path, owner: Owner) -> io::Result<SigningKey> {
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -162,13 +186,17 @@ fn read_key(path: &Path) -> io::Result<SigningKey> {
                 path.display()
             )));
         }
-        if meta.uid() != rustix::process::geteuid().as_raw() {
+        let euid = rustix::process::geteuid();
+        let any_owner = matches!(owner, Owner::ServiceOrRoot) && euid.is_root();
+        if !any_owner && meta.uid() != euid.as_raw() {
             return Err(io::Error::other(format!(
                 "{} n'appartient pas au compte du service",
                 path.display()
             )));
         }
     }
+    #[cfg(not(unix))]
+    let _ = owner;
     let mut der = Zeroizing::new(Vec::new());
     file.take(MAX_PRIVATE_KEY_BYTES as u64 + 1)
         .read_to_end(&mut der)?;

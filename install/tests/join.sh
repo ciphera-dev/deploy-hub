@@ -9,7 +9,9 @@
 #     standard ; audit server.join_token.create.cli) ;
 #   - serveur distant = la machine elle-meme (runner CI jetable avec systemd
 #     et Docker : l'agent d'un noeud ne demarre qu'avec Docker), installe par
-#     `install.sh --join <chaine>` : binaires et unites du noeud seulement (ni
+#     `install.sh --join-file <fichier root 0600>` (fichier efface, chaine
+#     jamais visible dans `ps` pendant l'installation) : binaires et unites
+#     du noeud seulement (ni
 #     ciphera.service, ni ciphera-certsign.*, ni compte ciphera ou
 #     ciphera-postgres, ni /etc/ciphera), identite au compte ciphera-agent,
 #     marqueur root du noeud, chaine absente de la sortie, des journaux et du
@@ -23,16 +25,21 @@
 #     (demande deposee dans /var/lib/ciphera-updater, lue puis refusee par
 #     l'updater) ;
 #   - cas d'erreur : chaine malformee (refus avant tout telechargement, rien
-#     d'installe), chaine bien formee mais illisible (refus de
-#     `ciphera-agent join`, aucune unite ni version), --join sur le plan de
-#     controle deja installe, jeton rejoue apres uninstall.sh --purge (refus du
-#     panneau, rien d'installe) ; uninstall.sh --purge du noeud.
+#     d'installe), --join=..., --join-file refuse (0644, lien symbolique,
+#     autre proprietaire, plus de 4 Kio ; fichier garde, rien d'installe),
+#     deux sources, chaine bien formee mais illisible saisie par
+#     --join-prompt dans un pseudo-terminal (script -qec : saisie sans echo,
+#     absente de `ps` ; refus de `ciphera-agent join`, aucune unite ni
+#     version), --join sur le plan de controle deja installe, jeton rejoue
+#     par --join CHAINE apres uninstall.sh --purge (avertissement : chaine
+#     visible dans ps ; refus du panneau, rien d'installe) ; uninstall.sh
+#     --purge du noeud.
 #
 #   sudo CIPHERA_DESTRUCTIVE_HOST_TEST=1 install/tests/join.sh
 #
 # ATTENTION : installe puis purge Ciphera sur la machine (job CI
 # install-docker, apres run-docker-host.sh). Exige : root, systemd, Docker,
-# podman, minisign, openssl, python3, curl, tar, sha256sum.
+# podman, minisign, openssl, python3, curl, tar, sha256sum, script.
 # CIPHERA_TEST_BIN_DIR : binaires musl (defaut target/<cible musl>/release).
 
 # Les commandes entre apostrophes sont evaluees dans le conteneur ou par sh -c.
@@ -51,7 +58,7 @@ die() {
 [ "${CIPHERA_DESTRUCTIVE_HOST_TEST:-}" = 1 ] ||
 	die "modifie la machine : relancer avec CIPHERA_DESTRUCTIVE_HOST_TEST=1 (machine jetable seulement)"
 [ "$(id -u)" -eq 0 ] || die "droits root requis"
-for t in docker podman systemctl minisign openssl python3 curl tar sha256sum; do
+for t in docker podman systemctl minisign openssl python3 curl tar sha256sum script; do
 	command -v "$t" >/dev/null || die "outil requis absent : $t"
 done
 docker info >/dev/null 2>&1 || die "Docker injoignable"
@@ -230,6 +237,35 @@ no_trace_of() { # <chaine> <journal d'install.sh>
 		! journalctl --no-pager -b | grep -qF -e "$1"
 }
 
+# Vrai si, tant que <pid> tourne, aucune ligne de commande de la machine ne
+# contient une ligne du fichier <motifs> (lu par grep -f : les motifs ne
+# sont jamais dans l'argv de grep, que ps verrait).
+absent_from_ps_while() { # <pid> <motifs>
+	local seen=0
+	while kill -0 "$1" 2>/dev/null; do
+		if ps -eo args= | grep -qF -f "$2"; then
+			seen=1
+		fi
+		sleep 0.2
+	done
+	[ "$seen" -eq 0 ]
+}
+
+# install.sh --join-file <fichier> refuse avant tout telechargement :
+# <journal> <message attendu> <fichier> <description>
+join_file_refused() {
+	local out=$1 expected=$2 file=$3 what=$4
+	if host_install "$out" --join-file "$file"; then
+		check "--join-file refuse ($what)" false
+	else
+		check "--join-file refuse ($what)" grep -qF -e "$expected" "$out"
+	fi
+	check "--join-file refuse ($what) : fichier garde" test -e "$file"
+	check "--join-file refuse ($what) : chaine absente de la sortie" \
+		sh -c '! grep -qF -f "$1" "$2"' sh "$work/bogus.txt" "$out"
+	check "rien d'installe ($what)" host_nothing_installed
+}
+
 diagnose() {
 	journalctl -u ciphera-agent -u ciphera-proxy --no-pager -n 60 || true
 	in_cp 'journalctl -u ciphera -u ciphera-certsign --no-pager -n 60' || true
@@ -312,26 +348,95 @@ for bad in 'cj1_%%%' 'cj2_AAAA' 'cj1_' "cj1_$(printf 'A%.0s' $(seq 1 600))"; do
 	fi
 	check "rien d'installe (${bad:0:12})" host_nothing_installed
 done
-out="$work/bad-content.log"
-if host_install "$out" --join cj1_AAAAAAAAAAAAAAAAAAAAAAAA; then
-	check "chaine illisible refusee par ciphera-agent join" false
+bogus=cj1_AAAAAAAAAAAAAAAAAAAAAAAA
+printf '%s\n' "$bogus" >"$work/bogus.txt"
+out="$work/bad-equals.log"
+if host_install "$out" "--join=$bogus"; then
+	check "--join=... refuse" false
 else
-	check "chaine illisible refusee par ciphera-agent join" \
+	check "--join=... refuse" grep -qF -e '--join=... refuse : separer' "$out"
+fi
+check "--join=... : chaine absente du message" \
+	sh -c '! grep -qF -f "$1" "$2"' sh "$work/bogus.txt" "$out"
+check "rien d'installe (--join=...)" host_nothing_installed
+out="$work/bad-two.log"
+if host_install "$out" --join "$bogus" --join-prompt; then
+	check "deux sources de chaine refusees" false
+else
+	check "deux sources de chaine refusees" grep -qF 'une seule source pour la chaine de jonction' "$out"
+fi
+
+# --join-file refuse : droits, lien, proprietaire, taille ; jamais efface.
+jf="$work/jf-0644"
+printf '%s\n' "$bogus" >"$jf"
+chmod 0644 "$jf"
+join_file_refused "$work/jf-0644.log" 'droits trop larges (644' "$jf" "0644"
+jf="$work/jf-target"
+(umask 077 && printf '%s\n' "$bogus" >"$jf")
+ln -s "$jf" "$work/jf-link"
+join_file_refused "$work/jf-link.log" 'est un lien symbolique' "$work/jf-link" "lien symbolique"
+check "--join-file refuse (lien) : cible gardee" test -s "$jf"
+jf="$work/jf-nobody"
+(umask 077 && printf '%s\n' "$bogus" >"$jf")
+chown nobody "$jf"
+join_file_refused "$work/jf-nobody.log" 'doit appartenir a root' "$jf" "autre proprietaire"
+jf="$work/jf-big"
+(umask 077 && {
+	printf '%s\n' "$bogus"
+	head -c 5000 /dev/zero | tr '\0' '#'
+} >"$jf")
+join_file_refused "$work/jf-big.log" 'depasse 4096 octets' "$jf" "plus de 4 Kio"
+
+# Chaine bien formee mais illisible, saisie par --join-prompt dans un
+# pseudo-terminal (script ; affichage simple : TERM=dumb) : envoyee apres
+# l'invite (echo deja coupe), jamais affichee, jamais dans ps ; refusee par
+# ciphera-agent join.
+out="$work/bad-content.log"
+prompt_cmd="env TERM=dumb NO_COLOR=1 CIPHERA_INSTALL_TEST=1 CIPHERA_RELEASE_BASE_URL=https://localhost:$port/good CIPHERA_TEST_MINISIGN_PUBKEY=$pubkey CURL_CA_BUNDLE=$work/tls/server.crt sh $installer --non-interactive --join-prompt"
+{
+	sleep 5
+	printf '%s\n' "$bogus"
+} | script -qec "$prompt_cmd" /dev/null >"$out" 2>&1 &
+prompt_pid=$!
+if absent_from_ps_while "$prompt_pid" "$work/bogus.txt"; then
+	check "--join-prompt : chaine absente de ps pendant l'installation" true
+else
+	check "--join-prompt : chaine absente de ps pendant l'installation" false
+fi
+if wait "$prompt_pid"; then
+	check "chaine illisible (--join-prompt) refusee par ciphera-agent join" false
+else
+	check "chaine illisible (--join-prompt) refusee par ciphera-agent join" \
 		join_failed_with "$out" 'chaîne de jonction invalide (copier la commande complète'
 fi
+check "--join-prompt : invite affichee" grep -qF 'Chaine de jonction (cj1_...' "$out"
+check "--join-prompt : saisie sans echo (chaine absente du terminal)" \
+	sh -c '! grep -qF -f "$1" "$2"' sh "$work/bogus.txt" "$out"
 check "chaine illisible : ni unite, ni version, ni fichier de chaine" host_not_installed_after_join_failure
 sh "$root/install/uninstall.sh" --purge >/dev/null 2>&1 || true
 
 # --- serveur distant ---------------------------------------------------------------------
 printf '== serveur distant (--join)\n'
 out="$work/node.log"
-if host_install "$out" --join "$join" --no-root-access-ops; then
-	check "install.sh --join : succes" true
+node_join="$work/node-join"
+(umask 077 && printf '%s\n' "$join" >"$node_join")
+host_install "$out" --join-file "$node_join" --no-root-access-ops &
+node_pid=$!
+if absent_from_ps_while "$node_pid" "$work/join.txt"; then
+	check "--join-file : chaine et jeton absents de ps pendant l'installation" true
 else
-	check "install.sh --join : succes" false
+	check "--join-file : chaine et jeton absents de ps pendant l'installation" false
+fi
+if wait "$node_pid"; then
+	check "install.sh --join-file : succes" true
+else
+	check "install.sh --join-file : succes" false
 	cat "$out"
 	diagnose
 fi
+check "--join-file : fichier efface apres lecture" test ! -e "$node_join"
+check "--join-file : aucun avertissement ps" \
+	sh -c '! grep -qF "reste visible dans la liste des processus" "$1"' sh "$out"
 check "binaires du noeud seulement" \
 	sh -c 'test -x /usr/local/bin/ciphera-agent && test -x /usr/local/bin/ciphera-proxy && test -x /usr/local/bin/ciphera-cli && test ! -e /usr/local/bin/ciphera'
 check "ni ciphera.service ni signataire" \
@@ -553,6 +658,8 @@ else
 	check "jeton rejoue refuse par le panneau" \
 		join_failed_with "$out" 'jeton de jonction refusé par le panneau'
 fi
+check "--join CHAINE : avertissement (chaine visible dans ps)" \
+	grep -qF 'la chaine reste visible dans la liste des processus' "$out"
 check "jeton rejoue : ni unite, ni version, ni fichier de chaine" host_not_installed_after_join_failure
 sh "$root/install/uninstall.sh" --purge >/dev/null 2>&1 || true
 

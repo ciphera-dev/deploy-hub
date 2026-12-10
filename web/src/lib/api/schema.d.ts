@@ -3092,8 +3092,9 @@ export interface components {
              *     plan de controle (`ed25519 <base64 de 32 octets>`). `ciphera-agent
              *     join` l'ecrit en root dans `/etc/ciphera-nodeop/ops.pub` ; l'assistant
              *     root du noeud refuse toute action sans elle. Champ ajoute (v0.2),
-             *     omis si la cle du plan de controle est indisponible ; un agent
-             *     anterieur l'ignore.
+             *     toujours rendu (sans cle, l'enrolement repond 503) ; `ciphera-agent
+             *     join` refuse une reponse qui ne l'a pas ; un agent anterieur
+             *     l'ignore.
              */
             ops_public_key?: string | null;
             /** @description Identifiant du serveur (celui du jeton). */
@@ -12397,7 +12398,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description `enroll_unavailable` : lien agent injoignable sur cette instance */
+            /** @description `enroll_unavailable` : cle de signature des ordres indisponible (rendu avant toute lecture du jeton, la meme reponse pour tout jeton) ou lien agent injoignable sur cette instance */
             503: {
                 headers: {
                     [name: string]: unknown;

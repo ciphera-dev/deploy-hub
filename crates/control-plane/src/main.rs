@@ -744,7 +744,7 @@ async fn run_create_join_token(name: &str) -> i32 {
         Ok(created) => {
             println!("{}", created.join.as_str());
             eprintln!(
-                "serveur {} : chaine de jonction valable jusqu'a {} (usage unique) ; sur le serveur a ajouter : install.sh --join <chaine>",
+                "serveur {} : chaine de jonction valable jusqu'a {} (usage unique) ; sur le serveur a ajouter : install.sh --join-prompt (chaine saisie sans echo) ou --join-file <fichier root 0600>",
                 created.server_id, created.expires_at
             );
             0

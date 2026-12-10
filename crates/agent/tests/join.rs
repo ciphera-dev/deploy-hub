@@ -232,7 +232,14 @@ struct Signer {
 }
 
 impl Signer {
+    /// Panneau qui rend une cle publique des ordres valide (cas courant).
     fn new() -> Self {
+        let (key, _) = shared::opsig::SigningKey::generate().unwrap();
+        Self::with_ops_key(key.public_key().to_text().into())
+    }
+
+    /// Panneau anterieur aux ordres signes : pas de `ops_public_key`.
+    fn without_ops_key() -> Self {
         Self {
             ca: pki::Ca::generate("Ciphera CA").unwrap(),
             id: ServerId::new(),
@@ -240,11 +247,11 @@ impl Signer {
         }
     }
 
-    /// Panneau qui rend la cle publique de ses ordres signes.
+    /// Panneau qui rend `value` comme cle publique de ses ordres signes.
     fn with_ops_key(value: serde_json::Value) -> Self {
         Self {
             ops_key: Some(value),
-            ..Self::new()
+            ..Self::without_ops_key()
         }
     }
 
@@ -315,14 +322,22 @@ impl Dir {
 impl Drop for Dir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(trust_of(&self.0));
     }
 }
 
-/// Enrolement ; confiance des ordres (si le panneau en rend une) dans
-/// `dir/nodeop`.
+/// Dossier de confiance des ordres associe au dossier de l'agent `dir` :
+/// `<dir>.trust`, a cote (jamais dans le dossier de l'agent).
+fn trust_of(dir: &Path) -> PathBuf {
+    let mut path = dir.as_os_str().to_owned();
+    path.push(".trust");
+    PathBuf::from(path)
+}
+
+/// Enrolement ; confiance des ordres dans [`trust_of`]`(dir)`.
 async fn run(dir: &Path, join_str: &str) -> (Result<ServerId, JoinError>, FakeClock) {
     let mut clock = FakeClock::default();
-    let result = join::join_into(dir, &dir.join("nodeop"), join_str, &mut clock)
+    let result = join::join_into(dir, &trust_of(dir), join_str, &mut clock)
         .await
         .map(|j| j.server_id);
     (result, clock)
@@ -837,6 +852,9 @@ async fn join_string_is_never_printed() {
     let mut child = std::process::Command::new(bin)
         .args(["join", "--join-stdin"])
         .env("CIPHERA_AGENT_DIR", &agent_dir.0)
+        // Hors root seulement : dossier de confiance du test (root ecrit
+        // toujours dans /etc/ciphera-nodeop).
+        .env(join::TRUST_DIR_ENV, trust_of(&agent_dir.0))
         // Proxy de l'environnement ignore (`no_proxy`) : sinon l'appel
         // partirait vers ce port ferme.
         .env("HTTPS_PROXY", "http://127.0.0.1:1")
@@ -864,6 +882,13 @@ async fn join_string_is_never_printed() {
     assert!(text.contains(&id.to_string()), "{text}");
     assert_secret_free(&text, &join_ok);
     assert_eq!(Identity::load(&agent_dir.0).unwrap().agent_id, id);
+    assert_eq!(
+        std::fs::read_to_string(trust_of(&agent_dir.0).join(nodeop::SERVER_ID_FILE)).unwrap(),
+        format!(
+            "{id}
+"
+        )
+    );
 }
 
 /// Le client epingle negocie l'echange hybride post-quantique avec un
@@ -927,7 +952,6 @@ async fn join_writes_the_ops_public_key_for_the_root_helper() {
         .await
         .unwrap();
     assert_eq!(joined.server_id, id);
-    assert!(joined.ops_key);
     assert_eq!(
         std::fs::read_to_string(trust_dir.join(nodeop::OPS_PUB_FILE)).unwrap(),
         format!("{text}\n")
@@ -948,21 +972,92 @@ async fn join_writes_the_ops_public_key_for_the_root_helper() {
     }
 }
 
-/// Panneau anterieur (pas de cle) : enrole, sans confiance ecrite ;
-/// l'assistant root refusera toute action (message clair).
+/// Panneau anterieur (pas de cle des ordres) : reponse refusee
+/// (`MissingOpsKey`, suivi T12) avant toute ecriture ; ni identite, ni
+/// confiance, et une confiance deja presente reste telle quelle (jamais
+/// associee a une nouvelle identite).
 #[tokio::test]
-async fn join_without_ops_key_enrolls_but_writes_no_trust() {
-    let signer = Signer::new();
+async fn join_refuses_a_response_without_ops_key() {
+    for value in [None, Some(serde_json::Value::Null)] {
+        let mut signer = Signer::without_ops_key();
+        signer.ops_key = value.clone();
+        let panel = Panel::start(Box::new(move |r| signer.issue(r)));
+        let dir = Dir::new("no-ops-key");
+        let trust_dir = trust_of(&dir.0);
+        let mut clock = FakeClock::default();
+        let err = join::join_into(&dir.0, &trust_dir, &panel.join(), &mut clock)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, JoinError::MissingOpsKey),
+            "{value:?} : {err:?}"
+        );
+        assert!(
+            err.to_string().contains("clé de signature des ordres"),
+            "{err}"
+        );
+        assert_eq!(dir.files(), [TOKEN_MARKER_FILE, KEY_FILE], "{value:?}");
+        assert!(!trust_dir.exists(), "{value:?}");
+    }
+}
+
+/// Confiance laissee par une installation precedente (autre panneau, autre
+/// serveur) : une jonction reussie remplace toujours `ops.pub` et
+/// `server-id` (suivi T12), par renommage, sans fichier temporaire laisse.
+#[tokio::test]
+async fn join_replaces_stale_ops_key_and_server_id() {
+    let (key, _) = shared::opsig::SigningKey::generate().unwrap();
+    let text = key.public_key().to_text();
+    let signer = Signer::with_ops_key(text.clone().into());
+    let id = signer.id;
     let panel = Panel::start(Box::new(move |r| signer.issue(r)));
-    let dir = Dir::new("no-ops-key");
-    let trust = Dir::new("no-ops-trust");
-    let trust_dir = trust.0.join("ciphera-nodeop");
+    let dir = Dir::new("stale-trust");
+    let trust_dir = trust_of(&dir.0);
+    std::fs::create_dir_all(&trust_dir).unwrap();
+    let (stale, _) = shared::opsig::SigningKey::generate().unwrap();
+    std::fs::write(
+        trust_dir.join(nodeop::OPS_PUB_FILE),
+        format!(
+            "{}
+",
+            stale.public_key().to_text()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        trust_dir.join(nodeop::SERVER_ID_FILE),
+        format!(
+            "{}
+",
+            ServerId::new()
+        ),
+    )
+    .unwrap();
     let mut clock = FakeClock::default();
     let joined = join::join_into(&dir.0, &trust_dir, &panel.join(), &mut clock)
         .await
         .unwrap();
-    assert!(!joined.ops_key);
-    assert!(!trust_dir.exists());
+    assert_eq!(joined.server_id, id);
+    assert_eq!(
+        std::fs::read_to_string(trust_dir.join(nodeop::OPS_PUB_FILE)).unwrap(),
+        format!(
+            "{text}
+"
+        )
+    );
+    assert_eq!(
+        std::fs::read_to_string(trust_dir.join(nodeop::SERVER_ID_FILE)).unwrap(),
+        format!(
+            "{id}
+"
+        )
+    );
+    let mut names: Vec<String> = std::fs::read_dir(&trust_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, [nodeop::OPS_PUB_FILE, nodeop::SERVER_ID_FILE]);
 }
 
 /// Cle malformee : reponse refusee, rien d'ecrit (ni identite ni confiance).

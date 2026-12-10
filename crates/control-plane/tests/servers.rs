@@ -16,6 +16,7 @@ use control_plane::agents::enroll::{
     self, JOIN_TOKEN_PREFIX, MAX_PENDING_JOIN_TOKENS, has_usable_tokens, join_string,
     parse_join_string,
 };
+use control_plane::agents::opsign::{self, OpSigner};
 use control_plane::auth::password;
 use control_plane::cli::admin;
 use control_plane::domain::domains::panel::Panel;
@@ -116,6 +117,9 @@ async fn instance() -> Instance {
     std::fs::create_dir_all(dir.0.join("tls")).unwrap();
     std::fs::write(dir.0.join("tls").join("panel.crt"), ck.cert.pem()).unwrap();
     let pin = hex(&Sha256::digest(ck.signing_key.subject_public_key_info()));
+    // Cle des ordres du service (`tls/ops-sign.key`), exigee par
+    // `create-join-token`.
+    OpSigner::load_or_create(&dir.0).unwrap();
     let (mut state, pg) = common::state().await;
     let mut cfg = (*state.cfg).clone();
     cfg.config_dir = dir.0.clone();
@@ -1028,6 +1032,45 @@ async fn cli_creates_an_audited_join_token() {
         .await,
         0
     );
+}
+
+/// Sans cle des ordres lisible (`tls/ops-sign.key`), la ligne de commande
+/// refuse comme le panneau (`ops_signer_unavailable`, meme message) : un
+/// noeud enrole n'aurait pas la cle publique des ordres. Rien n'est cree ni
+/// audite ; la cle revenue, le jeton est cree.
+#[tokio::test]
+async fn cli_join_token_requires_ops_key() {
+    let inst = instance().await;
+    let state = &inst.state;
+    let key = state.cfg.config_dir.join(opsign::OPS_KEY_FILE);
+    let saved = std::fs::read(&key).unwrap();
+    std::fs::remove_file(&key).unwrap();
+    let e = admin::create_join_token(&state.db, &state.cfg, "web-1")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("ops_signer_unavailable"), "{e}");
+    assert!(e.contains(opsign::OPS_SIGNER_UNAVAILABLE), "{e}");
+    // Fichier illisible (contenu invalide) : meme refus.
+    std::fs::write(&key, b"pas une cle").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let e = admin::create_join_token(&state.db, &state.cfg, "web-1")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("ops_signer_unavailable"), "{e}");
+    assert_eq!(count(state, "SELECT count(*) FROM join_tokens").await, 0);
+    assert_eq!(count(state, "SELECT count(*) FROM audit_events").await, 0);
+
+    std::fs::write(&key, &saved).unwrap();
+    let created = admin::create_join_token(&state.db, &state.cfg, "web-1")
+        .await
+        .unwrap();
+    assert!(created.join.starts_with("cj1_"));
 }
 
 /// Refus de la ligne de commande : nom, lien, IP, nom pris, plafond ; rien

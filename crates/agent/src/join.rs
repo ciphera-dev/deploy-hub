@@ -21,14 +21,17 @@
 //!    panneau redemarre) ; abandon apres [`GIVE_UP_AFTER`] (duree de vie du
 //!    jeton + delai de grace, les constantes du panneau) ;
 //! 5. verifie la reponse (certificat de sa cle, emis par la CA rendue, pour
-//!    le serveur annonce ; adresse et nom du lien), puis ecrit `ca.crt`,
-//!    `agent.env`, la cle publique des ordres signes et l'identifiant du
-//!    serveur dans `/etc/ciphera-nodeop` (root, jamais donnes a l'agent :
+//!    le serveur annonce ; adresse et nom du lien ; cle publique des ordres
+//!    signes presente et valide, sinon [`JoinError::MissingOpsKey`] avant
+//!    toute ecriture), puis ecrit `ca.crt`, `agent.env`, la cle publique
+//!    des ordres et l'identifiant du serveur dans `/etc/ciphera-nodeop`
+//!    (root, jamais donnes a l'agent, toujours remplaces par renommage :
 //!    [`crate::nodeop::write_trust`]) et enfin `agent.crt` (sa presence
 //!    vaut « enrole ») ;
 //! 6. en root ([`cli_main`]), donne ces fichiers et leur dossier au compte
 //!    [`AGENT_ACCOUNT`], par descripteur et sans suivre de lien
-//!    ([`shared::owner`], comme `ciphera init`).
+//!    ([`shared::owner`], comme `ciphera init`) ; un echec est fatal, et un
+//!    compte absent est refuse avant tout appel au panneau.
 //!
 //! Le corps de la requete (qui porte le jeton) est construit une fois dans
 //! un tampon efface a la liberation, partage par compteur de references
@@ -86,6 +89,10 @@ const MAX_JOIN_INPUT: u64 = MAX_JOIN_STRING_LEN as u64 + 256;
 pub const TOKEN_MARKER_FILE: &str = ".join-token.sha256";
 /// Compte systeme de l'agent, proprietaire de son identite.
 pub const AGENT_ACCOUNT: &str = "ciphera-agent";
+/// Dossier de confiance des ordres pour un `join` lance hors root (tests,
+/// developpement) ; ignore en root, qui ecrit toujours dans
+/// [`crate::nodeop::TRUST_DIR`], le seul que lit l'assistant root.
+pub const TRUST_DIR_ENV: &str = "CIPHERA_AGENT_TRUST_DIR";
 
 const USAGE: &str = "usage : ciphera-agent join --join-file <chemin> | --join-stdin";
 
@@ -160,6 +167,11 @@ pub enum JoinError {
     Io(&'static str, io::Error),
     /// Construction du client HTTPS.
     Client(String),
+    /// Reponse 200 sans cle publique des ordres signes (`ops_public_key`
+    /// absent ou nul : panneau anterieur, ou sans signataire) : rien n'est
+    /// ecrit, une confiance deja presente n'est jamais gardee pour une
+    /// nouvelle identite (suivi T12).
+    MissingOpsKey,
 }
 
 impl fmt::Display for JoinError {
@@ -206,6 +218,13 @@ impl fmt::Display for JoinError {
             Self::Key(e) => write!(f, "clé de l'agent : {e}"),
             Self::Io(file, e) => write!(f, "{file} : {e}"),
             Self::Client(e) => write!(f, "client HTTPS : {e}"),
+            Self::MissingOpsKey => write!(
+                f,
+                "le panneau n'a pas rendu de clé de signature des ordres : enrôlement refusé \
+                 (les actions serveur seraient toutes refusées sur ce nœud). Mettre le panneau \
+                 à jour, ou vérifier tls/ops-sign.key dans son journal, puis recommencer avec \
+                 un nouveau jeton"
+            ),
         }
     }
 }
@@ -344,14 +363,11 @@ pub fn pinned_client(pin_sha256_hex: &str) -> Result<reqwest::Client, JoinError>
     build_client(pin_sha256_hex).map(|(client, _)| client)
 }
 
-/// Serveur enrole.
+/// Serveur enrole (cle publique des ordres ecrite dans le dossier de
+/// confiance du noeud).
 #[derive(Debug)]
 pub struct Joined {
     pub server_id: ServerId,
-    /// Cle publique des ordres signes rendue par le panneau et ecrite dans
-    /// le dossier de confiance du noeud (`nodeop::TRUST_DIR`). Faux avec un
-    /// panneau anterieur : l'assistant root refusera alors toute action.
-    pub ops_key: bool,
 }
 
 /// Enrole ce serveur : identite ecrite dans `dir`, confiance des ordres
@@ -621,8 +637,8 @@ fn link_addr(text: &str) -> Option<SocketAddr> {
     (addr.port() != 0 && !addr.ip().is_unspecified() && addr.to_string() == text).then_some(addr)
 }
 
-/// Reponse 200 : verifiee, puis `ca.crt`, `agent.env`, la confiance des
-/// ordres signes (`trust_dir`, si le panneau rend sa cle) et `agent.crt`.
+/// Reponse 200 : verifiee (cle des ordres comprise), puis `ca.crt`,
+/// `agent.env`, la confiance des ordres signes (`trust_dir`) et `agent.crt`.
 fn finish(
     dir: &Path,
     trust_dir: &Path,
@@ -671,16 +687,14 @@ fn finish(
     if pki::public_key_der(&identity.cert).as_deref() != Some(key.public_key_der()) {
         return Err(JoinError::BadAnswer("certificat d'une autre clé"));
     }
-    // Champ ajoute avec les ordres signes : absent d'un panneau anterieur
-    // (avertissement), refuse s'il est malforme.
+    // Cle des ordres obligatoire (suivi T12) : sans elle, l'ancienne
+    // confiance du dossier resterait associee a cette nouvelle identite.
     let ops_key = match v.get("ops_public_key") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(value) => Some(
-            value
-                .as_str()
-                .and_then(shared::opsig::PublicKey::parse)
-                .ok_or(JoinError::BadAnswer("clé de signature des ordres invalide"))?,
-        ),
+        None | Some(serde_json::Value::Null) => return Err(JoinError::MissingOpsKey),
+        Some(value) => value
+            .as_str()
+            .and_then(shared::opsig::PublicKey::parse)
+            .ok_or(JoinError::BadAnswer("clé de signature des ordres invalide"))?,
     };
     ensure_dir(dir)?;
     let write = |file: &'static str, data: &[u8]| {
@@ -696,22 +710,22 @@ fn finish(
         )
         .as_bytes(),
     )?;
-    if let Some(ops_key) = &ops_key {
-        crate::nodeop::write_trust(trust_dir, ops_key, server_id.0)
-            .map_err(|e| JoinError::Io("dossier de confiance des ordres", e))?;
-    }
+    // Toujours reecrites (renommage), jamais laissees d'une installation
+    // precedente.
+    crate::nodeop::write_trust(trust_dir, &ops_key, server_id.0)
+        .map_err(|e| JoinError::Io("dossier de confiance des ordres", e))?;
     // En dernier : sa presence vaut « enrole ».
     write(CERT_FILE, cert_pem.as_bytes())?;
-    Ok(Joined {
-        server_id,
-        ops_key: ops_key.is_some(),
-    })
+    Ok(Joined { server_id })
 }
 
 /// Refus des arguments (le contenu n'est jamais repris).
 enum CliError {
     Usage(&'static str),
     Join(JoinError),
+    /// Echec propre a la commande (compte de l'agent, proprietaire) : texte
+    /// sans secret.
+    Setup(String),
 }
 
 /// Mode `ciphera-agent join --join-file <chemin> | --join-stdin` (root,
@@ -741,21 +755,29 @@ pub fn cli_main(args: &[String]) -> Option<i32> {
             eprintln!("ciphera-agent join : {e}");
             1
         }
+        Err(CliError::Setup(why)) => {
+            eprintln!("ciphera-agent join : {why}");
+            1
+        }
     })
 }
 
-/// Identifiant enrole et, s'il y a lieu, l'avertissement du changement de
-/// proprietaire.
+/// Source de la chaine (lue apres les controles prealables).
+enum Source<'a> {
+    File(&'a str),
+    Stdin,
+}
+
+/// Identifiant enrole et, hors root seulement, l'avertissement du
+/// changement de proprietaire non fait. En root (installeur), le compte de
+/// l'agent est exige avant tout appel au panneau (le jeton n'est pas
+/// consomme), et un changement de proprietaire impossible est un echec :
+/// l'agent ne pourrait pas lire son identite.
 fn cli(args: &[String]) -> Result<(ServerId, Option<String>), CliError> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let input = match args.as_slice() {
-        ["--join-file", path] => {
-            let file = std::fs::File::open(path).map_err(|e| {
-                CliError::Join(JoinError::Io("fichier de la chaîne de jonction", e))
-            })?;
-            read_input(file)?
-        }
-        ["--join-stdin"] => read_input(io::stdin().lock())?,
+    let source = match args.as_slice() {
+        ["--join-file", path] => Source::File(path),
+        ["--join-stdin"] => Source::Stdin,
         [flag, ..] if *flag == "--join" || flag.starts_with("--join=") => {
             return Err(CliError::Usage(
                 "la chaîne de jonction ne passe jamais en argument (visible dans la liste des \
@@ -763,6 +785,22 @@ fn cli(args: &[String]) -> Result<(ServerId, Option<String>), CliError> {
             ));
         }
         _ => return Err(CliError::Usage("arguments invalides")),
+    };
+    let root = shared::owner::running_as_root();
+    if root && shared::owner::account_ids(AGENT_ACCOUNT).is_none() {
+        return Err(CliError::Setup(format!(
+            "compte {AGENT_ACCOUNT} introuvable : le créer avant l'enrôlement (install.sh le \
+             crée) ; chaîne non utilisée"
+        )));
+    }
+    let input = match source {
+        Source::File(path) => {
+            let file = std::fs::File::open(path).map_err(|e| {
+                CliError::Join(JoinError::Io("fichier de la chaîne de jonction", e))
+            })?;
+            read_input(file)?
+        }
+        Source::Stdin => read_input(io::stdin().lock())?,
     };
     let dir = std::env::var("CIPHERA_AGENT_DIR")
         .ok()
@@ -774,26 +812,24 @@ fn cli(args: &[String]) -> Result<(ServerId, Option<String>), CliError> {
         .build()
         .map_err(|e| CliError::Join(JoinError::Client(e.to_string())))?;
     let dir = Path::new(&dir);
-    // Confiance des ordres signes : chemin fixe, celui que lit l'assistant
-    // root ; reste a root (jamais donne au compte de l'agent).
+    // Confiance des ordres signes : en root, chemin fixe, celui que lit
+    // l'assistant root ; reste a root (jamais donne au compte de l'agent).
+    let trust_dir = match std::env::var_os(TRUST_DIR_ENV) {
+        Some(d) if !root && !d.is_empty() => PathBuf::from(d),
+        _ => PathBuf::from(crate::nodeop::TRUST_DIR),
+    };
     let joined = runtime
-        .block_on(join(dir, Path::new(crate::nodeop::TRUST_DIR), &input))
+        .block_on(join(dir, &trust_dir, &input))
         .map_err(CliError::Join)?;
-    // Lance en root : l'identite revient au compte de l'agent, qui doit la
-    // lire au demarrage.
-    let mut warning = shared::owner::chown_all(&ownership_targets(dir), AGENT_ACCOUNT);
-    if !joined.ops_key {
-        let w = format!(
-            "le panneau n'a pas rendu de clé de signature des ordres ({}/{} absent) : les \
-             actions serveur (redémarrage, mises à jour, clés SSH, mot de passe root) seront \
-             toutes refusées sur ce nœud",
-            crate::nodeop::TRUST_DIR,
-            crate::nodeop::OPS_PUB_FILE
-        );
-        warning = Some(match warning {
-            Some(prev) => format!("{prev} ; {w}"),
-            None => w,
-        });
+    // L'identite revient au compte de l'agent, qui doit la lire au
+    // demarrage.
+    let warning = shared::owner::chown_all(&ownership_targets(dir), AGENT_ACCOUNT);
+    if root && let Some(why) = &warning {
+        return Err(CliError::Setup(format!(
+            "identité écrite dans {}, mais {why} : l'agent ne pourrait pas la lire. \
+             Recommencer : sudo sh uninstall.sh --purge, puis install.sh avec un nouveau jeton",
+            dir.display()
+        )));
     }
     Ok((joined.server_id, warning))
 }

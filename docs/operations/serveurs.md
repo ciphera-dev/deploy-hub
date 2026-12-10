@@ -78,7 +78,9 @@ Seul le **propriétaire** crée un jeton, avec son mot de passe (et son second f
    curl --proto '=https' --tlsv1.2 -fsSL https://get.ciphera.ch/install.sh | sudo sh -s -- --join cj1_…
    ```
 
-   Sans navigateur : `sudo ciphera admin create-join-token --name <nom>` sur le plan de contrôle imprime la chaîne `cj1_…` (même jeton, mêmes contrôles, audit `server.join_token.create.cli`). Cette commande ne vérifie pas la clé de signature des ordres du service : contrôler que le journal du service ne signale pas « cle de signature des ordres … indisponible ».
+   Cette commande passe la chaîne en argument (`--join`) : préférer la saisie sans écho décrite plus bas (« La chaîne de jonction pendant l'installation »).
+
+   Sans navigateur : `sudo ciphera admin create-join-token --name <nom>` sur le plan de contrôle imprime la chaîne `cj1_…` (même jeton, mêmes contrôles, audit `server.join_token.create.cli`). Comme le panneau, elle refuse si la clé de signature des ordres (`/etc/ciphera/tls/ops-sign.key`) est absente ou illisible (`ops_signer_unavailable`, § 7).
 3. La fenêtre suit l'enrôlement (sondage toutes les 2 s) : « en attente », « le serveur se connecte… », puis « serveur ajouté ». Au bout d'une heure sans contact : « jeton expiré », en créer un autre.
 
 Au plus 10 jetons en attente à la fois (`409 too_many_pending`) ; un nom déjà pris donne `409 name_taken`.
@@ -87,24 +89,40 @@ Ce que contient la chaîne `cj1_…` : l'URL directe du panneau (`https://<IPv4 
 
 ### Ce que fait la commande
 
-Résumé (détail dans [installation.md](installation.md#ajouter-un-serveur-distant---join)) : vérification des signatures de la release, installation de l'agent, du proxy et de l'updater, puis `ciphera-agent join` : l'agent génère sa clé (ECDSA P-256, qui ne quitte jamais le serveur), envoie une demande de certificat avec le jeton, attend la signature par le signataire root du plan de contrôle, puis écrit son identité dans `/etc/ciphera-agent` et la confiance des ordres signés dans `/etc/ciphera-nodeop` (`ops.pub`, `server-id`). Docker doit être présent (`--install-docker` pour l'installer) ; sinon la chaîne est refusée **avant** d'être consommée.
+Résumé (détail dans [installation.md](installation.md#ajouter-un-serveur-distant---join)) : vérification des signatures de la release, installation de l'agent, du proxy et de l'updater, création du compte `ciphera-agent`, puis `ciphera-agent join` : l'agent génère sa clé (ECDSA P-256, qui ne quitte jamais le serveur), envoie une demande de certificat avec le jeton, attend la signature par le signataire root du plan de contrôle, puis écrit son identité dans `/etc/ciphera-agent` (donnée au compte `ciphera-agent`) et la confiance des ordres signés dans `/etc/ciphera-nodeop` (`ops.pub`, `server-id`, toujours remplacés par ceux de cette jonction). Docker doit être présent (`--install-docker` pour l'installer) ; sinon la chaîne est refusée **avant** d'être consommée.
+
+La clé publique des ordres est obligatoire : un panneau qui ne la rend pas est refusé par l'agent, sans rien écrire. De son côté, un panneau dont la clé d'ordres est illisible répond `503 enroll_unavailable` à tout enrôlement, **avant** de lire le jeton : la chaîne reste utilisable une fois la clé réparée (§ 7). Si `ciphera-agent join` ne peut pas donner l'identité au compte `ciphera-agent`, l'installation échoue (rien n'est démarré).
 
 Si la commande échoue en cours de route (panneau injoignable, attente trop longue), la relancer telle quelle tant que la chaîne est valable : la clé déjà liée au jeton est reprise et le panneau rend le même certificat, sans créer de second serveur.
 
 ### La chaîne de jonction pendant l'installation
 
-La chaîne figure dans la ligne de commande de `sh` pendant l'installation : elle est visible dans la liste des processus de la machine et dans le journal de `sudo` ; elle reste aussi dans l'historique du shell. Elle ne vaut plus rien une fois utilisée (usage unique, liée à la clé du premier agent qui l'a présentée) et expire au bout d'une heure. Recommandations :
+La chaîne vaut l'ajout d'un serveur à l'instance tant qu'elle n'a pas servi (usage unique, liée à la clé du premier agent qui l'a présentée ; expiration au bout d'une heure). Trois façons de la donner à `install.sh`, de la plus sûre à la moins sûre :
 
-- lancer la commande sur une machine neuve, sans autre utilisateur connecté ;
-- avec bash, la précéder d'une espace (et `HISTCONTROL=ignorespace`) pour qu'elle n'entre pas dans l'historique ;
-- ne jamais la coller dans un ticket, un chat ou une capture d'écran.
+- **`--join-prompt`** (recommandé) : l'installeur demande la chaîne sur le terminal, sans écho, même quand le script arrive par un tube :
 
-Les options `--join-prompt` (saisie sans écho) et `--join-file` (lecture dans un fichier root) **n'existent pas encore** dans `install.sh` : seul `ciphera-agent join` lit la chaîne dans un fichier (`--join-file`, utilisé par l'installeur) ou sur l'entrée standard (`--join-stdin`).
+  ```sh
+  curl --proto '=https' --tlsv1.2 -fsSL https://get.ciphera.ch/install.sh | sudo sh -s -- --join-prompt
+  ```
+
+  Coller la chaîne `cj1_…` à l'invite « Chaine de jonction », puis Entrée. L'écho du terminal est rétabli dans tous les cas (saisie, Ctrl-C, erreur). La saisie est demandée même avec `--non-interactive` ; sans terminal (`/dev/tty`), l'option est refusée : utiliser `--join-file`.
+- **`--join-file <chemin>`** (installation automatisée) : la chaîne est lue dans un fichier **ordinaire**, appartenant à **root**, en **0600 au plus**, de **4 Kio au plus**, qui n'est **pas un lien symbolique** ; sinon l'installation s'arrête avant tout téléchargement et le fichier est laissé en place. Le fichier est ouvert une seule fois et vérifié sur ce qui a été ouvert (pas de course entre vérification et lecture). Dès que la chaîne y est reconnue (`cj1_…`), le fichier est **effacé**, que l'installation réussisse ou non : en cas d'échec, le recréer avant de relancer. Un fichier dont le contenu n'est pas une chaîne n'est jamais effacé.
+
+  ```sh
+  sudo install -m 0600 -o root -g root /dev/null /root/ciphera-join
+  sudo sh -c 'cat >/root/ciphera-join'   # coller la chaîne, Entrée, puis Ctrl-D
+  curl --proto '=https' --tlsv1.2 -fsSL https://get.ciphera.ch/install.sh | sudo sh -s -- --join-file /root/ciphera-join
+  ```
+- **`--join <chaîne>`** (déconseillé, gardé pour la commande affichée par le panneau) : la chaîne figure dans la ligne de commande de `sh` pendant l'installation, donc dans la liste des processus (`ps`) et le journal de `sudo`, et dans l'historique du shell. L'installeur le rappelle par un avertissement. Avec bash, précéder la commande d'une espace (et `HISTCONTROL=ignorespace`).
+
+Une seule de ces trois options à la fois. La forme `--join=cj1_…` (option et valeur collées) est refusée, sans répéter la valeur. Quelle que soit l'option, la chaîne n'apparaît jamais dans une trace `sh -x` : l'installeur coupe la trace dès qu'une option commence par `--join`. Ensuite, elle passe à `ciphera-agent join` par un fichier 0600 d'un dossier root sous `/run`, effacé aussitôt.
+
+Dans tous les cas : lancer la commande sur une machine neuve, sans autre utilisateur connecté, et ne jamais coller la chaîne dans un ticket, un chat ou une capture d'écran.
 
 ### Limiter les actions root dès l'installation
 
 ```sh
-curl --proto '=https' --tlsv1.2 -fsSL https://get.ciphera.ch/install.sh | sudo sh -s -- --join cj1_… --no-root-access-ops
+curl --proto '=https' --tlsv1.2 -fsSL https://get.ciphera.ch/install.sh | sudo sh -s -- --join-prompt --no-root-access-ops
 ```
 
 écrit `/etc/ciphera-nodeop/policy` sans `set_ssh_keys` ni `reset_root_password` : le panneau pourra redémarrer le serveur et le mettre à jour, jamais toucher aux clés SSH ni au mot de passe de root. Voir § 4.
@@ -187,7 +205,7 @@ Dans tous ces cas : relancer la réinitialisation. Pour l'interdire sur un serve
 
 - **Elle vaut les actions root de tous les nœuds**, dans les limites de leur politique : quiconque la lit (le compte `ciphera` compris, donc un panneau compromis) peut signer des ordres. Ne la copier nulle part sans chiffrement. Les sauvegardes de l'updater (`/var/backups/ciphera`) ne contiennent que la base, pas ce fichier ; une sauvegarde de `/etc/ciphera` faite à la main la contient, à chiffrer.
 - **Pas de rotation.** Si elle est perdue (réinstallation du plan de contrôle) ou compromise, chaque nœud doit être **réenrôlé** : le révoquer, `sudo sh uninstall.sh --purge` sur le nœud, puis un nouveau jeton. En cas de compromission, en attendant : retirer `/etc/ciphera-nodeop/ops.pub` de chaque nœud (toute action y est alors refusée).
-- Illisible au démarrage (droits ouverts au groupe ou aux autres, autre propriétaire, lien symbolique) : le service démarre quand même, mais n'envoie aucune action (`409 ops_signer_unavailable`) et le panneau refuse de créer un jeton. Corriger (`chown ciphera /etc/ciphera/tls/ops-sign.key && chmod 600 /etc/ciphera/tls/ops-sign.key`) puis redémarrer.
+- Illisible au démarrage (droits ouverts au groupe ou aux autres, autre propriétaire, lien symbolique) : le service démarre quand même, mais n'envoie aucune action (`409 ops_signer_unavailable`), le panneau et `ciphera admin create-join-token` refusent de créer un jeton, et l'enrôlement répond `503 enroll_unavailable` sans consommer les jetons déjà créés. Corriger (`chown ciphera /etc/ciphera/tls/ops-sign.key && chmod 600 /etc/ciphera/tls/ops-sign.key`) puis redémarrer.
 
 ## 8. Révoquer un serveur
 
@@ -206,7 +224,14 @@ Propriétaire seulement : page du serveur › **Révoquer** (mot de passe et sec
 | `panneau injoignable : …` | TCP 8443 fermé (pare-feu, groupe de sécurité, NAT), mauvaise IP publique. | Ouvrir le TCP 8443 aux nœuds ; tester depuis le nœud `curl -k https://<IP>:8443/` (une réponse, même 404, suffit). |
 | `aucun certificat après 70 min …` | Le signataire root du plan de contrôle n'a pas signé (`ciphera-certsign.path` arrêté, registre `ca/enrolled` en refus). | `systemctl status ciphera-certsign.path` et `journalctl -u ciphera-certsign` sur le plan de contrôle, puis nouveau jeton. |
 | `ce serveur est déjà enrôlé (agent.crt existe)` | Une identité est déjà présente sur la machine. | Pour la réparer : relancer `install.sh` sans `--join`. Pour la rattacher de nouveau : révoquer, `uninstall.sh --purge`, nouveau jeton. |
-| Création du jeton refusée : `link_not_reachable`, `public_ip_unknown`, `public_ip_not_ipv4`, `link_family_mismatch`, `ops_signer_unavailable` | Voir § 1. | |
+| Création du jeton refusée : `link_not_reachable`, `public_ip_unknown`, `public_ip_not_ipv4`, `link_family_mismatch` | Voir § 1. | |
+| Création du jeton refusée (panneau ou `ciphera admin create-join-token`) : `ops_signer_unavailable` | Clé d'ordres illisible. | § 7. |
+| L'enrôlement attend sans fin, le panneau répond `503 enroll_unavailable` | Clé d'ordres illisible (journal du service : « cle de signature des ordres … indisponible »), ou lien des agents fermé. Le jeton n'est pas consommé. | § 7 ou § 1, puis relancer la même commande tant que la chaîne est valable. |
+| `ciphera-agent join : le panneau n'a pas rendu de clé de signature des ordres` | Panneau antérieur aux ordres signés. Rien n'est écrit sur le nœud. | Mettre le panneau à jour, puis un nouveau jeton. |
+| `ciphera-agent join : compte ciphera-agent introuvable` | `ciphera-agent join` lancé à la main avant l'installeur. La chaîne n'est pas utilisée. | Passer par `install.sh`, qui crée le compte. |
+| `ciphera-agent join : identité écrite dans /etc/ciphera-agent, mais …` | Le propriétaire de l'identité n'a pas pu être changé (lien symbolique posé dans le dossier). | `sudo sh uninstall.sh --purge`, puis un nouveau jeton. |
+| `--join-file : … refuse` | Fichier non ordinaire, lien, propriétaire autre que root, droits plus larges que 0600, plus de 4 Kio. Le fichier est laissé en place. | `chown root:root`, `chmod 600`, ou recréer le fichier comme ci-dessus (§ 2). |
+| `--join-prompt demande un terminal` | Pas de `/dev/tty` (lancement par un outil d'automatisation). | `--join-file`. |
 | Serveur ajouté mais jamais « en ligne » | UDP 7443 fermé entre le nœud et le plan de contrôle (l'enrôlement passe par le TCP 8443, le lien par l'UDP 7443) ; `::` avec `bindv6only = 1`. | Ouvrir l'UDP 7443 (et la redirection NAT) ; `journalctl -u ciphera-agent` sur le nœud. |
 | « Version du protocole incompatible … Mettez à jour Ciphera sur ce serveur » sous le serveur | Agent plus ancien que la version minimale, ou plus récent qu'un plan de contrôle d'avant la négociation. | Mettre à jour le plus ancien des deux, plan de contrôle d'abord (§ 3). |
 | `409 agent_outdated` | Agent en protocole 6 ou 7 : il ne lit pas les ordres signés. | `sudo ciphera-cli updater --version vX.Y.Z` sur le nœud (§ 3). |
@@ -216,7 +241,7 @@ Propriétaire seulement : page du serveur › **Révoquer** (mot de passe et sec
 | `409 ops_signer_unavailable` | Clé d'ordres illisible. | § 7. |
 | Action « échoué » : « Ordre refusé par l'assistant root : ordre expiré » ou « échéance de l'ordre trop lointaine (horloges décalées ?) » | Horloge du nœud décalée : un nœud **en retard de plus de 2 minutes** sur le plan de contrôle refuse les ordres (échéance trop lointaine), un nœud **en avance de plus de 10 minutes** les voit expirés. | Synchroniser l'heure (`timedatectl status`, `systemctl enable --now systemd-timesyncd` ou chrony) sur les deux machines. |
 | Action « échoué » : « signature invalide » ou « ordre destiné à un autre serveur » | `ops.pub` ou `server-id` du nœud ne correspondent pas à ce panneau (nœud enrôlé auprès d'une autre instance, plan de contrôle réinstallé). | Réenrôler le nœud (§ 7). |
-| Action « échoué » : « Nœud enrôlé sans clé de signature des ordres (/etc/ciphera-nodeop/ops.pub absent) » | Nœud enrôlé alors que le panneau n'avait pas de clé d'ordres. | Réenrôler le nœud. |
+| Action « échoué » : « Nœud enrôlé sans clé de signature des ordres (/etc/ciphera-nodeop/ops.pub absent) » | Nœud enrôlé par une version antérieure, alors que le panneau n'avait pas de clé d'ordres (impossible depuis : l'agent refuse une telle jonction). | Réenrôler le nœud. |
 | Action refusée : « … refusé par la politique de ce serveur » | Politique du nœud (§ 4). | Modifier `/etc/ciphera-nodeop/policy` en root sur le nœud, si c'est voulu. |
 | Action refusée : « Action réservée à un serveur distant (marqueur root /etc/ciphera-updater/role absent ou invalide) » | Marqueur de rôle absent (installation incomplète). | Relancer `install.sh` sans `--join` sur le nœud. |
 | Action « sans réponse » | Aucune issue en 35 min : panneau redémarré, nœud éteint, résultat perdu. | Vérifier l'état réel du nœud avant de relancer. |
