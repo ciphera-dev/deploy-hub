@@ -6100,6 +6100,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Activation : production sans aucun serveur (no_server), ou IP publique de son serveur distant inconnue (no_node_ip) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description IP publique du noeud inconnue */
             422: {
                 headers: {
@@ -6377,7 +6384,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Hote reserve au panneau, ou par lequel la requete joint le panneau (reserved_host) ; IP publique du serveur distant inconnue (no_node_ip) */
+            /** @description Hote reserve au panneau, ou par lequel la requete joint le panneau (reserved_host) ; IP publique du serveur distant inconnue (no_node_ip) ; environnement sans aucun serveur (no_server) */
             409: {
                 headers: {
                     [name: string]: unknown;

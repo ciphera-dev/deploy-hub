@@ -186,6 +186,7 @@ fn create_domain() {}
         (status = 200, description = "Domaines du projet", body = ProjectDomains),
         (status = 403, description = "Role insuffisant (developer et plus)"),
         (status = 404, description = "Projet introuvable"),
+        (status = 409, description = "Activation : production sans aucun serveur (no_server), ou IP publique de son serveur distant inconnue (no_node_ip)"),
         (status = 422, description = "IP publique du noeud inconnue"),
     )
 )]
@@ -232,7 +233,7 @@ fn delete_domain() {}
         (status = 200, description = "Resultat de la verification (A/AAAA vers les IP du serveur de l'environnement) ; DNS correct : en ligne, certificat demande", body = Domain),
         (status = 403, description = "Role insuffisant (developer et plus)"),
         (status = 404, description = "Domaine introuvable"),
-        (status = 409, description = "Hote reserve au panneau, ou par lequel la requete joint le panneau (reserved_host) ; IP publique du serveur distant inconnue (no_node_ip)"),
+        (status = 409, description = "Hote reserve au panneau, ou par lequel la requete joint le panneau (reserved_host) ; IP publique du serveur distant inconnue (no_node_ip) ; environnement sans aucun serveur (no_server)"),
         (status = 422, description = "Port interne manquant, ou IP du noeud inconnue"),
     )
 )]
