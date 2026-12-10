@@ -48,11 +48,12 @@ export async function fetchDeployHooks(projectId: string): Promise<DeployHook[]>
 /**
  * POST /api/projects/{id}/deploy-hooks (admin, mot de passe exige, plus le code du second
  * facteur si le compte en a un) : le secret n'est renvoye qu'ici, jamais stocke cote navigateur.
+ * Le hook deploie toujours `environment`, choisi ici (jamais par l'URL du hook).
  */
-export async function createDeployHook(projectId: string, name: string, password: string, expiresAt?: string, code?: string): Promise<{ ok: true; created: CreatedDeployHook } | Failure> {
+export async function createDeployHook(projectId: string, name: string, password: string, environment: string, expiresAt?: string, code?: string): Promise<{ ok: true; created: CreatedDeployHook } | Failure> {
   let result;
   try {
-    result = await api.POST("/api/projects/{id}/deploy-hooks", { params: { path: { id: projectId } }, body: { name, password, ...(expiresAt ? { expires_at: expiresAt } : {}), ...(code ? { code } : {}) } });
+    result = await api.POST("/api/projects/{id}/deploy-hooks", { params: { path: { id: projectId } }, body: { name, password, environment, ...(expiresAt ? { expires_at: expiresAt } : {}), ...(code ? { code } : {}) } });
   } catch {
     return { ok: false, message: "Serveur injoignable. Réessayez." };
   }

@@ -41,9 +41,9 @@ export function createDomain(projectId: string, body: NewDomain, environment = "
   return run(() => api.POST("/api/domains", { params: { query: { project: projectId, environment } }, body }), "Ajout impossible pour le moment. Réessayez.");
 }
 
-/** PATCH /api/domains?project= : domaine généré activé ou non, pour tous les environnements du projet. */
-export function setGeneratedDomain(projectId: string, enabled: boolean) {
-  return run(() => api.PATCH("/api/domains", { params: { query: { project: projectId } }, body: { generated_domain: enabled } }), "Modification impossible pour le moment. Réessayez.");
+/** PATCH /api/domains?project=&environment= : domaine généré activé ou non, pour cet environnement seulement. */
+export function setGeneratedDomain(projectId: string, enabled: boolean, environment = "production") {
+  return run(() => api.PATCH("/api/domains", { params: { query: { project: projectId, environment } }, body: { generated_domain: enabled } }), "Modification impossible pour le moment. Réessayez.");
 }
 
 /** PATCH /api/domains/{id} */

@@ -217,7 +217,7 @@ export const handlers: AnyHandler[] = [
   }),
   http.get("*/api/overview", ({ request }) => HttpResponse.json({ ...OVERVIEW, period: new URL(request.url).searchParams.get("period") === "7d" ? "7d" : "30d" })),
   http.get("*/api/domains", ({ request }) => HttpResponse.json(envParam(request, "environment") === "production" ? WEB_DOMAINS : { ...STAGING_DOMAINS, environment: envParam(request, "environment") })),
-  http.patch("*/api/domains", () => HttpResponse.json(WEB_DOMAINS)),
+  http.patch("*/api/domains", ({ request }) => HttpResponse.json(envParam(request, "environment") === "production" ? WEB_DOMAINS : { ...STAGING_DOMAINS, environment: envParam(request, "environment") })),
   http.post("*/api/domains", () => HttpResponse.json({ ...WEB_DOMAINS.domains[2]!, id: "00000000-0000-4000-8000-0000000000df", host: "new.example.com", path_prefix: "/", dns_status: "pending", dns_error: null }, { status: 201 })),
   http.post("*/api/domains/:id/verify", ({ params }) => HttpResponse.json(WEB_DOMAINS.domains.find((d) => d.id === params.id) ?? WEB_DOMAINS.domains[0])),
   http.post("*/api/domains/:id/renew", ({ params }) => HttpResponse.json({ ...(WEB_DOMAINS.domains.find((d) => d.id === params.id) ?? WEB_DOMAINS.domains[0]!), cert_status: "issuing" }, { status: 202 })),
@@ -349,7 +349,10 @@ export const handlers: AnyHandler[] = [
     return HttpResponse.json({ ...gitSettings(found.source.repository, found.source.branch), ...patch });
   }),
   http.get("*/api/projects/:id/deploy-hooks", () => HttpResponse.json(DEPLOY_HOOKS)),
-  http.post("*/api/projects/:id/deploy-hooks", async ({ request }) => HttpResponse.json(createdHook(((await request.json()) as { name: string }).name), { status: 201 })),
+  http.post("*/api/projects/:id/deploy-hooks", async ({ request }) => {
+    const body = (await request.json()) as { name: string; environment?: string };
+    return HttpResponse.json(createdHook(body.name, body.environment ?? "production"), { status: 201 });
+  }),
   http.delete("*/api/projects/:id/deploy-hooks/:hookId", () => new HttpResponse(null, { status: 204 })),
   http.post("*/api/projects/:id/restart", () => HttpResponse.json({ deployment_id: DEPLOYMENTS[0].id }, { status: 202 })),
   http.get("*/api/projects/:id/overview", ({ params, request }) => {

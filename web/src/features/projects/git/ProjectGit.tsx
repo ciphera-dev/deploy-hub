@@ -176,12 +176,14 @@ function GitForm({ project, saved }: { project: Project; saved: GitSettings }) {
   };
 
   const hookName = `Hook ${(hooks.data?.length ?? 0) + 1}`;
+  // Production d'abord : c'est le choix proposé par défaut.
+  const hookEnvironments = ["production", ...project.environments.map((e) => e.name).filter((n) => n !== "production")];
   /** Renvoie l'échec (affiché dans la modale), ou null si le hook est créé. */
-  const addHook = async (password: string, expiresAt: string, code?: string): Promise<{ message: string; code?: string } | null> => {
+  const addHook = async (password: string, expiresAt: string, environment: string, code?: string): Promise<{ message: string; code?: string } | null> => {
     if (busy.current) return null;
     busy.current = true;
     try {
-      const result = await createDeployHook(project.id, hookName, password, expiresAt, code);
+      const result = await createDeployHook(project.id, hookName, password, environment, expiresAt, code);
       if (!result.ok) return { message: result.message, code: result.code };
       setCreating(false);
       setCreated(result.created);
@@ -315,7 +317,7 @@ function GitForm({ project, saved }: { project: Project; saved: GitSettings }) {
         </div>
       </Section>
 
-      <Section title="Deploy hooks" desc="URL secrète qui déclenche un déploiement par simple POST, depuis une CI externe ou un CMS. Un deploy hook déploie toujours la production, quel que soit l'environnement choisi en haut de la page." last>
+      <Section title="Deploy hooks" desc="URL secrète qui déclenche un déploiement par simple POST, depuis une CI externe ou un CMS. Chaque hook déploie l'environnement choisi à sa création." last>
         {!isAdmin ? (
           <span style={lbl}>Réservé aux administrateurs.</span>
         ) : hooks.isError ? (
@@ -327,7 +329,7 @@ function GitForm({ project, saved }: { project: Project; saved: GitSettings }) {
                 <Icon name="Webhook" size={15} color="var(--text-muted)" />
                 <div style={{ display: "flex", flexDirection: "column", gap: 6, flex: 1, minWidth: 0 }}>
                   <span style={{ font: "500 13px/1 var(--font-sans)", color: "var(--text-strong)" }}>
-                    {h.name} <span style={{ ...lbl, fontWeight: 400 }}>· {saved.branch}</span>
+                    {h.name} <span style={{ ...lbl, fontWeight: 400 }}>· {h.environment}</span>
                   </span>
                   <span style={{ font: "400 11px/1 var(--font-mono)", color: "var(--text-subtle)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{panelUrl(h.path)}</span>
                   <span style={{ ...lbl, fontSize: 11 }}>{expiryLabel(h.expires_at)}</span>
@@ -359,7 +361,7 @@ function GitForm({ project, saved }: { project: Project; saved: GitSettings }) {
           </div>
         </div>
       )}
-      {creating && <NewHookModal name={hookName} onSubmit={addHook} onClose={() => setCreating(false)} />}
+      {creating && <NewHookModal name={hookName} environments={hookEnvironments} onSubmit={addHook} onClose={() => setCreating(false)} />}
       {created && (
         <TokenCreatedModal
           title="Deploy hook créé"

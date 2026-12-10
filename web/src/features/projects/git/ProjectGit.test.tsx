@@ -7,6 +7,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from "vitest";
 import { AppProviders, createAppQueryClient } from "@/app/providers";
 import { createAppRouter } from "@/app/router";
 import { setCsrfToken } from "@/lib/api/csrf";
+import { webProjectWithEnvironments } from "@/mocks/fixtures/environments";
 import { createdHook, DEPLOY_HOOKS, gitSettings } from "@/mocks/fixtures/git";
 import { GITHUB_DISCONNECTED } from "@/mocks/fixtures/github";
 import { PROJECT_SUMMARIES, projectDetail } from "@/mocks/fixtures/projects";
@@ -24,7 +25,8 @@ const server = setupServer(
   http.get("*/api/connectors/github", () => HttpResponse.json(GITHUB_DISCONNECTED)),
   http.get("*/api/projects/:id", ({ params }) => {
     const found = PROJECT_SUMMARIES.find((p) => p.id === params.id)!;
-    return HttpResponse.json(projectDetail(found));
+    // ciphera-web a plusieurs environnements : choix de celui d'un deploy hook.
+    return HttpResponse.json(found.id === WEB.id ? webProjectWithEnvironments() : projectDetail(found));
   }),
   http.get("*/api/projects/:id/git", ({ params }) =>
     params.id === IMAGE.id
@@ -71,8 +73,8 @@ it("réglages chargés ; un chemin surveillé ajouté n'envoie que ce champ, ave
   expect(screen.getByDisplayValue("main")).toBeInTheDocument();
   expect(screen.getByDisplayValue("./")).toBeInTheDocument();
   expect(screen.queryByText("Modifications non enregistrées")).not.toBeInTheDocument();
-  // Les deploy hooks visent la production, quel que soit l'environnement choisi (P11, m2).
-  expect(screen.getByText(/Un deploy hook déploie toujours la production/)).toBeInTheDocument();
+  // Chaque deploy hook vise l'environnement choisi à sa création (P13).
+  expect(screen.getByText(/Chaque hook déploie l'environnement choisi à sa création/)).toBeInTheDocument();
 
   fireEvent.change(watch, { target: { value: "docs/**" } });
   fireEvent.keyDown(watch, { key: "Enter" });
@@ -98,6 +100,7 @@ it("deploy hook créé : URL secrète montrée une seule fois, puis la liste san
   mount(`/projects/${WEB.id}/git`);
   const hooks = await screen.findByRole("region", { name: "Deploy hooks" }, { timeout: 5000 });
   expect(await within(hooks).findByText(/CI externe/)).toBeInTheDocument();
+  expect(within(hooks).getByText(/· production/)).toBeInTheDocument();
   expect(within(hooks).queryByText(/dh_/)).not.toBeInTheDocument();
 
   // L'URL de la liste ne porte aucun secret ; le hook expire.
@@ -105,14 +108,19 @@ it("deploy hook créé : URL secrète montrée une seule fois, puis la liste san
   expect(within(hooks).queryByText(/\?token=/)).not.toBeInTheDocument();
 
   within(hooks).getByRole("button", { name: "Créer un deploy hook" }).click();
-  // Création : mot de passe redemandé, expiration choisie (90 jours par défaut).
+  // Création : mot de passe redemandé, expiration choisie (90 jours par défaut),
+  // environnement déployé choisi (production par défaut).
   const prompt = await screen.findByRole("dialog", { name: "Créer un deploy hook" });
+  const target = within(prompt).getByLabelText("Environnement déployé");
+  expect(target).toHaveValue("production");
+  fireEvent.change(target, { target: { value: "staging" } });
   fireEvent.change(within(prompt).getByLabelText("Mot de passe du compte"), { target: { value: "correct horse battery staple" } });
   within(prompt).getByRole("button", { name: "Créer" }).click();
   const dialog = await screen.findByRole("dialog", { name: "Deploy hook créé" });
   expect(hookPosts).toHaveLength(1);
-  const posted = hookPosts[0] as { name: string; password: string; expires_at: string };
+  const posted = hookPosts[0] as { name: string; password: string; expires_at: string; environment: string };
   expect(posted.name).toBe("Hook 2");
+  expect(posted.environment).toBe("staging");
   expect(posted.password).toBe("correct horse battery staple");
   const days = (Date.parse(posted.expires_at) - Date.now()) / 86_400_000;
   expect(days).toBeGreaterThan(89.9);
