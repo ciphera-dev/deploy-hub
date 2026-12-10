@@ -198,10 +198,13 @@ async fn owner_creates_a_join_token_once_shown() {
     let body = r.json();
     let join = body["join"].as_str().unwrap();
     let command = body["command"].as_str().unwrap();
+    // La commande ne contient plus la chaine : l'installeur la demande sans
+    // echo (`--join-prompt`), la chaine reste a part dans `join`.
     assert_eq!(
         command,
-        format!("{CURL} https://get.ciphera.ch/install.sh | sudo sh -s -- --join {join}")
+        format!("{CURL} https://get.ciphera.ch/install.sh | sudo sh -s -- --join-prompt")
     );
+    assert!(!command.contains(join));
     let (url, pin, token) = parse_join_string(join).expect("chaine de jonction lisible");
     assert_eq!(url, format!("https://{PUBLIC_IP}:8443"));
     // Epingle : SHA-256 de la cle publique du certificat du panneau.

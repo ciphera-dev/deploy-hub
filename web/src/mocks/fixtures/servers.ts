@@ -123,7 +123,7 @@ export function createdJoinToken(now = Date.now(), id = JOIN_TOKEN_ID): CreatedJ
   return {
     id,
     join,
-    command: `curl --proto '=https' --tlsv1.2 -fsSL https://releases.example.com/install.sh | sudo sh -s -- --join ${join}`,
+    command: `curl --proto '=https' --tlsv1.2 -fsSL https://releases.example.com/install.sh | sudo sh -s -- --join-prompt`,
     expires_at: new Date(now + 3600_000).toISOString(),
   };
 }

@@ -149,6 +149,18 @@ it("un nouveau projet peut choisir son serveur", async () => {
   expect(posts[0].body).toMatchObject({ name: "web", server_id: NODE_ID });
 });
 
+it("aucun serveur disponible : création bloquée, avec la raison", async () => {
+  server.use(http.get("*/api/servers", () => HttpResponse.json(SERVERS.map((s) => ({ ...s, online: false, status: "offline" })))));
+  renderModal();
+  pickRepository();
+  await screen.findByRole("combobox", { name: "Serveur" });
+  expect(await screen.findByText(/Aucun serveur disponible/)).toBeInTheDocument();
+  // Laisser à la fenêtre le temps de finir sa détection : le bouton reste bloqué.
+  await new Promise((r) => setTimeout(r, 300));
+  expect(screen.getByRole("button", { name: "Créer le projet" })).toBeDisabled();
+  expect(posts).toHaveLength(0);
+});
+
 it("Dockerfile : envoie le chemin du Dockerfile", async () => {
   renderModal();
   pickRepository("ciphera/api");

@@ -46,7 +46,8 @@ it("affiche une ligne par projet avec statut, build et branche", async () => {
   renderList();
   for (const p of PROJECT_SUMMARIES) expect(await screen.findByText(p.name)).toBeInTheDocument();
   const web = within(rowOf("ciphera-web"));
-  expect(web.getByText("production · Railpack · main")).toBeInTheDocument();
+  // Tous les environnements du projet, production en tête.
+  expect(web.getByText("production, staging, qa · Railpack · main")).toBeInTheDocument();
   expect(web.getByText("En ligne")).toBeInTheDocument();
   expect(within(rowOf("billing-api")).getByText("Échec du build")).toBeInTheDocument();
   expect(within(rowOf("marketing-site")).getByText("Pas encore déployé")).toBeInTheDocument();
@@ -108,7 +109,7 @@ it("un onglet vide reste visible avec 0 et affiche « Aucun projet dans cette vu
   projects = PROJECT_SUMMARIES.filter((p) => p.status !== "stopped");
   renderList();
   await screen.findByText("ciphera-web");
-  const stopped = within(screen.getByRole("tablist")).getByRole("tab", { name: "Arrêtés, 0" });
+  const stopped = within(screen.getByRole("tablist", { name: "Filtrer les projets par état" })).getByRole("tab", { name: "Arrêtés, 0" });
   fireEvent.click(stopped);
   expect(screen.getByText("Aucun projet dans cette vue.")).toBeInTheDocument();
 });
@@ -179,4 +180,38 @@ it("liste vide : message, et l'import ouvre la modale", async () => {
   expect(await screen.findByText("Aucun projet pour l'instant.")).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Importer un dépôt" }));
   await waitFor(() => expect(screen.getByRole("button", { name: "Annuler" })).toBeInTheDocument());
+});
+
+it("onglets par environnement : Tous, Production, Staging puis les autres, avec compteurs", async () => {
+  const open = renderList();
+  await screen.findByText("ciphera-web");
+  const tabs = screen.getByRole("tablist", { name: "Filtrer les projets par environnement" });
+  const names = ["Tous, 12", "Production, 12", "Staging, 2", "qa, 1"];
+  expect(within(tabs).getAllByRole("tab")).toEqual(names.map((name) => within(tabs).getByRole("tab", { name })));
+  fireEvent.click(within(tabs).getByRole("tab", { name: /Staging/ }));
+  expect(shown()).toEqual(["auth-service", "ciphera-web"]);
+  const web = within(rowOf("ciphera-web"));
+  expect(web.getByText("staging · Railpack · main")).toBeInTheDocument();
+  // Le statut de la liste est celui de la production : dit tel quel hors production.
+  expect(web.getByText("État de la production")).toBeInTheDocument();
+  // Les onglets d'état comptent dans l'environnement choisi.
+  expect(within(screen.getByRole("tablist", { name: "Filtrer les projets par état" })).getByRole("tab", { name: "Tous, 2" })).toBeInTheDocument();
+  // « Gérer » ouvre le projet sur cet environnement.
+  fireEvent.click(web.getByRole("button", { name: "Gérer" }));
+  expect(open).toHaveBeenCalledWith(PROJECT_SUMMARIES[0]!.id, "staging");
+  fireEvent.click(within(tabs).getByRole("tab", { name: /^qa/ }));
+  expect(shown()).toEqual(["ciphera-web"]);
+  fireEvent.click(within(tabs).getByRole("tab", { name: /Production/ }));
+  expect(shown()).toHaveLength(12);
+  expect(within(rowOf("ciphera-web")).queryByText("État de la production")).toBeNull();
+  fireEvent.click(within(rowOf("ciphera-web")).getByRole("button", { name: "Gérer" }));
+  expect(open).toHaveBeenLastCalledWith(PROJECT_SUMMARIES[0]!.id, "production");
+});
+
+it("sans autre environnement que la production, pas d'onglets d'environnement", async () => {
+  projects = PROJECT_SUMMARIES.map((p) => ({ ...p, environments: ["production"] }));
+  renderList();
+  await screen.findByText("ciphera-web");
+  expect(screen.queryByRole("tablist", { name: "Filtrer les projets par environnement" })).toBeNull();
+  expect(within(rowOf("ciphera-web")).getByText("production · Railpack · main")).toBeInTheDocument();
 });

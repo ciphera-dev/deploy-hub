@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 
 import { Select, type SelectOption } from "@/design-system";
 import type { Project } from "@/features/projects/api";
@@ -23,6 +23,7 @@ export function EnvironmentSelect({ project }: { project: Project }) {
   const query = useEnvironments(project.id);
   const canCreate = useCanWriteProjects();
   const [creating, setCreating] = useState(false);
+  const noteId = useId();
   const views = query.data?.length ? query.data : null;
   const items: SelectOption[] = views
     ? views.map((e) => ({ value: e.name, hint: e.server?.name, badge: serverBadge(e) ?? undefined }))
@@ -30,7 +31,12 @@ export function EnvironmentSelect({ project }: { project: Project }) {
   if (canCreate) items.push({ value: NEW, label: "Nouvel environnement…", action: true });
   return (
     <>
-      <Select ariaLabel="Environnement" items={items} value={env} mono onChange={(v) => (v === NEW ? setCreating(true) : setEnv(v))} style={{ maxWidth: "100%" }} />
+      <Select ariaLabel="Environnement" ariaDescribedBy={query.data === null ? noteId : undefined} items={items} value={env} mono onChange={(v) => (v === NEW ? setCreating(true) : setEnv(v))} style={{ maxWidth: "100%" }} />
+      {query.data === null && (
+        <span id={noteId} className="env-unknown">
+          État des serveurs indisponible
+        </span>
+      )}
       {creating && (
         <NewEnvironmentModal
           project={project}

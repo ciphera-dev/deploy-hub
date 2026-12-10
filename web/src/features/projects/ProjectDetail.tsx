@@ -33,6 +33,8 @@ const TABS = ["Services", "Déploiements", "Logs", "Variables", "Domaines", "Git
 const ACTIVE: CSSProperties = { ...TAB_STYLE, borderBottom: "1px solid var(--gray-950)", color: "var(--text-strong)" };
 const IDLE: CSSProperties = { ...TAB_STYLE, borderBottom: "1px solid transparent", color: "var(--text-subtle)" };
 
+const UNKNOWN_ENV = "Environnement introuvable dans ce projet";
+
 export function ProjectTabs({ project, env = PRODUCTION }: { project: Project; env?: string }) {
   const search = envSearch(env);
   const services = project.services.filter((s) => s.environment === env).length;
@@ -141,10 +143,10 @@ export function ProjectDetail({ project, children }: { project: Project; childre
             <Button icon="ExternalLink" disabled title="Aucun domaine configuré">
               Visiter
             </Button>
-            <Button icon="RotateCcw" disabled={!actions.canDeploy || restarting} title={actions.canDeploy ? undefined : "Réservé aux rôles développeur et plus"} onClick={() => void restart()}>
+            <Button icon="RotateCcw" disabled={!current || !actions.canDeploy || restarting} title={!current ? UNKNOWN_ENV : actions.canDeploy ? undefined : "Réservé aux rôles développeur et plus"} onClick={() => void restart()}>
               Redémarrer
             </Button>
-            <Button variant="inverse" icon="Rocket" disabled={!actions.canRedeploy || actions.busy} title={actions.canDeploy ? actions.redeployHint : "Réservé aux rôles développeur et plus"} onClick={() => void actions.redeploy()}>
+            <Button variant="inverse" icon="Rocket" disabled={!current || !actions.canRedeploy || actions.busy} title={!current ? UNKNOWN_ENV : actions.canDeploy ? actions.redeployHint : "Réservé aux rôles développeur et plus"} onClick={() => void actions.redeploy()}>
               Redéployer
             </Button>
             {canDelete && (

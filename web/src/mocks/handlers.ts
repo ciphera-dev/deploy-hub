@@ -213,7 +213,8 @@ export const handlers: AnyHandler[] = [
   http.get("*/api/git/providers/github/compose-files", () => HttpResponse.json(COMPOSE_FILES)),
   http.get("*/api/git/providers/github/compose-services", ({ request }) => HttpResponse.json(composeServices(new URL(request.url).searchParams.get("path") ?? ""))),
   http.get("*/api/git/providers/github/compose-analysis", () => HttpResponse.json(REFERENCE_ANALYSIS)),
-  http.get("*/api/projects", () => HttpResponse.json(PROJECT_SUMMARIES)),
+  // Noms des environnements de la session (« Nouvel environnement » en ajoute).
+  http.get("*/api/projects", () => HttpResponse.json(PROJECT_SUMMARIES.map((p) => ({ ...p, environments: environmentsOf(p.id).map((e) => e.name) })))),
   http.get("*/api/projects/:id", ({ params }) => {
     const found = PROJECT_SUMMARIES.find((p) => p.id === params.id);
     return found ? HttpResponse.json(projectWithEnvironments(found)) : HttpResponse.json({ error: { code: "not_found", message: "Projet introuvable." } }, { status: 404 });

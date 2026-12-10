@@ -24,10 +24,10 @@ export async function fetchEnvironments(projectId: string): Promise<EnvironmentV
 
 /**
  * Environnements d'un projet. Le sélecteur n'est qu'un complément de la page : une lecture en
- * échec (hors session expirée) donne une liste vide, et l'en-tête se rabat sur les noms portés
- * par le projet au lieu de remplacer la page par un écran d'erreur.
+ * échec (hors session expirée) donne `null`, et l'en-tête se rabat sur les noms portés par le
+ * projet (en le disant) au lieu de remplacer la page par un écran d'erreur.
  */
-export function useEnvironments(projectId: string): UseQueryResult<EnvironmentView[]> {
+export function useEnvironments(projectId: string): UseQueryResult<EnvironmentView[] | null> {
   return useQuery({
     queryKey: environmentsQueryKey(projectId),
     queryFn: async () => {
@@ -35,7 +35,7 @@ export function useEnvironments(projectId: string): UseQueryResult<EnvironmentVi
         return await fetchEnvironments(projectId);
       } catch (e) {
         if (e instanceof ApiError && e.status === 401) throw e;
-        return [];
+        return null;
       }
     },
   });

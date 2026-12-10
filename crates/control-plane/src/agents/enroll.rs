@@ -144,16 +144,18 @@ pub fn installer_origin_ok(origin: &str) -> bool {
 /// Commande a lancer sur le serveur a ajouter : HTTPS seulement, y compris
 /// apres redirection (`--proto '=https'`), TLS 1.2 au moins. L'origine de
 /// l'operateur n'est reprise que si [`installer_origin_ok`] ; sinon
-/// l'origine par defaut. Contient le jeton : effacee a la liberation.
-pub fn install_command(release_base_url: &str, join: &str) -> Zeroizing<String> {
+/// l'origine par defaut. Ne contient pas la chaine de jonction :
+/// l'installeur la demande sans echo (`--join-prompt`), elle est donnee a
+/// part (jamais dans la liste des processus ni l'historique du shell).
+pub fn install_command(release_base_url: &str) -> String {
     let origin = if installer_origin_ok(release_base_url) {
         release_base_url
     } else {
         DEFAULT_INSTALLER_ORIGIN
     };
-    Zeroizing::new(format!(
-        "curl --proto '=https' --tlsv1.2 -fsSL {origin}/install.sh | sudo sh -s -- --join {join}"
-    ))
+    format!(
+        "curl --proto '=https' --tlsv1.2 -fsSL {origin}/install.sh | sudo sh -s -- --join-prompt"
+    )
 }
 
 /// Nom de serveur refuse.
@@ -1310,12 +1312,12 @@ mod tests {
             "https://10.0.0.5",
         ] {
             assert_eq!(
-                *install_command(origin, "cj1_x"),
-                format!("{CURL} {origin}/install.sh | sudo sh -s -- --join cj1_x")
+                install_command(origin),
+                format!("{CURL} {origin}/install.sh | sudo sh -s -- --join-prompt")
             );
         }
         let fallback =
-            format!("{CURL} https://get.ciphera.ch/install.sh | sudo sh -s -- --join cj1_x");
+            format!("{CURL} https://get.ciphera.ch/install.sh | sudo sh -s -- --join-prompt");
         for hostile in [
             "http://127.0.0.1:9",
             "https://",
@@ -1342,7 +1344,7 @@ mod tests {
             " https://a.example",
         ] {
             assert!(!installer_origin_ok(hostile), "{hostile:?}");
-            assert_eq!(*install_command(hostile, "cj1_x"), fallback, "{hostile:?}");
+            assert_eq!(install_command(hostile), fallback, "{hostile:?}");
         }
         assert!(installer_origin_ok(DEFAULT_INSTALLER_ORIGIN));
     }

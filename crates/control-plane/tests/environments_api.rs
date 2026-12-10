@@ -322,6 +322,46 @@ async fn viewer_lists_but_cannot_create() {
 }
 
 #[tokio::test]
+async fn project_list_names_every_environment() {
+    let (state, _pg) = common::state().await;
+    let dev = login(&state, "developer").await;
+    let web = git_project(&state, &dev, "web").await;
+    let api = git_project(&state, &dev, "api").await;
+    let remote = add_server(&state, "noeud-1", None).await;
+    for (name, branch) in [("staging", "develop"), ("qa", "release")] {
+        let r = send(
+            &state,
+            &dev,
+            "POST",
+            &format!("/api/projects/{web}/environments"),
+            Some(json!({ "name": name, "server_id": remote, "branch": branch })),
+        )
+        .await;
+        assert_eq!(r.status, 201, "{}", r.raw);
+    }
+
+    let r = send(&state, &dev, "GET", "/api/projects", None).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let list = r.json();
+    let of = |id: &str| {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == id)
+            .cloned()
+            .unwrap()
+    };
+    // Tous les environnements, production en tete (ordre de creation) ;
+    // `environment` garde son sens (le premier, production).
+    assert_eq!(
+        of(&web)["environments"],
+        json!(["production", "staging", "qa"])
+    );
+    assert_eq!(of(&web)["environment"], "production");
+    assert_eq!(of(&api)["environments"], json!(["production"]));
+}
+
+#[tokio::test]
 async fn developer_cannot_copy_secrets() {
     let (state, _pg) = common::state().await;
     let dev = login(&state, "developer").await;

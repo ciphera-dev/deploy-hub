@@ -994,7 +994,7 @@ async fn create(
         &pin,
         &token,
     ));
-    let command = enroll::install_command(&state.cfg.release_base_url, &join);
+    let command = Zeroizing::new(enroll::install_command(&state.cfg.release_base_url));
     // Chaine et commande restent en `Zeroizing` jusqu'a la serialisation
     // (le corps serialise, lui, n'est pas efface).
     let mut res = (

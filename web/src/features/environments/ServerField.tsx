@@ -70,6 +70,11 @@ export function ServerField({ servers, value, onChange, style }: { servers: Serv
         onChange={onChange}
         style={{ width: "100%", height: 36 }}
       />
+      {unavailable.length === servers.length && (
+        <span role="alert" style={{ ...note, color: "var(--text-body)" }}>
+          Aucun serveur disponible : attendez qu'un serveur soit en ligne, ou ajoutez-en un depuis la page Serveurs.
+        </span>
+      )}
       {unavailable.length > 0 && (
         <ul id={id + "-note"} style={note}>
           {unavailable.map(([s, reason]) => (

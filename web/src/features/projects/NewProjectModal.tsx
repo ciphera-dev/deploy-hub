@@ -150,6 +150,8 @@ export function NewProjectModal({ onClose, onOpen, onCreated, onOpenDeployment }
   const serverList = servers.data ?? null;
   const [serverId, setServerId] = useState("");
   const effServer = serverId || defaultServer(serverList);
+  // Liste lue mais aucun serveur utilisable : ne pas laisser le serveur en choisir un en silence.
+  const noServer = !!serverList && !effServer;
   const [created, setCreated] = useState<Project | null>(null);
   const [first, setFirst] = useState<Deployment | null>(null);
   const [launchError, setLaunchError] = useState<string | null>(null);
@@ -280,7 +282,7 @@ export function NewProjectModal({ onClose, onOpen, onCreated, onOpenDeployment }
         <Button onClick={() => setStep(0)} icon="ArrowLeft">
           Retour
         </Button>
-        <Button variant="inverse" icon="Rocket" disabled={pending || !name.trim() || blocked} onClick={() => void submit()}>
+        <Button variant="inverse" icon="Rocket" disabled={pending || !name.trim() || blocked || noServer} onClick={() => void submit()}>
           Créer le projet
         </Button>
       </>

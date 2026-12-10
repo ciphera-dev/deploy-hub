@@ -228,6 +228,9 @@ pub struct ProjectSummary {
     pub name: String,
     /// Environnement affiche (`production` en v0.1).
     pub environment: String,
+    /// Noms de tous les environnements du projet, par ordre de creation
+    /// (production en tete).
+    pub environments: Vec<String>,
     pub status: ProjectStatus,
     /// Echec du dernier deploiement termine (absent sinon).
     pub last_failure: Option<LastFailure>,

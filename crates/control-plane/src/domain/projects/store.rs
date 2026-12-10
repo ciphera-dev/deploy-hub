@@ -155,6 +155,8 @@ struct Row {
     repository: Option<String>,
     branch: Option<String>,
     environment: Option<String>,
+    /// Noms des environnements, par ordre de creation.
+    environments: Vec<String>,
     services: i64,
     /// Un deploiement reussi de la production sert.
     serving: bool,
@@ -179,7 +181,7 @@ fn select() -> String {
     format!(
         "SELECT p.id, p.name, p.source_kind, p.image_ref, p.build_kind, p.build_path, p.build_service, \
                 g.repository, g.branch, \
-                (SELECT e.name FROM environments e WHERE e.project_id = p.id ORDER BY e.created_at, e.name LIMIT 1) AS environment, \
+                (SELECT e.name FROM environments e WHERE e.project_id = p.id ORDER BY e.created_at, e.name LIMIT 1) AS environment,                 ARRAY(SELECT e.name FROM environments e WHERE e.project_id = p.id ORDER BY e.created_at, e.name) AS environments, \
                 (SELECT count(*) FROM services s JOIN environments e ON e.id = s.environment_id WHERE e.project_id = p.id) AS services, \
                 prod.id IS NOT NULL AS serving, \
                 EXISTS (SELECT 1 FROM deployments d JOIN environments e ON e.id = d.environment_id \
@@ -377,6 +379,7 @@ pub async fn list(
                 id: r.id.to_string(),
                 name: r.name.clone(),
                 environment: r.environment.clone().unwrap_or_else(|| PRODUCTION.into()),
+                environments: r.environments.clone(),
                 status: r.status(agents),
                 last_failure: r.last_failure(),
                 source: r.source()?,

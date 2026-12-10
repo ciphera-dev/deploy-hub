@@ -2801,11 +2801,14 @@ export interface components {
             url_path: string;
         };
         /**
-         * @description Reponse de la creation : la commande et la chaine de jonction (qui
-         *     contiennent le jeton) ne sont montrees qu'ici, une seule fois.
+         * @description Reponse de la creation : la chaine de jonction (qui contient le jeton)
+         *     n'est montree qu'ici, une seule fois, a cote de la commande.
          */
         CreatedJoinToken: {
-            /** @description Commande a lancer en root sur le serveur a ajouter. */
+            /**
+             * @description Commande a lancer en root sur le serveur a ajouter. Sans le jeton :
+             *     `install.sh --join-prompt` demande la chaine `join` sur le terminal.
+             */
             command: string;
             /** @description RFC 3339 ; au-dela, le jeton est refuse. */
             expires_at: string;
@@ -4136,6 +4139,11 @@ export interface components {
             created_at: string;
             /** @description Environnement affiche (`production` en v0.1). */
             environment: string;
+            /**
+             * @description Noms de tous les environnements du projet, par ordre de creation
+             *     (production en tete).
+             */
+            environments: string[];
             id: string;
             last_failure?: components["schemas"]["LastFailure"] | null;
             name: string;

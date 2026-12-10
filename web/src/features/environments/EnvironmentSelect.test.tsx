@@ -7,6 +7,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vite
 import { AppProviders, createAppQueryClient } from "@/app/providers";
 import { createAppRouter } from "@/app/router";
 import { setCsrfToken } from "@/lib/api/csrf";
+import { queuedDeployment } from "@/mocks/fixtures/deployments";
 import { WEB_DOMAINS } from "@/mocks/fixtures/domains";
 import { STAGING_DOMAINS, WEB_ENVIRONMENTS, webProjectWithEnvironments } from "@/mocks/fixtures/environments";
 import { emptyOverview, WEB_SERVICES } from "@/mocks/fixtures/overview";
@@ -152,4 +153,78 @@ it("l'onglet Journaux suit l'environnement choisi", async () => {
   await waitFor(() => expect(seen.services).toContain("staging"));
   await waitFor(() => expect(FakeSocket.urls.some((u) => new URL(u).searchParams.get("service") === STAGING_SERVICE.id)).toBe(true));
   expect(FakeSocket.urls.some((u) => new URL(u).searchParams.get("service") === WEB_SERVICES[0]!.id)).toBe(false);
+});
+
+it("Redémarrer et Redéployer visent l'environnement choisi, garde « déjà en cours » comprise", async () => {
+  const posts: { path: string; env: string | null }[] = [];
+  const active: { status: string | null; environment: string | null }[] = [];
+  server.use(
+    http.get("*/api/deployments", ({ request }) => {
+      const q = new URL(request.url).searchParams;
+      if (q.get("status")) active.push({ status: q.get("status"), environment: q.get("environment") });
+      return HttpResponse.json([]);
+    }),
+    http.post("*/api/projects/:id/restart", ({ request }) => {
+      const url = new URL(request.url);
+      posts.push({ path: url.pathname, env: url.searchParams.get("env") });
+      return HttpResponse.json({ deployment_id: "d1" }, { status: 202 });
+    }),
+    http.post("*/api/projects/:id/redeploy", ({ request, params }) => {
+      const url = new URL(request.url);
+      posts.push({ path: url.pathname, env: url.searchParams.get("env") });
+      return HttpResponse.json({ ...queuedDeployment(String(params.id)), environment: "staging" }, { status: 201 });
+    }),
+  );
+  mount(`/projects/${WEB.id}?env=staging`);
+  await screen.findByRole("heading", { name: "ciphera-web" }, { timeout: 5000 });
+  const restart = screen.getByRole("button", { name: "Redémarrer" });
+  await waitFor(() => expect(restart).toBeEnabled());
+  fireEvent.click(restart);
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0]).toEqual({ path: `/api/projects/${WEB.id}/restart`, env: "staging" });
+  const redeploy = screen.getByRole("button", { name: "Redéployer" });
+  await waitFor(() => expect(redeploy).toBeEnabled());
+  fireEvent.click(redeploy);
+  await waitFor(() => expect(posts).toHaveLength(2));
+  expect(posts[1]).toEqual({ path: `/api/projects/${WEB.id}/redeploy`, env: "staging" });
+  // La garde a interrogé le serveur pour staging, et seulement pour staging.
+  expect(active.length).toBeGreaterThan(0);
+  expect(active.every((a) => a.environment === "staging")).toBe(true);
+});
+
+it("sans ?env=, Redéployer vise la production", async () => {
+  const posts: (string | null)[] = [];
+  server.use(
+    http.post("*/api/projects/:id/redeploy", ({ request, params }) => {
+      posts.push(new URL(request.url).searchParams.get("env"));
+      return HttpResponse.json(queuedDeployment(String(params.id)), { status: 201 });
+    }),
+  );
+  mount(`/projects/${WEB.id}`);
+  await screen.findByRole("heading", { name: "ciphera-web" }, { timeout: 5000 });
+  const redeploy = screen.getByRole("button", { name: "Redéployer" });
+  await waitFor(() => expect(redeploy).toBeEnabled());
+  fireEvent.click(redeploy);
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0]).toBe("production");
+});
+
+it("environnement inconnu : alerte, et Redémarrer comme Redéployer désactivés", async () => {
+  mount(`/projects/${WEB.id}?env=ancien`);
+  expect(await screen.findByText("Environnement « ancien » introuvable dans ce projet.", {}, { timeout: 5000 })).toBeInTheDocument();
+  // Laisser le temps aux droits de se charger : les boutons restent désactivés.
+  await waitFor(() => expect(seen.deployments?.length ?? 0).toBeGreaterThan(0));
+  expect(screen.getByRole("button", { name: "Redémarrer" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Redéployer" })).toBeDisabled();
+});
+
+it("lecture des environnements en échec : noms du projet gardés, et l'échec est dit", async () => {
+  server.use(http.get("*/api/projects/:id/environments", () => HttpResponse.json({ error: { code: "internal", message: "x" } }, { status: 500 })));
+  mount(`/projects/${WEB.id}`);
+  await screen.findByRole("heading", { name: "ciphera-web" }, { timeout: 5000 });
+  expect(await screen.findByText("État des serveurs indisponible")).toBeInTheDocument();
+  expect(selector()).toHaveAccessibleDescription("État des serveurs indisponible");
+  fireEvent.keyDown(selector(), { key: "Enter" });
+  const list = await screen.findByRole("listbox");
+  expect(within(list).getByRole("option", { name: /^staging/ })).toBeInTheDocument();
 });

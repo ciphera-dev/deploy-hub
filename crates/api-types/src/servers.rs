@@ -318,13 +318,14 @@ impl fmt::Debug for NewJoinToken {
     }
 }
 
-/// Reponse de la creation : la commande et la chaine de jonction (qui
-/// contiennent le jeton) ne sont montrees qu'ici, une seule fois.
+/// Reponse de la creation : la chaine de jonction (qui contient le jeton)
+/// n'est montree qu'ici, une seule fois, a cote de la commande.
 #[derive(Serialize, ToSchema)]
 pub struct CreatedJoinToken {
     /// Identifiant du jeton (suivi de l'etat, jamais le jeton).
     pub id: String,
-    /// Commande a lancer en root sur le serveur a ajouter.
+    /// Commande a lancer en root sur le serveur a ajouter. Sans le jeton :
+    /// `install.sh --join-prompt` demande la chaine `join` sur le terminal.
     #[schema(value_type = String)]
     pub command: Zeroizing<String>,
     /// Chaine de jonction `cj1_…` : URL directe du panneau (IPv4), empreinte

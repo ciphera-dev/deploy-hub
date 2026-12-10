@@ -72,13 +72,13 @@ Quand un domaine du panneau est confirmé, l'accès direct `https://<IP>:8443` s
 Seul le **propriétaire** crée un jeton, avec son mot de passe (et son second facteur s'il en a un).
 
 1. Panneau › **Serveurs** › **Ajouter un serveur** : nom (1 à 64 caractères parmi lettres, chiffres, `-`, `_`, `.`, commençant par une lettre ou un chiffre ; `local` est réservé ; unique parmi les serveurs non révoqués et les jetons en attente), puis confirmation.
-2. Le panneau affiche une seule fois la commande à lancer **en root** sur le nouveau serveur, valable **1 heure**, à usage unique :
+2. Le panneau affiche une seule fois, chacune avec son bouton de copie, la commande à lancer **en root** sur le nouveau serveur et la chaîne de jonction `cj1_…`, valable **1 heure**, à usage unique :
 
    ```sh
-   curl --proto '=https' --tlsv1.2 -fsSL https://get.ciphera.ch/install.sh | sudo sh -s -- --join cj1_…
+   curl --proto '=https' --tlsv1.2 -fsSL https://get.ciphera.ch/install.sh | sudo sh -s -- --join-prompt
    ```
 
-   Cette commande passe la chaîne en argument (`--join`) : préférer la saisie sans écho décrite plus bas (« La chaîne de jonction pendant l'installation »).
+   La commande ne contient pas la chaîne : l'installeur la demande sans écho (`--join-prompt`, voir plus bas « La chaîne de jonction pendant l'installation ») ; coller alors la chaîne affichée à part. Dans la réponse de `POST /api/servers/join-tokens`, `command` est cette commande et `join` la chaîne.
 
    Sans navigateur : `sudo ciphera admin create-join-token --name <nom>` sur le plan de contrôle imprime la chaîne `cj1_…` (même jeton, mêmes contrôles, audit `server.join_token.create.cli`). Comme le panneau, elle refuse si la clé de signature des ordres (`/etc/ciphera/tls/ops-sign.key`) est absente ou illisible (`ops_signer_unavailable`, § 7).
 3. La fenêtre suit l'enrôlement (sondage toutes les 2 s) : « en attente », « le serveur se connecte… », puis « serveur ajouté ». Au bout d'une heure sans contact : « jeton expiré », en créer un autre.
@@ -113,7 +113,7 @@ La chaîne vaut l'ajout d'un serveur à l'instance tant qu'elle n'a pas servi (u
   sudo sh -c 'cat >/root/ciphera-join'   # coller la chaîne, Entrée, puis Ctrl-D
   curl --proto '=https' --tlsv1.2 -fsSL https://get.ciphera.ch/install.sh | sudo sh -s -- --join-file /root/ciphera-join
   ```
-- **`--join <chaîne>`** (déconseillé, gardé pour la commande affichée par le panneau) : la chaîne figure dans la ligne de commande de `sh` pendant l'installation, donc dans la liste des processus (`ps`) et le journal de `sudo`, et dans l'historique du shell. L'installeur le rappelle par un avertissement. Avec bash, précéder la commande d'une espace (et `HISTCONTROL=ignorespace`).
+- **`--join <chaîne>`** (déconseillé, gardé pour les scripts existants) : la chaîne figure dans la ligne de commande de `sh` pendant l'installation, donc dans la liste des processus (`ps`) et le journal de `sudo`, et dans l'historique du shell. L'installeur le rappelle par un avertissement. Avec bash, précéder la commande d'une espace (et `HISTCONTROL=ignorespace`).
 
 Une seule de ces trois options à la fois. La forme `--join=cj1_…` (option et valeur collées) est refusée, sans répéter la valeur. Quelle que soit l'option, la chaîne n'apparaît jamais dans une trace `sh -x` : l'installeur coupe la trace dès qu'une option commence par `--join`. Ensuite, elle passe à `ciphera-agent join` par un fichier 0600 d'un dossier root sous `/run`, effacé aussitôt.
 

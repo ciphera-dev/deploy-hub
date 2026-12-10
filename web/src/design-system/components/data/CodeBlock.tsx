@@ -14,17 +14,19 @@ export interface CodeBlockProps {
   /** ou lignes structurees */
   lines?: CodeBlockLine[];
   copy?: boolean;
+  /** nom du bouton de copie (« Copier » par defaut) ; a preciser quand plusieurs blocs se suivent */
+  copyLabel?: string;
   maxHeight?: number | string;
   style?: CSSProperties;
 }
 
 const col = { info: "var(--text-body)", muted: "var(--text-faint)", ok: "var(--text-positive)", error: "var(--text-negative)", cmd: "var(--text-strong)" };
 
-export function CodeBlock({ code = "", lines, copy = true, maxHeight, style }: CodeBlockProps) {
+export function CodeBlock({ code = "", lines, copy = true, copyLabel, maxHeight, style }: CodeBlockProps) {
   const L: CodeBlockLine[] = lines ?? String(code).split("\n").map((t) => ({ text: t }));
   return (
     <div style={{ position: "relative", borderRadius: "var(--radius-lg)", background: "var(--gray-0)", border: "1px solid var(--border-default)", ...style }}>
-      {copy && <CopyButton size={26} value={L.map((l) => l.text).join("\n")} style={{ position: "absolute", top: 8, right: 8 }} />}
+      {copy && <CopyButton size={26} label={copyLabel} value={L.map((l) => l.text).join("\n")} style={{ position: "absolute", top: 8, right: 8 }} />}
       <pre style={{ margin: 0, padding: "14px 44px 14px 14px", overflow: "auto", maxHeight, font: "400 12px/1.7 var(--font-mono)" }}>
         {L.map((l, i) => (
           <div key={i} style={{ display: "flex", gap: 14, color: col[l.tone ?? "info"] }}>

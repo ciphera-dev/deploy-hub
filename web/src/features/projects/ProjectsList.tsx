@@ -17,9 +17,12 @@ import "./projects.css";
 // Pages2.jsx#ProjectsListV2. Differences avec la maquette, faute de donnees en
 // v0.1 : pas de colonne Domaine (aucun domaine tant que les domaines ne sont
 // pas branches), « Mis à jour » a la place de « Déployé », pas de serveur ;
-// onglets Preview et Staging retires (un seul environnement : production,
-// affiche dans la ligne et non comme filtre) ; onglets d'apres l'etat reel
-// (R63) ; actions de menu sans endpoint desactivees.
+// onglets d'environnement (Projects.jsx:90 : Tous, Production, Staging puis
+// les autres noms, sans Preview fixe) montres seulement quand un projet a
+// plus que la production ; onglets d'apres l'etat reel (R63) ; actions de
+// menu sans endpoint desactivees. Le statut d'une ligne reste celui de la
+// production (`ProjectSummary.status`) : dit tel quel sous un autre
+// environnement.
 
 const lbl: CSSProperties = { font: "400 12px/1 var(--font-sans)", color: "var(--text-subtle)" };
 const hair = "1px solid var(--border-subtle)";
@@ -39,20 +42,35 @@ const ST_ICON = {
 } as const;
 
 type Filter = "all" | ProjectCategory;
+
+/** Environnements de la liste : production, staging, puis les autres par ordre alphabetique. */
+function environmentTabs(all: ProjectSummary[]): string[] {
+  const rank = (n: string) => (n === "production" ? 0 : n === "staging" ? 1 : 2);
+  const names = new Set(all.flatMap((p) => (p.environments.length ? p.environments : [p.environment])));
+  return [...names].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+}
+const ENV_LABEL: Record<string, string> = { production: "Production", staging: "Staging" };
 type SortKey = "name" | "status" | "updated_at";
 
-export function ProjectsList({ open, openDeployment }: { open: (id: string) => void; openDeployment?: (id: string) => void }) {
+export function ProjectsList({ open, openDeployment }: { open: (id: string, env?: string) => void; openDeployment?: (id: string) => void }) {
   const queryClient = useQueryClient();
   // Relue tant qu'un deploiement est en cours : l'echec (ou la mise en ligne)
   // apparait sans recharger la page. Une relecture en echec garde la liste affichee.
   const projects = useQuery({ queryKey: PROJECTS_QUERY_KEY, queryFn: fetchProjects, meta: KEEP_PAGE_ON_REFETCH_ERROR, refetchInterval: (q) => (q.state.data?.some((p) => p.status === "building") ? POLL_MS : false) });
   const [tab, setTab] = useState<Filter>("all");
+  const [envTab, setEnvTab] = useState<string>("all");
   const [expanded, setExpanded] = useState<string | null>(null);
   const [hover, setHover] = useState<string | null>(null);
   const [sort, setSort] = useState<[SortKey, 1 | -1]>(["name", 1]);
   const [creating, setCreating] = useState(false);
 
-  const all = projects.data ?? [];
+  const every = projects.data ?? [];
+  const envNames = environmentTabs(every);
+  // Filtre par environnement seulement quand il y a autre chose que la production.
+  const byEnv = envNames.length > 1;
+  const env = byEnv && envNames.includes(envTab) ? envTab : null;
+  const envsOf = (p: ProjectSummary) => (p.environments.length ? p.environments : [p.environment]);
+  const all = env ? every.filter((p) => envsOf(p).includes(env)) : every;
   const inTab = (f: Filter) => (p: ProjectSummary) => f === "all" || CATEGORY_OF[p.status] === f;
   const key = (p: ProjectSummary) => (sort[0] === "status" ? p.status : p[sort[0]]);
   const rows = all.filter(inTab(tab)).sort((x, y) => (key(x) > key(y) ? 1 : -1) * sort[1]);
@@ -95,6 +113,18 @@ export function ProjectsList({ open, openDeployment }: { open: (id: string) => v
         </div>
       </div>
 
+      {byEnv && (
+        <div className="proj-tabs">
+          <Tabs
+            label="Filtrer les projets par environnement"
+            tabs={[{ value: "all", label: "Tous", count: every.length }, ...envNames.map((n) => ({ value: n, label: ENV_LABEL[n] ?? n, count: every.filter((p) => envsOf(p).includes(n)).length }))]}
+            value={env ?? "all"}
+            onChange={setEnvTab}
+            style={{ minWidth: "max-content" }}
+          />
+        </div>
+      )}
+
       <div className="proj-tabs">
         <Tabs
           label="Filtrer les projets par état"
@@ -121,7 +151,7 @@ export function ProjectsList({ open, openDeployment }: { open: (id: string) => v
           const hovered = hover === x.id;
           const [stIcon, stColor] = ST_ICON[x.status];
           const branch = branchOf(x.source);
-          const detail = [x.environment, buildLabel(x.build), branch].filter(Boolean).join(" · ");
+          const detail = [env ?? envsOf(x).join(", "), buildLabel(x.build), branch].filter(Boolean).join(" · ");
           const behind = failedBehindOnline(x);
           const git = x.source.type === "git" ? x.source : null;
           return (
@@ -147,6 +177,7 @@ export function ProjectsList({ open, openDeployment }: { open: (id: string) => v
                   <Icon name={stIcon} size={16} color={stColor} />
                   <span style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
                     <span style={{ font: "400 13px/1.2 var(--font-sans)", color: "var(--text-body)" }}>{statusLabel(x)}</span>
+                    {env && env !== "production" && <span style={{ font: "400 11px/1.2 var(--font-sans)", color: "var(--text-faint)" }}>État de la production</span>}
                     {behind && (
                       <span data-hint="last-failure" style={{ display: "flex", alignItems: "center", gap: 4, font: "400 11px/1.2 var(--font-sans)", color: "#f87171" }}>
                         <Icon name="TriangleExclamationPoint" size={11} color="#f87171" />
@@ -159,7 +190,7 @@ export function ProjectsList({ open, openDeployment }: { open: (id: string) => v
                   <span style={{ display: "inline-flex", alignItems: "center", height: 22, padding: "0 8px", borderRadius: 6, background: "var(--surface-selected)", font: "500 12px/1 var(--font-mono)", color: "var(--text-body)" }}>{timeAgo(x.updated_at)}</span>
                 </span>
                 <div className="proj-col-actions" style={{ display: "flex", gap: 6, justifyContent: "flex-end", position: "relative" }} onClick={(e) => e.stopPropagation()}>
-                  <Button size="sm" onClick={() => open(x.id)}>
+                  <Button size="sm" onClick={() => (env ? open(x.id, env) : open(x.id))}>
                     Gérer
                   </Button>
                   <Menu
@@ -198,7 +229,7 @@ export function ProjectsList({ open, openDeployment }: { open: (id: string) => v
                     {(
                       [
                         [x.source.type === "git" ? "Dépôt" : "Image", sourceLabel(x.source)],
-                        ["Environnement", x.environment],
+                        [envsOf(x).length > 1 ? "Environnements" : "Environnement", envsOf(x).join(", ")],
                         ["Services", String(x.services)],
                         ["Branche", branch ?? "—"],
                       ] as const
