@@ -35,6 +35,7 @@ use uuid::Uuid;
 
 pub use dns::{DnsResolver, SystemResolver};
 
+use crate::domain::environments::SUCCEEDED_ON_TARGET;
 use crate::domain::projects::store::PRODUCTION;
 use crate::state::AppState;
 
@@ -75,6 +76,8 @@ pub enum DomainError {
     /// IP publique du serveur distant de l'environnement inconnue (409
     /// `no_node_ip`, [`NO_SERVER_IP`]).
     NoServerIp,
+    /// Environnement sans aucun serveur (409 `no_server`, [`NO_SERVER`]).
+    NoServer,
     /// Hote deja utilise sur l'instance (409).
     HostTaken,
     /// Hote du panneau (409).
@@ -95,6 +98,10 @@ pub type Result<T> = std::result::Result<T, DomainError>;
 
 /// IP publique inconnue d'un serveur distant.
 pub const NO_SERVER_IP: &str = "IP publique du serveur inconnue : renseignez-la dans Serveurs";
+
+/// Environnement sans aucun serveur (aucun serveur local enregistre).
+pub const NO_SERVER: &str =
+    "Aucun serveur pour cet environnement : enregistrez un serveur dans Serveurs.";
 
 /// IP publique inconnue du noeud du plan de controle.
 pub const NO_NODE_IP: &str = "IP publique du nœud inconnue : définissez CIPHERA_PUBLIC_IP.";
@@ -149,14 +156,25 @@ pub fn valid_healthcheck_path(p: &str) -> bool {
 }
 
 /// Domaine genere d'un environnement : `<projet>.<ip>.sslip.io` pour la
-/// production, `<env>.<projet>.<ip>.sslip.io` sinon (IPv6 : `:` -> `-`).
+/// production, `<env>.<projet>.<ip>.sslip.io` sinon (IPv6 : `:` -> `-`,
+/// et un `::` en tete ou en fin ecrit `0::` / `::0`, meme adresse : une
+/// etiquette DNS ne commence ni ne finit par un tiret).
 /// Deux etiquettes avant l'IP hors production : jamais le domaine de
 /// production d'un autre projet.
 pub fn generated_host(project: &str, environment: &str, ip: IpAddr) -> Option<String> {
     let label = project.trim_end_matches('-');
     let ip = match ip {
         IpAddr::V4(v4) => v4.to_string(),
-        IpAddr::V6(v6) => v6.to_string().replace(':', "-"),
+        IpAddr::V6(v6) => {
+            let mut text = v6.to_string();
+            if text.starts_with("::") {
+                text.insert(0, '0');
+            }
+            if text.ends_with("::") {
+                text.push('0');
+            }
+            text.replace(':', "-")
+        }
     };
     let host = if environment == PRODUCTION {
         format!("{label}.{ip}.{GENERATED_SUFFIX}")
@@ -674,7 +692,10 @@ pub async fn ensure_generated(
     immediate: bool,
 ) -> sqlx::Result<()> {
     let row: Option<(Uuid, String, String, bool)> = sqlx::query_as(
-        "SELECT p.id, p.name, e.name, p.generated_domain FROM environments e          JOIN projects p ON p.id = e.project_id WHERE e.id = $1",
+        "SELECT p.id, p.name, e.name, p.generated_domain \
+         FROM environments e \
+         JOIN projects p ON p.id = e.project_id \
+         WHERE e.id = $1",
     )
     .bind(environment)
     .fetch_optional(&mut *conn)
@@ -700,6 +721,9 @@ pub async fn ensure_generated(
         return Ok(());
     };
     let Some(host) = generated_host(&name, &env_name, ip) else {
+        // Nom trop long (253 caracteres au plus) : jamais en silence.
+        tracing::warn!(%project, %environment, %ip,
+            "domaine genere impossible (nom invalide ou trop long) : non cree");
         return Ok(());
     };
     if reserved(cfg, &host) {
@@ -1041,9 +1065,30 @@ pub async fn route_table(
     cfg: &Config,
     server: Uuid,
 ) -> sqlx::Result<Vec<Route>> {
-    let rows: Vec<RouteRow> = sqlx::query_as(
-        "SELECT d.host, d.path_prefix, d.redirect, d.service_id, s.internal_port,            (SELECT p.host FROM domains p WHERE p.environment_id = d.environment_id               AND p.is_primary AND p.id <> d.id               AND p.dns_status = 'ok' AND NOT p.generated) AS primary_host          FROM domains d          JOIN environments e ON e.id = d.environment_id          LEFT JOIN services s ON s.id = d.service_id          WHERE NOT d.panel AND d.dns_status = 'ok'            AND ((COALESCE(e.server_id, (SELECT l.id FROM servers l                    WHERE l.kind = 'local' AND l.revoked_at IS NULL                    ORDER BY l.created_at LIMIT 1)) = $1                  AND (e.moving_from IS NULL OR EXISTS (SELECT 1 FROM deployments x                    WHERE x.environment_id = e.id AND x.server_id = $1                    AND x.status = 'success')))                 OR e.moving_from = $1)          ORDER BY d.host",
-    )
+    // Serveur de l'environnement : `server_id`, sinon (ligne pas encore
+    // placee) le serveur local. Le serveur cible d'un deplacement ne sert
+    // qu'apres un succes depuis le debut du deplacement ; l'ancien serveur
+    // (`moving_from`) sert jusqu'a la fin.
+    // Requete fixe : `SUCCEEDED_ON_TARGET` est une constante.
+    let rows: Vec<RouteRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT d.host, d.path_prefix, d.redirect, d.service_id, s.internal_port, \
+           (SELECT p.host FROM domains p \
+             WHERE p.environment_id = d.environment_id \
+               AND p.is_primary AND p.id <> d.id \
+               AND p.dns_status = 'ok' AND NOT p.generated) AS primary_host \
+         FROM domains d \
+         JOIN environments e ON e.id = d.environment_id \
+         LEFT JOIN services s ON s.id = d.service_id \
+         WHERE NOT d.panel AND d.dns_status = 'ok' \
+           AND ( \
+             (COALESCE(e.server_id, \
+                 (SELECT l.id FROM servers l \
+                   WHERE l.kind = 'local' AND l.revoked_at IS NULL \
+                   ORDER BY l.created_at LIMIT 1)) = $1 \
+               AND (e.moving_from IS NULL OR {SUCCEEDED_ON_TARGET})) \
+             OR e.moving_from = $1) \
+         ORDER BY d.host"
+    )))
     .bind(server)
     .fetch_all(&mut *conn)
     .await?;
@@ -1168,11 +1213,31 @@ pub async fn active_server(conn: &mut PgConnection, server: Uuid) -> sqlx::Resul
         .await
 }
 
+/// Serveur de l'environnement, en lecture seule : `server_id`, sinon (ligne
+/// pas encore placee) le serveur local ou elle sera placee
+/// ([`server_of`]). Les lectures (liste, verification DNS) n'ecrivent
+/// jamais le placement ; seuls les ordres (deploiement, emission) le font.
+async fn placed_or_local(conn: &mut PgConnection, environment: Uuid) -> sqlx::Result<Option<Uuid>> {
+    let found: Option<Option<Uuid>> = sqlx::query_scalar(
+        "SELECT COALESCE(e.server_id, \
+           (SELECT l.id FROM servers l \
+             WHERE l.kind = 'local' AND l.revoked_at IS NULL \
+             ORDER BY l.created_at LIMIT 1)) \
+         FROM environments e \
+         WHERE e.id = $1",
+    )
+    .bind(environment)
+    .fetch_optional(conn)
+    .await?;
+    Ok(found.flatten())
+}
+
 /// IP que le DNS du domaine doit viser : celles du serveur de
 /// l'environnement ; serveur local et domaine du panneau (`None`) : celles
 /// du plan de controle (`cfg.node_ips()`, recopiees dans `servers` au
 /// demarrage). Serveur distant : `servers.public_ipv4` / `public_ipv6`.
-/// `(None, None)` : IP inconnue (ou environnement sans serveur).
+/// `(None, None)` : IP inconnue (ou environnement sans serveur). Lecture
+/// seule (voir [`placed_or_local`]).
 pub async fn target_ips(
     conn: &mut PgConnection,
     cfg: &Config,
@@ -1181,15 +1246,15 @@ pub async fn target_ips(
     let Some(environment) = environment else {
         return Ok(cfg.node_ips());
     };
-    let Some(server) = server_of(conn, environment).await? else {
+    let Some(server) = placed_or_local(conn, environment).await? else {
         return Ok((None, None));
     };
     server_ips(conn, cfg, server).await
 }
 
 /// Refus d'une verification sans IP cible : IP du plan de controle
-/// inconnue (domaine du panneau, environnement sur le serveur local), ou IP
-/// d'un serveur distant a renseigner.
+/// inconnue (domaine du panneau, environnement sur le serveur local), IP
+/// d'un serveur distant a renseigner, ou environnement sans aucun serveur.
 pub async fn no_ip(
     conn: &mut PgConnection,
     environment: Option<Uuid>,
@@ -1197,14 +1262,14 @@ pub async fn no_ip(
     let Some(environment) = environment else {
         return Ok(DomainError::NoNodeIp);
     };
-    let remote: bool = match server_of(conn, environment).await? {
-        Some(server) => sqlx::query_scalar("SELECT kind = 'remote' FROM servers WHERE id = $1")
-            .bind(server)
-            .fetch_optional(&mut *conn)
-            .await?
-            .unwrap_or(false),
-        None => false,
+    let Some(server) = placed_or_local(conn, environment).await? else {
+        return Ok(DomainError::NoServer);
     };
+    let remote: bool = sqlx::query_scalar("SELECT kind = 'remote' FROM servers WHERE id = $1")
+        .bind(server)
+        .fetch_optional(&mut *conn)
+        .await?
+        .unwrap_or(false);
     Ok(if remote {
         DomainError::NoServerIp
     } else {
@@ -1252,22 +1317,40 @@ pub async fn moving_from_ips(
     Ok(Some((v4.map(IpAddr::V4), v6.map(IpAddr::V6))))
 }
 
-/// Le DNS vise-t-il encore l'ancien serveur d'un deplacement en cours
-/// (`found` : adresses resolues) ? Ni verdict negatif ni echec : on attend
-/// que le DNS suive le deplacement.
-pub async fn points_to_old_server(
+/// Le DNS est-il « en attente du deplacement » ? Pendant un deplacement,
+/// chaque adresse resolue (`found`) est une IP du nouveau serveur (`target`)
+/// ou de l'ancien, et au moins une est de l'ancien : bascule du DNS pas
+/// encore finie (A deja sur le nouveau, AAAA encore sur l'ancien, ou les
+/// deux A le temps de verifier). Ni verdict negatif ni echec : on attend
+/// que le DNS suive. Hors deplacement, ou si une adresse n'est ni a l'un ni
+/// a l'autre : `false` (verdict ordinaire).
+pub async fn awaiting_move_dns(
     conn: &mut PgConnection,
     environment: Option<Uuid>,
-    host: &str,
+    target: (Option<IpAddr>, Option<IpAddr>),
     found: &[IpAddr],
 ) -> sqlx::Result<bool> {
     let Some(environment) = environment else {
         return Ok(false);
     };
-    Ok(match moving_from_ips(conn, environment).await? {
-        Some((None, None)) | None => false,
-        Some((v4, v6)) => dns::verdict(host, v4, v6, found).is_none(),
-    })
+    let Some((old4, old6)) = moving_from_ips(conn, environment).await? else {
+        return Ok(false);
+    };
+    Ok(move_pending(target, (old4, old6), found))
+}
+
+/// Regle de [`awaiting_move_dns`], sans la base.
+pub fn move_pending(
+    target: (Option<IpAddr>, Option<IpAddr>),
+    old: (Option<IpAddr>, Option<IpAddr>),
+    found: &[IpAddr],
+) -> bool {
+    let olds = [old.0, old.1];
+    let known = [target.0, target.1, old.0, old.1];
+    let is_old = |ip: &IpAddr| olds.contains(&Some(*ip));
+    !found.is_empty()
+        && found.iter().all(|ip| known.contains(&Some(*ip)))
+        && found.iter().any(is_old)
 }
 
 /// Serveur local (sinon le plus ancien serveur ni revoque ni en drainage) :
@@ -1343,6 +1426,15 @@ mod tests {
         assert_eq!(
             generated_host("shop", "staging", "2001:db8::1".parse().unwrap()).as_deref(),
             Some("staging.shop.2001-db8--1.sslip.io")
+        );
+        // `::` en tete ou en fin : zero explicite (meme adresse pour sslip.io).
+        assert_eq!(
+            generated_host("shop", PRODUCTION, "2001:db8:1::".parse().unwrap()).as_deref(),
+            Some("shop.2001-db8-1--0.sslip.io")
+        );
+        assert_eq!(
+            generated_host("shop", PRODUCTION, "::1:2:3".parse().unwrap()).as_deref(),
+            Some("shop.0--1-2-3.sslip.io")
         );
     }
 

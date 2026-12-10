@@ -3203,3 +3203,97 @@ async fn queued_deployment_without_any_server_fails_at_start() {
     );
     assert_eq!(server, None);
 }
+
+/// Revue P04 (I2) : apres son premier succes pendant un deplacement, le
+/// nouveau serveur recoit la table des routes avec les domaines de
+/// l'environnement (la table envoyee avant `Deploy` ne les avait pas).
+#[tokio::test]
+async fn routes_reach_the_new_server_after_its_first_success() {
+    let env = Env::new().await;
+    let (p, _) = image_project(&env.state, "web").await;
+    let prod: Uuid = sqlx::query_scalar(
+        "SELECT id FROM environments WHERE project_id = $1 AND name = 'production'",
+    )
+    .bind(p)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    let service: Uuid = sqlx::query_scalar(
+        "UPDATE services SET internal_port = 3000 WHERE environment_id = $1 RETURNING id",
+    )
+    .bind(prod)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    let host = "moved.example.com";
+    sqlx::query(
+        "INSERT INTO domains (id, project_id, environment_id, service_id, host, path_prefix, \
+         generated, is_primary, redirect, dns_status, dns_checked_at) \
+         VALUES ($1, $2, $3, $4, $5, '/', false, true, false, 'ok', now())",
+    )
+    .bind(Uuid::new_v4())
+    .bind(p)
+    .bind(prod)
+    .bind(service)
+    .bind(host)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    let (b, mut b_rx) = remote_server(&env).await;
+    sqlx::query(
+        "UPDATE environments SET moving_from = server_id, server_id = $2, \
+         move_started_at = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(prod)
+    .bind(b)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+
+    let r = deploy_to(&env.state, p, "production").await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+    let id = reply_id(&r);
+    env.run_jobs().await;
+    assert_eq!(builds(&drain(&mut b_rx)), vec![id]);
+    let from_b = |stage, status| {
+        orchestrator::on_agent_message(
+            &env.state,
+            ServerId(b),
+            AgentToControl::DeployProgress {
+                deployment_id: DeploymentId(id),
+                stage,
+                status,
+            },
+        )
+    };
+    from_b(Stage::Image, StageStatus::Started).await;
+    from_b(Stage::Image, StageStatus::Succeeded).await;
+    let before = drain(&mut b_rx);
+    let tables: Vec<&Vec<proto::Route>> = before
+        .iter()
+        .filter_map(|m| match m {
+            ControlToAgent::ApplyRoutes(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    assert!(!tables.is_empty(), "table avant Deploy : {before:?}");
+    assert!(
+        tables.iter().all(|t| t.iter().all(|r| r.host != host)),
+        "pas encore de route sur B avant le succes"
+    );
+    for stage in [Stage::Start, Stage::Healthcheck, Stage::Switch] {
+        from_b(stage, StageStatus::Started).await;
+        from_b(stage, StageStatus::Succeeded).await;
+    }
+    assert_eq!(env.status(id).await, "success");
+    let after = drain(&mut b_rx);
+    let last = after
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            ControlToAgent::ApplyRoutes(t) => Some(t),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("table envoyee apres le succes : {after:?}"));
+    assert!(last.iter().any(|r| r.host == host), "{last:?}");
+}

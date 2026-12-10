@@ -75,6 +75,7 @@ fn domain_error(e: DomainError) -> ApiError {
         }
         DomainError::NoNodeIp => ApiError::new(422, "node_ip_unknown", domains::NO_NODE_IP),
         DomainError::NoServerIp => ApiError::new(409, "no_node_ip", domains::NO_SERVER_IP),
+        DomainError::NoServer => ApiError::new(409, "no_server", domains::NO_SERVER),
         DomainError::HostTaken => ApiError::new(
             409,
             "host_taken",
@@ -253,16 +254,19 @@ async fn create(
     Ok((StatusCode::CREATED, Json(found.domain)).into_response())
 }
 
-/// `PATCH /api/domains?project=` : domaine genere active ou non.
+/// `PATCH /api/domains?project=&environment=` : domaine genere active ou
+/// non, pour **tout le projet** (chaque environnement). La reponse liste
+/// les domaines de l'environnement demande (production par defaut), resolu
+/// avant toute ecriture.
 async fn update_project(
     State(state): State<AppState>,
     auth: Require<res::Domains, lvl::Write>,
     query: Result<Query<ProjectQuery>, QueryRejection>,
     body: Result<Json<UpdateProjectDomains>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let project = project_id(&query)?;
     let Json(input) = body.map_err(|_| unprocessable("Corps de requête invalide."))?;
     let mut tx = begin(&state).await?;
+    let (project, listed) = project_environment(&mut tx, &query).await?;
     let removed = domains::set_generated(&mut tx, &state.cfg, project, input.generated_domain)
         .await
         .map_err(domain_error)?;
@@ -273,8 +277,7 @@ async fn update_project(
         json!({ "project_id": project, "enabled": input.generated_domain }),
     )
     .await?;
-    let (_, production) = project_environment(&mut tx, &query).await?;
-    let list = project_domains(&state, &mut tx, project, production).await?;
+    let list = project_domains(&state, &mut tx, project, listed).await?;
     tx.commit().await.map_err(db("transaction des domaines"))?;
     domains::remove_certificates(&state, &removed);
     domains::push_routes(&state).await;
@@ -387,15 +390,15 @@ async fn verify(
                     .acquire()
                     .await
                     .map_err(db("connexion a la base"))?;
-                let old = domains::points_to_old_server(
+                let pending = domains::awaiting_move_dns(
                     &mut conn,
                     Some(found.environment_id),
-                    &host,
+                    (v4, v6),
                     &ips,
                 )
                 .await
                 .map_err(db("deplacement de l'environnement"))?;
-                (!old).then_some(why)
+                (!pending).then_some(why)
             }
         },
         Err(e) => {

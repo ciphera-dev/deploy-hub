@@ -1898,8 +1898,48 @@ async fn on_progress(
     tx.commit().await?;
     if refresh_state {
         send_logged(state, server, ControlToAgent::RequestState);
+        // Environnement en cours de deplacement : table renvoyee apres le
+        // succes. Le nouveau serveur ne sert l'environnement qu'a partir de
+        // ce succes (`domains::route_table`), la table envoyee avant
+        // `Deploy` ne l'avait pas encore. Hors deplacement, cette table-la
+        // etait deja complete. Echec de lecture : journalise, la table
+        // repart a la prochaine reconnexion ou modification de domaine.
+        let table = match state.db.acquire().await {
+            Ok(mut conn) => {
+                routes_after_move_success(&mut conn, state, info.environment_id, server).await
+            }
+            Err(e) => Err(e),
+        };
+        match table {
+            Ok(Some(table)) => {
+                send_logged(state, server, ControlToAgent::ApplyRoutes(table));
+            }
+            Ok(None) => {}
+            Err(e) => tracing::error!(error = %e, %server, "table des routes illisible"),
+        }
     }
     Ok(())
+}
+
+/// Table des routes de `server` a renvoyer apres un deploiement reussi de
+/// l'environnement, s'il est en cours de deplacement (`None` sinon).
+async fn routes_after_move_success(
+    conn: &mut PgConnection,
+    state: &AppState,
+    environment: Uuid,
+    server: Uuid,
+) -> sqlx::Result<Option<Vec<proto::Route>>> {
+    let moving: Option<bool> =
+        sqlx::query_scalar("SELECT moving_from IS NOT NULL FROM environments WHERE id = $1")
+            .bind(environment)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if moving != Some(true) {
+        return Ok(None);
+    }
+    domains::route_table(conn, &state.cfg, server)
+        .await
+        .map(Some)
 }
 
 /// Statut terminal recu pour un deploiement deja `failed`. Le premier

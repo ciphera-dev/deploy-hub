@@ -509,6 +509,33 @@ pub async fn effective_branch(
     Ok(branch.flatten())
 }
 
+/// Condition SQL (alias `e` : la ligne `environments`) : un deploiement de
+/// l'environnement a reussi sur son serveur cible **depuis le debut** du
+/// deplacement en cours. Un succes plus ancien sur ce serveur (retour vers
+/// un serveur deja quitte, conteneurs supprimes depuis) ne compte pas.
+/// Utilisee par la table des routes (le nouveau serveur sert a partir de
+/// la) et par [`succeeded_on_target`] (« pret a terminer » du deplacement).
+pub const SUCCEEDED_ON_TARGET: &str = "EXISTS (SELECT 1 FROM deployments x \
+     WHERE x.environment_id = e.id \
+       AND x.server_id = e.server_id \
+       AND x.status = 'success' \
+       AND x.created_at >= e.move_started_at)";
+
+/// L'environnement, en cours de deplacement, a-t-il reussi un deploiement
+/// sur son nouveau serveur depuis le debut du deplacement ? `false` hors
+/// deplacement ou pour un environnement inconnu.
+pub async fn succeeded_on_target(conn: &mut PgConnection, environment: Uuid) -> sqlx::Result<bool> {
+    // Requete fixe : `SUCCEEDED_ON_TARGET` est une constante.
+    let found: Option<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT e.moving_from IS NOT NULL AND {SUCCEEDED_ON_TARGET} \
+         FROM environments e WHERE e.id = $1"
+    )))
+    .bind(environment)
+    .fetch_optional(conn)
+    .await?;
+    Ok(found.unwrap_or(false))
+}
+
 /// Serveur local non revoque, s'il existe.
 async fn local_server(conn: &mut PgConnection) -> sqlx::Result<Option<Uuid>> {
     sqlx::query_scalar(

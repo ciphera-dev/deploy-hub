@@ -38,9 +38,12 @@
 //! compte par domaine enregistrable, ou autre) est repris une fois par jour
 //! au plus, et il n'envoie aucune notification. Sans certificat, il reste
 //! servi en HTTP (badge « HTTP, non chiffre » du panneau) ; une fois le
-//! certificat obtenu, le proxy redirige vers HTTPS (308). Tant que sa route
-//! n'existe pas (service sans port interne), rien n'est demande au proxy et
-//! la tache attend [`NO_ROUTE_SECS`].
+//! certificat obtenu, le proxy redirige vers HTTPS (308).
+//!
+//! Tant que la route d'un domaine (genere ou non) n'existe pas sur son
+//! serveur (service sans port interne, nouveau serveur d'un deplacement pas
+//! encore deploye), rien n'est demande au proxy, qui refuserait, et la
+//! tache attend [`NO_ROUTE_SECS`] sans compter d'echec.
 //!
 //! Chaque domaine est servi et certifie par le serveur de son
 //! environnement (`super::server_of`), et son DNS est verifie contre les IP
@@ -91,8 +94,8 @@ pub const TRANSIENT_SECS: i64 = 60;
 /// Delai avant un nouvel essai du domaine genere, apres un echec : une
 /// tentative par jour au plus (limites de debit de l'autorite).
 pub const GENERATED_RETRY_SECS: i64 = 86_400;
-/// Delai avant de reverifier si la route d'un domaine genere existe (service
-/// sans port interne : rien a servir, rien a emettre).
+/// Delai avant de reverifier si la route d'un domaine existe sur son serveur
+/// (rien a servir, rien a emettre).
 pub const NO_ROUTE_SECS: i64 = 300;
 const MAX_TEXT: usize = 300;
 /// Verdicts DNS negatifs consecutifs avant l'erreur DNS d'un domaine.
@@ -366,6 +369,7 @@ pub async fn issue(state: &AppState, job: Job) -> Result<(), HandlerError> {
                 .map_err(|e| db_error("serveur du domaine", e))?;
             Some(match refusal {
                 super::DomainError::NoServerIp => super::NO_SERVER_IP,
+                super::DomainError::NoServer => super::NO_SERVER,
                 _ => super::NO_NODE_IP,
             })
         } else {
@@ -383,14 +387,15 @@ pub async fn issue(state: &AppState, job: Job) -> Result<(), HandlerError> {
             Ok(ips) => match dns::verdict(&t.host, v4, v6, &ips) {
                 None => Ok(None),
                 Some(why) => {
-                    // Deplacement en cours, DNS encore sur l'ancien serveur :
-                    // ni verdict negatif ni echec, on attend qu'il suive.
+                    // Deplacement en cours, DNS encore (en tout ou partie) sur
+                    // l'ancien serveur : ni verdict negatif ni echec, on
+                    // attend qu'il suive.
                     let mut conn = state
                         .db
                         .acquire()
                         .await
                         .map_err(|e| db_error("connexion a la base", e))?;
-                    if super::points_to_old_server(&mut conn, t.environment, &t.host, &ips)
+                    if super::awaiting_move_dns(&mut conn, t.environment, (v4, v6), &ips)
                         .await
                         .map_err(|e| db_error("deplacement de l'environnement", e))?
                     {
@@ -460,9 +465,11 @@ pub async fn issue(state: &AppState, job: Job) -> Result<(), HandlerError> {
     let Some((server, routes)) = placed else {
         return later(state, &job, id, now, failures, &t.host, "aucun serveur").await;
     };
-    // Domaine genere sans route (service sans port interne) : le proxy
-    // refuserait l'emission ; on reverifie plus tard, sans echec compte.
-    if t.generated && !routes.iter().any(|r| r.host == t.host) {
+    // Domaine sans route sur ce serveur (service sans port interne,
+    // nouveau serveur d'un deplacement pas encore deploye, redirection sans
+    // principal en ligne) : le proxy refuserait l'emission ; on reverifie
+    // plus tard, sans echec compte.
+    if !routes.iter().any(|r| r.host == t.host) {
         return wait_route(state, &job, id, now, failures, &t.host).await;
     }
 
@@ -628,8 +635,8 @@ async fn later(
     Ok(())
 }
 
-/// Domaine genere sans route : nouvel essai dans [`NO_ROUTE_SECS`], sans
-/// echec compte ni tentative consommee.
+/// Domaine sans route sur son serveur : nouvel essai dans
+/// [`NO_ROUTE_SECS`], sans echec compte ni tentative consommee.
 async fn wait_route(
     state: &AppState,
     job: &Job,
@@ -654,7 +661,7 @@ async fn wait_route(
     tx.commit()
         .await
         .map_err(|e| db_error("planification du certificat", e))?;
-    tracing::info!(%host, "domaine genere sans route : emission differee");
+    tracing::info!(%host, "domaine sans route sur son serveur : emission differee");
     Ok(())
 }
 

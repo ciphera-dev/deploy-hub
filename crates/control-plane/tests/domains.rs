@@ -2738,3 +2738,276 @@ async fn verify_without_server_ip_explains() {
     assert_eq!(domain(&l, "noip.example.com")["dns_status"], "pending");
     assert!(l["node_ip"].is_null(), "{l}");
 }
+
+// ---------------------------------------------------------------------------
+// Revue P04 : DNS mixte pendant un deplacement, succes anterieur au
+// deplacement, emission sans route, IPv6 seule.
+
+/// IPv6 publique d'un serveur distant de test.
+async fn set_ipv6(state: &AppState, server: Uuid, ip: &str) {
+    sqlx::query("UPDATE servers SET public_ipv6 = $2::inet WHERE id = $1")
+        .bind(server)
+        .bind(ip)
+        .execute(&state.db)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn mixed_dns_during_move_is_not_negative() {
+    let mut env = Env::new().await;
+    let dev = login(&env.state, "developer").await;
+    let (a, _a_rx) = remote(&env, Some(REMOTE_IP)).await;
+    let (b, mut b_rx) = remote(&env, Some(OTHER_IP)).await;
+    set_ipv6(&env.state, a, "2001:db8::9").await;
+    set_ipv6(&env.state, b, "2001:db8::10").await;
+    let p = project(&env.state, &dev, "mixed").await;
+    let prod = production_of(&env.state, p).await;
+    place(&env.state, prod, a).await;
+    let host = "mixed.example.com";
+    let id = add_ok(&env.state, &dev, p, host).await;
+    env.dns.set(host, &[REMOTE_IP, "2001:db8::9"]);
+    let r = verify(&env.state, &dev, &id).await;
+    assert_eq!(r.json()["dns_status"], "ok", "{}", r.raw);
+    start_moving(&env.state, prod, b).await;
+
+    // A deja sur le nouveau serveur, AAAA encore sur l'ancien ; puis deux
+    // A, l'ancien et le nouveau.
+    let mut day = 0u64;
+    for answer in [[OTHER_IP, "2001:db8::9"], [REMOTE_IP, OTHER_IP]] {
+        env.dns.set(host, &answer);
+        for _ in 0..3 {
+            day += 1;
+            negative_round(&mut env, in_a_day(day)).await;
+            assert_eq!(dns_failures(&env.state, &id).await, 0, "{answer:?}");
+            let l = list(&env.state, &dev, p).await;
+            assert_eq!(domain(&l, host)["dns_status"], "ok", "{answer:?}");
+            let (_, failures, _) = queued_job(&env.state, &id).await;
+            assert_eq!(failures.as_deref(), Some("0"), "{answer:?}");
+        }
+        let r = verify(&env.state, &dev, &id).await;
+        assert_eq!(r.json()["dns_status"], "ok", "{answer:?} : {}", r.raw);
+    }
+    assert!(
+        drain_rx(&mut b_rx)
+            .iter()
+            .all(|m| !matches!(m, ControlToAgent::IssueCertificate { .. })),
+        "aucune emission tant que le DNS n'a pas suivi"
+    );
+    // Une adresse etrangere aux deux serveurs : verdict negatif ordinaire.
+    env.dns.set(host, &[OTHER_IP, "192.0.2.55"]);
+    let r = verify(&env.state, &dev, &id).await;
+    assert_eq!(r.json()["dns_status"], "error", "{}", r.raw);
+}
+
+#[tokio::test]
+async fn old_success_on_the_target_does_not_count() {
+    let env = Env::new().await;
+    let dev = login(&env.state, "developer").await;
+    let (a, _a_rx) = remote(&env, Some(REMOTE_IP)).await;
+    let (b, _b_rx) = remote(&env, Some(OTHER_IP)).await;
+    let p = project(&env.state, &dev, "back").await;
+    let prod = production_of(&env.state, p).await;
+    // L'environnement a deja vecu sur B, puis sur A.
+    sqlx::query(
+        "INSERT INTO deployments (id, project_id, environment_id, server_id, status, trigger, \
+         created_at, started_at, finished_at) \
+         VALUES ($1, $2, $3, $4, 'success', 'manual', \
+                 now() - interval '1 day', now() - interval '1 day', now() - interval '1 day')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(p)
+    .bind(prod)
+    .bind(b)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    place(&env.state, prod, a).await;
+    succeeded_on(&env.state, p, prod, a).await;
+    let host = "back.example.com";
+    live_domain(&env.state, p, prod, host).await;
+    // Retour vers B : son ancien succes ne compte pas.
+    start_moving(&env.state, prod, b).await;
+    assert!(!routed(&table(&env.state, b).await, host));
+    let mut conn = env.state.db.acquire().await.unwrap();
+    assert!(!envs::succeeded_on_target(&mut conn, prod).await.unwrap());
+    drop(conn);
+    assert!(routed(&table(&env.state, a).await, host));
+    // Un succes depuis le debut du deplacement : B sert.
+    succeeded_on(&env.state, p, prod, b).await;
+    assert!(routed(&table(&env.state, b).await, host));
+    let mut conn = env.state.db.acquire().await.unwrap();
+    assert!(envs::succeeded_on_target(&mut conn, prod).await.unwrap());
+}
+
+#[tokio::test]
+async fn custom_domain_waits_for_its_route_on_the_new_server() {
+    let env = Env::new().await;
+    let dev = login(&env.state, "developer").await;
+    let (a, _a_rx) = remote(&env, Some(REMOTE_IP)).await;
+    let (b, mut b_rx) = remote(&env, Some(OTHER_IP)).await;
+    let p = project(&env.state, &dev, "early").await;
+    let prod = production_of(&env.state, p).await;
+    place(&env.state, prod, a).await;
+    let host = "early.example.com";
+    let id = add_ok(&env.state, &dev, p, host).await;
+    env.dns.set(host, &[REMOTE_IP]);
+    let r = verify(&env.state, &dev, &id).await;
+    assert_eq!(r.json()["dns_status"], "ok", "{}", r.raw);
+    // Deplacement vers B, DNS deja sur B, aucun succes sur B : pas de route.
+    start_moving(&env.state, prod, b).await;
+    env.dns.set(host, &[OTHER_IP]);
+    drain_rx(&mut b_rx);
+
+    let before = unix(SystemTime::now());
+    let job = claim_acme(&env.state, SystemTime::now()).await;
+    let job_id = job.id;
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        domains::acme::issue(&env.state, job),
+    )
+    .await
+    .expect("aucune attente de l'agent")
+    .expect("tache conclue");
+    assert!(
+        jobs::complete(&env.state.db, &Clock::system(), job_id, "test-worker")
+            .await
+            .unwrap()
+    );
+    assert!(
+        drain_rx(&mut b_rx)
+            .iter()
+            .all(|m| !matches!(m, ControlToAgent::IssueCertificate { .. })),
+        "rien demande au proxy de B"
+    );
+    let (run_at, failures, _) = queued_job(&env.state, &id).await;
+    assert_eq!(failures.as_deref(), Some("0"));
+    assert!(
+        (run_at - (before + domains::acme::NO_ROUTE_SECS)).abs() <= 2,
+        "{run_at} vs {}",
+        before + domains::acme::NO_ROUTE_SECS
+    );
+    let l = list(&env.state, &dev, p).await;
+    assert!(domain(&l, host)["cert_error"].is_null(), "{l}");
+}
+
+#[tokio::test]
+async fn generated_domain_with_ipv6_only() {
+    let env = Env::with(&[
+        ("CIPHERA_PUBLIC_IP", ""),
+        ("CIPHERA_PUBLIC_IP6", "2001:db8:1::"),
+    ])
+    .await;
+    let dev = login(&env.state, "developer").await;
+    let p = project_raw(&env.state, &dev, "six").await;
+    let l = list(&env.state, &dev, p).await;
+    assert_eq!(l["node_ip"], "2001:db8:1::", "{l}");
+    assert!(l["node_ip6"].is_null(), "{l}");
+    // `::` en fin : zero explicite, etiquette DNS valide.
+    domain(&l, "six.2001-db8-1--0.sslip.io");
+}
+
+#[tokio::test]
+async fn unknown_environment_is_404_on_get() {
+    let env = Env::new().await;
+    let dev = login(&env.state, "developer").await;
+    let p = project(&env.state, &dev, "known").await;
+    for name in ["staging", "Not%20valid"] {
+        let r = send(
+            &env.state,
+            &dev,
+            "GET",
+            &format!("/api/domains?project={p}&environment={name}"),
+            None,
+        )
+        .await;
+        assert_eq!(r.status, 404, "{}", r.raw);
+        assert_eq!(r.json()["error"]["code"], "environment_not_found");
+    }
+}
+
+#[tokio::test]
+async fn enabling_the_generated_domain_covers_every_environment() {
+    let env = Env::new().await;
+    let dev = login(&env.state, "developer").await;
+    let (a, _a_rx) = remote(&env, Some(REMOTE_IP)).await;
+    let p = project(&env.state, &dev, "all").await;
+    add_environment(&env.state, p, "staging", a).await;
+    let r = send(
+        &env.state,
+        &dev,
+        "PATCH",
+        &format!("/api/domains?project={p}"),
+        Some(json!({ "generated_domain": false })),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let r = send(
+        &env.state,
+        &dev,
+        "PATCH",
+        &format!("/api/domains?project={p}&environment=staging"),
+        Some(json!({ "generated_domain": true })),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    // La reponse liste l'environnement demande.
+    domain(&r.json(), "staging.all.198.51.100.9.sslip.io");
+    let hosts: Vec<String> = sqlx::query_scalar(
+        "SELECT host FROM domains WHERE project_id = $1 AND generated ORDER BY host",
+    )
+    .bind(p)
+    .fetch_all(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        hosts,
+        vec![
+            "all.203.0.113.7.sslip.io",
+            "staging.all.198.51.100.9.sslip.io"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn reading_domains_does_not_place_the_environment() {
+    let env = Env::new().await;
+    let dev = login(&env.state, "developer").await;
+    let p = project(&env.state, &dev, "lazy").await;
+    let prod = production_of(&env.state, p).await;
+    sqlx::query("UPDATE environments SET server_id = NULL WHERE id = $1")
+        .bind(prod)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let l = list(&env.state, &dev, p).await;
+    assert_eq!(l["node_ip"], NODE_IP, "serveur local par defaut");
+    let placed: Option<Uuid> =
+        sqlx::query_scalar("SELECT server_id FROM environments WHERE id = $1")
+            .bind(prod)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(placed, None, "une lecture n'ecrit pas le placement");
+}
+
+#[tokio::test]
+async fn verify_without_any_server_says_so() {
+    let env = Env::new().await;
+    let dev = login(&env.state, "developer").await;
+    let p = project(&env.state, &dev, "orphan").await;
+    let id = add_ok(&env.state, &dev, p, "orphan.example.com").await;
+    let prod = production_of(&env.state, p).await;
+    sqlx::query("UPDATE environments SET server_id = NULL WHERE id = $1")
+        .bind(prod)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE servers SET revoked_at = now()")
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let r = verify(&env.state, &dev, &id).await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.json()["error"]["code"], "no_server", "{}", r.raw);
+}
