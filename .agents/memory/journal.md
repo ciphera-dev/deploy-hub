@@ -738,3 +738,13 @@ Chaque entrée indique l'agent qui l'a écrite.
   - **Webhook :** une tâche par environnement dont la branche correspond, clé `{delivery}:{project}:{environment}`.
   - **Redémarrage :** `Target::Environment`.
   - **Suivis :** reportés dans le plan (tâches 6 et 7).
+
+- 2026-12-10 (claude) — Tranche 2 : P04 intégrée (jusqu'à 76244bc, PR #23). CI 27/27, revue approuvée en 2 tours.
+  - **Routes :** une table de routes par serveur. Pendant un déplacement, le nouveau serveur ne prend la route qu'après un succès postérieur à `move_started_at` (`SUCCEEDED_ON_TARGET`), et ce succès déclenche l'envoi d'`ApplyRoutes`.
+  - **Domaine généré :** un par environnement, `<env>.<projet>.<ip>.sslip.io`.
+  - **DNS :** vérifié contre le serveur de l'environnement. Pendant un déplacement, un DNS qui vise encore l'ancien serveur, même en partie, reste « en attente ».
+  - **Certificats :**
+    - émis par le serveur de placement, jamais par un serveur révoqué (bug corrigé au passage) ;
+    - `wait_route` avant l'émission.
+  - **API :** paramètre `?environment=` ; codes 409 `no_node_ip` et `no_server`.
+  - **Plan :** précisions ajoutées pour les tâches 6 et 8, en-tête corrigé.
