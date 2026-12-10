@@ -1371,3 +1371,35 @@ async fn enrollment_suggests_the_observed_public_ipv4() {
     assert_eq!(r.status, 200, "{}", r.raw);
     assert_eq!(public_ipv4(&inst, t.server).await, None);
 }
+
+/// Precision P02 : une IP publique effacee par un administrateur n'est pas
+/// remise par un nouveau sondage du meme enrolement (certificat rendu de
+/// nouveau, serveur deja enregistre).
+#[tokio::test]
+async fn cleared_public_ip_is_not_refilled_by_a_repeated_poll() {
+    let inst = instance().await;
+    let t = inst.token("web-1").await;
+    let (_, csr1) = csr();
+    enrolled(&inst, &t, &csr1).await;
+    assert_eq!(
+        public_ipv4(&inst, t.server).await.as_deref(),
+        Some("198.51.100.20")
+    );
+    let changes = servers::Changes {
+        public_ipv4: Some(None),
+        ..servers::Changes::default()
+    };
+    servers::update(
+        &inst.state.db,
+        &inst.state.cfg,
+        t.server,
+        inst.owner,
+        &changes,
+    )
+    .await
+    .unwrap();
+    assert_eq!(public_ipv4(&inst, t.server).await, None);
+    let r = inst.post_from("198.51.100.23:40000", &t.token, &csr1).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(public_ipv4(&inst, t.server).await, None);
+}

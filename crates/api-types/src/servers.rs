@@ -4,6 +4,7 @@
 //! publiques (`/api/ssh-keys…`, `/api/servers/{id}/ssh-keys`).
 
 use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -102,6 +103,39 @@ pub struct Server {
     /// reussi : elle reste dans son `authorized_keys` tant que la liste n'y
     /// est pas redeposee (`PUT /api/servers/{id}/ssh-keys`).
     pub ssh_keys_resync: bool,
+    /// IPv4 publique que le DNS des domaines de ses environnements doit
+    /// viser (`null` : inconnue). Serveur local : `CIPHERA_PUBLIC_IP`.
+    /// Serveur distant : proposee a l'enrolement (adresse vue sur le lien,
+    /// si elle est publique), puis fixee par un administrateur.
+    pub public_ipv4: Option<String>,
+    /// IPv6 publique (`null` : inconnue). Serveur local :
+    /// `CIPHERA_PUBLIC_IP6`.
+    pub public_ipv6: Option<String>,
+    /// Environnements places sur ce serveur ou qui le quittent (deplacement
+    /// en cours) : tant qu'il en reste, il ne se revoque pas.
+    pub environments: u32,
+}
+
+/// Environnement place sur un serveur, ou qui le quitte.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ServerEnvironment {
+    pub project_id: String,
+    /// Nom du projet.
+    pub project: String,
+    /// Nom de l'environnement.
+    pub environment: String,
+    /// En partance : deplacement en cours depuis ce serveur.
+    pub moving: bool,
+}
+
+/// `Some(valeur)` pour un champ present, meme `null` (`Some(None)`) ; un
+/// champ absent reste `None` (`#[serde(default)]`).
+fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 /// Corps de `PATCH /api/servers/{id}` : au moins un champ.
@@ -118,6 +152,18 @@ pub struct UpdateServer {
     /// `false` : de nouveau disponible.
     #[serde(default)]
     pub draining: Option<bool>,
+    /// IPv4 publique du serveur distant : adresse d'hote unicast globale
+    /// (`ip_not_public` sinon) ; `null` l'efface, absente la laisse.
+    /// Changee : domaine genere recree pour ses environnements. Le serveur
+    /// local la prend dans sa configuration (`local_server`).
+    #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Option<String>, format = Ipv4)]
+    pub public_ipv4: Option<Option<Ipv4Addr>>,
+    /// IPv6 publique du serveur distant (`2000::/3`, ni 6to4 ni Teredo,
+    /// jamais une IPv4 en `::ffff:`) ; `null` l'efface, absente la laisse.
+    #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Option<String>, format = Ipv6)]
+    pub public_ipv6: Option<Option<Ipv6Addr>>,
 }
 
 /// Corps de `DELETE /api/servers/{id}` (confirmation renforcee).
@@ -178,8 +224,9 @@ pub fn list_servers() {}
 #[allow(dead_code)]
 pub fn get_server() {}
 
-/// Renomme un serveur distant et/ou le met en drainage (audite
-/// `server.rename`, `server.drain`, `server.undrain`).
+/// Renomme un serveur distant, le met en drainage et/ou change ses IP
+/// publiques (audite `server.rename`, `server.drain`, `server.undrain`,
+/// `server.public_ip`).
 #[utoipa::path(
     patch,
     path = "/api/servers/{id}",
@@ -193,8 +240,8 @@ pub fn get_server() {}
         (status = 200, description = "Serveur modifie", body = Server),
         (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
         (status = 404, description = "Serveur introuvable"),
-        (status = 409, description = "`local_server` (le serveur local ne se renomme ni ne se draine), `server_revoked`, `name_taken`"),
-        (status = 422, description = "Corps invalide ou vide, nom invalide ou reserve"),
+        (status = 409, description = "`local_server` (le serveur local ne se renomme ni ne se draine, et prend ses IP dans sa configuration), `server_revoked`, `name_taken`"),
+        (status = 422, description = "`ip_not_public` (adresse privee, partagee, reservee, de transition 6to4 ou Teredo…), corps invalide ou vide, adresse illisible ou de la mauvaise famille, nom invalide ou reserve"),
     )
 )]
 #[allow(dead_code)]
@@ -202,7 +249,8 @@ pub fn update_server() {}
 
 /// Revoque un serveur distant (proprietaire, confirmation renforcee) :
 /// connexion de l'agent fermee tout de suite et refusee ensuite ; la ligne
-/// est gardee (historique). Audite `server.revoke`.
+/// est gardee (historique). Refuse tant qu'un environnement y est place ou
+/// le quitte. Audite `server.revoke`.
 #[utoipa::path(
     delete,
     path = "/api/servers/{id}",
@@ -217,13 +265,29 @@ pub fn update_server() {}
         (status = 401, description = "`invalid_credentials`, `second_factor_required` ou `invalid_code`"),
         (status = 403, description = "Pas proprietaire, ou jeton CSRF absent ou invalide"),
         (status = 404, description = "Serveur introuvable"),
-        (status = 409, description = "`local_server` (le serveur local ne se revoque pas), `server_revoked` (deja revoque), `second_factor_unavailable`"),
+        (status = 409, description = "`local_server` (le serveur local ne se revoque pas), `server_revoked` (deja revoque), `server_has_environments` (environnements a deplacer ou supprimer d'abord, nommes dans le message), `second_factor_unavailable`"),
         (status = 422, description = "Mot de passe absent ou corps invalide"),
         (status = 429, description = "Trop de tentatives de mot de passe"),
     )
 )]
 #[allow(dead_code)]
 pub fn revoke_server() {}
+
+/// Environnements places sur le serveur ou qui le quittent (deplacement en
+/// cours), par projet puis par nom.
+#[utoipa::path(
+    get,
+    path = "/api/servers/{id}/environments",
+    tag = "servers",
+    params(("id" = String, Path, description = "Identifiant du serveur")),
+    responses(
+        (status = 200, description = "Environnements", body = Vec<ServerEnvironment>),
+        (status = 403, description = "Role insuffisant"),
+        (status = 404, description = "Serveur introuvable"),
+    )
+)]
+#[allow(dead_code)]
+pub fn list_server_environments() {}
 
 /// Corps de `POST /api/servers/join-tokens`.
 #[derive(Deserialize, ToSchema)]

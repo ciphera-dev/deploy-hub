@@ -1438,6 +1438,33 @@ mod tests {
         );
     }
 
+    /// Precision P04 : « en attente du deplacement » seulement si chaque
+    /// adresse resolue est du nouveau ou de l'ancien serveur, et au moins
+    /// une de l'ancien.
+    #[test]
+    fn move_pending_needs_only_known_addresses_and_one_old() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let target = (Some(ip("198.51.100.9")), Some(ip("2001:db8::9")));
+        let old = (Some(ip("203.0.113.7")), None);
+        // Encore sur l'ancien, ou bascule a moitie faite.
+        assert!(move_pending(target, old, &[ip("203.0.113.7")]));
+        assert!(move_pending(
+            target,
+            old,
+            &[ip("203.0.113.7"), ip("2001:db8::9")]
+        ));
+        // Ancienne adresse avec une adresse etrangere : verdict ordinaire.
+        assert!(!move_pending(
+            target,
+            old,
+            &[ip("203.0.113.7"), ip("192.0.2.66")]
+        ));
+        // Reponse vide : verdict ordinaire.
+        assert!(!move_pending(target, old, &[]));
+        // Deja sur le nouveau serveur seulement : verdict ordinaire.
+        assert!(!move_pending(target, old, &[ip("198.51.100.9")]));
+    }
+
     #[test]
     fn path_prefixes_stay_unambiguous() {
         for ok in ["/", "/api", "/api/v1", "/a.b_c~d-e/"] {

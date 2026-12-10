@@ -1,6 +1,8 @@
 //! Environnements d'un projet (v0.2, tranche 2) :
 //! `GET|POST /api/projects/{id}/environments`,
-//! `PATCH /api/projects/{id}/environments/{env}` (`{env}` : nom).
+//! `PATCH|DELETE /api/projects/{id}/environments/{env}` (`{env}` : nom),
+//! `POST|DELETE /api/projects/{id}/environments/{env}/move`,
+//! `POST /api/projects/{id}/environments/{env}/move/finish`.
 //!
 //! - Lecture : `Projects` lecture (viewer et plus). Tous les environnements
 //!   du projet sont rendus, meme sans serveur (base sans serveur local) :
@@ -17,29 +19,47 @@
 //! - Branche : `Projects` ecriture ; production suit la branche des
 //!   reglages Git du projet (409 `production_branch_in_git_settings`).
 //!   Audit `environment.update`.
+//! - Deplacement (demarrer, terminer, annuler) et suppression : `Projects`
+//!   administration (admin, proprietaire, D5) et confirmation renforcee
+//!   `{ password, code? }`. Les refus (409 `deployment_in_progress`,
+//!   `move_in_progress`, `move_not_ready`, `removal_pending`,
+//!   `production_environment`, `same_server`, `server_offline`,
+//!   `not_moving`, serveur refuse) sont controles avant la confirmation
+//!   (`environments::check`, memes verrous et memes regles, transaction
+//!   annulee) : une demande refusee ne coute aucun essai ; ils sont refaits
+//!   par le geste. Le code du second facteur est consomme dans sa propre
+//!   transaction, puis le geste a la sienne (comme la revocation d'un
+//!   serveur). Echecs de confirmation audites `environment.move.failure`,
+//!   `environment.move.finish.failure`, `environment.move.cancel.failure`,
+//!   `environment.delete.failure` ; gestes audites `environment.move.start`,
+//!   `environment.move.finish`, `environment.move.cancel`,
+//!   `environment.delete`.
 //!
 //! Controle d'acces objet : un environnement n'est jamais cherche que dans
 //! le projet du chemin (`environments::by_name`), une source de copie de
 //! meme ; l'instance n'a qu'une organisation.
 
 use api_types::environments::{
-    EnvironmentCreated, EnvironmentServer, EnvironmentView, MoveView, NewEnvironmentBody,
-    UpdateEnvironmentBody,
+    CancelMoveBody, EnvironmentCreated, EnvironmentServer, EnvironmentView, MoveEnvironmentBody,
+    MoveView, NewEnvironmentBody, RemoveEnvironmentBody, UpdateEnvironmentBody,
 };
 use api_types::projects::ProjectStatus;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use serde_json::json;
 use shared::error::ApiError;
 use shared::ids::ServerId;
 use sqlx::PgConnection;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
+use super::client_ip::ClientIp;
 use crate::auth::internal;
+use crate::auth::step_up::{self, StepUp};
 use crate::authz::{Level, Require, Resource, allowed, lvl, res};
 use crate::domain::deployments::LAUNCHED;
 use crate::domain::domains;
@@ -58,7 +78,18 @@ const TS: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'";
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/projects/{id}/environments", get(list).post(create))
-        .route("/api/projects/{id}/environments/{env}", patch(update))
+        .route(
+            "/api/projects/{id}/environments/{env}",
+            patch(update).delete(delete),
+        )
+        .route(
+            "/api/projects/{id}/environments/{env}/move",
+            post(start_move).delete(cancel_move),
+        )
+        .route(
+            "/api/projects/{id}/environments/{env}/move/finish",
+            post(finish_move),
+        )
         .layer(DefaultBodyLimit::max(MAX_BODY))
 }
 
@@ -541,4 +572,242 @@ async fn update(
         .await
         .map_err(|e| internal("transaction des environnements", e))?;
     Ok(Json(view).into_response())
+}
+
+// --- Deplacement et suppression (tache 8) ---------------------------------
+
+/// Environnement `name` du projet du chemin (controle d'acces objet : jamais
+/// cherche ailleurs), sans rien ecrire. 404 `not_found` sinon.
+async fn target(state: &AppState, project: Uuid, name: &str) -> Result<Uuid, ApiError> {
+    let mut conn = state
+        .db
+        .acquire()
+        .await
+        .map_err(|e| internal("connexion a la base", e))?;
+    let found: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM environments WHERE project_id = $1 AND name = $2")
+            .bind(project)
+            .bind(name)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| internal("lecture de l'environnement", e))?;
+    match found {
+        Some(id) => Ok(id),
+        None => {
+            project_exists(&mut conn, project).await?;
+            Err(environment_not_found())
+        }
+    }
+}
+
+/// Erreurs des gestes de deplacement et de suppression.
+fn gesture_error(context: &str, e: EnvError) -> ApiError {
+    let conflict = |code: &'static str, message: &str| ApiError::new(409, code, message);
+    match e {
+        EnvError::Production => conflict(
+            "production_environment",
+            "L'environnement de production ne se supprime pas (supprimez le projet).",
+        ),
+        EnvError::Busy => conflict(
+            "deployment_in_progress",
+            "Un déploiement de cet environnement est en file ou en cours : attendez sa fin.",
+        ),
+        EnvError::MoveInProgress => conflict(
+            "move_in_progress",
+            "Un déplacement de cet environnement est déjà en cours : terminez-le ou annulez-le.",
+        ),
+        EnvError::MoveNotReady => conflict(
+            "move_not_ready",
+            "Aucun déploiement n'a encore réussi sur le nouveau serveur depuis le début du \
+             déplacement.",
+        ),
+        EnvError::RemovalPending => conflict(
+            "removal_pending",
+            "Ce serveur n'a pas encore confirmé le retrait précédent de cet environnement : \
+             réessayez quand il sera en ligne.",
+        ),
+        EnvError::SameServer => conflict("same_server", "L'environnement est déjà sur ce serveur."),
+        EnvError::ServerOffline => conflict(
+            "server_offline",
+            "L'agent de ce serveur n'est pas connecté : impossible d'y déployer maintenant.",
+        ),
+        EnvError::NotMoving => conflict(
+            "not_moving",
+            "Aucun déplacement de cet environnement n'est en cours.",
+        ),
+        other => env_error(context, other),
+    }
+}
+
+/// Precontrole puis confirmation renforcee, communs aux quatre gestes :
+/// une demande refusee ne coute aucun essai ; le code du second facteur
+/// est consomme dans sa propre transaction (comme la revocation d'un
+/// serveur) avant le geste, qui a la sienne. `Err(Ok(response))` : limite
+/// de tentatives atteinte, reponse prete.
+async fn confirm(
+    state: &AppState,
+    auth: &Require<res::Projects, lvl::Admin>,
+    ip: std::net::IpAddr,
+    environment: Uuid,
+    op: envs::Op,
+    (password, code): (Zeroizing<String>, Option<Zeroizing<String>>),
+    failure_action: &str,
+) -> Result<Option<Response>, ApiError> {
+    envs::check(state, environment, op)
+        .await
+        .map_err(|e| gesture_error("precontrole d'un environnement", e))?;
+    let proof = match step_up::verify(state, &auth.user, ip, password, code, failure_action).await?
+    {
+        StepUp::Verified(proof) => proof,
+        StepUp::Limited(response) => return Ok(Some(response)),
+    };
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| internal("transaction de confirmation", e))?;
+    proof.commit(&mut tx).await?;
+    tx.commit()
+        .await
+        .map_err(|e| internal("transaction de confirmation", e))?;
+    Ok(None)
+}
+
+fn password_required() -> ApiError {
+    invalid("Mot de passe requis pour confirmer.")
+}
+
+/// `POST /api/projects/{id}/environments/{env}/move`
+async fn start_move(
+    State(state): State<AppState>,
+    auth: Require<res::Projects, lvl::Admin>,
+    ClientIp(ip): ClientIp,
+    Path((id, name)): Path<(String, String)>,
+    body: Result<Json<MoveEnvironmentBody>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let project = parse_project(&id)?;
+    let Json(input) = body.map_err(|_| password_required())?;
+    let environment = target(&state, project, &name).await?;
+    let to = parse_server(&input.server_id)?;
+    if let Some(limited) = confirm(
+        &state,
+        &auth,
+        ip,
+        environment,
+        envs::Op::Move { to },
+        (input.password, input.code),
+        "environment.move.failure",
+    )
+    .await?
+    {
+        return Ok(limited);
+    }
+    envs::start_move(&state, environment, to, auth.user.id)
+        .await
+        .map_err(|e| gesture_error("deplacement d'un environnement", e))?;
+    let mut conn = state
+        .db
+        .acquire()
+        .await
+        .map_err(|e| internal("connexion a la base", e))?;
+    let env = envs::list(&mut conn, project)
+        .await
+        .map_err(|e| internal("environnements du projet", e))?
+        .into_iter()
+        .find(|e| e.id == environment)
+        .ok_or_else(environment_not_found)?;
+    let view = view(&state, &mut conn, env)
+        .await
+        .map_err(|e| internal("vue d'un environnement", e))?;
+    Ok((StatusCode::ACCEPTED, Json(view)).into_response())
+}
+
+/// `POST /api/projects/{id}/environments/{env}/move/finish`
+async fn finish_move(
+    State(state): State<AppState>,
+    auth: Require<res::Projects, lvl::Admin>,
+    ClientIp(ip): ClientIp,
+    Path((id, name)): Path<(String, String)>,
+    body: Result<Json<RemoveEnvironmentBody>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let project = parse_project(&id)?;
+    let Json(input) = body.map_err(|_| password_required())?;
+    let environment = target(&state, project, &name).await?;
+    if let Some(limited) = confirm(
+        &state,
+        &auth,
+        ip,
+        environment,
+        envs::Op::Finish,
+        (input.password, input.code),
+        "environment.move.finish.failure",
+    )
+    .await?
+    {
+        return Ok(limited);
+    }
+    envs::finish_move(&state, environment, input.purge_volumes, auth.user.id)
+        .await
+        .map_err(|e| gesture_error("fin d'un deplacement", e))?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `DELETE /api/projects/{id}/environments/{env}/move`
+async fn cancel_move(
+    State(state): State<AppState>,
+    auth: Require<res::Projects, lvl::Admin>,
+    ClientIp(ip): ClientIp,
+    Path((id, name)): Path<(String, String)>,
+    body: Result<Json<CancelMoveBody>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let project = parse_project(&id)?;
+    let Json(input) = body.map_err(|_| password_required())?;
+    let environment = target(&state, project, &name).await?;
+    if let Some(limited) = confirm(
+        &state,
+        &auth,
+        ip,
+        environment,
+        envs::Op::Cancel,
+        (input.password, input.code),
+        "environment.move.cancel.failure",
+    )
+    .await?
+    {
+        return Ok(limited);
+    }
+    envs::cancel_move(&state, environment, auth.user.id)
+        .await
+        .map_err(|e| gesture_error("annulation d'un deplacement", e))?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `DELETE /api/projects/{id}/environments/{env}`
+async fn delete(
+    State(state): State<AppState>,
+    auth: Require<res::Projects, lvl::Admin>,
+    ClientIp(ip): ClientIp,
+    Path((id, name)): Path<(String, String)>,
+    body: Result<Json<RemoveEnvironmentBody>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let project = parse_project(&id)?;
+    let Json(input) = body.map_err(|_| password_required())?;
+    let environment = target(&state, project, &name).await?;
+    if let Some(limited) = confirm(
+        &state,
+        &auth,
+        ip,
+        environment,
+        envs::Op::Delete,
+        (input.password, input.code),
+        "environment.delete.failure",
+    )
+    .await?
+    {
+        return Ok(limited);
+    }
+    envs::delete(&state, environment, input.purge_volumes, auth.user.id)
+        .await
+        .map_err(|e| gesture_error("suppression d'un environnement", e))?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }

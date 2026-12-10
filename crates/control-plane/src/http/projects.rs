@@ -404,6 +404,7 @@ async fn create(
     if let Some(server) = server {
         environments::check_placeable(&mut tx, server)
             .await
+            .map_err(|e| internal("serveur de placement", e))?
             .map_err(super::environments::server_refusal)?;
     }
     let id = store::create(&mut tx, &draft, auth.user.id, link, server)

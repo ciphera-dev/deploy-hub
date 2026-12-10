@@ -1015,3 +1015,1095 @@ async fn move_start_is_in_milliseconds_like_other_dates() {
         "{staging}"
     );
 }
+
+// --- Deplacement, suppression, revocation protegee, IP (tache 8) ----------
+
+/// Ordres de build ou de deploiement recus (identifiants des deploiements).
+fn launches(orders: &[ControlToAgent]) -> Vec<Uuid> {
+    let mut out = Vec::new();
+    for o in orders {
+        let id = match o {
+            ControlToAgent::Build(spec) => spec.deployment_id.0,
+            ControlToAgent::Deploy(spec) => spec.deployment_id.0,
+            _ => continue,
+        };
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// Ordres en attente sur la file d'un agent simule (hors `RequestState`).
+fn drain(rx: &mut tokio::sync::mpsc::Receiver<ControlToAgent>) -> Vec<ControlToAgent> {
+    let mut out = Vec::new();
+    while let Ok(m) = rx.try_recv() {
+        if !matches!(m, ControlToAgent::RequestState) {
+            out.push(m);
+        }
+    }
+    out
+}
+
+/// `RemoveEnvironment` recus : (environnement, purge, deploiements listes).
+fn env_removals(orders: &[ControlToAgent]) -> Vec<(Uuid, bool, Vec<Uuid>)> {
+    orders
+        .iter()
+        .filter_map(|o| match o {
+            ControlToAgent::RemoveEnvironment {
+                environment_id,
+                purge_volumes,
+                deployments,
+                ..
+            } => Some((
+                environment_id.0,
+                *purge_volumes,
+                deployments.iter().map(|d| d.0).collect(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+fn removed_certificates(orders: &[ControlToAgent]) -> Vec<String> {
+    orders
+        .iter()
+        .filter_map(|o| match o {
+            ControlToAgent::RemoveCertificate { host } => Some(host.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn removed_deployments(orders: &[ControlToAgent]) -> Vec<Uuid> {
+    orders
+        .iter()
+        .filter_map(|o| match o {
+            ControlToAgent::RemoveDeployment { deployment_id } => Some(deployment_id.0),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Execute les taches en file, comme le travailleur (deploiements et
+/// nettoyages ; les autres sont closes sans effet).
+async fn run_jobs(state: &AppState) {
+    use control_plane::domain::deployments::{orchestrator, retention};
+    use control_plane::jobs::{self, JobKind};
+    for _ in 0..100 {
+        let Some(job) = jobs::claim(&state.db, &state.clock, "test").await.unwrap() else {
+            return;
+        };
+        let id = job.id;
+        let result = match job.kind {
+            JobKind::Deploy => orchestrator::handle_deploy(state, job).await,
+            JobKind::Cleanup => retention::handle_cleanup(state, job).await,
+            _ => Ok(()),
+        };
+        let closed = match result {
+            Ok(()) => jobs::complete(&state.db, &state.clock, id, "test")
+                .await
+                .unwrap(),
+            Err(e) => jobs::fail(
+                &state.db,
+                &state.clock,
+                id,
+                "test",
+                &e.message,
+                jobs::Failure::Terminal,
+            )
+            .await
+            .unwrap(),
+        };
+        assert!(closed, "tache {id:?} non close");
+    }
+    panic!("file de taches sans fin");
+}
+
+/// Message de l'agent `server` traite par le plan de controle.
+async fn agent_says(state: &AppState, server: Uuid, msg: proto::AgentToControl) {
+    control_plane::domain::deployments::orchestrator::on_agent_message(
+        state,
+        ServerId(server),
+        msg,
+    )
+    .await;
+}
+
+fn environment_removed(environment: Uuid) -> proto::AgentToControl {
+    proto::AgentToControl::EnvironmentRemoved {
+        environment_id: shared::ids::EnvironmentId(environment),
+    }
+}
+
+/// Deploiement `id` conclu avec succes par l'agent `server`.
+async fn succeed(state: &AppState, server: Uuid, id: Uuid) {
+    use proto::{AgentToControl, Stage, StageStatus};
+    for stage in [
+        Stage::Image,
+        Stage::Start,
+        Stage::Healthcheck,
+        Stage::Switch,
+    ] {
+        for status in [StageStatus::Started, StageStatus::Succeeded] {
+            agent_says(
+                state,
+                server,
+                AgentToControl::DeployProgress {
+                    deployment_id: shared::ids::DeploymentId(id),
+                    stage,
+                    status,
+                },
+            )
+            .await;
+        }
+    }
+    let status: String = sqlx::query_scalar("SELECT status FROM deployments WHERE id = $1")
+        .bind(id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(status, "success");
+}
+
+/// Deploiement termine deja passe sur `server` (ordres partis), insere
+/// directement : ce que l'environnement y a laisse.
+async fn past_deployment(state: &AppState, environment: Uuid, server: Uuid) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO deployments (id, project_id, environment_id, trigger, server_id, status, \
+         created_at, started_at, finished_at, deploy_sent_at) \
+         SELECT $1, project_id, id, 'manual', $2, 'success', now() - interval '1 hour', \
+                now() - interval '1 hour', now() - interval '1 hour', now() - interval '1 hour' \
+         FROM environments WHERE id = $3",
+    )
+    .bind(id)
+    .bind(server)
+    .bind(environment)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    id
+}
+
+/// Projet image `name` (service sur le port 8080) cree par l'API, sa
+/// production placee sur `server` ; renvoie son identifiant.
+async fn image_project(
+    state: &AppState,
+    session: &(String, String),
+    name: &str,
+    server: Uuid,
+) -> String {
+    let r = send(
+        state,
+        session,
+        "POST",
+        "/api/projects",
+        Some(json!({
+            "name": name,
+            "source": { "type": "image", "image": "ghcr.io/acme/app:1" },
+            "internal_port": 8080,
+            "server_id": server,
+        })),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+    r.json()["id"].as_str().unwrap().to_string()
+}
+
+/// Environnement `name` d'un projet image, cree par l'API sur `server`.
+async fn image_environment(
+    state: &AppState,
+    session: &(String, String),
+    project: &str,
+    name: &str,
+    server: Uuid,
+) -> Uuid {
+    let r = send(
+        state,
+        session,
+        "POST",
+        &format!("/api/projects/{project}/environments"),
+        Some(json!({ "name": name, "server_id": server })),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+    Uuid::parse_str(r.json()["environment"]["id"].as_str().unwrap()).unwrap()
+}
+
+/// Vue de l'environnement `name` dans la liste du projet.
+async fn view_of(state: &AppState, session: &(String, String), project: &str, name: &str) -> Value {
+    let r = send(
+        state,
+        session,
+        "GET",
+        &format!("/api/projects/{project}/environments"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    r.json()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == name)
+        .cloned()
+        .unwrap_or_else(|| panic!("environnement {name} absent"))
+}
+
+/// Hotes de la table des routes de `server`.
+async fn route_hosts(state: &AppState, server: Uuid) -> Vec<String> {
+    let mut conn = state.db.acquire().await.unwrap();
+    control_plane::domain::domains::route_table(&mut conn, &state.cfg, server)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.host)
+        .collect()
+}
+
+async fn hosts_of(state: &AppState, environment: Uuid) -> Vec<String> {
+    sqlx::query_scalar("SELECT host FROM domains WHERE environment_id = $1 ORDER BY host")
+        .bind(environment)
+        .fetch_all(&state.db)
+        .await
+        .unwrap()
+}
+
+async fn placement(state: &AppState, environment: Uuid) -> (Option<Uuid>, Option<Uuid>) {
+    sqlx::query_as("SELECT server_id, moving_from FROM environments WHERE id = $1")
+        .bind(environment)
+        .fetch_one(&state.db)
+        .await
+        .unwrap()
+}
+
+/// Retraits d'environnement en attente : (serveur, purge, raison).
+async fn pending_removals(state: &AppState, environment: Uuid) -> Vec<(Uuid, bool, String)> {
+    sqlx::query_as(
+        "SELECT server_id, purge_volumes, reason FROM environment_removals \
+         WHERE environment_id = $1 ORDER BY server_id",
+    )
+    .bind(environment)
+    .fetch_all(&state.db)
+    .await
+    .unwrap()
+}
+
+async fn leftover_rows(state: &AppState, environment: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM environment_leftovers WHERE environment_id = $1")
+        .bind(environment)
+        .fetch_one(&state.db)
+        .await
+        .unwrap()
+}
+
+/// Corps confirme par le mot de passe (step-up).
+fn confirmed(mut body: Value) -> Value {
+    body["password"] = json!(PASSWORD.as_str());
+    body
+}
+
+/// Deux serveurs distants connectes (A : 198.51.100.9, B : 203.0.113.20),
+/// un projet image `web` dont la production et `staging` sont sur A.
+struct Placement {
+    state: AppState,
+    _pg: common::TestDb,
+    admin: (String, String),
+    project: String,
+    staging: Uuid,
+    a: Uuid,
+    b: Uuid,
+    rx_a: tokio::sync::mpsc::Receiver<ControlToAgent>,
+    rx_b: tokio::sync::mpsc::Receiver<ControlToAgent>,
+}
+
+async fn placement_setup() -> Placement {
+    let (state, pg) = common::state().await;
+    let admin = login(&state, "admin").await;
+    let a = add_server(&state, "noeud-a", Some("198.51.100.9")).await;
+    let b = add_server(&state, "noeud-b", Some("203.0.113.20")).await;
+    let rx_a = state.agents.attach_channel(ServerId(a));
+    let rx_b = state.agents.attach_channel(ServerId(b));
+    let project = image_project(&state, &admin, "web", a).await;
+    let staging = image_environment(&state, &admin, &project, "staging", a).await;
+    Placement {
+        state,
+        _pg: pg,
+        admin,
+        project,
+        staging,
+        a,
+        b,
+        rx_a,
+        rx_b,
+    }
+}
+
+impl Placement {
+    fn path(&self, suffix: &str) -> String {
+        format!(
+            "/api/projects/{}/environments/staging{suffix}",
+            self.project
+        )
+    }
+
+    async fn start_move(&self, to: Uuid) -> common::api::Reply {
+        send(
+            &self.state,
+            &self.admin,
+            "POST",
+            &self.path("/move"),
+            Some(confirmed(json!({ "server_id": to }))),
+        )
+        .await
+    }
+
+    async fn finish(&self, purge_volumes: bool) -> common::api::Reply {
+        send(
+            &self.state,
+            &self.admin,
+            "POST",
+            &self.path("/move/finish"),
+            Some(confirmed(json!({ "purge_volumes": purge_volumes }))),
+        )
+        .await
+    }
+
+    async fn cancel(&self) -> common::api::Reply {
+        send(
+            &self.state,
+            &self.admin,
+            "DELETE",
+            &self.path("/move"),
+            Some(confirmed(json!({}))),
+        )
+        .await
+    }
+
+    /// Deplacement vers B demarre, deploiement construit et reussi sur B.
+    async fn moved_and_ready(&mut self) -> Uuid {
+        let r = self.start_move(self.b).await;
+        assert_eq!(r.status, 202, "{}", r.raw);
+        run_jobs(&self.state).await;
+        let launched = launches(&drain(&mut self.rx_b));
+        assert_eq!(launched.len(), 1, "{launched:?}");
+        succeed(&self.state, self.b, launched[0]).await;
+        launched[0]
+    }
+}
+
+#[tokio::test]
+async fn move_builds_on_the_new_server_and_old_keeps_serving() {
+    let mut p = placement_setup().await;
+    let old_host = "staging.web.198.51.100.9.sslip.io".to_string();
+    assert_eq!(
+        hosts_of(&p.state, p.staging).await,
+        std::slice::from_ref(&old_host)
+    );
+    drain(&mut p.rx_a);
+    drain(&mut p.rx_b);
+
+    let r = p.start_move(p.b).await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    let view = r.json();
+    assert_eq!(view["name"], "staging");
+    assert_eq!(view["server"]["id"], p.b.to_string());
+    assert_eq!(view["moving"]["from"]["id"], p.a.to_string());
+    assert_eq!(view["moving"]["ready_to_finish"], false);
+    assert_eq!(placement(&p.state, p.staging).await, (Some(p.b), Some(p.a)));
+    // Un deploiement manuel mis en file pour le nouveau serveur, audite.
+    let (trigger, status): (String, String) =
+        sqlx::query_as("SELECT trigger, status FROM deployments WHERE environment_id = $1")
+            .bind(p.staging)
+            .fetch_one(&p.state.db)
+            .await
+            .unwrap();
+    assert_eq!((trigger.as_str(), status.as_str()), ("manual", "queued"));
+    let audit = audits(&p.state, "environment.move.start").await;
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0]["from"], p.a.to_string());
+    assert_eq!(audit[0]["to"], p.b.to_string());
+    // Le domaine genere de l'ancien serveur reste pendant le deplacement
+    // (reste m3 de P04).
+    assert_eq!(
+        hosts_of(&p.state, p.staging).await,
+        std::slice::from_ref(&old_host)
+    );
+
+    run_jobs(&p.state).await;
+    let launched = launches(&drain(&mut p.rx_b));
+    assert_eq!(launched.len(), 1, "construit sur le nouveau serveur");
+    assert!(
+        launches(&drain(&mut p.rx_a)).is_empty(),
+        "rien ne part a l'ancien serveur"
+    );
+    // L'ancien sert, le nouveau pas encore.
+    assert!(route_hosts(&p.state, p.a).await.contains(&old_host));
+    assert!(!route_hosts(&p.state, p.b).await.contains(&old_host));
+
+    succeed(&p.state, p.b, launched[0]).await;
+    assert!(route_hosts(&p.state, p.a).await.contains(&old_host));
+    assert!(route_hosts(&p.state, p.b).await.contains(&old_host));
+    let view = view_of(&p.state, &p.admin, &p.project, "staging").await;
+    assert_eq!(view["moving"]["ready_to_finish"], true, "{view}");
+}
+
+#[tokio::test]
+async fn finish_is_refused_before_a_success() {
+    let mut p = placement_setup().await;
+    // Rien a terminer.
+    let r = p.finish(false).await;
+    assert_eq!(
+        (r.status, r.code()),
+        (409, json!("not_moving")),
+        "{}",
+        r.raw
+    );
+    let r = p.start_move(p.b).await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    let r = p.finish(false).await;
+    assert_eq!(
+        (r.status, r.code()),
+        (409, json!("move_not_ready")),
+        "{}",
+        r.raw
+    );
+    run_jobs(&p.state).await;
+    let launched = launches(&drain(&mut p.rx_b));
+    // Construit mais pas encore reussi : toujours pas pret.
+    let r = p.finish(false).await;
+    assert_eq!(
+        (r.status, r.code()),
+        (409, json!("move_not_ready")),
+        "{}",
+        r.raw
+    );
+    assert_eq!(placement(&p.state, p.staging).await, (Some(p.b), Some(p.a)));
+    assert!(pending_removals(&p.state, p.staging).await.is_empty());
+    succeed(&p.state, p.b, launched[0]).await;
+    let r = p.finish(false).await;
+    assert_eq!(r.status, 204, "{}", r.raw);
+}
+
+#[tokio::test]
+async fn finish_sends_remove_environment_and_certificates_to_the_old_server() {
+    let mut p = placement_setup().await;
+    let old = past_deployment(&p.state, p.staging, p.a).await;
+    // Volumes deja purges sur A lors d'un passage precedent : la ligne
+    // revient a « non purges » quand l'environnement quitte A de nouveau
+    // (precision P01).
+    sqlx::query(
+        "INSERT INTO environment_leftovers (environment_id, project_id, environment_name, \
+         server_id, reason, left_at, purged_at) \
+         VALUES ($1, $2::uuid, 'staging', $3, 'moved', now() - interval '2 days', \
+                 now() - interval '1 day')",
+    )
+    .bind(p.staging)
+    .bind(&p.project)
+    .bind(p.a)
+    .execute(&p.state.db)
+    .await
+    .unwrap();
+    let moved = p.moved_and_ready().await;
+    drain(&mut p.rx_a);
+    drain(&mut p.rx_b);
+
+    let r = p.finish(false).await;
+    assert_eq!(r.status, 204, "{}", r.raw);
+    assert_eq!(placement(&p.state, p.staging).await, (Some(p.b), None));
+    // Domaine genere recree avec l'IP du nouveau serveur.
+    let new_host = "staging.web.203.0.113.20.sslip.io".to_string();
+    let old_host = "staging.web.198.51.100.9.sslip.io".to_string();
+    assert_eq!(
+        hosts_of(&p.state, p.staging).await,
+        std::slice::from_ref(&new_host)
+    );
+    let to_a = drain(&mut p.rx_a);
+    assert_eq!(
+        env_removals(&to_a),
+        vec![(p.staging, false, vec![old])],
+        "seuls les deploiements faits sur l'ancien serveur"
+    );
+    assert!(removed_certificates(&to_a).contains(&old_host), "{to_a:?}");
+    assert!(launches(&to_a).is_empty());
+    let to_b = drain(&mut p.rx_b);
+    assert!(env_removals(&to_b).is_empty());
+    assert!(!removed_deployments(&to_b).contains(&moved));
+    assert!(!route_hosts(&p.state, p.a).await.contains(&old_host));
+    assert!(route_hosts(&p.state, p.b).await.contains(&new_host));
+    assert_eq!(
+        pending_removals(&p.state, p.staging).await,
+        vec![(p.a, false, "moved".to_string())]
+    );
+    // Volumes gardes sur A (D6), signales.
+    let view = view_of(&p.state, &p.admin, &p.project, "staging").await;
+    assert_eq!(view["volumes_left_on"], json!(["noeud-a"]), "{view}");
+    assert_eq!(view["moving"], Value::Null);
+    let audit = audits(&p.state, "environment.move.finish").await;
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0]["from"], p.a.to_string());
+    assert_eq!(audit[0]["purge_volumes"], false);
+
+    // Accuse de A : retrait fait, deploiements de A nettoyes.
+    agent_says(&p.state, p.a, environment_removed(p.staging)).await;
+    assert!(pending_removals(&p.state, p.staging).await.is_empty());
+    let cleaned: bool =
+        sqlx::query_scalar("SELECT cleaned_at IS NOT NULL FROM deployments WHERE id = $1")
+            .bind(old)
+            .fetch_one(&p.state.db)
+            .await
+            .unwrap();
+    assert!(cleaned);
+    // Volumes toujours la : la ligne reste.
+    let view = view_of(&p.state, &p.admin, &p.project, "staging").await;
+    assert_eq!(view["volumes_left_on"], json!(["noeud-a"]));
+}
+
+#[tokio::test]
+async fn finish_on_a_v7_old_server_falls_back_and_reports_volumes_left() {
+    let mut p = placement_setup().await;
+    let old = past_deployment(&p.state, p.staging, p.a).await;
+    p.moved_and_ready().await;
+    // L'ancien serveur parle la v7 : pas de `RemoveEnvironment`.
+    p.rx_a = p.state.agents.attach_channel_as(ServerId(p.a), 7, None);
+
+    let r = p.finish(true).await;
+    assert_eq!(r.status, 204, "{}", r.raw);
+    let to_a = drain(&mut p.rx_a);
+    assert!(env_removals(&to_a).is_empty(), "{to_a:?}");
+    assert_eq!(removed_deployments(&to_a), vec![old]);
+    // Repli fait : plus de retrait en attente, volumes restes signales
+    // malgre la purge demandee.
+    assert!(pending_removals(&p.state, p.staging).await.is_empty());
+    let view = view_of(&p.state, &p.admin, &p.project, "staging").await;
+    assert_eq!(view["volumes_left_on"], json!(["noeud-a"]), "{view}");
+}
+
+#[tokio::test]
+async fn removal_is_resent_on_reconnect_until_acknowledged() {
+    let mut p = placement_setup().await;
+    p.moved_and_ready().await;
+    // L'ancien serveur est absent a la fin du deplacement.
+    p.state.agents.disconnect(ServerId(p.a));
+    let r = p.finish(false).await;
+    assert_eq!(r.status, 204, "{}", r.raw);
+    assert_eq!(pending_removals(&p.state, p.staging).await.len(), 1);
+
+    let mut rx = p.state.agents.attach_channel(ServerId(p.a));
+    agent_says(
+        &p.state,
+        p.a,
+        proto::AgentToControl::State(Default::default()),
+    )
+    .await;
+    let orders = drain(&mut rx);
+    assert_eq!(env_removals(&orders).len(), 1, "{orders:?}");
+    // Etat redemande sans accuse : renvoye.
+    agent_says(
+        &p.state,
+        p.a,
+        proto::AgentToControl::State(Default::default()),
+    )
+    .await;
+    assert_eq!(env_removals(&drain(&mut rx)).len(), 1);
+    // Accuse d'un autre serveur : ignore.
+    agent_says(&p.state, p.b, environment_removed(p.staging)).await;
+    assert_eq!(pending_removals(&p.state, p.staging).await.len(), 1);
+    agent_says(&p.state, p.a, environment_removed(p.staging)).await;
+    assert!(pending_removals(&p.state, p.staging).await.is_empty());
+    agent_says(
+        &p.state,
+        p.a,
+        proto::AgentToControl::State(Default::default()),
+    )
+    .await;
+    assert!(env_removals(&drain(&mut rx)).is_empty());
+}
+
+#[tokio::test]
+async fn cancel_returns_to_the_old_server() {
+    let mut p = placement_setup().await;
+    let old_host = "staging.web.198.51.100.9.sslip.io".to_string();
+    let r = p.start_move(p.b).await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    run_jobs(&p.state).await;
+    let launched = launches(&drain(&mut p.rx_b));
+    // Deploiement en cours sur le nouveau serveur : annulation refusee.
+    let r = p.cancel().await;
+    assert_eq!(
+        (r.status, r.code()),
+        (409, json!("deployment_in_progress")),
+        "{}",
+        r.raw
+    );
+    succeed(&p.state, p.b, launched[0]).await;
+    drain(&mut p.rx_a);
+    drain(&mut p.rx_b);
+
+    let r = p.cancel().await;
+    assert_eq!(r.status, 204, "{}", r.raw);
+    assert_eq!(placement(&p.state, p.staging).await, (Some(p.a), None));
+    // Le nouveau serveur est vide de cet environnement.
+    let to_b = drain(&mut p.rx_b);
+    assert_eq!(
+        env_removals(&to_b),
+        vec![(p.staging, false, vec![launched[0]])]
+    );
+    assert!(removed_certificates(&to_b).contains(&old_host));
+    assert!(env_removals(&drain(&mut p.rx_a)).is_empty());
+    assert!(route_hosts(&p.state, p.a).await.contains(&old_host));
+    assert!(!route_hosts(&p.state, p.b).await.contains(&old_host));
+    assert_eq!(hosts_of(&p.state, p.staging).await, [old_host]);
+    assert_eq!(audits(&p.state, "environment.move.cancel").await.len(), 1);
+    let r = p.cancel().await;
+    assert_eq!(
+        (r.status, r.code()),
+        (409, json!("not_moving")),
+        "{}",
+        r.raw
+    );
+}
+
+#[tokio::test]
+async fn move_back_is_refused_while_removal_pends() {
+    let mut p = placement_setup().await;
+    past_deployment(&p.state, p.staging, p.a).await;
+    p.moved_and_ready().await;
+    p.state.agents.disconnect(ServerId(p.a));
+    let r = p.finish(false).await;
+    assert_eq!(r.status, 204, "{}", r.raw);
+    p.rx_a = p.state.agents.attach_channel(ServerId(p.a));
+    let r = p.start_move(p.a).await;
+    assert_eq!(
+        (r.status, r.code()),
+        (409, json!("removal_pending")),
+        "{}",
+        r.raw
+    );
+    assert_eq!(placement(&p.state, p.staging).await, (Some(p.b), None));
+    assert_eq!(leftover_rows(&p.state, p.staging).await, 1);
+    agent_says(&p.state, p.a, environment_removed(p.staging)).await;
+    let r = p.start_move(p.a).await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    // Ses volumes laisses sur A redeviennent les siens.
+    let view = r.json();
+    assert_eq!(view["volumes_left_on"], json!([]), "{view}");
+}
+
+/// Refus controles avant la confirmation renforcee ; un mauvais mot de
+/// passe est refuse et audite.
+#[tokio::test]
+async fn move_refusals_are_explained() {
+    let mut p = placement_setup().await;
+    let offline = add_server(&p.state, "noeud-c", Some("203.0.113.30")).await;
+    let draining = add_server(&p.state, "noeud-d", Some("203.0.113.31")).await;
+    let _rx_d = p.state.agents.attach_channel(ServerId(draining));
+    sqlx::query("UPDATE servers SET draining_at = now() WHERE id = $1")
+        .bind(draining)
+        .execute(&p.state.db)
+        .await
+        .unwrap();
+    for (to, status, code) in [
+        (p.a, 409, "same_server"),
+        (offline, 409, "server_offline"),
+        (draining, 409, "server_draining"),
+        (Uuid::new_v4(), 422, "unknown_server"),
+    ] {
+        let r = p.start_move(to).await;
+        assert_eq!((r.status, r.code()), (status, json!(code)), "{}", r.raw);
+    }
+    // Deploiement en file : refuse.
+    let dev = login(&p.state, "developer").await;
+    let r = send(
+        &p.state,
+        &dev,
+        "POST",
+        &format!("/api/projects/{}/deployments", p.project),
+        Some(json!({ "environment": "staging" })),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+    let r = p.start_move(p.b).await;
+    assert_eq!(
+        (r.status, r.code()),
+        (409, json!("deployment_in_progress")),
+        "{}",
+        r.raw
+    );
+    run_jobs(&p.state).await;
+    let launched = launches(&drain(&mut p.rx_a));
+    succeed(&p.state, p.a, launched[0]).await;
+    // Mauvais mot de passe : 401, audite, rien ne bouge.
+    let r = send(
+        &p.state,
+        &p.admin,
+        "POST",
+        &p.path("/move"),
+        Some(json!({ "server_id": p.b, "password": "mauvais" })),
+    )
+    .await;
+    assert_eq!(r.status, 401, "{}", r.raw);
+    assert_eq!(audits(&p.state, "environment.move.failure").await.len(), 1);
+    assert_eq!(placement(&p.state, p.staging).await, (Some(p.a), None));
+    // Sans mot de passe : 422.
+    let r = send(
+        &p.state,
+        &p.admin,
+        "POST",
+        &p.path("/move"),
+        Some(json!({ "server_id": p.b })),
+    )
+    .await;
+    assert_eq!(r.status, 422, "{}", r.raw);
+    let r = p.start_move(p.b).await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    let r = p.start_move(p.b).await;
+    assert_eq!(
+        (r.status, r.code()),
+        (409, json!("move_in_progress")),
+        "{}",
+        r.raw
+    );
+}
+
+#[tokio::test]
+async fn developer_cannot_move_or_delete() {
+    let p = placement_setup().await;
+    let dev = login(&p.state, "developer").await;
+    for (method, suffix, body) in [
+        ("POST", "/move", json!({ "server_id": p.b })),
+        ("POST", "/move/finish", json!({ "purge_volumes": false })),
+        ("DELETE", "/move", json!({})),
+        ("DELETE", "", json!({ "purge_volumes": true })),
+    ] {
+        let r = send(
+            &p.state,
+            &dev,
+            method,
+            &p.path(suffix),
+            Some(confirmed(body)),
+        )
+        .await;
+        assert_eq!(r.status, 403, "{method} {suffix} : {}", r.raw);
+    }
+    assert_eq!(placement(&p.state, p.staging).await, (Some(p.a), None));
+    let done: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE action LIKE 'environment.move%' \
+         OR action = 'environment.delete'",
+    )
+    .fetch_one(&p.state.db)
+    .await
+    .unwrap();
+    assert_eq!(done, 0);
+}
+
+/// Production ne se supprime pas ; un environnement n'est atteint que par
+/// son projet (controle d'acces objet).
+#[tokio::test]
+async fn production_cannot_be_deleted() {
+    let p = placement_setup().await;
+    let r = send(
+        &p.state,
+        &p.admin,
+        "DELETE",
+        &format!("/api/projects/{}/environments/production", p.project),
+        Some(confirmed(json!({ "purge_volumes": false }))),
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.code()),
+        (409, json!("production_environment")),
+        "{}",
+        r.raw
+    );
+    // `staging` du projet `web` vise sous un autre projet : 404, rien ne
+    // change.
+    let other = image_project(&p.state, &p.admin, "autre", p.a).await;
+    for (method, suffix, body) in [
+        ("DELETE", "", json!({ "purge_volumes": false })),
+        ("POST", "/move", json!({ "server_id": p.b })),
+        ("POST", "/move/finish", json!({ "purge_volumes": false })),
+        ("DELETE", "/move", json!({})),
+    ] {
+        let r = send(
+            &p.state,
+            &p.admin,
+            method,
+            &format!("/api/projects/{other}/environments/staging{suffix}"),
+            Some(confirmed(body)),
+        )
+        .await;
+        assert_eq!(r.status, 404, "{method} {suffix} : {}", r.raw);
+    }
+    assert_eq!(placement(&p.state, p.staging).await, (Some(p.a), None));
+    assert_eq!(
+        environment_id(&p.state, &p.project, "staging").await,
+        Some(p.staging)
+    );
+}
+
+#[tokio::test]
+async fn delete_removes_everywhere_it_ran() {
+    let mut p = placement_setup().await;
+    let on_a = past_deployment(&p.state, p.staging, p.a).await;
+    let on_b = past_deployment(&p.state, p.staging, p.b).await;
+    let host = "staging.web.198.51.100.9.sslip.io".to_string();
+    drain(&mut p.rx_a);
+    drain(&mut p.rx_b);
+    let r = send(
+        &p.state,
+        &p.admin,
+        "DELETE",
+        &p.path(""),
+        Some(confirmed(json!({ "purge_volumes": true }))),
+    )
+    .await;
+    assert_eq!(r.status, 204, "{}", r.raw);
+    assert_eq!(environment_id(&p.state, &p.project, "staging").await, None);
+    let to_a = drain(&mut p.rx_a);
+    let to_b = drain(&mut p.rx_b);
+    assert_eq!(env_removals(&to_a), vec![(p.staging, true, vec![on_a])]);
+    assert_eq!(env_removals(&to_b), vec![(p.staging, true, vec![on_b])]);
+    assert!(removed_certificates(&to_a).contains(&host));
+    assert!(removed_certificates(&to_b).contains(&host));
+    assert!(!route_hosts(&p.state, p.a).await.contains(&host));
+    let mut pending = pending_removals(&p.state, p.staging).await;
+    pending.sort();
+    let mut expected = vec![
+        (p.a, true, "deleted".to_string()),
+        (p.b, true, "deleted".to_string()),
+    ];
+    expected.sort();
+    assert_eq!(pending, expected);
+    let audit = audits(&p.state, "environment.delete").await;
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0]["environment"], "staging");
+    assert_eq!(audit[0]["purge_volumes"], true);
+    // Accuse : la ligne de ce serveur disparait, environnement supprime.
+    agent_says(&p.state, p.a, environment_removed(p.staging)).await;
+    assert_eq!(pending_removals(&p.state, p.staging).await.len(), 1);
+    // Supprimer de nouveau : 404.
+    let r = send(
+        &p.state,
+        &p.admin,
+        "DELETE",
+        &p.path(""),
+        Some(confirmed(json!({ "purge_volumes": true }))),
+    )
+    .await;
+    assert_eq!(r.status, 404, "{}", r.raw);
+}
+
+#[tokio::test]
+async fn delete_is_refused_while_a_deployment_runs() {
+    let p = placement_setup().await;
+    let dev = login(&p.state, "developer").await;
+    let r = send(
+        &p.state,
+        &dev,
+        "POST",
+        &format!("/api/projects/{}/deployments", p.project),
+        Some(json!({ "environment": "staging" })),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+    let r = send(
+        &p.state,
+        &p.admin,
+        "DELETE",
+        &p.path(""),
+        Some(confirmed(json!({ "purge_volumes": false }))),
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.code()),
+        (409, json!("deployment_in_progress")),
+        "{}",
+        r.raw
+    );
+    assert_eq!(
+        environment_id(&p.state, &p.project, "staging").await,
+        Some(p.staging)
+    );
+}
+
+/// Decision (precision P01) : a la suppression d'un projet, les retraits
+/// d'environnement en attente restent jusqu'a l'accuse de l'agent (une
+/// purge demandee n'est jamais perdue) ; les volumes restes
+/// (`environment_leftovers`) partent avec le projet, dont la suppression a
+/// son propre choix de purge (`RemoveProject`).
+#[tokio::test]
+async fn project_deletion_keeps_pending_environment_removals() {
+    let mut p = placement_setup().await;
+    past_deployment(&p.state, p.staging, p.a).await;
+    p.moved_and_ready().await;
+    p.state.agents.disconnect(ServerId(p.a));
+    let r = p.finish(false).await;
+    assert_eq!(r.status, 204, "{}", r.raw);
+    assert_eq!(leftover_rows(&p.state, p.staging).await, 1);
+    let r = send(
+        &p.state,
+        &p.admin,
+        "DELETE",
+        &format!("/api/projects/{}", p.project),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 204, "{}", r.raw);
+    assert_eq!(leftover_rows(&p.state, p.staging).await, 0);
+    assert_eq!(pending_removals(&p.state, p.staging).await.len(), 1);
+    let mut rx = p.state.agents.attach_channel(ServerId(p.a));
+    agent_says(
+        &p.state,
+        p.a,
+        proto::AgentToControl::State(Default::default()),
+    )
+    .await;
+    assert_eq!(env_removals(&drain(&mut rx)).len(), 1);
+}
+
+#[tokio::test]
+async fn revoke_is_refused_while_environments_are_placed() {
+    let mut p = placement_setup().await;
+    let owner = login(&p.state, "owner").await;
+    // Production sur B ; seul staging est sur A.
+    sqlx::query(
+        "UPDATE environments SET server_id = $2 \
+         WHERE project_id = $1::uuid AND name = 'production'",
+    )
+    .bind(&p.project)
+    .bind(p.b)
+    .execute(&p.state.db)
+    .await
+    .unwrap();
+    let r = send(
+        &p.state,
+        &owner,
+        "DELETE",
+        &format!("/api/servers/{}", p.a),
+        Some(confirmed(json!({}))),
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.code()),
+        (409, json!("server_has_environments")),
+        "{}",
+        r.raw
+    );
+    assert!(
+        r.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("web/staging"),
+        "{}",
+        r.raw
+    );
+    let r = send(
+        &p.state,
+        &owner,
+        "GET",
+        &format!("/api/servers/{}/environments", p.a),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(
+        r.json(),
+        json!([{ "project_id": p.project, "project": "web", "environment": "staging", "moving": false }])
+    );
+    let server = send(
+        &p.state,
+        &owner,
+        "GET",
+        &format!("/api/servers/{}", p.a),
+        None,
+    )
+    .await;
+    assert_eq!(server.json()["environments"], 1);
+    // Ligne de commande : meme refus.
+    let err = control_plane::cli::admin::revoke_agent(&p.state.db, ServerId(p.a))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("web/staging"), "{err}");
+
+    // En partance : toujours heberge.
+    p.moved_and_ready().await;
+    let r = send(
+        &p.state,
+        &owner,
+        "DELETE",
+        &format!("/api/servers/{}", p.a),
+        Some(confirmed(json!({}))),
+    )
+    .await;
+    assert_eq!(r.code(), json!("server_has_environments"), "{}", r.raw);
+    let r = send(
+        &p.state,
+        &owner,
+        "GET",
+        &format!("/api/servers/{}/environments", p.a),
+        None,
+    )
+    .await;
+    assert_eq!(r.json()[0]["moving"], true, "{}", r.raw);
+    p.state.agents.disconnect(ServerId(p.a));
+    let r = p.finish(false).await;
+    assert_eq!(r.status, 204, "{}", r.raw);
+    assert_eq!(pending_removals(&p.state, p.staging).await.len(), 1);
+    // Plus rien sur A : revocation acceptee, retraits en attente oublies
+    // (un serveur revoque ne se reconnecte jamais).
+    let r = send(
+        &p.state,
+        &owner,
+        "DELETE",
+        &format!("/api/servers/{}", p.a),
+        Some(confirmed(json!({}))),
+    )
+    .await;
+    assert_eq!(r.status, 204, "{}", r.raw);
+    assert!(pending_removals(&p.state, p.staging).await.is_empty());
+    // Un serveur revoque n'est plus une destination.
+    let r = p.start_move(p.a).await;
+    assert_eq!(r.code(), json!("server_revoked"), "{}", r.raw);
+}
+
+#[tokio::test]
+async fn changing_public_ip_regenerates_generated_domains() {
+    let mut p = placement_setup().await;
+    drain(&mut p.rx_a);
+    drain(&mut p.rx_b);
+    let r = send(
+        &p.state,
+        &p.admin,
+        "PATCH",
+        &format!("/api/servers/{}", p.a),
+        Some(json!({ "public_ipv4": "203.0.113.50" })),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(
+        hosts_of(&p.state, p.staging).await,
+        ["staging.web.203.0.113.50.sslip.io"]
+    );
+    let to_a = drain(&mut p.rx_a);
+    assert!(
+        removed_certificates(&to_a).contains(&"staging.web.198.51.100.9.sslip.io".to_string()),
+        "{to_a:?}"
+    );
+    let routes = to_a
+        .iter()
+        .rev()
+        .find_map(|o| match o {
+            ControlToAgent::ApplyRoutes(routes) => {
+                Some(routes.iter().map(|r| r.host.clone()).collect::<Vec<_>>())
+            }
+            _ => None,
+        })
+        .expect("table des routes renvoyee");
+    assert!(routes.contains(&"staging.web.203.0.113.50.sslip.io".to_string()));
+    let audit = audits(&p.state, "server.public_ip").await;
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0]["public_ipv4"], "203.0.113.50");
+    assert_eq!(audit[0]["previous_public_ipv4"], "198.51.100.9");
+}

@@ -3459,3 +3459,117 @@ async fn cancellations_never_started_are_not_counted() {
     // La liste, elle, montre toujours les deux.
     assert_eq!(o["recent_deployments"].as_array().unwrap().len(), 2, "{o}");
 }
+
+/// Precision P05 : chaque `Build` et chaque `Deploy` envoye a un agent v8
+/// porte l'environnement (l'agent range ses deploiements par environnement
+/// pour `RemoveEnvironment`).
+#[tokio::test]
+async fn build_and_deploy_orders_carry_the_environment() {
+    let mut env = Env::new().await;
+    let (p, prod) = image_project(&env.state, "web").await;
+    let id = deploy(&env.state, p).await;
+    env.run_jobs().await;
+    let orders = env.orders();
+    let build = orders
+        .iter()
+        .find_map(|o| match o {
+            ControlToAgent::Build(spec) if spec.deployment_id.0 == id => Some(spec.clone()),
+            _ => None,
+        })
+        .expect("Build envoye");
+    assert_eq!(build.environment_id, Some(shared::ids::EnvironmentId(prod)));
+    env.build_ok(id).await;
+    let orders = env.orders();
+    let deploy = orders
+        .iter()
+        .find_map(|o| match o {
+            ControlToAgent::Deploy(spec) if spec.deployment_id.0 == id => Some(spec.clone()),
+            _ => None,
+        })
+        .expect("Deploy envoye");
+    assert_eq!(
+        deploy.environment_id,
+        Some(shared::ids::EnvironmentId(prod))
+    );
+}
+
+/// Retention et deplacement (tache 8) : pendant un deplacement, rien n'est
+/// retire sur l'ancien serveur ; ensuite ses deploiements ne comptent plus
+/// dans les images gardees, mais aucun `RemoveDeployment` n'y part tant que
+/// le retrait de l'environnement (`RemoveEnvironment`, qui les couvre) y
+/// est en attente. Un deploiement reste sur un serveur revoque est marque
+/// nettoye sans ordre (rien ne peut plus lui etre envoye).
+#[tokio::test]
+async fn retention_spares_the_old_server_of_a_move() {
+    let mut env = Env::new().await;
+    let (p, prod) = image_project(&env.state, "web").await;
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        ids.push(successful_deploy(&mut env, p).await);
+    }
+    env.run_jobs().await;
+    assert!(removals(&env.orders()).is_empty(), "3 images gardees sur 5");
+    let (remote, mut remote_rx) = remote_server(&env).await;
+    // Deplacement en cours vers le serveur distant.
+    sqlx::query(
+        "UPDATE environments SET moving_from = server_id, server_id = $2, \
+         move_started_at = now() WHERE id = $1",
+    )
+    .bind(prod)
+    .bind(remote)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(retention::cleanup(&env.state, prod).await.unwrap(), 0);
+    assert!(
+        removals(&env.orders()).is_empty(),
+        "rien pendant le deplacement"
+    );
+    // Deplacement termine, retrait de l'environnement en attente sur
+    // l'ancien serveur.
+    sqlx::query("UPDATE environments SET moving_from = NULL, move_started_at = NULL WHERE id = $1")
+        .bind(prod)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO environment_removals (environment_id, project_id, server_id, \
+         purge_volumes, reason) VALUES ($1, $2, $3, false, 'moved')",
+    )
+    .bind(prod)
+    .bind(p)
+    .bind(env.server)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(retention::cleanup(&env.state, prod).await.unwrap(), 0);
+    assert!(
+        removals(&env.orders()).is_empty(),
+        "couverts par RemoveEnvironment"
+    );
+    // Sans retrait en attente : plus gardes (pas sur le serveur de
+    // l'environnement), retires de l'ancien serveur.
+    sqlx::query("DELETE FROM environment_removals WHERE environment_id = $1")
+        .bind(prod)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(retention::cleanup(&env.state, prod).await.unwrap(), 0);
+    let mut sent = removals(&env.orders());
+    sent.sort();
+    let mut expected = ids.clone();
+    expected.sort();
+    assert_eq!(sent, expected);
+    assert!(removals(&drain(&mut remote_rx)).is_empty());
+    // Ancien serveur revoque avant l'accuse : nettoyes sans ordre.
+    sqlx::query("UPDATE servers SET revoked_at = now() WHERE id = $1")
+        .bind(env.server)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(retention::cleanup(&env.state, prod).await.unwrap(), 0);
+    assert!(removals(&env.orders()).is_empty());
+    for id in ids {
+        assert!(cleaned(&env, id).await.is_some(), "{id}");
+    }
+}

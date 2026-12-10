@@ -27,7 +27,9 @@ use uuid::Uuid;
 
 const CURL: &str = "curl --proto '=https' --tlsv1.2 -fsSL";
 
-const PASSWORD: &str = "correct horse battery staple";
+/// Mot de passe de test tire a l'execution (aucun secret dans le code).
+static PASSWORD: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("essai-{}", Uuid::new_v4().simple()));
 const PUBLIC_IP: &str = "203.0.113.7";
 const URL: &str = "/api/servers/join-tokens";
 
@@ -40,7 +42,7 @@ async fn login(state: &AppState, role: &str) -> Session {
     )
     .bind(Uuid::new_v4())
     .bind(&email)
-    .bind(password::hash(PASSWORD).unwrap())
+    .bind(password::hash(&PASSWORD).unwrap())
     .bind(role)
     .execute(&state.db)
     .await
@@ -50,7 +52,7 @@ async fn login(state: &AppState, role: &str) -> Session {
         "POST",
         "/api/auth/login",
         Req {
-            body: Some(json!({ "email": email, "password": PASSWORD })),
+            body: Some(json!({ "email": email, "password": PASSWORD.as_str() })),
             ..Req::default()
         },
     )
@@ -86,7 +88,7 @@ async fn create(state: &AppState, s: &Session, name: &str) -> Reply {
         s,
         "POST",
         URL,
-        Some(json!({ "name": name, "password": PASSWORD })),
+        Some(json!({ "name": name, "password": PASSWORD.as_str() })),
     )
     .await
 }
@@ -679,7 +681,7 @@ async fn second_factor_is_required_when_the_account_has_one() {
         &owner,
         "POST",
         URL,
-        Some(json!({ "name": "web-1", "password": PASSWORD, "code": "abcd-efgh" })),
+        Some(json!({ "name": "web-1", "password": PASSWORD.as_str(), "code": "abcd-efgh" })),
     )
     .await;
     assert_eq!(r.status, 401, "{}", r.raw);
@@ -692,7 +694,7 @@ async fn second_factor_is_required_when_the_account_has_one() {
         &owner,
         "POST",
         URL,
-        Some(json!({ "name": "web-1", "password": PASSWORD, "code": code })),
+        Some(json!({ "name": "web-1", "password": PASSWORD.as_str(), "code": code })),
     )
     .await;
     assert_eq!(r.status, 201, "{}", r.raw);
@@ -702,7 +704,7 @@ async fn second_factor_is_required_when_the_account_has_one() {
         &owner,
         "POST",
         URL,
-        Some(json!({ "name": "web-2", "password": PASSWORD, "code": code })),
+        Some(json!({ "name": "web-2", "password": PASSWORD.as_str(), "code": code })),
     )
     .await;
     assert_eq!(r.status, 401, "{}", r.raw);
@@ -733,7 +735,7 @@ async fn enrol_totp(state: &AppState, s: &Session) -> (Session, totp_rs::Totp) {
         s,
         "POST",
         "/api/me/mfa/totp/start",
-        Some(json!({ "current_password": PASSWORD })),
+        Some(json!({ "current_password": PASSWORD.as_str() })),
     )
     .await;
     assert_eq!(start.status, 200, "{}", start.raw);
@@ -1390,7 +1392,7 @@ async fn viewer_reads_but_cannot_rename() {
         &viewer,
         "DELETE",
         &path,
-        Some(json!({ "password": PASSWORD })),
+        Some(json!({ "password": PASSWORD.as_str() })),
     )
     .await;
     assert_eq!(r.status, 403, "{}", r.raw);
@@ -1432,7 +1434,7 @@ async fn admin_renames_and_drains_but_cannot_revoke() {
             &s,
             "DELETE",
             &path,
-            Some(json!({ "password": PASSWORD })),
+            Some(json!({ "password": PASSWORD.as_str() })),
         )
         .await;
         assert_eq!(r.status, 403, "{role} : {}", r.raw);
@@ -1521,7 +1523,7 @@ async fn owner_needs_step_up_to_revoke() {
         &owner,
         "DELETE",
         &path,
-        Some(json!({ "password": PASSWORD })),
+        Some(json!({ "password": PASSWORD.as_str() })),
     )
     .await;
     assert_eq!(r.status, 204, "{}", r.raw);
@@ -1533,7 +1535,7 @@ async fn owner_needs_step_up_to_revoke() {
         &owner,
         "DELETE",
         &path,
-        Some(json!({ "password": PASSWORD })),
+        Some(json!({ "password": PASSWORD.as_str() })),
     )
     .await;
     assert_eq!(r.status, 409, "{}", r.raw);
@@ -1544,7 +1546,7 @@ async fn owner_needs_step_up_to_revoke() {
         &owner,
         "DELETE",
         &format!("{SERVERS}/{}", Uuid::new_v4()),
-        Some(json!({ "password": PASSWORD })),
+        Some(json!({ "password": PASSWORD.as_str() })),
     )
     .await;
     assert_eq!(r.status, 404, "{}", r.raw);
@@ -1569,7 +1571,7 @@ async fn revoke_disconnects_immediately_and_keeps_the_row() {
         &owner,
         "DELETE",
         &format!("{SERVERS}/{id}"),
-        Some(json!({ "password": PASSWORD })),
+        Some(json!({ "password": PASSWORD.as_str() })),
     )
     .await;
     assert_eq!(r.status, 204, "{}", r.raw);
@@ -1639,7 +1641,7 @@ async fn local_server_cannot_be_revoked() {
         &owner,
         "DELETE",
         &path,
-        Some(json!({ "password": PASSWORD })),
+        Some(json!({ "password": PASSWORD.as_str() })),
     )
     .await;
     assert_eq!(r.status, 409, "{}", r.raw);
@@ -1921,7 +1923,7 @@ async fn revoked_agent_cannot_reconnect() {
         &owner,
         "DELETE",
         &format!("{SERVERS}/{id}"),
-        Some(json!({ "password": PASSWORD })),
+        Some(json!({ "password": PASSWORD.as_str() })),
     )
     .await;
     assert_eq!(r.status, 204, "{}", r.raw);
@@ -2037,4 +2039,140 @@ async fn revoked_list_is_newest_first_and_flags_truncation() {
     let r = send(state, &viewer, "GET", SERVERS, None).await;
     assert_eq!(r.status, 200, "{}", r.raw);
     assert!(r.headers.get(TRUNCATED_HEADER).is_none());
+}
+
+// --- IP publiques et environnements heberges (v0.2, tranche 2) -------------
+
+/// IP publiques d'un serveur distant : `Servers` administration, adresses
+/// publiques seulement (precision P02 : 6to4 et Teredo refusees, plages de
+/// documentation admises), effacables par `null` ; le serveur local refuse
+/// (ses IP viennent de la configuration). Rendues avec le serveur, comme
+/// le nombre d'environnements heberges.
+#[tokio::test]
+async fn public_ip_must_be_public() {
+    let inst = instance().await;
+    let state = &inst.state;
+    let id = insert_server(state, "noeud-1").await;
+    let local = insert_local(state).await;
+    let path = format!("{SERVERS}/{id}");
+    let admin = login(state, "admin").await;
+    for (body, code) in [
+        (json!({ "public_ipv4": "10.0.0.1" }), "ip_not_public"),
+        (json!({ "public_ipv4": "100.64.0.1" }), "ip_not_public"),
+        (json!({ "public_ipv4": "127.0.0.1" }), "ip_not_public"),
+        (json!({ "public_ipv4": "169.254.0.9" }), "ip_not_public"),
+        (json!({ "public_ipv6": "fd00::1" }), "ip_not_public"),
+        (json!({ "public_ipv6": "fe80::1" }), "ip_not_public"),
+        (
+            json!({ "public_ipv6": "2002:cb00:7107::1" }),
+            "ip_not_public",
+        ),
+        (
+            json!({ "public_ipv6": "2001:0:4136:e378::1" }),
+            "ip_not_public",
+        ),
+        (
+            json!({ "public_ipv6": "::ffff:203.0.113.9" }),
+            "ip_not_public",
+        ),
+        // Famille ou forme : validation.
+        (json!({ "public_ipv4": "2a01:4f8::1" }), "validation_failed"),
+        (json!({ "public_ipv6": "203.0.113.9" }), "validation_failed"),
+        (
+            json!({ "public_ipv4": "203.0.113.0/24" }),
+            "validation_failed",
+        ),
+        (json!({ "public_ipv4": 7 }), "validation_failed"),
+    ] {
+        let r = send(state, &admin, "PATCH", &path, Some(body.clone())).await;
+        assert_eq!(r.status, 422, "{body} : {}", r.raw);
+        assert_eq!(r.code(), code, "{body}");
+    }
+    let unset: Option<String> = server_column(state, id, "host(public_ipv4)").await;
+    assert_eq!(unset, None);
+
+    let r = send(
+        state,
+        &admin,
+        "PATCH",
+        &path,
+        Some(json!({ "public_ipv4": "203.0.113.9", "public_ipv6": "2a01:4f8::9" })),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(r.json()["public_ipv4"], "203.0.113.9");
+    assert_eq!(r.json()["public_ipv6"], "2a01:4f8::9");
+    assert_eq!(r.json()["environments"], 0);
+    let detail: Value = sqlx::query_scalar(
+        "SELECT detail FROM audit_events WHERE action = 'server.public_ip' ORDER BY at DESC LIMIT 1",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(detail["server_id"], id.to_string());
+    assert_eq!(detail["public_ipv4"], "203.0.113.9");
+    // `null` efface ; un champ absent ne change rien.
+    let r = send(
+        state,
+        &admin,
+        "PATCH",
+        &path,
+        Some(json!({ "public_ipv6": null })),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(r.json()["public_ipv4"], "203.0.113.9");
+    assert_eq!(r.json()["public_ipv6"], Value::Null);
+
+    // Developpeur : 403 ; serveur local : 409.
+    let developer = login(state, "developer").await;
+    let r = send(
+        state,
+        &developer,
+        "PATCH",
+        &path,
+        Some(json!({ "public_ipv4": "203.0.113.10" })),
+    )
+    .await;
+    assert_eq!(r.status, 403, "{}", r.raw);
+    let r = send(
+        state,
+        &admin,
+        "PATCH",
+        &format!("{SERVERS}/{local}"),
+        Some(json!({ "public_ipv4": "203.0.113.10" })),
+    )
+    .await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.code(), "local_server");
+    assert!(
+        r.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("configuration")
+    );
+    // Liste : memes champs.
+    let list = send(state, &admin, "GET", SERVERS, None).await.json();
+    assert_eq!(server(&list, id)["public_ipv4"], "203.0.113.9");
+    assert_eq!(server(&list, local)["environments"], 0);
+    // Environnements heberges : vide, serveur inconnu 404.
+    let r = send(
+        state,
+        &admin,
+        "GET",
+        &format!("{SERVERS}/{id}/environments"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(r.json(), json!([]));
+    let r = send(
+        state,
+        &admin,
+        "GET",
+        &format!("{SERVERS}/{}/environments", Uuid::new_v4()),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 404, "{}", r.raw);
 }

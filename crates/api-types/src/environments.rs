@@ -4,8 +4,11 @@
 //! suit la branche des reglages Git du projet), ses domaines et ses
 //! variables. `{env}` est le nom de l'environnement.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+use zeroize::Zeroizing;
 
 use crate::projects::ProjectStatus;
 
@@ -163,3 +166,192 @@ pub fn create_environment() {}
 )]
 #[allow(dead_code)]
 pub fn update_environment() {}
+
+/// Corps de `POST /api/projects/{id}/environments/{env}/move`
+/// (confirmation renforcee).
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MoveEnvironmentBody {
+    /// Serveur de destination : connu, ni revoque ni en drainage, en ligne,
+    /// autre que le serveur actuel.
+    pub server_id: String,
+    /// Mot de passe du compte (re-authentification).
+    #[schema(value_type = String, format = Password, max_length = 1024)]
+    pub password: Zeroizing<String>,
+    /// Code du second facteur : exige si le compte en a un.
+    #[serde(default)]
+    #[schema(value_type = Option<String>, format = Password, max_length = 64)]
+    pub code: Option<Zeroizing<String>>,
+}
+
+impl fmt::Debug for MoveEnvironmentBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MoveEnvironmentBody")
+            .field("server_id", &self.server_id)
+            .field("password", &"<masque>")
+            .field("code", &self.code.as_ref().map(|_| "<masque>"))
+            .finish()
+    }
+}
+
+/// Corps de `POST /api/projects/{id}/environments/{env}/move/finish` et de
+/// `DELETE /api/projects/{id}/environments/{env}` (confirmation
+/// renforcee).
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveEnvironmentBody {
+    /// Supprimer aussi les volumes de l'environnement sur le serveur quitte
+    /// (definitif). `false` (defaut) : ils restent, signales dans
+    /// `volumes_left_on`.
+    #[serde(default)]
+    pub purge_volumes: bool,
+    /// Mot de passe du compte (re-authentification).
+    #[schema(value_type = String, format = Password, max_length = 1024)]
+    pub password: Zeroizing<String>,
+    /// Code du second facteur : exige si le compte en a un.
+    #[serde(default)]
+    #[schema(value_type = Option<String>, format = Password, max_length = 64)]
+    pub code: Option<Zeroizing<String>>,
+}
+
+impl fmt::Debug for RemoveEnvironmentBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoveEnvironmentBody")
+            .field("purge_volumes", &self.purge_volumes)
+            .field("password", &"<masque>")
+            .field("code", &self.code.as_ref().map(|_| "<masque>"))
+            .finish()
+    }
+}
+
+/// Corps de `DELETE /api/projects/{id}/environments/{env}/move`
+/// (confirmation renforcee).
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CancelMoveBody {
+    /// Mot de passe du compte (re-authentification).
+    #[schema(value_type = String, format = Password, max_length = 1024)]
+    pub password: Zeroizing<String>,
+    /// Code du second facteur : exige si le compte en a un.
+    #[serde(default)]
+    #[schema(value_type = Option<String>, format = Password, max_length = 64)]
+    pub code: Option<Zeroizing<String>>,
+}
+
+impl fmt::Debug for CancelMoveBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CancelMoveBody")
+            .field("password", &"<masque>")
+            .field("code", &self.code.as_ref().map(|_| "<masque>"))
+            .finish()
+    }
+}
+
+/// Demarre le deplacement de l'environnement vers un autre serveur
+/// (administrateur et proprietaire, confirmation renforcee) : un
+/// deploiement est mis en file sur le nouveau serveur ; l'ancien sert
+/// jusqu'a la fin du deplacement. Audit `environment.move.start`.
+#[utoipa::path(
+    post,
+    path = "/api/projects/{id}/environments/{env}/move",
+    tag = "projects",
+    request_body = MoveEnvironmentBody,
+    params(
+        ("id" = String, Path, description = "Identifiant du projet"),
+        ("env" = String, Path, description = "Nom de l'environnement"),
+        ("X-CSRF-Token" = Option<String>, Header, description = "Jeton CSRF de la session (obligatoire)"),
+    ),
+    responses(
+        (status = 202, description = "Deplacement demarre", body = EnvironmentView),
+        (status = 401, description = "`invalid_credentials`, `second_factor_required` ou `invalid_code`"),
+        (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
+        (status = 404, description = "Projet ou environnement introuvable"),
+        (status = 409, description = "`move_in_progress`, `same_server`, `deployment_in_progress`, `removal_pending` (retrait de l'environnement pas encore confirme par ce serveur), `server_offline`, `server_draining`, `server_revoked`, `second_factor_unavailable`"),
+        (status = 422, description = "`unknown_server`, mot de passe absent ou corps invalide"),
+        (status = 429, description = "Trop de tentatives de mot de passe"),
+    )
+)]
+#[allow(dead_code)]
+pub fn move_environment() {}
+
+/// Termine le deplacement (administrateur et proprietaire, confirmation
+/// renforcee), une fois un deploiement reussi sur le nouveau serveur :
+/// l'environnement est retire de l'ancien serveur (volumes seulement avec
+/// `purge_volumes`), son domaine genere recree avec l'IP du nouveau.
+/// Audit `environment.move.finish`.
+#[utoipa::path(
+    post,
+    path = "/api/projects/{id}/environments/{env}/move/finish",
+    tag = "projects",
+    request_body = RemoveEnvironmentBody,
+    params(
+        ("id" = String, Path, description = "Identifiant du projet"),
+        ("env" = String, Path, description = "Nom de l'environnement"),
+        ("X-CSRF-Token" = Option<String>, Header, description = "Jeton CSRF de la session (obligatoire)"),
+    ),
+    responses(
+        (status = 204, description = "Deplacement termine"),
+        (status = 401, description = "`invalid_credentials`, `second_factor_required` ou `invalid_code`"),
+        (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
+        (status = 404, description = "Projet ou environnement introuvable"),
+        (status = 409, description = "`not_moving`, `move_not_ready` (aucun deploiement reussi sur le nouveau serveur depuis le debut du deplacement), `second_factor_unavailable`"),
+        (status = 422, description = "Mot de passe absent ou corps invalide"),
+        (status = 429, description = "Trop de tentatives de mot de passe"),
+    )
+)]
+#[allow(dead_code)]
+pub fn finish_environment_move() {}
+
+/// Annule le deplacement (administrateur et proprietaire, confirmation
+/// renforcee) : l'environnement revient sur son ancien serveur, ce qui a
+/// ete deploye sur le nouveau en est retire (volumes gardes). Audit
+/// `environment.move.cancel`.
+#[utoipa::path(
+    delete,
+    path = "/api/projects/{id}/environments/{env}/move",
+    tag = "projects",
+    request_body = CancelMoveBody,
+    params(
+        ("id" = String, Path, description = "Identifiant du projet"),
+        ("env" = String, Path, description = "Nom de l'environnement"),
+        ("X-CSRF-Token" = Option<String>, Header, description = "Jeton CSRF de la session (obligatoire)"),
+    ),
+    responses(
+        (status = 204, description = "Deplacement annule"),
+        (status = 401, description = "`invalid_credentials`, `second_factor_required` ou `invalid_code`"),
+        (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
+        (status = 404, description = "Projet ou environnement introuvable"),
+        (status = 409, description = "`not_moving`, `deployment_in_progress`, `second_factor_unavailable`"),
+        (status = 422, description = "Mot de passe absent ou corps invalide"),
+        (status = 429, description = "Trop de tentatives de mot de passe"),
+    )
+)]
+#[allow(dead_code)]
+pub fn cancel_environment_move() {}
+
+/// Supprime un environnement autre que production (administrateur et
+/// proprietaire, confirmation renforcee) : retire de chaque serveur ou il a
+/// tourne (volumes seulement avec `purge_volumes`), domaines, services,
+/// variables et deploiements supprimes. Audit `environment.delete`.
+#[utoipa::path(
+    delete,
+    path = "/api/projects/{id}/environments/{env}",
+    tag = "projects",
+    request_body = RemoveEnvironmentBody,
+    params(
+        ("id" = String, Path, description = "Identifiant du projet"),
+        ("env" = String, Path, description = "Nom de l'environnement"),
+        ("X-CSRF-Token" = Option<String>, Header, description = "Jeton CSRF de la session (obligatoire)"),
+    ),
+    responses(
+        (status = 204, description = "Environnement supprime"),
+        (status = 401, description = "`invalid_credentials`, `second_factor_required` ou `invalid_code`"),
+        (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
+        (status = 404, description = "Projet ou environnement introuvable"),
+        (status = 409, description = "`production_environment`, `deployment_in_progress`, `second_factor_unavailable`"),
+        (status = 422, description = "Mot de passe absent ou corps invalide"),
+        (status = 429, description = "Trop de tentatives de mot de passe"),
+    )
+)]
+#[allow(dead_code)]
+pub fn delete_environment() {}

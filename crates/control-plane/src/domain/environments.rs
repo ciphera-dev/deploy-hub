@@ -1,5 +1,6 @@
 //! Environnements d'un projet (v0.2, tranche 2) : creation avec copie des
-//! reglages, branche suivie, serveur de placement.
+//! reglages, branche suivie, serveur de placement, deplacement en deux
+//! temps et suppression.
 //!
 //! - Chaque environnement a son serveur (`environments.server_id`) : ses
 //!   deploiements y partent. Une ligne restee sans serveur (base migree sans
@@ -16,17 +17,35 @@
 //!   rechiffres pour la nouvelle (`variables::Owner`), sinon leurs cles sont
 //!   rendues « a fournir ». Ni domaine, ni confirmation d'argument de build,
 //!   ni marque d'arret ne sont copies.
+//! - Deplacement en deux temps (tache 8) : [`start_move`] place
+//!   l'environnement sur le nouveau serveur et y met un deploiement en
+//!   file, l'ancien serveur servant toujours ; [`finish_move`], une fois un
+//!   deploiement reussi sur le nouveau, retire l'environnement de l'ancien
+//!   (`RemoveEnvironment`) ; [`cancel_move`] le ramene. [`delete`] le retire
+//!   de tous les serveurs ou il a tourne. Les retraits attendent l'accuse de
+//!   l'agent ([`send_removals`], [`removed`]) ; les volumes gardes sont
+//!   signales (`environment_leftovers`, D6).
+//! - Ordre des verrous de chaque geste (P06) : ligne du projet, verrou
+//!   consultatif de deploiement de l'environnement, ligne de
+//!   l'environnement.
 
 use std::fmt;
 
 use jiff::Timestamp;
+use proto::ControlToAgent;
+use serde_json::json;
+use shared::ids::{DeploymentId, EnvironmentId, ProjectId, ServerId};
 use shared::validate;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use crate::agents::registry::SendError;
+use crate::domain::deployments::{orchestrator, retention};
+use crate::domain::domains;
 use crate::domain::projects::store::PRODUCTION;
 use crate::domain::variables::Owner;
 use crate::secrets::SecretBox;
+use crate::state::AppState;
 
 /// Environnements au plus par projet, production comprise.
 pub const MAX_PER_PROJECT: i64 = 10;
@@ -78,6 +97,12 @@ pub enum EnvError {
     MoveNotReady,
     /// 409 `removal_pending`.
     RemovalPending,
+    /// 409 `same_server` : deplacement vers le serveur actuel.
+    SameServer,
+    /// 409 `server_offline` : agent du serveur de destination absent (D7).
+    ServerOffline,
+    /// 409 `not_moving` : aucun deplacement en cours.
+    NotMoving,
     /// Secret illisible ou impossible a rechiffrer.
     Seal,
     Db(sqlx::Error),
@@ -98,6 +123,9 @@ impl fmt::Display for EnvError {
             Self::MoveInProgress => f.write_str("deplacement en cours"),
             Self::MoveNotReady => f.write_str("deplacement pas encore pret"),
             Self::RemovalPending => f.write_str("retrait en attente"),
+            Self::SameServer => f.write_str("deja sur ce serveur"),
+            Self::ServerOffline => f.write_str("serveur hors ligne"),
+            Self::NotMoving => f.write_str("aucun deplacement en cours"),
             Self::Seal => f.write_str("chiffrement impossible"),
             Self::Db(e) => write!(f, "{e}"),
         }
@@ -321,7 +349,7 @@ pub async fn create_with(
     if count >= MAX_PER_PROJECT {
         return Err(EnvError::TooMany);
     }
-    placeable(conn, new.server)
+    check_placeable(conn, new.server)
         .await?
         .map_err(EnvError::Server)?;
     let source: Option<Uuid> = match new.copy_from {
@@ -689,28 +717,27 @@ pub async fn placed_server(
 ///
 /// La ligne du serveur choisi est verrouillee en partage (`FOR SHARE`)
 /// jusqu'a la fin de la transaction : une revocation ou un drainage
-/// concurrent attend l'insertion de l'environnement. Si le serveur vu a ete
-/// revoque ou draine pendant l'attente, PostgreSQL ne rend aucune ligne
-/// (`LIMIT` evalue avant le verrou) : le choix est refait une fois.
+/// concurrent attend l'insertion de l'environnement. Si le serveur vu est
+/// revoque ou draine pendant cette attente, PostgreSQL relit la ligne,
+/// l'ecarte et ne rend aucune ligne (`LIMIT` est evalue avant le verrou,
+/// aucune autre n'est essayee) : `None`, et l'environnement recevra le
+/// serveur local au premier besoin ([`placed_server`]). Jamais un serveur
+/// revoque ou draine.
 pub async fn default_server(conn: &mut PgConnection) -> sqlx::Result<Option<Uuid>> {
-    for _ in 0..2 {
-        let server: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM servers WHERE revoked_at IS NULL AND draining_at IS NULL \
-             ORDER BY (kind = 'local') DESC, created_at LIMIT 1 FOR SHARE",
-        )
-        .fetch_optional(&mut *conn)
-        .await?;
-        if server.is_some() {
-            return Ok(server);
-        }
-    }
-    Ok(None)
+    sqlx::query_scalar(
+        "SELECT id FROM servers WHERE revoked_at IS NULL AND draining_at IS NULL \
+         ORDER BY (kind = 'local') DESC, created_at LIMIT 1 FOR SHARE",
+    )
+    .fetch_optional(conn)
+    .await
 }
 
-/// [`check_placeable`] avec l'erreur de base de donnees a part. La ligne
-/// du serveur est verrouillee en partage (`FOR SHARE`) jusqu'a la fin de la
-/// transaction : une revocation ou un drainage concurrent attend.
-async fn placeable(
+/// Le serveur peut recevoir un nouvel environnement : connu, ni revoque ni
+/// en drainage (D2). La ligne du serveur est verrouillee en partage
+/// (`FOR SHARE`) jusqu'a la fin de la transaction : une revocation ou un
+/// drainage concurrent attend. Une erreur de base de donnees remonte telle
+/// quelle (precision P02 : jamais rendue comme un serveur inconnu).
+pub async fn check_placeable(
     conn: &mut PgConnection,
     server: Uuid,
 ) -> sqlx::Result<Result<(), ServerRefusal>> {
@@ -729,17 +756,702 @@ async fn placeable(
     })
 }
 
-/// Le serveur peut recevoir un nouvel environnement : connu, ni revoque ni
-/// en drainage (D2). Une erreur de base de donnees est journalisee et rendue
-/// comme un serveur inconnu.
-pub async fn check_placeable(conn: &mut PgConnection, server: Uuid) -> Result<(), ServerRefusal> {
-    match placeable(conn, server).await {
-        Ok(verdict) => verdict,
-        Err(e) => {
-            tracing::error!(server_id = %server, "lecture du serveur de placement : {e}");
-            Err(ServerRefusal::Unknown)
+// --- Deplacement, suppression, retraits (tache 8) -------------------------
+
+/// Geste sur un environnement : controle commun au precontrole (avant la
+/// confirmation renforcee, [`check`]) et a l'operation elle-meme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    /// Demarrer le deplacement vers ce serveur.
+    Move {
+        to: Uuid,
+    },
+    Finish,
+    Cancel,
+    Delete,
+}
+
+/// Raison d'un retrait d'environnement (`environment_removals.reason`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reason {
+    Deleted,
+    Moved,
+}
+
+impl Reason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Deleted => "deleted",
+            Self::Moved => "moved",
         }
     }
+}
+
+/// Condition SQL : le deploiement (alias implicite, table `deployments`) a
+/// recu au moins un ordre d'un agent.
+const DISPATCHED: &str = "(build_sent_at IS NOT NULL OR deploy_sent_at IS NOT NULL)";
+
+/// Verrouille l'environnement pour un geste, dans l'ordre fixe (P06) :
+/// ligne du projet, verrou consultatif de deploiement de l'environnement,
+/// ligne de l'environnement ([`placed_server`], qui place une ligne restee
+/// sans serveur). Rend l'environnement relu sous ces verrous.
+async fn lock(conn: &mut PgConnection, environment: Uuid) -> Result<Environment, EnvError> {
+    let project: Option<Uuid> =
+        sqlx::query_scalar("SELECT project_id FROM environments WHERE id = $1")
+            .bind(environment)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let project = project.ok_or(EnvError::NotFound)?;
+    let locked: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM projects WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(project)
+            .fetch_optional(&mut *conn)
+            .await?;
+    locked.ok_or(EnvError::NotFound)?;
+    crate::domain::deployments::lock_environment(conn, environment).await?;
+    placed_server(conn, environment).await?;
+    let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM environments WHERE id = $1 AND project_id = $2"
+    )))
+    .bind(environment)
+    .bind(project)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row.ok_or(EnvError::NotFound)?.into_environment()?)
+}
+
+/// Un deploiement de l'environnement est en file ou en cours.
+async fn busy(conn: &mut PgConnection, environment: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM deployments WHERE environment_id = $1 \
+         AND status IN ('queued', 'running'))",
+    )
+    .bind(environment)
+    .fetch_one(conn)
+    .await
+}
+
+/// Un retrait de l'environnement attend l'accuse de `server`.
+async fn removal_pending(
+    conn: &mut PgConnection,
+    environment: Uuid,
+    server: Uuid,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM environment_removals \
+         WHERE environment_id = $1 AND server_id = $2)",
+    )
+    .bind(environment)
+    .bind(server)
+    .fetch_one(conn)
+    .await
+}
+
+/// Regles du geste `op` sur `env` (verrouille par [`lock`]).
+async fn validate(
+    state: &AppState,
+    conn: &mut PgConnection,
+    env: &Environment,
+    op: Op,
+) -> Result<(), EnvError> {
+    match op {
+        Op::Move { to } => {
+            if env.moving_from.is_some() {
+                return Err(EnvError::MoveInProgress);
+            }
+            if env.server_id == Some(to) {
+                return Err(EnvError::SameServer);
+            }
+            check_placeable(conn, to).await?.map_err(EnvError::Server)?;
+            if busy(conn, env.id).await? {
+                return Err(EnvError::Busy);
+            }
+            // Retrait d'un passage precedent pas encore confirme : le
+            // retrait en retard effacerait le nouveau deploiement.
+            if removal_pending(conn, env.id, to).await? {
+                return Err(EnvError::RemovalPending);
+            }
+            // D7 : un geste manuel vers un agent absent est refuse.
+            if !state.agents.is_connected(ServerId(to)) {
+                return Err(EnvError::ServerOffline);
+            }
+        }
+        Op::Finish => {
+            if env.moving_from.is_none() {
+                return Err(EnvError::NotMoving);
+            }
+            if !succeeded_on_target(conn, env.id).await? {
+                return Err(EnvError::MoveNotReady);
+            }
+        }
+        Op::Cancel => {
+            if env.moving_from.is_none() {
+                return Err(EnvError::NotMoving);
+            }
+            if busy(conn, env.id).await? {
+                return Err(EnvError::Busy);
+            }
+        }
+        Op::Delete => {
+            if env.name == PRODUCTION {
+                return Err(EnvError::Production);
+            }
+            if busy(conn, env.id).await? {
+                return Err(EnvError::Busy);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Precontrole du geste `op` (avant la confirmation renforcee : une demande
+/// refusee ne coute aucun essai) : memes verrous et memes regles que
+/// l'operation, puis la transaction est annulee. Refait par l'operation.
+pub async fn check(state: &AppState, environment: Uuid, op: Op) -> Result<(), EnvError> {
+    let mut tx = state.db.begin().await?;
+    let env = lock(&mut tx, environment).await?;
+    validate(state, &mut tx, &env, op).await?;
+    tx.rollback().await?;
+    Ok(())
+}
+
+async fn audit_env(
+    conn: &mut PgConnection,
+    actor: Uuid,
+    action: &str,
+    detail: serde_json::Value,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO audit_events (id, actor_id, action, target, detail) \
+         VALUES ($1, $2, $3, 'environment', $4)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(actor)
+    .bind(action)
+    .bind(detail)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Hotes des domaines de l'environnement.
+async fn hosts_of(conn: &mut PgConnection, environment: Uuid) -> sqlx::Result<Vec<String>> {
+    sqlx::query_scalar("SELECT host FROM domains WHERE environment_id = $1 ORDER BY host")
+        .bind(environment)
+        .fetch_all(conn)
+        .await
+}
+
+/// Certificats de `hosts` retires du proxy de `server` seulement (au
+/// mieux : un agent absent garde le fichier chiffre, sans route qui le
+/// serve).
+fn remove_certificates_on(state: &AppState, server: Uuid, hosts: &[String]) {
+    for host in hosts {
+        let order = ControlToAgent::RemoveCertificate { host: host.clone() };
+        if let Err(e) = state.agents.send(ServerId(server), order) {
+            tracing::warn!(%server, %host, "certificat non retire : {e}");
+        }
+    }
+}
+
+/// Demarre le deplacement de l'environnement vers `to` : l'environnement
+/// y est place (`server_id`), l'ancien serveur note (`moving_from`) et un
+/// deploiement manuel mis en file, qui partira vers `to`. L'ancien serveur
+/// sert jusqu'a la fin ([`finish_move`]) ; le nouveau des qu'un deploiement
+/// y a reussi ([`SUCCEEDED_ON_TARGET`]). Le domaine genere garde l'IP de
+/// l'ancien serveur jusqu'a la fin (reste m3 de P04).
+///
+/// Refus : [`EnvError::MoveInProgress`], [`EnvError::SameServer`],
+/// [`EnvError::Server`] (inconnu, revoque, en drainage), [`EnvError::Busy`],
+/// [`EnvError::RemovalPending`] (retrait d'un passage precedent sur `to`
+/// pas encore confirme), [`EnvError::ServerOffline`]. Audit
+/// `environment.move.start`.
+pub async fn start_move(
+    state: &AppState,
+    environment: Uuid,
+    to: Uuid,
+    actor: Uuid,
+) -> Result<(), EnvError> {
+    let mut tx = state.db.begin().await?;
+    let env = lock(&mut tx, environment).await?;
+    validate(state, &mut tx, &env, Op::Move { to }).await?;
+    // Meme horloge que la date du deploiement mis en file : le succes de
+    // ce deploiement compte pour le deplacement (`created_at >=
+    // move_started_at`).
+    let at = orchestrator::now(state);
+    sqlx::query(
+        "UPDATE environments SET moving_from = server_id, server_id = $2, \
+         move_started_at = CASE WHEN server_id IS NULL THEN NULL \
+                                ELSE to_timestamp($3::float8) END \
+         WHERE id = $1",
+    )
+    .bind(environment)
+    .bind(to)
+    .bind(at)
+    .execute(&mut *tx)
+    .await?;
+    // Volumes laisses sur `to` par un passage precedent : de nouveau ceux
+    // de l'environnement.
+    sqlx::query("DELETE FROM environment_leftovers WHERE environment_id = $1 AND server_id = $2")
+        .bind(environment)
+        .bind(to)
+        .execute(&mut *tx)
+        .await?;
+    let deployment =
+        orchestrator::queue_manual(&mut tx, env.project_id, environment, actor, at).await?;
+    if env.server_id.is_none() {
+        // Simple placement (aucun serveur avant) : domaine genere avec
+        // l'IP du serveur choisi.
+        domains::ensure_generated(&mut tx, &state.cfg, environment, false).await?;
+    }
+    audit_env(
+        &mut tx,
+        actor,
+        "environment.move.start",
+        json!({
+            "project_id": env.project_id,
+            "environment_id": environment,
+            "environment": env.name,
+            "from": env.server_id,
+            "to": to,
+            "deployment_id": deployment,
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+    domains::push_routes(state).await;
+    Ok(())
+}
+
+/// Termine le deplacement, une fois un deploiement reussi sur le nouveau
+/// serveur ([`EnvError::MoveNotReady`] sinon ; [`EnvError::NotMoving`]
+/// hors deplacement) : l'ancien serveur ne sert plus, le domaine genere est
+/// recree avec l'IP du nouveau, et l'environnement est retire de l'ancien
+/// (`RemoveEnvironment`, volumes seulement avec `purge_volumes` ; sinon ils
+/// restent, signales). Audit `environment.move.finish`.
+pub async fn finish_move(
+    state: &AppState,
+    environment: Uuid,
+    purge_volumes: bool,
+    actor: Uuid,
+) -> Result<(), EnvError> {
+    let mut tx = state.db.begin().await?;
+    let env = lock(&mut tx, environment).await?;
+    validate(state, &mut tx, &env, Op::Finish).await?;
+    let (Some(old), Some(new)) = (env.moving_from, env.server_id) else {
+        return Err(EnvError::NotMoving);
+    };
+    sqlx::query("UPDATE environments SET moving_from = NULL, move_started_at = NULL WHERE id = $1")
+        .bind(environment)
+        .execute(&mut *tx)
+        .await?;
+    let removed_hosts = domains::regenerate_environment(&mut tx, &state.cfg, environment).await?;
+    queue_removal(&mut tx, environment, old, purge_volumes, Reason::Moved).await?;
+    let hosts = hosts_of(&mut tx, environment).await?;
+    audit_env(
+        &mut tx,
+        actor,
+        "environment.move.finish",
+        json!({
+            "project_id": env.project_id,
+            "environment_id": environment,
+            "environment": env.name,
+            "from": old,
+            "to": new,
+            "purge_volumes": purge_volumes,
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+    if let Err(e) = send_removals(state, old).await {
+        tracing::error!(error = %e, server = %old, "retraits d'environnement non envoyes : renvoyes a la reconnexion");
+    }
+    domains::push_routes(state).await;
+    // L'ancien serveur ne sert plus aucun domaine de l'environnement.
+    remove_certificates_on(state, old, &hosts);
+    domains::remove_certificates(state, &removed_hosts);
+    Ok(())
+}
+
+/// Annule le deplacement ([`EnvError::NotMoving`] hors deplacement,
+/// [`EnvError::Busy`] pendant un deploiement) : l'environnement revient
+/// sur l'ancien serveur, qui n'a jamais cesse de servir ; ce qui a ete
+/// deploye sur le nouveau en est retire (`RemoveEnvironment` sans purge :
+/// ses volumes y restent, signales). Audit `environment.move.cancel`.
+pub async fn cancel_move(state: &AppState, environment: Uuid, actor: Uuid) -> Result<(), EnvError> {
+    let mut tx = state.db.begin().await?;
+    let env = lock(&mut tx, environment).await?;
+    validate(state, &mut tx, &env, Op::Cancel).await?;
+    let (Some(back), Some(left)) = (env.moving_from, env.server_id) else {
+        return Err(EnvError::NotMoving);
+    };
+    sqlx::query(
+        "UPDATE environments SET server_id = moving_from, moving_from = NULL, \
+         move_started_at = NULL WHERE id = $1",
+    )
+    .bind(environment)
+    .execute(&mut *tx)
+    .await?;
+    queue_removal(&mut tx, environment, left, false, Reason::Moved).await?;
+    let hosts = hosts_of(&mut tx, environment).await?;
+    audit_env(
+        &mut tx,
+        actor,
+        "environment.move.cancel",
+        json!({
+            "project_id": env.project_id,
+            "environment_id": environment,
+            "environment": env.name,
+            "server_id": back,
+            "abandoned": left,
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+    if let Err(e) = send_removals(state, left).await {
+        tracing::error!(error = %e, server = %left, "retraits d'environnement non envoyes : renvoyes a la reconnexion");
+    }
+    domains::push_routes(state).await;
+    remove_certificates_on(state, left, &hosts);
+    Ok(())
+}
+
+/// Supprime l'environnement (jamais production : [`EnvError::Production`] ;
+/// [`EnvError::Busy`] pendant un deploiement) : retrait inscrit pour
+/// chaque serveur non revoque ou il a tourne, ou il est place, qu'il quitte
+/// ou ou il a laisse des volumes ; puis la ligne est supprimee (domaines,
+/// services, variables, deploiements en cascade). Les retraits partent
+/// apres la validation et repartent a chaque reconnexion jusqu'a l'accuse.
+/// Audit `environment.delete`.
+pub async fn delete(
+    state: &AppState,
+    environment: Uuid,
+    purge_volumes: bool,
+    actor: Uuid,
+) -> Result<(), EnvError> {
+    let mut tx = state.db.begin().await?;
+    let env = lock(&mut tx, environment).await?;
+    validate(state, &mut tx, &env, Op::Delete).await?;
+    let servers: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT x.s FROM ( \
+             SELECT server_id AS s FROM deployments \
+              WHERE environment_id = $1 AND server_id IS NOT NULL AND {DISPATCHED} \
+             UNION SELECT server_id FROM environments WHERE id = $1 AND server_id IS NOT NULL \
+             UNION SELECT moving_from FROM environments WHERE id = $1 AND moving_from IS NOT NULL \
+             UNION SELECT server_id FROM environment_leftovers \
+                    WHERE environment_id = $1 AND purged_at IS NULL \
+             UNION SELECT server_id FROM environment_removals WHERE environment_id = $1) x \
+         JOIN servers v ON v.id = x.s WHERE v.revoked_at IS NULL ORDER BY x.s"
+    )))
+    .bind(environment)
+    .fetch_all(&mut *tx)
+    .await?;
+    for server in &servers {
+        queue_removal(
+            &mut tx,
+            environment,
+            *server,
+            purge_volumes,
+            Reason::Deleted,
+        )
+        .await?;
+    }
+    let hosts = hosts_of(&mut tx, environment).await?;
+    sqlx::query("DELETE FROM environments WHERE id = $1")
+        .bind(environment)
+        .execute(&mut *tx)
+        .await?;
+    audit_env(
+        &mut tx,
+        actor,
+        "environment.delete",
+        json!({
+            "project_id": env.project_id,
+            "environment_id": environment,
+            "environment": env.name,
+            "purge_volumes": purge_volumes,
+            "servers": servers,
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+    for server in &servers {
+        if let Err(e) = send_removals(state, *server).await {
+            tracing::error!(error = %e, %server, "retraits d'environnement non envoyes : renvoyes a la reconnexion");
+        }
+    }
+    domains::push_routes(state).await;
+    domains::remove_certificates(state, &hosts);
+    state.logs.invalidate(env.project_id);
+    Ok(())
+}
+
+/// Inscrit le retrait de l'environnement de `server` (rien pour un serveur
+/// revoque : il ne se reconnecte jamais), dans la transaction du geste.
+/// L'ordre porte les deploiements de l'environnement faits sur ce serveur
+/// et pas encore nettoyes (precision P05 : seulement ceux-la, les plus
+/// recents d'abord, [`proto::MAX_REMOVE_DEPLOYMENTS`] au plus), figes ici :
+/// un environnement supprime perd ses deploiements en cascade. Une demande
+/// repetee fusionne avec la precedente (purge si l'une la demande).
+///
+/// Sans purge, si l'environnement a tourne sur ce serveur, ses volumes y
+/// restent : ligne `environment_leftovers` (re)ouverte (`purged_at` remis
+/// a vide, precision P01).
+async fn queue_removal(
+    conn: &mut PgConnection,
+    environment: Uuid,
+    server: Uuid,
+    purge_volumes: bool,
+    reason: Reason,
+) -> sqlx::Result<()> {
+    let active: Option<bool> =
+        sqlx::query_scalar("SELECT revoked_at IS NULL FROM servers WHERE id = $1")
+            .bind(server)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if active != Some(true) {
+        return Ok(());
+    }
+    let max = i64::try_from(proto::MAX_REMOVE_DEPLOYMENTS).unwrap_or(i64::MAX);
+    let deployments: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT id FROM deployments \
+         WHERE environment_id = $1 AND server_id = $2 AND cleaned_at IS NULL AND {DISPATCHED} \
+         ORDER BY created_at DESC, number DESC LIMIT $3"
+    )))
+    .bind(environment)
+    .bind(server)
+    .bind(max)
+    .fetch_all(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO environment_removals (environment_id, project_id, server_id, purge_volumes, \
+                                           reason, deployments, environment_name) \
+         SELECT e.id, e.project_id, $2, $3, $4, $5, e.name FROM environments e WHERE e.id = $1 \
+         ON CONFLICT (environment_id, server_id) DO UPDATE SET \
+             purge_volumes = environment_removals.purge_volumes OR EXCLUDED.purge_volumes, \
+             reason = EXCLUDED.reason, \
+             environment_name = EXCLUDED.environment_name, \
+             requested_at = now(), \
+             deployments = ARRAY(SELECT DISTINCT u.d \
+                 FROM unnest(EXCLUDED.deployments || environment_removals.deployments) AS u(d) \
+                 LIMIT $6)",
+    )
+    .bind(environment)
+    .bind(server)
+    .bind(purge_volumes)
+    .bind(reason.as_str())
+    .bind(&deployments)
+    .bind(max)
+    .execute(&mut *conn)
+    .await?;
+    if !purge_volumes {
+        let ran: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT EXISTS (SELECT 1 FROM deployments \
+             WHERE environment_id = $1 AND server_id = $2 AND {DISPATCHED})"
+        )))
+        .bind(environment)
+        .bind(server)
+        .fetch_one(&mut *conn)
+        .await?;
+        if ran {
+            sqlx::query(
+                "INSERT INTO environment_leftovers (environment_id, project_id, environment_name, \
+                                                    server_id, reason, left_at, purged_at) \
+                 SELECT e.id, e.project_id, e.name, $2, $3, now(), NULL \
+                 FROM environments e WHERE e.id = $1 \
+                 ON CONFLICT (environment_id, server_id) DO UPDATE SET \
+                     project_id = EXCLUDED.project_id, \
+                     environment_name = EXCLUDED.environment_name, \
+                     reason = EXCLUDED.reason, \
+                     left_at = EXCLUDED.left_at, \
+                     purged_at = NULL",
+            )
+            .bind(environment)
+            .bind(server)
+            .bind(reason.as_str())
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Ligne `environment_removals` a envoyer.
+#[derive(sqlx::FromRow)]
+struct Removal {
+    environment_id: Uuid,
+    project_id: Uuid,
+    purge_volumes: bool,
+    deployments: Vec<Uuid>,
+    environment_name: Option<String>,
+    reason: String,
+}
+
+/// Envoie a `server` les retraits d'environnement qu'il n'a pas encore
+/// confirmes (apres un geste, et a chaque reconnexion par `reconcile`).
+/// Agent v8 : `RemoveEnvironment`, la ligne attend l'accuse ([`removed`]).
+/// Agent v6/v7 (`RemoveEnvironment` inconnu) : repli sur un
+/// `RemoveDeployment` par deploiement liste ; une fois tous partis, la ligne
+/// est close et les volumes, que ces agents ne savent pas retirer, sont
+/// signales (`environment_leftovers`), meme si la purge etait demandee.
+/// Agent absent ou file pleine : renvoye a la reconnexion.
+pub async fn send_removals(state: &AppState, server: Uuid) -> sqlx::Result<()> {
+    let rows: Vec<Removal> = sqlx::query_as(
+        "SELECT environment_id, project_id, purge_volumes, deployments, environment_name, reason \
+         FROM environment_removals WHERE server_id = $1 ORDER BY requested_at, environment_id",
+    )
+    .bind(server)
+    .fetch_all(&state.db)
+    .await?;
+    for row in rows {
+        let order = ControlToAgent::RemoveEnvironment {
+            project_id: ProjectId(row.project_id),
+            environment_id: EnvironmentId(row.environment_id),
+            purge_volumes: row.purge_volumes,
+            deployments: row.deployments.iter().copied().map(DeploymentId).collect(),
+        };
+        match state.agents.send(ServerId(server), order) {
+            Ok(()) => {}
+            Err(SendError::Unsupported) => legacy_removal(state, server, &row).await?,
+            Err(e) => {
+                tracing::warn!(%server, environment = %row.environment_id,
+                    "retrait d'environnement non envoye : {e}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Repli d'un agent v6/v7 : voir [`send_removals`].
+async fn legacy_removal(state: &AppState, server: Uuid, row: &Removal) -> sqlx::Result<()> {
+    for id in &row.deployments {
+        let order = ControlToAgent::RemoveDeployment {
+            deployment_id: DeploymentId(*id),
+        };
+        if let Err(e) = state.agents.send(ServerId(server), order) {
+            tracing::warn!(%server, deployment = %id, "retrait differe : {e}");
+            return Ok(());
+        }
+    }
+    let mut tx = state.db.begin().await?;
+    sqlx::query(
+        "UPDATE deployments \
+         SET removal_requested_at = COALESCE(removal_requested_at, to_timestamp($2::float8)) \
+         WHERE id = ANY($1)",
+    )
+    .bind(&row.deployments)
+    .bind(orchestrator::now(state))
+    .execute(&mut *tx)
+    .await?;
+    let ran: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT 1 FROM deployments \
+         WHERE environment_id = $1 AND server_id = $2 AND {DISPATCHED})"
+    )))
+    .bind(row.environment_id)
+    .bind(server)
+    .fetch_one(&mut *tx)
+    .await?;
+    if ran || !row.deployments.is_empty() {
+        // Projet supprime : plus rien a signaler (ses volumes restants
+        // relevent de `RemoveProject`).
+        sqlx::query(
+            "INSERT INTO environment_leftovers (environment_id, project_id, environment_name, \
+                                                server_id, reason, left_at, purged_at) \
+             SELECT $1, p.id, n.name, $4, $5, now(), NULL \
+             FROM projects p \
+             CROSS JOIN (SELECT COALESCE($3, (SELECT name FROM environments WHERE id = $1)) AS name) n \
+             WHERE p.id = $2 AND n.name IS NOT NULL \
+             ON CONFLICT (environment_id, server_id) DO UPDATE SET \
+                 environment_name = EXCLUDED.environment_name, \
+                 reason = EXCLUDED.reason, \
+                 left_at = EXCLUDED.left_at, \
+                 purged_at = NULL",
+        )
+        .bind(row.environment_id)
+        .bind(row.project_id)
+        .bind(row.environment_name.as_deref())
+        .bind(server)
+        .bind(&row.reason)
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query("DELETE FROM environment_removals WHERE environment_id = $1 AND server_id = $2")
+        .bind(row.environment_id)
+        .bind(server)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    tracing::warn!(%server, environment = %row.environment_id,
+        "agent sans RemoveEnvironment : deploiements retires, volumes laisses sur le serveur");
+    Ok(())
+}
+
+/// Accuse `EnvironmentRemoved` de `server` : la ligne de retrait disparait
+/// (purge faite : volumes notes effaces), et les deploiements termines de
+/// l'environnement sur ce serveur sont nettoyes. Un accuse sans retrait en
+/// attente (autre serveur, accuse rejoue) est ignore.
+pub async fn removed(state: &AppState, server: Uuid, environment: Uuid) -> sqlx::Result<()> {
+    let mut tx = state.db.begin().await?;
+    let purge: Option<bool> = sqlx::query_scalar(
+        "DELETE FROM environment_removals WHERE environment_id = $1 AND server_id = $2 \
+         RETURNING purge_volumes",
+    )
+    .bind(environment)
+    .bind(server)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(purge) = purge else {
+        return Ok(());
+    };
+    if purge {
+        sqlx::query(
+            "UPDATE environment_leftovers SET purged_at = GREATEST(now(), left_at) \
+             WHERE environment_id = $1 AND server_id = $2 AND purged_at IS NULL",
+        )
+        .bind(environment)
+        .bind(server)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let done: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM deployments WHERE environment_id = $1 AND server_id = $2 \
+         AND cleaned_at IS NULL AND status IN ('success', 'failed', 'cancelled') FOR UPDATE",
+    )
+    .bind(environment)
+    .bind(server)
+    .fetch_all(&mut *tx)
+    .await?;
+    for id in done {
+        retention::mark_cleaned(&mut tx, state, id).await?;
+    }
+    tx.commit().await
+}
+
+/// Environnement place sur un serveur, ou qui le quitte.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct Hosted {
+    pub project_id: Uuid,
+    pub project: String,
+    pub environment: String,
+    /// En partance : deplacement en cours depuis ce serveur.
+    pub moving: bool,
+}
+
+/// Environnements places sur `server` (ligne sans serveur : sur le serveur
+/// local) ou qui le quittent (deplacement en cours), par projet puis par
+/// nom. Tant qu'il en reste, le serveur ne se revoque pas.
+pub async fn hosted(conn: &mut PgConnection, server: Uuid) -> sqlx::Result<Vec<Hosted>> {
+    // Requete fixe : `SERVER_OR_LOCAL` est une constante.
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT p.id AS project_id, p.name AS project, e.name AS environment, \
+                COALESCE(e.moving_from = $1, false) AS moving \
+         FROM environments e JOIN projects p ON p.id = e.project_id \
+         WHERE {SERVER_OR_LOCAL} = $1 OR e.moving_from = $1 \
+         ORDER BY p.name, e.name"
+    )))
+    .bind(server)
+    .fetch_all(conn)
+    .await
 }
 
 #[cfg(test)]

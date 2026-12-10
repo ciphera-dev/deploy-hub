@@ -620,17 +620,22 @@ async fn draining_or_revoked_server_is_refused() {
     let (project, _) = add_project(&db, true, Some(local)).await;
     let actor = add_user(&db).await;
     let mut conn = db.acquire().await.unwrap();
-    assert_eq!(envs::check_placeable(&mut conn, local).await, Ok(()));
     assert_eq!(
-        envs::check_placeable(&mut conn, draining).await,
+        envs::check_placeable(&mut conn, local).await.unwrap(),
+        Ok(())
+    );
+    assert_eq!(
+        envs::check_placeable(&mut conn, draining).await.unwrap(),
         Err(ServerRefusal::Draining)
     );
     assert_eq!(
-        envs::check_placeable(&mut conn, revoked).await,
+        envs::check_placeable(&mut conn, revoked).await.unwrap(),
         Err(ServerRefusal::Revoked)
     );
     assert_eq!(
-        envs::check_placeable(&mut conn, Uuid::new_v4()).await,
+        envs::check_placeable(&mut conn, Uuid::new_v4())
+            .await
+            .unwrap(),
         Err(ServerRefusal::Unknown)
     );
     drop(conn);
@@ -937,6 +942,42 @@ fn suggested_public_ip_ignores_private_and_cgnat() {
     // IPv4 vue en `::ffff:a.b.c.d` (ecoute sur `::`) : forme canonique.
     let mapped: IpAddr = "::ffff:203.0.113.7".parse().unwrap();
     assert_eq!(servers::suggested_public_ip(mapped), Some(public));
+}
+
+/// Precision P02 : adresses de transition 6to4 (`2002::/16`) et Teredo
+/// (`2001::/32`) refusees ; elles portent une autre adresse IPv4 et ne sont
+/// jamais l'adresse stable d'un serveur. Les plages de documentation
+/// (RFC 5737, RFC 3849) restent admises : elles ne sont jamais routees,
+/// une verification DNS qui les vise echoue d'elle-meme.
+#[test]
+fn transition_addresses_are_not_public() {
+    for transition in ["2002:cb00:7107::1", "2001:0:4136:e378::1", "2001::1"] {
+        let ip: IpAddr = transition.parse().unwrap();
+        assert_eq!(servers::suggested_public_ip(ip), None, "{transition}");
+    }
+    for documentation in ["192.0.2.10", "198.51.100.9", "203.0.113.7", "2001:db8::7"] {
+        let ip: IpAddr = documentation.parse().unwrap();
+        assert_eq!(
+            servers::suggested_public_ip(ip),
+            Some(ip),
+            "{documentation}"
+        );
+    }
+}
+
+/// Precision P02 : une erreur de base de donnees n'est plus rendue comme
+/// un serveur inconnu.
+#[tokio::test]
+async fn check_placeable_reports_database_errors() {
+    let (db, _pg) = common::database().await;
+    let mut tx = db.begin().await.unwrap();
+    // Transaction annulee par une erreur : toute requete suivante echoue.
+    assert!(sqlx::query("SELECT 1/0").execute(&mut *tx).await.is_err());
+    assert!(
+        envs::check_placeable(&mut tx, Uuid::new_v4())
+            .await
+            .is_err()
+    );
 }
 
 /// Deux creations simultanees sur la dixieme place : le verrou du projet

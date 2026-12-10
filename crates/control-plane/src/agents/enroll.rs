@@ -817,7 +817,8 @@ async fn audit(
 ///
 /// `observed` : adresse du client (`ClientIp`). Si c'est une IPv4 publique
 /// ([`servers::suggested_public_ip`]), elle devient l'IP publique proposee
-/// du serveur (`servers.public_ipv4`, encore vide seulement) quand le
+/// du serveur (`servers.public_ipv4`, encore vide et jamais fixee par un
+/// administrateur) quand le
 /// certificat est servi, que la ligne `servers` vienne de ce sondage ou de
 /// la releve.
 pub async fn enroll(
@@ -933,7 +934,9 @@ pub async fn enroll(
 /// IP publique proposee a l'enrolement : `observed` si c'est une IPv4
 /// unicast globale, ecrite seulement si le serveur n'en a pas encore (une
 /// adresse deja connue n'est jamais remplacee par celle du lien, qui peut
-/// etre celle d'un NAT).
+/// etre celle d'un NAT), ni si un administrateur a deja fixe ses IP
+/// (`public_ip_edited_at`, precision P02 : une IP effacee dans le panneau
+/// n'est jamais remise par un sondage rejoue).
 async fn suggest_public_ipv4(
     conn: &mut PgConnection,
     server: ServerId,
@@ -942,11 +945,14 @@ async fn suggest_public_ipv4(
     let Some(IpAddr::V4(v4)) = servers::suggested_public_ip(observed) else {
         return Ok(());
     };
-    sqlx::query("UPDATE servers SET public_ipv4 = $2::inet WHERE id = $1 AND public_ipv4 IS NULL")
-        .bind(server)
-        .bind(v4.to_string())
-        .execute(conn)
-        .await?;
+    sqlx::query(
+        "UPDATE servers SET public_ipv4 = $2::inet \
+         WHERE id = $1 AND public_ipv4 IS NULL AND public_ip_edited_at IS NULL",
+    )
+    .bind(server)
+    .bind(v4.to_string())
+    .execute(conn)
+    .await?;
     Ok(())
 }
 

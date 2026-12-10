@@ -143,6 +143,7 @@ const MATRIX: &[(&str, &str, Guard)] = &[
     ("POST", "/api/servers/{id}/ops", R(Servers, A)),
     ("GET", "/api/servers/{id}/ops", R(Servers, Rd)),
     ("GET", "/api/servers/{id}/ops/{opId}", R(Servers, Rd)),
+    ("GET", "/api/servers/{id}/environments", R(Servers, Rd)),
     // Cles SSH de l'instance ; suppression avec confirmation renforcee.
     ("GET", "/api/ssh-keys", R(Servers, Rd)),
     ("POST", "/api/ssh-keys", R(Servers, A)),
@@ -158,6 +159,28 @@ const MATRIX: &[(&str, &str, Guard)] = &[
         "PATCH",
         "/api/projects/{id}/environments/{env}",
         R(Projects, W),
+    ),
+    // Deplacer et supprimer : administration des projets et confirmation
+    // renforcee (D5).
+    (
+        "DELETE",
+        "/api/projects/{id}/environments/{env}",
+        R(Projects, A),
+    ),
+    (
+        "POST",
+        "/api/projects/{id}/environments/{env}/move",
+        R(Projects, A),
+    ),
+    (
+        "DELETE",
+        "/api/projects/{id}/environments/{env}/move",
+        R(Projects, A),
+    ),
+    (
+        "POST",
+        "/api/projects/{id}/environments/{env}/move/finish",
+        R(Projects, A),
     ),
     ("GET", "/api/projects/{id}/git", R(Projects, Rd)),
     ("PATCH", "/api/projects/{id}/git", R(Projects, W)),

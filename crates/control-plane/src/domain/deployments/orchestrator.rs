@@ -70,7 +70,8 @@ pub fn register(handlers: Handlers, state: AppState) -> Handlers {
         })
 }
 
-fn now(state: &AppState) -> f64 {
+/// Horloge de l'application (secondes Unix) : dates des deploiements.
+pub(crate) fn now(state: &AppState) -> f64 {
     state.clock.unix_secs()
 }
 
@@ -411,18 +412,18 @@ pub async fn request(
         Origin::Hook(_) => ("hook", None),
     };
     let id = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO deployments (id, project_id, environment_id, trigger, branch, created_by, \
-         created_at) VALUES ($1, $2, $3, $4, $5, $6, to_timestamp($7::float8))",
+    insert_queued(
+        &mut tx,
+        Queued {
+            id,
+            project,
+            environment: env,
+            trigger,
+            branch: branch.as_deref(),
+            actor,
+            at: now(state),
+        },
     )
-    .bind(id)
-    .bind(project)
-    .bind(env)
-    .bind(trigger)
-    .bind(branch)
-    .bind(actor)
-    .bind(now(state))
-    .execute(&mut *tx)
     .await?;
     enqueue_deployment(&mut tx, id).await?;
     match origin {
@@ -442,6 +443,66 @@ pub async fn request(
     }
     tx.commit().await?;
     Ok(Requested::Created(id))
+}
+
+/// Deploiement a mettre en file.
+struct Queued<'a> {
+    id: Uuid,
+    project: Uuid,
+    environment: Uuid,
+    trigger: &'a str,
+    branch: Option<&'a str>,
+    actor: Option<Uuid>,
+    /// Date de creation (horloge de l'application, [`now`]).
+    at: f64,
+}
+
+async fn insert_queued(conn: &mut PgConnection, q: Queued<'_>) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO deployments (id, project_id, environment_id, trigger, branch, created_by, \
+         created_at) VALUES ($1, $2, $3, $4, $5, $6, to_timestamp($7::float8))",
+    )
+    .bind(q.id)
+    .bind(q.project)
+    .bind(q.environment)
+    .bind(q.trigger)
+    .bind(q.branch)
+    .bind(q.actor)
+    .bind(q.at)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Deploiement manuel de l'environnement mis en file, date `at`, dans la
+/// transaction de l'appelant qui tient deja le verrou de l'environnement
+/// (debut d'un deplacement : `environments::start_move`, qui a fait ses
+/// propres controles). Tache d'avancement creee, audit `deployment.create`.
+pub(crate) async fn queue_manual(
+    conn: &mut PgConnection,
+    project: Uuid,
+    environment: Uuid,
+    actor: Uuid,
+    at: f64,
+) -> sqlx::Result<Uuid> {
+    let branch = environments::effective_branch(conn, environment).await?;
+    let id = Uuid::new_v4();
+    insert_queued(
+        conn,
+        Queued {
+            id,
+            project,
+            environment,
+            trigger: "manual",
+            branch: branch.as_deref(),
+            actor: Some(actor),
+            at,
+        },
+    )
+    .await?;
+    enqueue_deployment(conn, id).await?;
+    audit(conn, Some(actor), "deployment.create", id, project).await?;
+    Ok(id)
 }
 
 /// Serveur de l'environnement pour un geste manuel : attribue (`NoServer`),
@@ -1807,6 +1868,9 @@ pub async fn on_agent_message(state: &AppState, server: ServerId, msg: AgentToCo
         AgentToControl::DeploymentRemoved { deployment_id } => {
             super::retention::removed(state, server.0, deployment_id.0).await
         }
+        AgentToControl::EnvironmentRemoved { environment_id } => {
+            environments::removed(state, server.0, environment_id.0).await
+        }
         _ => Ok(()),
     };
     if let Err(e) = result {
@@ -2107,7 +2171,14 @@ pub async fn reconcile(state: &AppState, server: Uuid, agent: &AgentState) -> sq
     // Retraits de projet sans accuse (agent absent a la suppression, accuse
     // perdu) : renvoyes.
     let removals = resend_project_removals(state, server).await;
-    pending.and(strays).and(routes).and(cleanups).and(removals)
+    // Retraits d'environnement sans accuse : de meme.
+    let env_removals = environments::send_removals(state, server).await;
+    pending
+        .and(strays)
+        .and(routes)
+        .and(cleanups)
+        .and(removals)
+        .and(env_removals)
 }
 
 /// `RemoveDeployment` pour chaque deploiement rapporte par l'agent `server`

@@ -15,7 +15,15 @@
 //! `cleanup` renvoie l'ordre (connexion coupee avant l'ecriture, agent
 //! redemarre, echec de Docker) ; `removal_requested_at` retire entre-temps le
 //! deploiement des retours arriere possibles. Un deploiement jamais envoye a
-//! un agent n'a rien a supprimer : nettoye tout de suite.
+//! un agent n'a rien a supprimer : nettoye tout de suite ; un deploiement
+//! reste sur un serveur revoque non plus (rien ne peut plus lui etre envoye).
+//!
+//! Deplacements (tache 8) : seules les images du serveur de l'environnement
+//! sont gardees. Rien n'est retire de l'ancien serveur pendant un
+//! deplacement (il sert encore), ni tant qu'un retrait de l'environnement y
+//! attend l'accuse de l'agent (`RemoveEnvironment` couvre ces
+//! deploiements, et rien d'autre ne part vers ce serveur pour cet
+//! environnement pendant le retrait).
 
 use proto::ControlToAgent;
 use shared::ids::{DeploymentId, ServerId};
@@ -23,6 +31,7 @@ use uuid::Uuid;
 
 use super::orchestrator::db_error;
 use super::{CleanupJob, RETAINED_IMAGES, lock_environment};
+use crate::domain::environments::SERVER_OR_LOCAL;
 use crate::domain::logs;
 use crate::jobs::Job;
 use crate::jobs::worker::HandlerError;
@@ -44,17 +53,28 @@ pub async fn handle_cleanup(state: &AppState, job: Job) -> Result<(), HandlerErr
     Ok(())
 }
 
+/// Candidat a la suppression : deploiement, serveur, ordre deja envoye a
+/// un agent, serveur revoque.
+type Candidate = (Uuid, Option<Uuid>, bool, bool);
+
 /// Supprime ce qui depasse la retention de `environment` (ordre renvoye tant
 /// que l'agent n'a pas accuse la suppression). Renvoie le nombre de
 /// deploiements dont l'ordre n'a pas pu partir (agent absent).
 pub async fn cleanup(state: &AppState, environment: Uuid) -> sqlx::Result<usize> {
     let mut tx = state.db.begin().await?;
     lock_environment(&mut tx, environment).await?;
-    let candidates: Vec<(Uuid, Option<Uuid>, bool)> = sqlx::query_as(
-        "WITH kept AS ( \
-             SELECT id, image_from FROM deployments \
-             WHERE environment_id = $1 AND status = 'success' \
-             ORDER BY finished_at DESC, number DESC LIMIT $2), \
+    // Requete fixe : `SERVER_OR_LOCAL` est une constante. Images gardees :
+    // succes sur le serveur de l'environnement, ou sans serveur note
+    // (deploiement anterieur aux serveurs, fait sur le serveur local).
+    let candidates: Vec<Candidate> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "WITH env AS ( \
+             SELECT {SERVER_OR_LOCAL} AS server_id, e.moving_from FROM environments e \
+             WHERE e.id = $1), \
+         kept AS ( \
+             SELECT d.id, d.image_from FROM deployments d, env \
+             WHERE d.environment_id = $1 AND d.status = 'success' \
+             AND (d.server_id IS NULL OR d.server_id = env.server_id) \
+             ORDER BY d.finished_at DESC, d.number DESC LIMIT $2), \
          protected AS ( \
              SELECT id FROM kept \
              UNION SELECT image_from FROM kept WHERE image_from IS NOT NULL \
@@ -62,21 +82,27 @@ pub async fn cleanup(state: &AppState, environment: Uuid) -> sqlx::Result<usize>
                    WHERE environment_id = $1 AND status IN ('queued', 'running') \
                    AND image_from IS NOT NULL) \
          SELECT d.id, d.server_id, \
-                (d.build_sent_at IS NOT NULL OR d.deploy_sent_at IS NOT NULL) AS dispatched \
+                (d.build_sent_at IS NOT NULL OR d.deploy_sent_at IS NOT NULL) AS dispatched, \
+                COALESCE(v.revoked_at IS NOT NULL, false) AS revoked \
          FROM deployments d \
+         LEFT JOIN servers v ON v.id = d.server_id \
          WHERE d.environment_id = $1 AND d.status IN ('success', 'failed', 'cancelled') \
          AND d.cleaned_at IS NULL AND NOT d.presumed_failed \
          AND d.id NOT IN (SELECT id FROM protected) \
-         ORDER BY d.finished_at, d.number",
-    )
+         AND NOT EXISTS (SELECT 1 FROM env WHERE env.moving_from = d.server_id) \
+         AND NOT EXISTS (SELECT 1 FROM environment_removals r \
+                         WHERE r.environment_id = $1 AND r.server_id = d.server_id) \
+         ORDER BY d.finished_at, d.number"
+    )))
     .bind(environment)
     .bind(RETAINED_IMAGES)
     .fetch_all(&mut *tx)
     .await?;
     let mut pending = 0;
-    for (id, server, dispatched) in candidates {
-        let Some(server) = server.filter(|_| dispatched) else {
-            // Rien n'a jamais ete envoye a un agent : rien a supprimer.
+    for (id, server, dispatched, revoked) in candidates {
+        let Some(server) = server.filter(|_| dispatched && !revoked) else {
+            // Rien n'a jamais ete envoye a un agent, ou son serveur est
+            // revoque : rien a supprimer, plus rien a envoyer.
             mark_cleaned(&mut tx, state, id).await?;
             continue;
         };
@@ -109,7 +135,7 @@ pub async fn cleanup(state: &AppState, environment: Uuid) -> sqlx::Result<usize>
 }
 
 /// Pose `cleaned_at` et supprime les journaux enregistres de `id`.
-async fn mark_cleaned(
+pub(crate) async fn mark_cleaned(
     conn: &mut sqlx::PgConnection,
     state: &AppState,
     id: Uuid,

@@ -3993,6 +3993,84 @@
       }
     },
     "/api/projects/{id}/environments/{env}": {
+      "delete": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Supprime un environnement autre que production (administrateur et\nproprietaire, confirmation renforcee) : retire de chaque serveur ou il a\ntourne (volumes seulement avec `purge_volumes`), domaines, services,\nvariables et deploiements supprimes. Audit `environment.delete`.",
+        "operationId": "delete_environment",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "env",
+            "in": "path",
+            "description": "Nom de l'environnement",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Jeton CSRF de la session (obligatoire)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RemoveEnvironmentBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Environnement supprime"
+          },
+          "401": {
+            "description": "`invalid_credentials`, `second_factor_required` ou `invalid_code`"
+          },
+          "403": {
+            "description": "Role insuffisant, ou jeton CSRF absent ou invalide"
+          },
+          "404": {
+            "description": "Projet ou environnement introuvable"
+          },
+          "409": {
+            "description": "`production_environment`, `deployment_in_progress`, `second_factor_unavailable`"
+          },
+          "422": {
+            "description": "Mot de passe absent ou corps invalide"
+          },
+          "429": {
+            "description": "Trop de tentatives de mot de passe"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ]
+      },
       "patch": {
         "tags": [
           "projects"
@@ -4063,6 +4141,251 @@
           },
           "422": {
             "description": "`invalid_branch` (ou projet image, sans branche)"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/api/projects/{id}/environments/{env}/move": {
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Demarre le deplacement de l'environnement vers un autre serveur\n(administrateur et proprietaire, confirmation renforcee) : un\ndeploiement est mis en file sur le nouveau serveur ; l'ancien sert\njusqu'a la fin du deplacement. Audit `environment.move.start`.",
+        "operationId": "move_environment",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "env",
+            "in": "path",
+            "description": "Nom de l'environnement",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Jeton CSRF de la session (obligatoire)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MoveEnvironmentBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Deplacement demarre",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`invalid_credentials`, `second_factor_required` ou `invalid_code`"
+          },
+          "403": {
+            "description": "Role insuffisant, ou jeton CSRF absent ou invalide"
+          },
+          "404": {
+            "description": "Projet ou environnement introuvable"
+          },
+          "409": {
+            "description": "`move_in_progress`, `same_server`, `deployment_in_progress`, `removal_pending` (retrait de l'environnement pas encore confirme par ce serveur), `server_offline`, `server_draining`, `server_revoked`, `second_factor_unavailable`"
+          },
+          "422": {
+            "description": "`unknown_server`, mot de passe absent ou corps invalide"
+          },
+          "429": {
+            "description": "Trop de tentatives de mot de passe"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Annule le deplacement (administrateur et proprietaire, confirmation\nrenforcee) : l'environnement revient sur son ancien serveur, ce qui a\nete deploye sur le nouveau en est retire (volumes gardes). Audit\n`environment.move.cancel`.",
+        "operationId": "cancel_environment_move",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "env",
+            "in": "path",
+            "description": "Nom de l'environnement",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Jeton CSRF de la session (obligatoire)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CancelMoveBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Deplacement annule"
+          },
+          "401": {
+            "description": "`invalid_credentials`, `second_factor_required` ou `invalid_code`"
+          },
+          "403": {
+            "description": "Role insuffisant, ou jeton CSRF absent ou invalide"
+          },
+          "404": {
+            "description": "Projet ou environnement introuvable"
+          },
+          "409": {
+            "description": "`not_moving`, `deployment_in_progress`, `second_factor_unavailable`"
+          },
+          "422": {
+            "description": "Mot de passe absent ou corps invalide"
+          },
+          "429": {
+            "description": "Trop de tentatives de mot de passe"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/api/projects/{id}/environments/{env}/move/finish": {
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Termine le deplacement (administrateur et proprietaire, confirmation\nrenforcee), une fois un deploiement reussi sur le nouveau serveur :\nl'environnement est retire de l'ancien serveur (volumes seulement avec\n`purge_volumes`), son domaine genere recree avec l'IP du nouveau.\nAudit `environment.move.finish`.",
+        "operationId": "finish_environment_move",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "env",
+            "in": "path",
+            "description": "Nom de l'environnement",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Jeton CSRF de la session (obligatoire)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RemoveEnvironmentBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Deplacement termine"
+          },
+          "401": {
+            "description": "`invalid_credentials`, `second_factor_required` ou `invalid_code`"
+          },
+          "403": {
+            "description": "Role insuffisant, ou jeton CSRF absent ou invalide"
+          },
+          "404": {
+            "description": "Projet ou environnement introuvable"
+          },
+          "409": {
+            "description": "`not_moving`, `move_not_ready` (aucun deploiement reussi sur le nouveau serveur depuis le debut du deplacement), `second_factor_unavailable`"
+          },
+          "422": {
+            "description": "Mot de passe absent ou corps invalide"
+          },
+          "429": {
+            "description": "Trop de tentatives de mot de passe"
           }
         },
         "security": [
@@ -5198,7 +5521,7 @@
         "tags": [
           "servers"
         ],
-        "summary": "Revoque un serveur distant (proprietaire, confirmation renforcee) :\nconnexion de l'agent fermee tout de suite et refusee ensuite ; la ligne\nest gardee (historique). Audite `server.revoke`.",
+        "summary": "Revoque un serveur distant (proprietaire, confirmation renforcee) :\nconnexion de l'agent fermee tout de suite et refusee ensuite ; la ligne\nest gardee (historique). Refuse tant qu'un environnement y est place ou\nle quitte. Audite `server.revoke`.",
         "operationId": "revoke_server",
         "parameters": [
           {
@@ -5247,7 +5570,7 @@
             "description": "Serveur introuvable"
           },
           "409": {
-            "description": "`local_server` (le serveur local ne se revoque pas), `server_revoked` (deja revoque), `second_factor_unavailable`"
+            "description": "`local_server` (le serveur local ne se revoque pas), `server_revoked` (deja revoque), `server_has_environments` (environnements a deplacer ou supprimer d'abord, nommes dans le message), `second_factor_unavailable`"
           },
           "422": {
             "description": "Mot de passe absent ou corps invalide"
@@ -5267,7 +5590,7 @@
         "tags": [
           "servers"
         ],
-        "summary": "Renomme un serveur distant et/ou le met en drainage (audite\n`server.rename`, `server.drain`, `server.undrain`).",
+        "summary": "Renomme un serveur distant, le met en drainage et/ou change ses IP\npubliques (audite `server.rename`, `server.drain`, `server.undrain`,\n`server.public_ip`).",
         "operationId": "update_server",
         "parameters": [
           {
@@ -5320,15 +5643,61 @@
             "description": "Serveur introuvable"
           },
           "409": {
-            "description": "`local_server` (le serveur local ne se renomme ni ne se draine), `server_revoked`, `name_taken`"
+            "description": "`local_server` (le serveur local ne se renomme ni ne se draine, et prend ses IP dans sa configuration), `server_revoked`, `name_taken`"
           },
           "422": {
-            "description": "Corps invalide ou vide, nom invalide ou reserve"
+            "description": "`ip_not_public` (adresse privee, partagee, reservee, de transition 6to4 ou Teredo…), corps invalide ou vide, adresse illisible ou de la mauvaise famille, nom invalide ou reserve"
           }
         },
         "security": [
           {
             "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/api/servers/{id}/environments": {
+      "get": {
+        "tags": [
+          "servers"
+        ],
+        "summary": "Environnements places sur le serveur ou qui le quittent (deplacement en\ncours), par projet puis par nom.",
+        "operationId": "list_server_environments",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant du serveur",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Environnements",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ServerEnvironment"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role insuffisant"
+          },
+          "404": {
+            "description": "Serveur introuvable"
+          }
+        },
+        "security": [
+          {
             "sessionCookie": []
           }
         ]
@@ -8178,6 +8547,31 @@
         },
         "additionalProperties": false
       },
+      "CancelMoveBody": {
+        "type": "object",
+        "description": "Corps de `DELETE /api/projects/{id}/environments/{env}/move`\n(confirmation renforcee).",
+        "required": [
+          "password"
+        ],
+        "properties": {
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "password",
+            "description": "Code du second facteur : exige si le compte en a un.",
+            "maxLength": 64
+          },
+          "password": {
+            "type": "string",
+            "format": "password",
+            "description": "Mot de passe du compte (re-authentification).",
+            "maxLength": 1024
+          }
+        },
+        "additionalProperties": false
+      },
       "CertStatus": {
         "type": "string",
         "description": "Etat du certificat HTTPS.",
@@ -10795,6 +11189,36 @@
           }
         }
       },
+      "MoveEnvironmentBody": {
+        "type": "object",
+        "description": "Corps de `POST /api/projects/{id}/environments/{env}/move`\n(confirmation renforcee).",
+        "required": [
+          "server_id",
+          "password"
+        ],
+        "properties": {
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "password",
+            "description": "Code du second facteur : exige si le compte en a un.",
+            "maxLength": 64
+          },
+          "password": {
+            "type": "string",
+            "format": "password",
+            "description": "Mot de passe du compte (re-authentification).",
+            "maxLength": 1024
+          },
+          "server_id": {
+            "type": "string",
+            "description": "Serveur de destination : connu, ni revoque ni en drainage, en ligne,\nautre que le serveur actuel."
+          }
+        },
+        "additionalProperties": false
+      },
       "MoveView": {
         "type": "object",
         "description": "Deplacement en cours d'un environnement.",
@@ -12097,6 +12521,35 @@
           }
         }
       },
+      "RemoveEnvironmentBody": {
+        "type": "object",
+        "description": "Corps de `POST /api/projects/{id}/environments/{env}/move/finish` et de\n`DELETE /api/projects/{id}/environments/{env}` (confirmation\nrenforcee).",
+        "required": [
+          "password"
+        ],
+        "properties": {
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "password",
+            "description": "Code du second facteur : exige si le compte en a un.",
+            "maxLength": 64
+          },
+          "password": {
+            "type": "string",
+            "format": "password",
+            "description": "Mot de passe du compte (re-authentification).",
+            "maxLength": 1024
+          },
+          "purge_volumes": {
+            "type": "boolean",
+            "description": "Supprimer aussi les volumes de l'environnement sur le serveur quitte\n(definitif). `false` (defaut) : ils restent, signales dans\n`volumes_left_on`."
+          }
+        },
+        "additionalProperties": false
+      },
       "RemovedMember": {
         "type": "object",
         "description": "Reponse de `DELETE /api/team/members/{id}`.",
@@ -12295,7 +12748,8 @@
           "created_at",
           "draining",
           "outdated_agent",
-          "ssh_keys_resync"
+          "ssh_keys_resync",
+          "environments"
         ],
         "properties": {
           "address": {
@@ -12333,6 +12787,12 @@
           "draining": {
             "type": "boolean",
             "description": "Exclu des nouveaux deploiements ; les deploiements en place restent."
+          },
+          "environments": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Environnements places sur ce serveur ou qui le quittent (deplacement\nen cours) : tant qu'il en reste, il ne se revoque pas.",
+            "minimum": 0
           },
           "hostname": {
             "type": [
@@ -12396,6 +12856,20 @@
             "description": "Version du protocole negociee a la derniere connexion.",
             "minimum": 0
           },
+          "public_ipv4": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "IPv4 publique que le DNS des domaines de ses environnements doit\nviser (`null` : inconnue). Serveur local : `CIPHERA_PUBLIC_IP`.\nServeur distant : proposee a l'enrolement (adresse vue sur le lien,\nsi elle est publique), puis fixee par un administrateur."
+          },
+          "public_ipv6": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "IPv6 publique (`null` : inconnue). Serveur local :\n`CIPHERA_PUBLIC_IP6`."
+          },
           "revoked_at": {
             "type": [
               "string",
@@ -12423,6 +12897,33 @@
           },
           "status": {
             "$ref": "#/components/schemas/ServerStatus"
+          }
+        }
+      },
+      "ServerEnvironment": {
+        "type": "object",
+        "description": "Environnement place sur un serveur, ou qui le quitte.",
+        "required": [
+          "project_id",
+          "project",
+          "environment",
+          "moving"
+        ],
+        "properties": {
+          "environment": {
+            "type": "string",
+            "description": "Nom de l'environnement."
+          },
+          "moving": {
+            "type": "boolean",
+            "description": "En partance : deplacement en cours depuis ce serveur."
+          },
+          "project": {
+            "type": "string",
+            "description": "Nom du projet."
+          },
+          "project_id": {
+            "type": "string"
           }
         }
       },
@@ -13828,6 +14329,22 @@
               "null"
             ],
             "description": "Nouveau nom : memes regles que pour un jeton de jonction (1 a 64\ncaracteres parmi lettres ASCII, chiffres, `-`, `_` et `.` ; `local`\nreserve ; unique, sans tenir compte de la casse, parmi les serveurs\ndistants non revoques et les jetons en attente)."
+          },
+          "public_ipv4": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "ipv4",
+            "description": "IPv4 publique du serveur distant : adresse d'hote unicast globale\n(`ip_not_public` sinon) ; `null` l'efface, absente la laisse.\nChangee : domaine genere recree pour ses environnements. Le serveur\nlocal la prend dans sa configuration (`local_server`)."
+          },
+          "public_ipv6": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "ipv6",
+            "description": "IPv6 publique du serveur distant (`2000::/3`, ni 6to4 ni Teredo,\njamais une IPv4 en `::ffff:`) ; `null` l'efface, absente la laisse."
           }
         },
         "additionalProperties": false

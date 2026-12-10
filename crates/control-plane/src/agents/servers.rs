@@ -1,7 +1,7 @@
 //! Table `servers` : agents autorises a se connecter (empreinte de leur
 //! certificat client), enregistrement du serveur local, et gestion d'un
-//! serveur (renommage, drainage, revocation), commune au panneau et a
-//! `ciphera admin`.
+//! serveur (renommage, drainage, IP publiques, revocation), commune au
+//! panneau et a `ciphera admin`.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -69,6 +69,9 @@ pub enum ManageError {
     Revoked,
     /// Nom pris par un serveur distant actif ou un jeton encore utilisable.
     NameTaken,
+    /// Revocation refusee : environnements places sur le serveur ou qui le
+    /// quittent (`projet/environnement`, par projet puis par nom).
+    HasEnvironments(Vec<String>),
     Db(sqlx::Error),
 }
 
@@ -87,6 +90,12 @@ impl fmt::Display for ManageError {
             ),
             Self::Revoked => f.write_str("serveur revoque"),
             Self::NameTaken => f.write_str("nom deja pris"),
+            Self::HasEnvironments(names) => write!(
+                f,
+                "le serveur heberge encore des environnements ({}) : deplacez-les ou \
+                 supprimez-les avant de le revoquer",
+                names.join(", ")
+            ),
             Self::Db(e) => write!(f, "base de donnees : {e}"),
         }
     }
@@ -116,7 +125,11 @@ pub enum Revocation {
 /// le lien refuse ensuite l'agent a l'authentification
 /// ([`is_authorized`] exige `revoked_at IS NULL`, relu apres l'inscription),
 /// bien que son certificat reste valide. Le serveur local est refuse
-/// ([`ManageError::LocalServer`]).
+/// ([`ManageError::LocalServer`]), de meme qu'un serveur ou un
+/// environnement est place ou qu'un environnement quitte
+/// ([`ManageError::HasEnvironments`] : un serveur revoque ne peut plus etre
+/// vide). Les retraits d'environnement qu'il n'a pas confirmes sont
+/// abandonnes (il ne se reconnecte jamais).
 pub async fn revoke(
     db: &PgPool,
     registry: Option<&AgentRegistry>,
@@ -134,7 +147,18 @@ pub async fn revoke(
     if server.revoked {
         return Ok(Revocation::AlreadyRevoked);
     }
+    // Sous le verrou de la ligne : un deplacement vers ce serveur
+    // (`environments::check_placeable`, `FOR SHARE`) attend ou a deja ete
+    // vu ici.
+    let hosted = hosted_names(&mut tx, id).await?;
+    if !hosted.is_empty() {
+        return Err(ManageError::HasEnvironments(hosted));
+    }
     sqlx::query("UPDATE servers SET revoked_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM environment_removals WHERE server_id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await?;
@@ -154,29 +178,50 @@ pub async fn revoke(
     Ok(Revocation::Revoked)
 }
 
+/// Environnements places sur `id` ou qui le quittent, en
+/// `projet/environnement`.
+pub async fn hosted_names(conn: &mut PgConnection, id: ServerId) -> sqlx::Result<Vec<String>> {
+    Ok(crate::domain::environments::hosted(conn, id.0)
+        .await?
+        .into_iter()
+        .map(|h| format!("{}/{}", h.project, h.environment))
+        .collect())
+}
+
 /// Modification d'un serveur distant : nouveau nom (deja passe par
-/// `enroll::clean_server_name`) et/ou drainage.
+/// `enroll::clean_server_name`), drainage, IP publiques (deja verifiees
+/// publiques par l'appelant ; `Some(None)` efface).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Changes {
     pub name: Option<String>,
     pub draining: Option<bool>,
+    pub public_ipv4: Option<Option<Ipv4Addr>>,
+    pub public_ipv6: Option<Option<Ipv6Addr>>,
 }
 
-/// Renomme et/ou draine le serveur distant `id`, dans une transaction,
-/// sous le verrou des jetons de jonction (`enroll::lock`, le meme que la
-/// creation d'un jeton : un nom ne peut pas etre pris par les deux a la
-/// fois) puis de la ligne. Nom : unique parmi les serveurs distants non
-/// revoques et les jetons encore utilisables (`enroll::name_taken`, casse
-/// ignoree ; le serveur peut changer la casse de son propre nom). Audit
-/// `server.rename` (ancien et nouveau nom), `server.drain`,
-/// `server.undrain`, seulement pour ce qui change. Serveur local ou
+/// Renomme et/ou draine le serveur distant `id`, et/ou change ses IP
+/// publiques, dans une transaction, sous le verrou des jetons de jonction
+/// (`enroll::lock`, le meme que la creation d'un jeton : un nom ne peut pas
+/// etre pris par les deux a la fois) puis de la ligne. Nom : unique parmi
+/// les serveurs distants non revoques et les jetons encore utilisables
+/// (`enroll::name_taken`, casse ignoree ; le serveur peut changer la casse
+/// de son propre nom). Audit `server.rename` (ancien et nouveau nom),
+/// `server.drain`, `server.undrain`, `server.public_ip` (anciennes et
+/// nouvelles adresses), seulement pour ce qui change. Serveur local ou
 /// revoque : refuse.
+///
+/// IP changees : notees fixees par un administrateur (l'enrolement ne les
+/// propose plus) et domaine genere recree pour chaque environnement place
+/// sur le serveur hors deplacement (`domains::regenerate_environment`).
+/// Rend les hotes supprimes, dont les certificats sont a retirer apres la
+/// validation (`domains::remove_certificates`, puis `push_routes`).
 pub async fn update(
     db: &PgPool,
+    cfg: &Config,
     id: ServerId,
     actor: Uuid,
     changes: &Changes,
-) -> Result<(), ManageError> {
+) -> Result<Vec<String>, ManageError> {
     let mut tx = db.begin().await?;
     enroll::lock(&mut tx).await?;
     let server = lock_server(&mut tx, id)
@@ -231,8 +276,54 @@ pub async fn update(
         };
         audit(&mut tx, Some(actor), action, json!({ "server_id": id })).await?;
     }
+    let mut removed_hosts = Vec::new();
+    if changes.public_ipv4.is_some() || changes.public_ipv6.is_some() {
+        let (v4, v6) = public_ips(&mut tx, id.0).await?;
+        let new_v4 = changes.public_ipv4.unwrap_or(v4);
+        let new_v6 = changes.public_ipv6.unwrap_or(v6);
+        if (new_v4, new_v6) != (v4, v6) {
+            sqlx::query(
+                "UPDATE servers SET public_ipv4 = $2::inet, public_ipv6 = $3::inet, \
+                 public_ip_edited_at = now() WHERE id = $1",
+            )
+            .bind(id)
+            .bind(new_v4.map(|ip| ip.to_string()))
+            .bind(new_v6.map(|ip| ip.to_string()))
+            .execute(&mut *tx)
+            .await?;
+            audit(
+                &mut tx,
+                Some(actor),
+                "server.public_ip",
+                json!({
+                    "server_id": id,
+                    "public_ipv4": new_v4,
+                    "public_ipv6": new_v6,
+                    "previous_public_ipv4": v4,
+                    "previous_public_ipv6": v6,
+                }),
+            )
+            .await?;
+            // Environnements servis par ce seul serveur ; un deplacement en
+            // cours garde le domaine de l'ancien serveur jusqu'a sa fin, qui
+            // le recree.
+            let environments: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM environments WHERE server_id = $1 AND moving_from IS NULL \
+                 ORDER BY created_at, id",
+            )
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await?;
+            for environment in environments {
+                removed_hosts.extend(
+                    crate::domain::domains::regenerate_environment(&mut tx, cfg, environment)
+                        .await?,
+                );
+            }
+        }
+    }
     tx.commit().await?;
-    Ok(())
+    Ok(removed_hosts)
 }
 
 /// Copie publique du certificat de l'agent local, ecrite par `ciphera init`
@@ -408,9 +499,17 @@ pub async fn sync_local_public_ips(db: &PgPool, cfg: &Config) -> sqlx::Result<()
 /// Adresse vue sur le lien proposee comme IP publique d'un serveur :
 /// unicast globale seulement (ni privee, ni CGNAT `100.64.0.0/10`, ni
 /// boucle locale, lien local, multidiffusion, diffusion, plages reservees ;
-/// en IPv6, `2000::/3` seulement). Une IPv4 vue en `::ffff:a.b.c.d` est
-/// rendue sous sa forme IPv4. Derriere un NAT, l'adresse du lien n'est pas
-/// celle que le DNS doit viser : un administrateur la corrige.
+/// en IPv6, `2000::/3` seulement, hors adresses de transition 6to4
+/// `2002::/16` et Teredo `2001::/32`, qui ne designent pas l'hote). Une
+/// IPv4 vue en `::ffff:a.b.c.d` est rendue sous sa forme IPv4. Derriere un
+/// NAT, l'adresse du lien n'est pas celle que le DNS doit viser : un
+/// administrateur la corrige. Meme regle pour une adresse saisie par un
+/// administrateur (`ip_not_public` si elle n'est pas rendue telle quelle).
+///
+/// Precision P02 : les plages de documentation (`192.0.2.0/24`,
+/// `198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32`) restent admises :
+/// elles ne sont jamais routees, un administrateur qui les saisit ne vise
+/// rien de reel, et les essais et la documentation en ont besoin.
 pub fn suggested_public_ip(observed: IpAddr) -> Option<IpAddr> {
     match observed.to_canonical() {
         IpAddr::V4(v4) => {
@@ -430,7 +529,13 @@ pub fn suggested_public_ip(observed: IpAddr) -> Option<IpAddr> {
                 || a >= 240;
             (!reserved).then_some(IpAddr::V4(v4))
         }
-        IpAddr::V6(v6) => ((v6.segments()[0] & 0xe000) == 0x2000).then_some(IpAddr::V6(v6)),
+        IpAddr::V6(v6) => {
+            let [a, b, ..] = v6.segments();
+            let global = (a & 0xe000) == 0x2000;
+            let six_to_four = a == 0x2002;
+            let teredo = a == 0x2001 && b == 0;
+            (global && !six_to_four && !teredo).then_some(IpAddr::V6(v6))
+        }
     }
 }
 

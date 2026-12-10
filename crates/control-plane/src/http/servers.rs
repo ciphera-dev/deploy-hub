@@ -14,17 +14,26 @@
 //!   action `ssh_keys` (refusee, echouee ou sans reponse : le noeud peut
 //!   garder des cles retirees du panneau) ; `ssh_keys_resync`, marqueur
 //!   pose par la suppression d'une cle qu'il portait (`http::ssh_keys`).
-//! - `PATCH /api/servers/{id} { name?, draining? }` (`Servers` admin) :
-//!   `agents::servers::update` (memes regles de nom que les jetons, sous le
-//!   verrou des jetons). Le serveur local ne se renomme ni ne se draine
-//!   (409 `local_server`) : il porte le nom reserve `local`, et c'est lui
-//!   qui sert le panneau et, en tranche 1, le seul serveur qui recoit les
-//!   deploiements (le drainer les bloquerait tous).
+//! - `PATCH /api/servers/{id} { name?, draining?, public_ipv4?, public_ipv6? }`
+//!   (`Servers` admin) : `agents::servers::update` (memes regles de nom que
+//!   les jetons, sous le verrou des jetons). IP : adresse d'hote unicast
+//!   globale de la bonne famille (`servers::suggested_public_ip` doit la
+//!   rendre telle quelle, sinon 422 `ip_not_public`), `null` l'efface ;
+//!   changee, le domaine genere de ses environnements est recree, les
+//!   certificats des anciens hotes retires et la table des routes renvoyee.
+//!   Le serveur local ne se renomme ni ne se draine (409 `local_server`) :
+//!   il porte le nom reserve `local`, et c'est lui qui sert le panneau (le
+//!   drainer bloquerait ses environnements) ; ses IP viennent de sa
+//!   configuration (`CIPHERA_PUBLIC_IP`, `CIPHERA_PUBLIC_IP6`).
+//! - `GET /api/servers/{id}/environments` (`Servers` lecture) :
+//!   environnements places sur le serveur ou qui le quittent ; `environments`
+//!   du serveur en donne le nombre.
 //! - `DELETE /api/servers/{id} { password, code? }` (proprietaire +
 //!   step-up) : `agents::servers::revoke` (commune avec `ciphera admin
 //!   revoke-agent`), connexion fermee tout de suite. Controles (404, 409
-//!   `local_server`, 409 `server_revoked`) avant le step-up : une demande
-//!   refusee ne coute aucun essai. Echec du step-up audite
+//!   `local_server`, 409 `server_revoked`, 409 `server_has_environments`
+//!   tant qu'un environnement y est place ou le quitte) avant le step-up :
+//!   une demande refusee ne coute aucun essai. Echec du step-up audite
 //!   `server.revoke.failure`.
 //!
 //! - `POST /api/servers/join-tokens { name, password, code? }` : cree un
@@ -60,10 +69,12 @@
 //!   `server.op.root_password.read`, sans le secret). Issues marquees
 //!   `reported_by_server` : rapportees par l'agent, non authentifiees.
 
+use std::net::IpAddr;
+
 use api_types::servers::{
     CreatedJoinToken, CreatedServerOp, JoinTokenState, JoinTokenStatus, NewJoinToken, NewServerOp,
-    RevokeServer, Server, ServerKind, ServerOpKind, ServerOpStatus, ServerOperation, ServerRole,
-    ServerStatus, UpdateServer,
+    RevokeServer, Server, ServerEnvironment, ServerKind, ServerOpKind, ServerOpStatus,
+    ServerOperation, ServerRole, ServerStatus, UpdateServer,
 };
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -87,6 +98,8 @@ use crate::agents::servers::{self, Changes, ManageError, Revocation};
 use crate::auth::internal;
 use crate::auth::step_up::{self, StepUp};
 use crate::authz::{Require, Role, forbidden, lvl, res};
+use crate::domain::domains;
+use crate::domain::environments::{self as envs, SERVER_OR_LOCAL};
 use crate::state::AppState;
 
 const MAX_BODY: usize = 4 * 1024;
@@ -103,6 +116,7 @@ pub fn routes() -> Router<AppState> {
             "/api/servers/{id}",
             get(detail).patch(update).delete(revoke),
         )
+        .route("/api/servers/{id}/environments", get(environments))
         .route("/api/servers/{id}/ops", get(list_ops).post(start_op))
         .route("/api/servers/{id}/ops/{op_id}", get(get_op))
         .route("/api/servers/join-tokens", post(create))
@@ -135,6 +149,7 @@ fn manage_error(e: ManageError) -> ApiError {
             enroll::CreateRefusal::NameTaken.code(),
             enroll::CreateRefusal::NameTaken.explanation(),
         ),
+        ManageError::HasEnvironments(names) => has_environments(&names),
         ManageError::Db(e) => internal("serveurs", e),
     }
 }
@@ -162,6 +177,9 @@ struct Row {
     revoked_at: Option<String>,
     ssh_keys_status: Option<String>,
     ssh_keys_resync: bool,
+    public_ipv4: Option<String>,
+    public_ipv6: Option<String>,
+    environments: i64,
 }
 
 /// Selection des serveurs.
@@ -194,7 +212,11 @@ async fn rows(state: &AppState, which: Which) -> Result<(Vec<Row>, bool), ApiErr
                 (SELECT o.status FROM server_ops o \
                  WHERE o.server_id = servers.id AND o.kind = 'ssh_keys' \
                  ORDER BY o.created_at DESC, o.id DESC LIMIT 1) AS ssh_keys_status, \
-                ssh_keys_resync_at IS NOT NULL AS ssh_keys_resync \
+                ssh_keys_resync_at IS NOT NULL AS ssh_keys_resync, \
+                host(public_ipv4) AS public_ipv4, host(public_ipv6) AS public_ipv6, \
+                (SELECT count(*) FROM environments e \
+                 WHERE {SERVER_OR_LOCAL} = servers.id OR e.moving_from = servers.id) \
+                    AS environments \
          FROM servers WHERE {filter} \
          ORDER BY {order} LIMIT $1"
     );
@@ -267,6 +289,9 @@ fn to_server(state: &AppState, r: Row) -> Server {
         outdated_agent: proto_version.is_some_and(|v| v < proto::PROTO_VERSION),
         ssh_keys_status: r.ssh_keys_status.as_deref().map(op_status),
         ssh_keys_resync: r.ssh_keys_resync,
+        public_ipv4: r.public_ipv4,
+        public_ipv6: r.public_ipv6,
+        environments: u32::try_from(r.environments).unwrap_or(u32::MAX),
     }
 }
 
@@ -331,10 +356,41 @@ async fn update(
     Path(id): Path<String>,
     body: Result<Json<UpdateServer>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let invalid = || ApiError::new(422, "validation_failed", "Nom ou drainage attendu.");
+    let invalid = || {
+        ApiError::new(
+            422,
+            "validation_failed",
+            "Nom, drainage ou IP publique attendus (IPv4 et IPv6 dans leur champ).",
+        )
+    };
     let Json(input) = body.map_err(|_| invalid())?;
-    if input.name.is_none() && input.draining.is_none() {
+    if input.name.is_none()
+        && input.draining.is_none()
+        && input.public_ipv4.is_none()
+        && input.public_ipv6.is_none()
+    {
         return Err(invalid());
+    }
+    // Adresse publique telle quelle : ni privee, ni partagee, ni reservee,
+    // ni de transition, jamais une IPv4 ecrite en IPv6.
+    let public = |ip: IpAddr| servers::suggested_public_ip(ip) == Some(ip);
+    let not_public = || {
+        ApiError::new(
+            422,
+            "ip_not_public",
+            "Adresse non publique : le DNS des domaines doit viser une adresse joignable depuis \
+             Internet.",
+        )
+    };
+    if let Some(Some(v4)) = input.public_ipv4
+        && !public(IpAddr::V4(v4))
+    {
+        return Err(not_public());
+    }
+    if let Some(Some(v6)) = input.public_ipv6
+        && !public(IpAddr::V6(v6))
+    {
+        return Err(not_public());
     }
     let name = input
         .name
@@ -343,13 +399,30 @@ async fn update(
         .transpose()
         .map_err(|e: NameError| ApiError::new(422, "validation_failed", e.explanation()))?;
     let id = parse_id(&id)?;
+    let ips_changed = input.public_ipv4.is_some() || input.public_ipv6.is_some();
     let changes = Changes {
         name,
         draining: input.draining,
+        public_ipv4: input.public_ipv4,
+        public_ipv6: input.public_ipv6,
     };
-    servers::update(&state.db, ServerId(id), auth.user.id, &changes)
-        .await
-        .map_err(manage_error)?;
+    let removed_hosts =
+        servers::update(&state.db, &state.cfg, ServerId(id), auth.user.id, &changes)
+            .await
+            .map_err(|e| match e {
+                ManageError::LocalServer if ips_changed => ApiError::new(
+                    409,
+                    "local_server",
+                    "Les IP publiques du serveur local viennent de sa configuration \
+                 (CIPHERA_PUBLIC_IP, CIPHERA_PUBLIC_IP6), et il ne se renomme ni ne se met en \
+                 drainage.",
+                ),
+                e => manage_error(e),
+            })?;
+    if ips_changed {
+        domains::push_routes(&state).await;
+        domains::remove_certificates(&state, &removed_hosts);
+    }
     Ok(Json(one(&state, id).await?).into_response())
 }
 
@@ -383,6 +456,19 @@ async fn revoke(
         Some((true, _)) => return Err(manage_error(ManageError::LocalServer)),
         Some((_, true)) => return Err(manage_error(ManageError::Revoked)),
         Some(_) => {}
+    }
+    {
+        let mut conn = state
+            .db
+            .acquire()
+            .await
+            .map_err(|e| internal("connexion a la base", e))?;
+        let hosted = servers::hosted_names(&mut conn, ServerId(id))
+            .await
+            .map_err(|e| internal("environnements du serveur", e))?;
+        if !hosted.is_empty() {
+            return Err(has_environments(&hosted));
+        }
     }
     let proof = match step_up::verify(
         &state,
@@ -422,6 +508,57 @@ async fn revoke(
         Ok(Revocation::AlreadyRevoked) => Err(manage_error(ManageError::Revoked)),
         Err(e) => Err(manage_error(e)),
     }
+}
+
+/// 409 `server_has_environments` : noms `projet/environnement` (10 au
+/// plus, puis leur nombre).
+fn has_environments(names: &[String]) -> ApiError {
+    const SHOWN: usize = 10;
+    let mut list = names
+        .iter()
+        .take(SHOWN)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > SHOWN {
+        list.push_str(&format!(" et {} autre(s)", names.len() - SHOWN));
+    }
+    ApiError::new(
+        409,
+        "server_has_environments",
+        format!(
+            "Ce serveur héberge encore des environnements : {list}. Déplacez-les ou \
+             supprimez-les avant de le révoquer."
+        ),
+    )
+}
+
+/// `GET /api/servers/{id}/environments`
+async fn environments(
+    State(state): State<AppState>,
+    _auth: Require<res::Servers, lvl::Read>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let id = parse_id(&id)?;
+    server_exists(&state, id).await?;
+    let mut conn = state
+        .db
+        .acquire()
+        .await
+        .map_err(|e| internal("connexion a la base", e))?;
+    let hosted = envs::hosted(&mut conn, id)
+        .await
+        .map_err(|e| internal("environnements du serveur", e))?;
+    let list: Vec<ServerEnvironment> = hosted
+        .into_iter()
+        .map(|h| ServerEnvironment {
+            project_id: h.project_id.to_string(),
+            project: h.project,
+            environment: h.environment,
+            moving: h.moving,
+        })
+        .collect();
+    Ok(Json(list).into_response())
 }
 
 // --- Actions serveur ------------------------------------------------------
