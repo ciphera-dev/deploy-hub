@@ -1626,3 +1626,11 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 - **Contexte :** P07 a rendu les routes sensibles à l'environnement. Les deploy hooks visent toujours la production, car leur table n'a pas de colonne d'environnement.
 - **Décision :** l'environnement d'un hook se fixe à sa création. Il est stocké dans une colonne `deploy_hooks.environment_id`, ajoutée par une migration additive (tâche 13). L'URL publique du hook ne peut jamais choisir l'environnement.
 - **Pourquoi :** si l'URL choisissait l'environnement, le secret du hook servirait à déployer n'importe quel environnement du projet.
+
+## 2026-12-10 — lettre 0.11.26
+- **Contexte :** cinq avis RustSec publiés contre lettre 0.11.24 bloquent cargo-audit et cargo-deny (PR #27) : RUSTSEC-2026-0665 à 0669 (injection d'en-têtes et de commandes SMTP par CR/LF, conversion quadratique des fins de ligne, traversée de chemin dans `FileTransport::read`, frontières MIME prévisibles en wasm). Correctif : 0.11.26 ou plus.
+- **Décision :** passage à 0.11.26 avec `cargo update -p lettre` (email-encoding passe aussi de 0.4.3 à 0.4.4). Aucun changement de code.
+- **Vérification :**
+  - `cargo audit` : aucune vulnérabilité, seulement les 7 avertissements « non maintenu » déjà admis ;
+  - `cargo deny check advisories` : ok.
+- **À retenir :** `pin-project-lite 0.2.17` est signalé « yanked » par cargo, mais cargo-deny ne le bloque pas et `cargo update` ne propose pas d'autre version. À revoir s'il devient bloquant.
