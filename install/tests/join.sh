@@ -28,9 +28,11 @@
 #     d'installe), --join=..., --join-file refuse (0644, lien symbolique,
 #     autre proprietaire, plus de 4 Kio ; fichier garde, rien d'installe),
 #     deux sources, chaine bien formee mais illisible saisie par
-#     --join-prompt dans un pseudo-terminal (script -qec : saisie sans echo,
-#     absente de `ps` ; refus de `ciphera-agent join`, aucune unite ni
-#     version), --join sur le plan de controle deja installe, jeton rejoue
+#     --join-prompt dans un pseudo-terminal (script -qec : envoyee des que
+#     l'invite s'affiche, saisie sans echo, absente de `ps` ; refus de
+#     `ciphera-agent join`, aucune unite ni version), Ctrl-C pendant la
+#     saisie (installeur arrete, echo du terminal retabli, rien
+#     d'installe), --join sur le plan de controle deja installe, jeton rejoue
 #     par --join CHAINE apres uninstall.sh --purge (avertissement : chaine
 #     visible dans ps ; refus du panneau, rien d'installe) ; uninstall.sh
 #     --purge du noeud.
@@ -237,6 +239,17 @@ no_trace_of() { # <chaine> <journal d'install.sh>
 		! journalctl --no-pager -b | grep -qF -e "$1"
 }
 
+# wait_for_text <secondes> <texte> <fichier> : attend que <fichier> contienne
+# <texte> (sortie d'un pseudo-terminal, par exemple), sans delai fixe.
+wait_for_text() {
+	local i
+	for i in $(seq 1 $(($1 * 5))); do
+		grep -qF -e "$2" "$3" 2>/dev/null && return 0
+		sleep 0.2
+	done
+	return 1
+}
+
 # Vrai si, tant que <pid> tourne, aucune ligne de commande de la machine ne
 # contient une ligne du fichier <motifs> (lu par grep -f : les motifs ne
 # sont jamais dans l'argv de grep, que ps verrait).
@@ -391,13 +404,13 @@ jf="$work/jf-big"
 join_file_refused "$work/jf-big.log" 'depasse 4096 octets' "$jf" "plus de 4 Kio"
 
 # Chaine bien formee mais illisible, saisie par --join-prompt dans un
-# pseudo-terminal (script ; affichage simple : TERM=dumb) : envoyee apres
-# l'invite (echo deja coupe), jamais affichee, jamais dans ps ; refusee par
-# ciphera-agent join.
+# pseudo-terminal (script ; affichage simple : TERM=dumb) : envoyee des que
+# l'invite s'affiche (echo deja coupe), jamais affichee, jamais dans ps ;
+# refusee par ciphera-agent join.
 out="$work/bad-content.log"
 prompt_cmd="env TERM=dumb NO_COLOR=1 CIPHERA_INSTALL_TEST=1 CIPHERA_RELEASE_BASE_URL=https://localhost:$port/good CIPHERA_TEST_MINISIGN_PUBKEY=$pubkey CURL_CA_BUNDLE=$work/tls/server.crt sh $installer --non-interactive --join-prompt"
 {
-	sleep 5
+	wait_for_text 60 'Chaine de jonction (cj1_...' "$out" || :
 	printf '%s\n' "$bogus"
 } | script -qec "$prompt_cmd" /dev/null >"$out" 2>&1 &
 prompt_pid=$!
@@ -417,6 +430,24 @@ check "--join-prompt : saisie sans echo (chaine absente du terminal)" \
 	sh -c '! grep -qF -f "$1" "$2"' sh "$work/bogus.txt" "$out"
 check "chaine illisible : ni unite, ni version, ni fichier de chaine" host_not_installed_after_join_failure
 sh "$root/install/uninstall.sh" --purge >/dev/null 2>&1 || true
+
+# Ctrl-C pendant la saisie (--join-prompt) : l'installeur s'arrete et rend
+# son echo au terminal (stty -a lu ensuite dans le meme pseudo-terminal ;
+# le shell exterieur ignore le Ctrl-C pour pouvoir le lire).
+out="$work/prompt-int.log"
+int_cmd="sh -c 'trap : INT; $prompt_cmd; echo installeur-code=\$?; stty -a'"
+{
+	wait_for_text 60 'Chaine de jonction (cj1_...' "$out" || :
+	printf '\003'
+	wait_for_text 30 'installeur-code=' "$out" || :
+	sleep 1
+} | script -qec "$int_cmd" /dev/null >"$out" 2>&1 || :
+check "--join-prompt, Ctrl-C : invite affichee" grep -qF 'Chaine de jonction (cj1_...' "$out"
+check "--join-prompt, Ctrl-C : installeur arrete en echec" \
+	grep -qE 'installeur-code=[1-9]' "$out"
+check "--join-prompt, Ctrl-C : echo du terminal retabli" \
+	grep -qE '(^|[[:space:]])echo([[:space:]]|$)' "$out"
+check "rien d'installe (--join-prompt, Ctrl-C)" host_nothing_installed
 
 # --- serveur distant ---------------------------------------------------------------------
 printf '== serveur distant (--join)\n'

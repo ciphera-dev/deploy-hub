@@ -3092,3 +3092,35 @@ fn recovery_sees_a_finished_update_as_done() {
     let s = final_status(&env);
     assert_eq!((s.state, s.requested_at), (UpdateState::Done, NOW));
 }
+
+/// Un seul emplacement pour la surcharge du proxy d'un noeud : `install.sh`
+/// (pose), `uninstall.sh` (retrait) et l'updater (remplacement) nomment le
+/// meme fichier sous le dossier des unites.
+#[test]
+fn node_proxy_dropin_path_is_the_same_for_installer_uninstaller_and_updater() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install");
+    let (dir, file) = updater::NODE_PROXY_DROPIN_DEST
+        .split_once('/')
+        .expect("dossier/fichier");
+    for script in ["install.sh", "uninstall.sh"] {
+        let text = std::fs::read_to_string(root.join(script)).unwrap();
+        let line = |key: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(key))
+                .unwrap_or_else(|| panic!("{key} absent de {script}"))
+                .to_owned()
+        };
+        assert_eq!(
+            line("PROXY_DROPIN_DIR="),
+            format!("$UNIT_DIR/{dir}"),
+            "{script}"
+        );
+        assert_eq!(
+            line("PROXY_DROPIN_DEST="),
+            format!("$PROXY_DROPIN_DIR/{file}"),
+            "{script}"
+        );
+        // Aucun autre nom code en dur (fichier temporaire compris).
+        assert_eq!(text.matches(file).count(), 1, "{script} : {file} en dur");
+    }
+}
