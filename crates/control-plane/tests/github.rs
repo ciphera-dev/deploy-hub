@@ -2830,6 +2830,35 @@ async fn ignored_push_is_recorded_once() {
     orchestrator::handle_deploy(&state, job).await.unwrap();
     orchestrator::handle_deploy(&state, again).await.unwrap();
     assert_ignored_push(&state, staging).await;
+
+    // Jamais lance : ni dans les statistiques du tableau de bord, ni comme
+    // « dernier deploiement » de l'environnement.
+    let owner = login(&state, "owner").await;
+    let o = send(&state, &owner, "GET", "/api/overview", None).await;
+    assert_eq!(o.status, 200, "{}", o.raw);
+    let o = o.json();
+    assert_eq!(o["deployments_today"], 0, "{o}");
+    assert_eq!(o["chart"]["deployments"]["total"], 0.0, "{o}");
+    let list = send(
+        &state,
+        &owner,
+        "GET",
+        &format!("/api/projects/{web}/environments"),
+        None,
+    )
+    .await;
+    assert_eq!(list.status, 200, "{}", list.raw);
+    let list = list.json();
+    let staging_view = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "staging")
+        .unwrap();
+    assert!(
+        staging_view["last_deployment_at"].is_null(),
+        "{staging_view}"
+    );
 }
 
 /// Push vers un serveur revoque alors qu'un deploiement de l'environnement
@@ -2915,4 +2944,14 @@ async fn push_to_a_revoked_server_while_running_fails_at_once() {
         notified,
         vec![("deploy_failed".to_string(), pushed.0.to_string())]
     );
+    // Le deploiement en cours (deja envoye a l'agent) n'est pas touche. Un
+    // deploiement `running` jamais envoye, lui, serait relance par
+    // `advance` et echouerait sur le serveur revoque (comportement voulu,
+    // constate au premier montage de ce test).
+    let running_status: String = sqlx::query_scalar("SELECT status FROM deployments WHERE id = $1")
+        .bind(running)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(running_status, "running");
 }

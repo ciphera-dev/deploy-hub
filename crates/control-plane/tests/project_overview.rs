@@ -819,7 +819,12 @@ async fn unknown_environment_is_404() {
     // depuis ce projet ; un projet inconnu reste « Projet introuvable ».
     let (other, _, _) = git_project(&state, "api").await;
     let srv = server(&state).await;
-    add_staging(&state, other, srv).await;
+    let mut agent = state.agents.attach_channel(ServerId(srv));
+    let (other_staging, _) = add_staging(&state, other, srv).await;
+    // Staging de l'autre projet servi : une fuite redemarrerait ce
+    // deploiement ou en creerait un nouveau.
+    let served = deployment(&state, other, other_staging, srv, "success", 600).await;
+    while agent.try_recv().is_ok() {}
     let r = send(
         &state,
         &viewer,
@@ -830,6 +835,20 @@ async fn unknown_environment_is_404() {
     .await;
     assert_eq!(r.status, 404, "{}", r.raw);
     assert_eq!(r.code(), "environment_not_found");
+    for path in [
+        format!("/api/projects/{project}/restart?env=staging"),
+        format!("/api/projects/{project}/redeploy?env=staging"),
+    ] {
+        let r = send(&state, &dev, "POST", &path, true).await;
+        assert_eq!(r.status, 404, "{path} : {}", r.raw);
+        assert_eq!(r.code(), "environment_not_found", "{path}");
+    }
+    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM deployments")
+        .fetch_all(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(ids, vec![served], "aucun deploiement cree");
+    assert!(agent.try_recv().is_err(), "aucun ordre envoye");
     let r = send(
         &state,
         &viewer,

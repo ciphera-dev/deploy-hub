@@ -3426,3 +3426,36 @@ async fn deployments_are_filtered_by_environment() {
     let r = list(format!("?project={other}&environment=staging")).await;
     assert_eq!(r.status, 404, "{}", r.raw);
 }
+
+/// Une annulation jamais lancee (`cancelled` sans `started_at` : annulee
+/// en file, ou push ignore) n'est pas un deploiement pour les statistiques
+/// du tableau de bord ; un deploiement lance compte, meme annule ensuite.
+#[tokio::test]
+async fn cancellations_never_started_are_not_counted() {
+    let mut env = Env::new().await;
+    let (p, _) = image_project(&env.state, "web").await;
+    let first = deploy(&env.state, p).await;
+    env.run_jobs().await;
+    assert_eq!(builds(&env.orders()), vec![first]);
+    let second = deploy(&env.state, p).await;
+    let dev = login(&env.state, "developer").await;
+    let r = send(
+        &env.state,
+        &dev,
+        "POST",
+        &format!("/api/deployments/{second}/cancel"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(env.status(second).await, "cancelled");
+
+    let owner = login(&env.state, "owner").await;
+    let o = send(&env.state, &owner, "GET", "/api/overview", None).await;
+    assert_eq!(o.status, 200, "{}", o.raw);
+    let o = o.json();
+    assert_eq!(o["deployments_today"], 1, "{o}");
+    assert_eq!(o["chart"]["deployments"]["total"], 1.0, "{o}");
+    // La liste, elle, montre toujours les deux.
+    assert_eq!(o["recent_deployments"].as_array().unwrap().len(), 2, "{o}");
+}

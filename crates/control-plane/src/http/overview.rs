@@ -89,25 +89,30 @@ async fn overview(
         .map_err(db("connexion a la base"))?;
 
     // Un point par jour (UTC), le plus ancien d'abord, plus le total de la
-    // periode precedente.
-    let rows: Vec<(String, i64)> = sqlx::query_as(
+    // periode precedente. Seuls les deploiements lances comptent
+    // (`deployments::LAUNCHED`, constante : requetes fixes).
+    let rows: Vec<(String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT to_char(g.day, 'YYYY-MM-DD'), count(d.id) \
          FROM generate_series( \
            date_trunc('day', to_timestamp($1::float8) AT TIME ZONE 'UTC') - make_interval(days => $2::int - 1), \
            date_trunc('day', to_timestamp($1::float8) AT TIME ZONE 'UTC'), interval '1 day') AS g(day) \
          LEFT JOIN deployments d ON date_trunc('day', d.created_at AT TIME ZONE 'UTC') = g.day \
+           AND {} \
          GROUP BY g.day ORDER BY g.day",
-    )
+        deployments::LAUNCHED
+    )))
     .bind(now)
     .bind(days as i32)
     .fetch_all(&mut *conn)
     .await
     .map_err(db("deploiements par jour"))?;
-    let previous: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM deployments WHERE \
-         created_at AT TIME ZONE 'UTC' >= date_trunc('day', to_timestamp($1::float8) AT TIME ZONE 'UTC') - make_interval(days => 2 * $2::int - 1) \
-         AND created_at AT TIME ZONE 'UTC' < date_trunc('day', to_timestamp($1::float8) AT TIME ZONE 'UTC') - make_interval(days => $2::int - 1)",
-    )
+    let previous: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM deployments d WHERE \
+         d.created_at AT TIME ZONE 'UTC' >= date_trunc('day', to_timestamp($1::float8) AT TIME ZONE 'UTC') - make_interval(days => 2 * $2::int - 1) \
+         AND d.created_at AT TIME ZONE 'UTC' < date_trunc('day', to_timestamp($1::float8) AT TIME ZONE 'UTC') - make_interval(days => $2::int - 1) \
+         AND {}",
+        deployments::LAUNCHED
+    )))
     .bind(now)
     .bind(days as i32)
     .fetch_one(&mut *conn)

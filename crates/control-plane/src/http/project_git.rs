@@ -209,6 +209,13 @@ async fn redeploy(
     )
     .await
     .map_err(|e| match e {
+        // Disparu depuis `requested` (suppression concurrente) : meme
+        // reponse qu'avant la verification. Environnement nomme :
+        // `environment_not_found` ; production (sans parametre) : seule la
+        // suppression du projet l'efface, donc projet introuvable.
+        orchestrator::RequestError::NotFound if env.is_some() => {
+            super::environments::unknown_environment()
+        }
         orchestrator::RequestError::NotFound => not_found(),
         other => request_error("redeploiement", other),
     })?;

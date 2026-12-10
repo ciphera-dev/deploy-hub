@@ -41,6 +41,7 @@ use uuid::Uuid;
 
 use crate::auth::internal;
 use crate::authz::{Level, Require, Resource, allowed, lvl, res};
+use crate::domain::deployments::LAUNCHED;
 use crate::domain::domains;
 use crate::domain::environments::{
     self as envs, EnvError, Environment, NewEnvironment, ServerRefusal,
@@ -248,7 +249,7 @@ async fn activity(conn: &mut PgConnection, environment: Uuid) -> sqlx::Result<Ac
                         AND s.stopped_deployment = srv.id) AS served_stopped, \
                 srv.container_running AS served_running, \
                 (SELECT to_char(max(d.created_at) AT TIME ZONE 'UTC', {TS}) \
-                 FROM deployments d WHERE d.environment_id = $1) AS last_at, \
+                 FROM deployments d WHERE d.environment_id = $1 AND {LAUNCHED}) AS last_at, \
                 (SELECT count(*) FROM domains m WHERE m.environment_id = $1) AS domains \
          FROM (SELECT 1) one \
          LEFT JOIN LATERAL (SELECT c.id, c.server_id, c.container_running FROM deployments c \

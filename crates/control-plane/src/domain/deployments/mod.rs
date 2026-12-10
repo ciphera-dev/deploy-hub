@@ -239,6 +239,17 @@ pub async fn get(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<Option<Deplo
     row.map(Row::into_api).transpose()
 }
 
+/// Condition SQL « deploiement lance » sur l'alias `d` : exclut les
+/// annulations jamais lancees, qui ne sont pas des deploiements pour les
+/// statistiques ni pour « dernier deploiement ». Critere : `cancelled` et
+/// `started_at` vide. `started_at` est pose des qu'un deploiement passe
+/// `running` (`start_next`), ou qu'il echoue avant (refus du serveur) ; une
+/// annulation ne l'efface jamais. Sont donc exclus : une annulation en file
+/// et la trace d'un push ignore. `server_id` n'est pas un critere : un
+/// rollback annule en file a deja son serveur preregle sans avoir tourne.
+/// Les listes de deploiements, elles, montrent toujours ces lignes.
+pub const LAUNCHED: &str = "NOT (d.status = 'cancelled' AND d.started_at IS NULL)";
+
 /// Filtres de `GET /api/deployments`.
 #[derive(Clone, Debug, Default)]
 pub struct Filter {
