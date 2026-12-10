@@ -8,7 +8,8 @@ import { FormError } from "@/features/auth/ui";
 // Création d'un deploy hook : un hook déclenche des déploiements sans session,
 // le mot de passe du compte est donc redemandé, plus le code du second facteur
 // (application ou code de secours) si le compte en a un. Durée de vie : 90 jours
-// par défaut (modifiable par l'API).
+// par défaut (modifiable par l'API). L'environnement déployé est choisi ici, une
+// fois pour toutes (production par défaut) : l'URL du hook ne le change pas.
 
 const DAY_MS = 86_400_000;
 export const LIFETIMES = [
@@ -23,17 +24,20 @@ const label: CSSProperties = { display: "flex", flexDirection: "column", gap: 8,
 
 export interface NewHookModalProps {
   name: string;
+  /** Environnements du projet, au choix ; le premier est proposé par défaut. */
+  environments: string[];
   /** Renvoie l'échec (message et code d'erreur de l'API), ou null si le hook est créé. */
-  onSubmit: (password: string, expiresAt: string, code?: string) => Promise<{ message: string; code?: string } | null>;
+  onSubmit: (password: string, expiresAt: string, environment: string, code?: string) => Promise<{ message: string; code?: string } | null>;
   onClose: () => void;
 }
 
-export function NewHookModal({ name, onSubmit, onClose }: NewHookModalProps) {
+export function NewHookModal({ name, environments, onSubmit, onClose }: NewHookModalProps) {
   const queryClient = useQueryClient();
   const [password, setPassword] = useState("");
   const [needsCode, setNeedsCode] = useState(() => hasSecondFactor(queryClient));
   const [code, setCode] = useState("");
   const [days, setDays] = useState<number>(90);
+  const [environment, setEnvironment] = useState(environments[0] ?? "production");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const ready = !!password && (!needsCode || !!code.trim());
@@ -41,7 +45,7 @@ export function NewHookModal({ name, onSubmit, onClose }: NewHookModalProps) {
   const submit = async () => {
     if (busy || !ready) return;
     setBusy(true);
-    const failure = await onSubmit(password, new Date(Date.now() + days * DAY_MS).toISOString(), needsCode ? code.trim() : undefined);
+    const failure = await onSubmit(password, new Date(Date.now() + days * DAY_MS).toISOString(), environment, needsCode ? code.trim() : undefined);
     setBusy(false);
     if (failure) {
       setError(failure.message);
@@ -83,6 +87,16 @@ export function NewHookModal({ name, onSubmit, onClose }: NewHookModalProps) {
             <input type="text" inputMode="text" autoComplete="one-time-code" maxLength={64} value={code} onChange={(e) => { setCode(e.target.value); setError(""); }} style={fld} />
           </label>
         )}
+        <label style={label}>
+          Environnement déployé
+          <select value={environment} onChange={(e) => setEnvironment(e.target.value)} style={fld}>
+            {environments.map((env) => (
+              <option key={env} value={env}>
+                {env}
+              </option>
+            ))}
+          </select>
+        </label>
         <label style={label}>
           Expire après
           <select value={days} onChange={(e) => setDays(Number(e.target.value))} style={fld}>

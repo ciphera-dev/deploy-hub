@@ -511,7 +511,7 @@ export function ProjectDomains({ project, env = "production" }: { project: Proje
     if (k === "redirect") done(await setRedirect(d.id, true), d.host + " redirige vers le domaine principal");
     if (k === "unredirect") done(await setRedirect(d.id, false), "Redirection retirée");
     if (k === "renew") done(await renewDomain(d.id), "Renouvellement demandé");
-    if (k === "generated-off") done(await setGeneratedDomain(project.id, false), "Domaine généré désactivé");
+    if (k === "generated-off") done(await setGeneratedDomain(project.id, false, env), "Domaine généré désactivé");
     if (k === "edit") setModal({ edit: d });
     if (k === "delete") setConfirm(d);
   }
@@ -540,7 +540,7 @@ export function ProjectDomains({ project, env = "production" }: { project: Proje
         {canWrite && (
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
             {!data.generated_domain && data.node_ip && (
-              <Button variant="ghost" icon="Sparkles" onClick={async () => done(await setGeneratedDomain(project.id, true), "Domaine généré activé")}>
+              <Button variant="ghost" icon="Sparkles" onClick={async () => done(await setGeneratedDomain(project.id, true, env), "Domaine généré activé")}>
                 Activer le domaine généré
               </Button>
             )}
