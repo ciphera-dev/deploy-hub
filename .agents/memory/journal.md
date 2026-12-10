@@ -815,3 +815,9 @@ Chaque entrée indique l'agent qui l'a écrite.
   - **API :** `GET /api/projects/{id}/environments/{env}/move` (`MoveStatus`, `MoveDns`), résolution DNS bornée (20 noms, 6 s), 409 `not_moving` sans résolution.
   - **Droits :** `canAdministerServers` (propriétaire, admin, ops) reprend `Servers:Admin` pour le formulaire des IP.
   - **Revue :** I1 (environnement visé par Déplacer, Terminer et Annuler non testé) corrigé. Suivis reportés dans le plan (tâche 13).
+
+- 2026-12-10 (claude) — Tranche 2 : P13b intégrée (bc8995d..6693f7b, PR #32, CI 27/27, revue approuvée au premier tour).
+  - **Droits :** `serverRights` remplace `canAdministerServers`, aligné route par route sur `matrix.rs` (ops : PATCH, actions, clés SSH ; propriétaire seul : jetons, révocation, mot de passe root, dépôt des clés).
+  - **Déploiements :** Redéployer et Relancer visent l'environnement de la ligne ; la garde « déjà en cours » ne compte que cet environnement.
+  - **Divers :** `ops_signer_unavailable` expliqué dans `AddServerModal` ; filtre d'environnement de la liste dans l'URL ; mock MSW avec rôle de session.
+  - **Suivis (P13c) :** test du correctif « chaîne vide » (`useDeploymentActions.ts:84`), test de navigation des incidents, `replace: true` sur les onglets de la liste, mock des serveurs sans rôle, 9 fichiers de tests à délais fixes.
