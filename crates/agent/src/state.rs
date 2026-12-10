@@ -13,11 +13,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use proto::{AgentState, DeploymentOutcome, ImageRef, RunningDeployment, Stage, StageStatus};
 use rusqlite::{Connection, params};
-use shared::ids::{DeploymentId, ProjectId, ServiceId};
+use shared::ids::{DeploymentId, EnvironmentId, ProjectId, ServiceId};
 
 use crate::docker::ContainerId;
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 /// Tables de la version 1 (Task 19).
 const SCHEMA_V1: &str = "
@@ -106,6 +106,12 @@ CREATE TABLE IF NOT EXISTS compose_updated (
 );
 ";
 
+/// Version 8 : environnement du deploiement (retrait d'un environnement,
+/// `RemoveEnvironment`). Vide pour un deploiement plus ancien.
+const MIGRATE_V8: &str = "
+ALTER TABLE deployments ADD COLUMN environment_id TEXT;
+";
+
 #[derive(Debug)]
 pub enum StateError {
     Sqlite(rusqlite::Error),
@@ -151,6 +157,10 @@ pub struct DeploymentRecord {
     /// `Deploy` (jamais lu d'une etiquette de conteneur). `None` : etat
     /// ecrit avant que l'agent ne le garde.
     pub project: Option<ProjectId>,
+    /// Environnement du deploiement, tel que le plan de controle l'a donne
+    /// au `Deploy`. `None` : `Deploy` sans environnement, ou etat ecrit
+    /// avant que l'agent ne le garde.
+    pub environment: Option<EnvironmentId>,
 }
 
 #[derive(Clone)]
@@ -206,6 +216,9 @@ impl StateDb {
         if version < 7 {
             tx.execute_batch(MIGRATE_V7)?;
         }
+        if version < 8 {
+            tx.execute_batch(MIGRATE_V8)?;
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(Self {
@@ -232,6 +245,7 @@ impl StateDb {
             container: container.clone(),
             port: None,
             project: None,
+            environment: None,
         })
     }
 
@@ -241,14 +255,15 @@ impl StateDb {
         self.conn().execute(
             "INSERT INTO deployments
                (deployment_id, service_id, image, container_id, healthy, port, serving, updated_at,
-                project_id, runs_as_root)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                project_id, runs_as_root, environment_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT (deployment_id) DO UPDATE SET
                service_id = excluded.service_id, image = excluded.image,
                container_id = excluded.container_id, healthy = excluded.healthy,
                port = excluded.port, serving = excluded.serving,
                updated_at = excluded.updated_at, project_id = excluded.project_id,
-               runs_as_root = excluded.runs_as_root",
+               runs_as_root = excluded.runs_as_root,
+               environment_id = excluded.environment_id",
             params![
                 d.deployment_id.to_string(),
                 d.service_id.to_string(),
@@ -259,7 +274,8 @@ impl StateDb {
                 d.serving,
                 now_secs(),
                 r.project.map(|p| p.to_string()),
-                d.runs_as_root
+                d.runs_as_root,
+                r.environment.map(|e| e.to_string())
             ],
         )?;
         Ok(())
@@ -334,7 +350,7 @@ impl StateDb {
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT deployment_id, service_id, image, container_id, healthy, port, serving,
-                    project_id, runs_as_root
+                    project_id, runs_as_root, environment_id
              FROM deployments {filter} ORDER BY deployment_id"
         ))?;
         let rows = stmt.query_map(args, |r| {
@@ -348,6 +364,7 @@ impl StateDb {
                 r.get::<_, bool>(6)?,
                 r.get::<_, Option<String>>(7)?,
                 r.get::<_, bool>(8)?,
+                r.get::<_, Option<String>>(9)?,
             ))
         })?;
         let mut out = Vec::new();
@@ -362,6 +379,7 @@ impl StateDb {
                 serving,
                 project,
                 runs_as_root,
+                environment,
             ) = row?;
             out.push(DeploymentRecord {
                 deployment: RunningDeployment {
@@ -380,6 +398,9 @@ impl StateDb {
                 port,
                 project: project
                     .map(|p| p.parse().map_err(|_| StateError::Corrupt("project_id")))
+                    .transpose()?,
+                environment: environment
+                    .map(|e| e.parse().map_err(|_| StateError::Corrupt("environment_id")))
                     .transpose()?,
             });
         }

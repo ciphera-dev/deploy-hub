@@ -23,8 +23,10 @@ pub use messages::*;
 /// serveur typees). 8 : `BuildSpec::build_args` (arguments de build d'un
 /// projet Compose ; omis de la trame quand il est absent) et
 /// `ControlToAgent::SignedServerOp` (action serveur signee par le plan de
-/// controle ; la v8 n'est pas encore publiee, d'ou l'ajout sans nouvelle
-/// version).
+/// controle), `ControlToAgent::RemoveEnvironment` et
+/// `AgentToControl::EnvironmentRemoved` (retrait d'un environnement d'un
+/// noeud) ; la v8 n'est pas encore publiee, d'ou ces ajouts sans nouvelle
+/// version.
 ///
 /// Regle : la version change avec chaque version publiee de Ciphera dont les
 /// messages different ; les nouveautes sont ajoutees en fin d'enum. Depuis

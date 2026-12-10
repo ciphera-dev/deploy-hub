@@ -3346,6 +3346,395 @@ async fn remove_project_without_purge_keeps_anonymous_volumes() {
     assert!(!calls.iter().any(|c| c.starts_with("remove-v:")));
 }
 
+// --- retrait d'un environnement -----------------------------------------------
+
+/// Deploiement de l'environnement `env` du projet `project`.
+fn spec_in(project: ProjectId, env: EnvironmentId, service: ServiceId, image: &str) -> DeploySpec {
+    DeploySpec {
+        environment_id: Some(env),
+        ..spec(project, service, image)
+    }
+}
+
+/// Service non expose (cache) de l'ensemble Compose stable de `env`.
+fn add_stable_service(bench: &Bench, project: ProjectId, env: EnvironmentId, id: &str) {
+    let stable = compose_project_name(project, env);
+    let label = project.to_string();
+    bench.docker.add_container(
+        id,
+        &format!("{stable}-cache-1"),
+        &[
+            (PROJECT_LABEL, label.as_str()),
+            (COMPOSE_LABEL, stable.as_str()),
+            (DEPLOYMENT_LABEL, ""),
+            (COMPOSE_PROJECT_LABEL, stable.as_str()),
+            (COMPOSE_SERVICE_LABEL, "cache"),
+        ],
+        None,
+    );
+}
+
+/// `RemoveEnvironment` : build en cours, conteneurs, services Compose, etat
+/// local et images de l'environnement vise retires ; l'autre environnement
+/// du meme projet (son build, ses conteneurs, ses routes), le reseau du
+/// projet et les autres projets ne sont pas touches. Rejouable.
+#[tokio::test(start_paused = true)]
+async fn remove_environment_keeps_the_other_environment() {
+    let bench = Bench::new();
+    let project = ProjectId::new();
+    let (staging, production) = (EnvironmentId::new(), EnvironmentId::new());
+    let (staging_web, production_web) = (ServiceId::new(), ServiceId::new());
+    let (other, other_web) = (ProjectId::new(), ServiceId::new());
+    bench
+        .deployer
+        .apply_routes(vec![
+            route("staging.example.com", Some(staging_web)),
+            route("app.example.com", Some(production_web)),
+            route("other.example.com", Some(other_web)),
+        ])
+        .await
+        .unwrap();
+    let s1 = spec_in(
+        project,
+        staging,
+        staging_web,
+        "ciphera.invalid/web-staging:v1",
+    );
+    deploy_ok(&bench, &s1).await;
+    let p1 = spec_in(
+        project,
+        production,
+        production_web,
+        "ciphera.invalid/web-production:v1",
+    );
+    deploy_ok(&bench, &p1).await;
+    let o1 = spec_in(
+        other,
+        staging,
+        other_web,
+        "ciphera.invalid/other-staging:v1",
+    );
+    deploy_ok(&bench, &o1).await;
+    add_stable_service(&bench, project, staging, "cid-staging-cache");
+    add_stable_service(&bench, project, production, "cid-production-cache");
+    add_stable_service(&bench, other, staging, "cid-other-cache");
+
+    let (tx, _rx) = mpsc::channel(1024);
+    let (staging_build, production_build) = (DeploymentId::new(), DeploymentId::new());
+    for (id, env) in [(staging_build, staging), (production_build, production)] {
+        bench.deployer.spawn_build(
+            BuildSpec {
+                project_id: Some(project),
+                environment_id: Some(env),
+                ..image_build(id)
+            },
+            build_cfg(&bench),
+            slow_pull(Duration::from_secs(3600)),
+            tx.clone(),
+        );
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut both = vec![staging_build, production_build];
+    both.sort();
+    assert_eq!(bench.deployer.ops().in_progress(), both);
+
+    bench
+        .deployer
+        .remove_environment(project, staging, false)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        bench.deployer.ops().in_progress(),
+        vec![production_build],
+        "seul le build de l'environnement vise est annule"
+    );
+    assert!(
+        bench
+            .docker
+            .calls()
+            .contains(&format!("rmi:{staging_build}"))
+    );
+    assert!(
+        !bench
+            .docker
+            .calls()
+            .contains(&format!("rmi:{production_build}"))
+    );
+    let app = |d: &DeploySpec| format!("id-ciphera-d-{}", d.deployment_id);
+    assert!(bench.docker.container(&app(&s1)).is_none());
+    assert!(bench.docker.container("cid-staging-cache").is_none());
+    assert!(bench.docker.container(&app(&p1)).is_some());
+    assert!(bench.docker.container("cid-production-cache").is_some());
+    assert!(bench.docker.container(&app(&o1)).is_some());
+    assert!(bench.docker.container("cid-other-cache").is_some());
+    assert!(bench.db.record(s1.deployment_id).unwrap().is_none());
+    assert!(bench.db.record(p1.deployment_id).unwrap().is_some());
+    assert!(bench.db.record(o1.deployment_id).unwrap().is_some());
+    assert!(
+        bench
+            .docker
+            .calls()
+            .contains(&format!("rmi:{}", s1.deployment_id))
+    );
+    assert!(
+        !bench
+            .docker
+            .calls()
+            .contains(&format!("rmi:{}", p1.deployment_id))
+    );
+    assert!(
+        bench.docker.has_network(&project_network(project)),
+        "reseau du projet garde : l'autre environnement y tourne"
+    );
+    assert!(bench.upstreams("staging.example.com").is_empty());
+    assert_eq!(bench.upstreams("app.example.com").len(), 1);
+    assert_eq!(bench.upstreams("other.example.com").len(), 1);
+
+    // Rejoue (accuse perdu) : rien a faire, sans erreur.
+    bench
+        .deployer
+        .remove_environment(project, staging, false)
+        .await
+        .unwrap();
+    assert!(bench.docker.container(&app(&p1)).is_some());
+}
+
+/// Volumes : gardes sans `purge_volumes` (D6, conteneurs retires sans leurs
+/// volumes anonymes) ; avec, seuls ceux de l'environnement vise partent.
+#[tokio::test(start_paused = true)]
+async fn remove_environment_keeps_volumes_unless_purged() {
+    let bench = Bench::new();
+    bench.sync_routes().await;
+    let project = ProjectId::new();
+    let (staging, production) = (EnvironmentId::new(), EnvironmentId::new());
+    let s1 = spec_in(
+        project,
+        staging,
+        ServiceId::new(),
+        "ciphera.invalid/web-staging:v1",
+    );
+    deploy_ok(&bench, &s1).await;
+    let staging_stable = compose_project_name(project, staging);
+    let production_stable = compose_project_name(project, production);
+    bench.docker.add_volume(&staging_stable, "data");
+    bench
+        .docker
+        .add_volume_created_by(&format!("{staging_stable}_uploads"), "ciphera-d-x");
+    bench.docker.add_volume(&production_stable, "data");
+    bench
+        .docker
+        .add_volume(&compose_project_name(ProjectId::new(), staging), "data");
+    let all = bench.docker.volume_names();
+    assert_eq!(all.len(), 4);
+
+    bench
+        .deployer
+        .remove_environment(project, staging, false)
+        .await
+        .unwrap();
+    assert_eq!(bench.docker.volume_names(), all, "aucun volume sans purge");
+    let calls = bench.docker.calls();
+    let container = format!("id-ciphera-d-{}", s1.deployment_id);
+    assert!(calls.contains(&format!("remove:{container}")), "{calls:?}");
+    assert!(!calls.iter().any(|c| c.starts_with("remove-v:")));
+    assert!(!calls.iter().any(|c| c.starts_with("rmvol:")));
+
+    bench
+        .deployer
+        .remove_environment(project, staging, true)
+        .await
+        .unwrap();
+    let mut kept: Vec<String> = all
+        .into_iter()
+        .filter(|v| !v.starts_with(&format!("{staging_stable}_")))
+        .collect();
+    kept.sort();
+    assert_eq!(bench.docker.volume_names(), kept);
+    assert_eq!(kept.len(), 2);
+}
+
+/// Contrairement a `RemoveProject`, le projet reste accepte : un
+/// deploiement suivant du meme environnement (retour sur ce noeud) passe.
+#[tokio::test(start_paused = true)]
+async fn remove_environment_does_not_block_a_later_deploy() {
+    let bench = Bench::new();
+    let project = ProjectId::new();
+    let (staging, web) = (EnvironmentId::new(), ServiceId::new());
+    bench
+        .deployer
+        .apply_routes(vec![route("staging.example.com", Some(web))])
+        .await
+        .unwrap();
+    deploy_ok(
+        &bench,
+        &spec_in(project, staging, web, "ciphera.invalid/web-staging:v1"),
+    )
+    .await;
+    bench
+        .deployer
+        .remove_environment(project, staging, true)
+        .await
+        .unwrap();
+    assert!(bench.upstreams("staging.example.com").is_empty());
+
+    let back = spec_in(project, staging, web, "ciphera.invalid/web-staging:v2");
+    deploy_ok(&bench, &back).await;
+    assert!(
+        bench
+            .db
+            .record(back.deployment_id)
+            .unwrap()
+            .unwrap()
+            .deployment
+            .serving
+    );
+    assert_eq!(bench.upstreams("staging.example.com").len(), 1);
+
+    // Build lance par l'ordre (comme le fait l'agent) : accepte aussi.
+    let (tx, mut rx) = mpsc::channel(1024);
+    let build = DeploymentId::new();
+    bench.deployer.spawn_build(
+        BuildSpec {
+            project_id: Some(project),
+            environment_id: Some(staging),
+            ..image_build(build)
+        },
+        build_cfg(&bench),
+        slow_pull(Duration::from_secs(3600)),
+        tx,
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(bench.deployer.ops().in_progress(), vec![build]);
+    assert!(drain(&mut rx).await.iter().all(|m| !matches!(
+        m,
+        AgentToControl::DeployProgress {
+            status: StageStatus::Failed { .. },
+            ..
+        }
+    )));
+}
+
+/// Environnement inconnu du noeud (jamais deploye ici, deja retire, ou
+/// d'un autre projet) : aucun effet, et l'accuse part quand meme.
+#[tokio::test(start_paused = true)]
+async fn remove_environment_acknowledges_when_nothing_is_there() {
+    let bench = Bench::new();
+    let project = ProjectId::new();
+    let (env, web) = (EnvironmentId::new(), ServiceId::new());
+    bench
+        .deployer
+        .apply_routes(vec![route("app.example.com", Some(web))])
+        .await
+        .unwrap();
+    let kept = spec_in(project, env, web, "ciphera.invalid/web-production:v1");
+    deploy_ok(&bench, &kept).await;
+    bench
+        .docker
+        .add_volume(&compose_project_name(project, env), "data");
+    let before = bench.docker.calls().len();
+    let routes_sent = bench.routes.count();
+
+    let (tx, mut rx) = mpsc::channel(8);
+    let unknown = EnvironmentId::new();
+    for (p, e) in [(project, unknown), (ProjectId::new(), env)] {
+        bench
+            .deployer
+            .remove_environment_acked(p, e, true, &tx)
+            .await;
+        let acks = drain(&mut rx).await;
+        assert!(
+            matches!(
+                acks.as_slice(),
+                [AgentToControl::EnvironmentRemoved { environment_id }] if *environment_id == e
+            ),
+            "{acks:?}"
+        );
+    }
+    let calls = bench.docker.calls()[before..].to_vec();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("remove") || c.starts_with("rm") || c.starts_with("stop")),
+        "{calls:?}"
+    );
+    assert_eq!(bench.docker.volume_names().len(), 1);
+    assert!(bench.db.record(kept.deployment_id).unwrap().is_some());
+    assert_eq!(
+        bench.routes.count(),
+        routes_sent,
+        "table du proxy inchangee"
+    );
+    assert_eq!(bench.upstreams("app.example.com").len(), 1);
+}
+
+/// Deploiement enregistre avant que l'agent ne garde son environnement
+/// (etat ancien, `Deploy` sans `environment_id`) : rien ne le rattache a
+/// l'environnement vise, il est garde.
+#[tokio::test(start_paused = true)]
+async fn remove_environment_leaves_deployments_of_unknown_environment() {
+    let bench = Bench::new();
+    bench.sync_routes().await;
+    let project = ProjectId::new();
+    let legacy = spec(
+        project,
+        ServiceId::new(),
+        "ciphera.invalid/web-production:v1",
+    );
+    deploy_ok(&bench, &legacy).await;
+    bench
+        .deployer
+        .remove_environment(project, EnvironmentId::new(), true)
+        .await
+        .unwrap();
+    assert!(bench.db.record(legacy.deployment_id).unwrap().is_some());
+    assert!(
+        bench
+            .docker
+            .container(&format!("id-ciphera-d-{}", legacy.deployment_id))
+            .is_some()
+    );
+}
+
+/// Echec de Docker : erreur, pas d'accuse, etat local garde ; l'ordre
+/// suivant termine le retrait.
+#[tokio::test(start_paused = true)]
+async fn remove_environment_keeps_local_state_when_docker_fails() {
+    use std::sync::atomic::Ordering;
+    let bench = Bench::new();
+    bench.sync_routes().await;
+    let project = ProjectId::new();
+    let env = EnvironmentId::new();
+    let s1 = spec_in(
+        project,
+        env,
+        ServiceId::new(),
+        "ciphera.invalid/web-staging:v1",
+    );
+    deploy_ok(&bench, &s1).await;
+    bench
+        .docker
+        .add_volume(&compose_project_name(project, env), "data");
+    let (tx, mut rx) = mpsc::channel(8);
+    for flag in [&bench.docker.fail_remove, &bench.docker.fail_volumes] {
+        flag.store(true, Ordering::SeqCst);
+        bench
+            .deployer
+            .remove_environment_acked(project, env, true, &tx)
+            .await;
+        flag.store(false, Ordering::SeqCst);
+        assert!(drain(&mut rx).await.is_empty(), "pas d'accuse");
+        assert!(bench.db.record(s1.deployment_id).unwrap().is_some());
+    }
+    bench
+        .deployer
+        .remove_environment_acked(project, env, true, &tx)
+        .await;
+    assert_eq!(drain(&mut rx).await.len(), 1);
+    assert!(bench.db.record(s1.deployment_id).unwrap().is_none());
+    assert!(bench.docker.volume_names().is_empty());
+}
+
 /// Premier deploiement Compose d'un service en echec : ses services non
 /// exposes sont retires avec lui. Une fois un deploiement servi, un echec
 /// ne touche plus a ses services.

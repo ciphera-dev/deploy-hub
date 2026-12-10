@@ -12,12 +12,12 @@ use bollard::models::ContainerCreateBody;
 use ciphera_agent::docker::{
     COMPOSE_PROJECT_KEY, ContainerId, ContainerLog, ContainerSnapshot, ContainerSpec,
     DEPLOYMENT_LABEL, DockerError, DockerOps, Health, LogStart, MANAGED_LABEL, ManagedContainer,
-    PREPARE_ROLE, PROJECT_LABEL, ROLE_LABEL, compose_project_prefix, is_prepare_volume,
-    is_project_volume, network_project,
+    PREPARE_ROLE, PROJECT_LABEL, ROLE_LABEL, compose_project_prefix, is_environment_volume,
+    is_prepare_volume, is_project_volume, network_project,
 };
 use futures_util::stream::{self, BoxStream, StreamExt};
 use proto::NodeMetrics;
-use shared::ids::{DeploymentId, ProjectId};
+use shared::ids::{DeploymentId, EnvironmentId, ProjectId};
 use tokio::sync::mpsc;
 
 /// Conteneur connu du faux Docker.
@@ -67,7 +67,8 @@ pub struct FakeDocker {
     pub volumes: Mutex<HashMap<String, HashMap<String, String>>>,
     /// `remove` et `remove_with_volumes` echouent (erreur d'API) tant que vrai.
     pub fail_remove: AtomicBool,
-    /// `remove_project_volumes` echoue tant que vrai.
+    /// `remove_project_volumes` et `remove_environment_volumes` echouent
+    /// tant que vrai.
     pub fail_volumes: AtomicBool,
     /// `remove_network` echoue tant que vrai.
     pub fail_network: AtomicBool,
@@ -447,6 +448,27 @@ impl DockerOps for FakeDocker {
         let doomed: Vec<String> = volumes
             .iter()
             .filter(|(name, labels)| is_project_volume(name, labels, &prefix))
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in &doomed {
+            self.calls.lock().unwrap().push(format!("rmvol:{name}"));
+            volumes.remove(name);
+        }
+        Ok(doomed.len())
+    }
+
+    async fn remove_environment_volumes(
+        &self,
+        project: ProjectId,
+        environment: EnvironmentId,
+    ) -> Result<usize, DockerError> {
+        if self.fail_volumes.load(Ordering::SeqCst) {
+            return Err(DockerError::Api("volumes : refus".into()));
+        }
+        let mut volumes = self.volumes.lock().unwrap();
+        let doomed: Vec<String> = volumes
+            .iter()
+            .filter(|(name, labels)| is_environment_volume(name, labels, project, environment))
             .map(|(name, _)| name.clone())
             .collect();
         for name in &doomed {

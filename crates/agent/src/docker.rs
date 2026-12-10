@@ -645,6 +645,21 @@ pub fn is_project_volume(name: &str, labels: &HashMap<String, String>, prefix: &
         && !key.is_empty()
 }
 
+/// Le volume appartient a l'environnement `environment` du projet `project` :
+/// volume du projet (`is_project_volume`) dont le nom commence par le projet
+/// Compose stable de l'environnement (`compose_project_name`) suivi de `_`.
+pub fn is_environment_volume(
+    name: &str,
+    labels: &HashMap<String, String>,
+    project: ProjectId,
+    environment: EnvironmentId,
+) -> bool {
+    is_project_volume(name, labels, &compose_project_prefix(project))
+        && name
+            .strip_prefix(&compose_project_name(project, environment))
+            .is_some_and(|rest| rest.starts_with('_'))
+}
+
 /// Montage d'un conteneur.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum MountSpec {
@@ -1204,6 +1219,14 @@ pub trait DockerOps: Send + Sync + 'static {
         &self,
         project: ProjectId,
     ) -> impl Future<Output = Result<usize, DockerError>> + Send;
+    /// Supprime les volumes de l'environnement `environment` du projet
+    /// `project` (`is_environment_volume`) ; leur nombre. Un volume encore
+    /// utilise fait echouer l'appel.
+    fn remove_environment_volumes(
+        &self,
+        project: ProjectId,
+        environment: EnvironmentId,
+    ) -> impl Future<Output = Result<usize, DockerError>> + Send;
     /// Supprime les volumes de sortie de `railpack prepare`
     /// (`is_prepare_volume`, du deploiement `deployment` s'il est donne)
     /// qu'aucun conteneur n'utilise : un volume encore monte est laisse.
@@ -1555,6 +1578,45 @@ impl BollardDocker {
                 Err(e) => return Err(api(e)),
             }
         }
+    }
+}
+
+impl BollardDocker {
+    /// Supprime les volumes de Compose dont le nom contient `name` (filtre
+    /// de Docker) et que `keep` retient ; leur nombre. Un volume encore
+    /// utilise fait echouer l'appel.
+    async fn remove_compose_volumes(
+        &self,
+        name: &str,
+        keep: impl Fn(&str, &HashMap<String, String>) -> bool,
+    ) -> Result<usize, DockerError> {
+        let options = ListVolumesOptions {
+            filters: Some(HashMap::from([
+                ("label".to_string(), vec![COMPOSE_PROJECT_KEY.to_string()]),
+                ("name".to_string(), vec![name.to_string()]),
+            ])),
+        };
+        let volumes = self
+            .docker
+            .list_volumes(Some(options))
+            .await
+            .map_err(api)?
+            .volumes
+            .unwrap_or_default();
+        let mut removed = 0;
+        for v in volumes.iter().filter(|v| keep(&v.name, &v.labels)) {
+            check_name(&v.name)?;
+            match self
+                .docker
+                .remove_volume(&v.name, Some(RemoveVolumeOptions { force: false }))
+                .await
+            {
+                Ok(()) => removed += 1,
+                Err(e) if is_status(&e, 404) => {}
+                Err(e) => return Err(api(e)),
+            }
+        }
+        Ok(removed)
     }
 }
 
@@ -1999,36 +2061,23 @@ impl DockerOps for BollardDocker {
 
     async fn remove_project_volumes(&self, project: ProjectId) -> Result<usize, DockerError> {
         let prefix = compose_project_prefix(project);
-        let options = ListVolumesOptions {
-            filters: Some(HashMap::from([
-                ("label".to_string(), vec![COMPOSE_PROJECT_KEY.to_string()]),
-                ("name".to_string(), vec![prefix.clone()]),
-            ])),
-        };
-        let volumes = self
-            .docker
-            .list_volumes(Some(options))
-            .await
-            .map_err(api)?
-            .volumes
-            .unwrap_or_default();
-        let mut removed = 0;
-        for v in volumes
-            .iter()
-            .filter(|v| is_project_volume(&v.name, &v.labels, &prefix))
-        {
-            check_name(&v.name)?;
-            match self
-                .docker
-                .remove_volume(&v.name, Some(RemoveVolumeOptions { force: false }))
-                .await
-            {
-                Ok(()) => removed += 1,
-                Err(e) if is_status(&e, 404) => {}
-                Err(e) => return Err(api(e)),
-            }
-        }
-        Ok(removed)
+        self.remove_compose_volumes(&prefix, |name, labels| {
+            is_project_volume(name, labels, &prefix)
+        })
+        .await
+    }
+
+    async fn remove_environment_volumes(
+        &self,
+        project: ProjectId,
+        environment: EnvironmentId,
+    ) -> Result<usize, DockerError> {
+        // Filtre de Docker par sous-chaine : le nom exact est reverifie.
+        let stable = compose_project_name(project, environment);
+        self.remove_compose_volumes(&stable, |name, labels| {
+            is_environment_volume(name, labels, project, environment)
+        })
+        .await
     }
 
     async fn image_deployments(&self) -> Result<Vec<DeploymentId>, DockerError> {

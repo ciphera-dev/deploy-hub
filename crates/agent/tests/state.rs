@@ -6,7 +6,7 @@ use ciphera_agent::docker::ContainerId;
 use ciphera_agent::state::{DeploymentRecord, StateDb};
 use common::TempPath;
 use proto::{ImageRef, RunningDeployment};
-use shared::ids::{DeploymentId, ServiceId};
+use shared::ids::{DeploymentId, EnvironmentId, ProjectId, ServiceId};
 
 fn deployment(image: &str, healthy: bool) -> RunningDeployment {
     RunningDeployment {
@@ -104,7 +104,33 @@ fn record(service: ServiceId, container: &str, port: Option<u16>) -> DeploymentR
         container: ContainerId(container.into()),
         port,
         project: None,
+        environment: None,
     }
+}
+
+/// Projet et environnement d'un deploiement gardes (retrait d'un
+/// environnement), relus apres un redemarrage ; absents : `None`.
+#[test]
+fn deployment_project_and_environment_survive_restart() {
+    let path = TempPath::new("ciphera-agent-state");
+    let (project, env) = (ProjectId::new(), EnvironmentId::new());
+    let placed = DeploymentRecord {
+        project: Some(project),
+        environment: Some(env),
+        ..record(ServiceId::new(), "c-placed", Some(8080))
+    };
+    let legacy = record(ServiceId::new(), "c-legacy", None);
+    {
+        let db = StateDb::open(&path.0).unwrap();
+        db.put_record(&placed).unwrap();
+        db.put_record(&legacy).unwrap();
+    }
+    let db = StateDb::open(&path.0).unwrap();
+    let read = db.record(placed.deployment.deployment_id).unwrap().unwrap();
+    assert_eq!(read.project, Some(project));
+    assert_eq!(read.environment, Some(env));
+    let read = db.record(legacy.deployment.deployment_id).unwrap().unwrap();
+    assert_eq!(read.environment, None);
 }
 
 #[test]
@@ -261,8 +287,8 @@ fn terminal_outcomes_survive_restart_with_bounded_retention() {
     assert_eq!(db.outcome(all[0].deployment_id).unwrap(), None);
 }
 
-/// Base de la version 6 (services Compose nouveaux notes) : migree en v7
-/// sans perte, table des services mis a jour vide.
+/// Base de la version 6 (services Compose nouveaux notes) : migree (v7,
+/// v8) sans perte, table des services mis a jour vide.
 #[test]
 fn version_6_database_is_migrated() {
     use shared::ids::ProjectId;
@@ -274,10 +300,13 @@ fn version_6_database_is_migrated() {
             .unwrap();
     }
     {
-        // Retour au schema 6 : sans la table de la version 7.
+        // Retour au schema 6 : sans la table de la version 7 ni la colonne
+        // de la version 8.
         let conn = rusqlite::Connection::open(&path.0).unwrap();
-        conn.execute_batch("DROP TABLE compose_updated; PRAGMA user_version = 6;")
-            .unwrap();
+        conn.execute_batch(
+            "DROP TABLE compose_updated;              ALTER TABLE deployments DROP COLUMN environment_id;              PRAGMA user_version = 6;",
+        )
+        .unwrap();
     }
     let db = StateDb::open(&path.0).unwrap();
     assert_eq!(

@@ -82,6 +82,12 @@
 //! `ciphera-p-<id>` sont supprimes. Un balayage horaire retire les reseaux
 //! de projet sans conteneur dont le projet n'est plus connu de l'agent.
 //!
+//! `RemoveEnvironment` (fin d'un deplacement, environnement supprime) :
+//! seulement ce qui appartient a l'environnement vise (operations en cours,
+//! conteneurs de ses deploiements et de son projet Compose stable, etat
+//! local, images, volumes sur demande) ; le projet n'est pas marque retire
+//! et son reseau reste (voir `Deployer::remove_environment`).
+//!
 //! Livraison au moins une fois : l'issue definitive de chaque build et
 //! deploiement est gardee dans l'etat local ; un ordre rejoue pour un
 //! deploiement conclu la rapporte de nouveau sans rien refaire. Un `Deploy`
@@ -105,7 +111,7 @@ use proto::{
     AgentState, AgentToControl, BuildSpec, DeploySpec, DeploymentOutcome, LogStream, Route,
     RunningDeployment, Stage, StageStatus,
 };
-use shared::ids::{DeploymentId, ProjectId};
+use shared::ids::{DeploymentId, EnvironmentId, ProjectId};
 use tokio::sync::mpsc;
 
 use self::compose::{
@@ -117,7 +123,8 @@ use crate::build::argv::ValidatedArg;
 use crate::build::{self, BuildBackend, BuildConfig, BuildError, ProgressSink};
 use crate::docker::{
     ContainerId, ContainerSnapshot, ContainerSpec, DEPLOYMENT_LABEL, DockerError, DockerOps,
-    PREPARE_ROLE, ROLE_LABEL, image_deployment, network_project, project_network,
+    PREPARE_ROLE, ROLE_LABEL, compose_project_name, image_deployment, network_project,
+    project_network,
 };
 use crate::ops::{Busy, Cancel, OpKind, Operations, Ticket};
 use crate::routes::{RouteError, RouteSink, Router};
@@ -384,12 +391,14 @@ where
         self.compose_runs.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Lance l'operation `id`, sauf pour un projet retire (`None`).
+    /// Lance l'operation `id` (de l'environnement `environment` s'il est
+    /// connu), sauf pour un projet retire (`None`).
     fn spawn_op<W, F>(
         &self,
         id: DeploymentId,
         kind: OpKind,
         project: Option<ProjectId>,
+        environment: Option<EnvironmentId>,
         work: W,
     ) -> Option<Result<(), Busy>>
     where
@@ -400,7 +409,7 @@ where
         if project.is_some_and(|p| removed.contains(&p)) {
             return None;
         }
-        Some(self.ops.spawn_in(id, kind, project, work))
+        Some(self.ops.spawn_scoped(id, kind, project, environment, work))
     }
 
     pub fn ops(&self) -> &Operations {
@@ -478,6 +487,7 @@ where
                 id,
                 OpKind::Deploy,
                 Some(spec.project_id),
+                spec.environment_id,
                 move |ticket| async move {
                     let sink = ProgressSink::new(id, outbox_);
                     if let Err(e) = this.run_op(&spec_, &sink, Some(ticket)).await {
@@ -538,43 +548,49 @@ where
         outbox: mpsc::Sender<AgentToControl>,
     ) {
         let id = spec.deployment_id;
-        let project = spec.project_id;
+        let (project, environment) = (spec.project_id, spec.environment_id);
         let this = self.clone();
         let log = outbox.clone();
-        let spawned = self.spawn_op(id, OpKind::Build, project, move |ticket| async move {
-            let sink = this.recording(&ProgressSink::new(id, outbox));
-            if let Some(o) = this.outcome(id) {
-                tracing::info!("build {id} deja conclu : issue rapportee de nouveau");
-                sink.stage(o.stage, o.status).await;
-                return;
-            }
-            let db = this.db.clone();
-            let finalize = |built: &build::BuiltImages| {
-                ticket
-                    .finish(|| {
-                        if let Some(bundle) = &built.compose {
-                            db.put_bundle(id, bundle).map_err(|e| {
-                                BuildError::Workdir(format!(
-                                    "ensemble Compose non enregistre : {e}"
-                                ))
-                            })?;
-                        }
-                        db.put_outcome(id, Stage::Image, &StageStatus::Succeeded)
-                            .map_err(|e| {
-                                BuildError::Workdir(format!("issue non enregistree : {e}"))
-                            })
-                    })
-                    .unwrap_or(Err(BuildError::Cancelled))
-            };
-            match build::run_with(&spec, &cfg, backend.as_ref(), &sink, finalize).await {
-                Ok(built) => {
-                    tracing::info!("build {id} : {} image(s) etiquetee(s)", built.images.len());
+        let spawned = self.spawn_op(
+            id,
+            OpKind::Build,
+            project,
+            environment,
+            move |ticket| async move {
+                let sink = this.recording(&ProgressSink::new(id, outbox));
+                if let Some(o) = this.outcome(id) {
+                    tracing::info!("build {id} deja conclu : issue rapportee de nouveau");
+                    sink.stage(o.stage, o.status).await;
+                    return;
                 }
-                Err(BuildError::Cancelled) => tracing::info!("build {id} annule"),
-                // Jamais le jeton Git : les erreurs du build le masquent.
-                Err(e) => tracing::warn!("build {id} en echec : {e}"),
-            }
-        });
+                let db = this.db.clone();
+                let finalize = |built: &build::BuiltImages| {
+                    ticket
+                        .finish(|| {
+                            if let Some(bundle) = &built.compose {
+                                db.put_bundle(id, bundle).map_err(|e| {
+                                    BuildError::Workdir(format!(
+                                        "ensemble Compose non enregistre : {e}"
+                                    ))
+                                })?;
+                            }
+                            db.put_outcome(id, Stage::Image, &StageStatus::Succeeded)
+                                .map_err(|e| {
+                                    BuildError::Workdir(format!("issue non enregistree : {e}"))
+                                })
+                        })
+                        .unwrap_or(Err(BuildError::Cancelled))
+                };
+                match build::run_with(&spec, &cfg, backend.as_ref(), &sink, finalize).await {
+                    Ok(built) => {
+                        tracing::info!("build {id} : {} image(s) etiquetee(s)", built.images.len());
+                    }
+                    Err(BuildError::Cancelled) => tracing::info!("build {id} annule"),
+                    // Jamais le jeton Git : les erreurs du build le masquent.
+                    Err(e) => tracing::warn!("build {id} en echec : {e}"),
+                }
+            },
+        );
         let Some(spawned) = spawned else {
             tracing::info!("build {id} : {PROJECT_REMOVED}");
             tokio::spawn(async move {
@@ -768,6 +784,7 @@ where
             container: container.clone(),
             port: spec.internal_port,
             project: Some(spec.project_id),
+            environment: spec.environment_id,
         })?;
         Ok(Started { container })
     }
@@ -1958,6 +1975,220 @@ where
         }
         tracing::info!("projet {project} supprime de ce serveur");
         Ok(())
+    }
+
+    /// `ControlToAgent::RemoveEnvironment` : retire de ce noeud
+    /// l'environnement `environment` du projet `project` (fin d'un
+    /// deplacement, environnement supprime). Ses operations en cours sont
+    /// annulees et nettoyees ; puis les conteneurs de ses deploiements (etat
+    /// local : projet et environnement donnes au `Deploy`) et ceux de son
+    /// projet Compose stable (`compose_project_name`, services non exposes
+    /// compris), son etat local, les images de ses deploiements et les
+    /// ensembles Compose construits pour lui sont supprimes ; ses volumes
+    /// seulement avec `purge_volumes` (sinon gardes, conteneurs retires sans
+    /// leurs volumes anonymes). Routes recalculees si un deploiement servi
+    /// part.
+    ///
+    /// Rien d'autre n'est touche : ni les autres environnements du projet,
+    /// ni son reseau `ciphera-p-<id>` (balaye quand il ne sert plus,
+    /// `sweep_networks`), ni l'etat de son buildkitd, ni un deploiement dont
+    /// l'environnement n'est pas connu (etat ecrit avant que l'agent ne le
+    /// garde, hors projet Compose stable : garde et signale). Le projet
+    /// n'est pas marque retire : l'environnement peut revenir sur ce noeud.
+    /// Environnement inconnu : rien a faire, `Ok`.
+    ///
+    /// L'etat local n'est efface qu'une fois les conteneurs et volumes
+    /// retires de Docker : sur un echec, il reste et l'erreur empeche
+    /// l'accuse (l'ordre revient et reprend tout). Rejouable.
+    pub async fn remove_environment(
+        &self,
+        project: ProjectId,
+        environment: EnvironmentId,
+        purge_volumes: bool,
+    ) -> Result<(), DeployError> {
+        let stable = compose_project_name(project, environment);
+        for id in self.ops.of_environment(project, environment) {
+            if let Cancel::Cancelled(..) = self.ops.cancel(id, |_| ()).await {
+                self.cleanup(id).await;
+                tracing::info!("environnement {environment} retire : operation {id} annulee");
+            }
+        }
+        // Restaurations en attente de son ensemble Compose : sans objet.
+        let pending: Vec<DeploymentId> = self
+            .compose_runs()
+            .iter()
+            .filter(|(_, r)| r.project == project && r.stable.as_str() == stable)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in pending {
+            self.compose_runs().remove(&id);
+            let _ = self.db.remove_compose_updated(id, None);
+        }
+
+        // Deploiements de l'environnement : par l'etat local, et par
+        // l'etiquette de son projet Compose stable (deploiements Compose
+        // enregistres sans environnement). Un deploiement que l'etat local
+        // range dans un autre environnement n'est jamais pris.
+        let label = project.to_string();
+        let ensemble = self
+            .docker
+            .list_managed(&[
+                (PROJECT_LABEL, label.as_str()),
+                (COMPOSE_LABEL, stable.as_str()),
+            ])
+            .await?;
+        let records: HashMap<DeploymentId, DeploymentRecord> = self
+            .db
+            .deployments()?
+            .into_iter()
+            .map(|r| (r.deployment.deployment_id, r))
+            .collect();
+        let mut ids: Vec<DeploymentId> = records
+            .values()
+            .filter(|r| r.project == Some(project) && r.environment == Some(environment))
+            .map(|r| r.deployment.deployment_id)
+            .chain(ensemble.iter().filter_map(container_deployment))
+            .filter(|id| {
+                records.get(id).is_none_or(|r| {
+                    r.project.is_none_or(|p| p == project)
+                        && r.environment.is_none_or(|e| e == environment)
+                })
+            })
+            .collect();
+        ids.sort();
+        ids.dedup();
+        let unknown = records
+            .values()
+            .filter(|r| {
+                r.project == Some(project)
+                    && r.environment.is_none()
+                    && !ids.contains(&r.deployment.deployment_id)
+            })
+            .count();
+        if unknown > 0 {
+            tracing::warn!(
+                "projet {project} : {unknown} deploiement(s) sans environnement connu gardes                  (retire(s) par le plan de controle s'il le faut)"
+            );
+        }
+
+        // Docker d'abord : conteneurs, puis volumes sur demande.
+        let mut doomed: Vec<crate::docker::ManagedContainer> = ensemble;
+        for id in &ids {
+            // Liste illisible : erreur (jamais un etat local efface alors
+            // que des conteneurs restent).
+            let label = id.to_string();
+            for c in self
+                .docker
+                .list_managed(&[(DEPLOYMENT_LABEL, label.as_str())])
+                .await?
+            {
+                if !doomed.iter().any(|d| d.id == c.id) {
+                    doomed.push(c);
+                }
+            }
+        }
+        let mut failure: Option<DeployError> = None;
+        for c in &doomed {
+            // Bac a sable `railpack prepare` : avec son volume de sortie ;
+            // avec la purge, les volumes anonymes des conteneurs aussi.
+            let removed = if purge_volumes || is_sandbox(c) {
+                self.docker.remove_with_volumes(&c.id).await
+            } else {
+                self.docker.remove(&c.id).await
+            };
+            if let Err(e) = removed {
+                tracing::warn!(
+                    "environnement {environment} : suppression de {} : {e}",
+                    c.name
+                );
+                failure = Some(e.into());
+            }
+        }
+        if let Some(e) = failure {
+            return Err(e);
+        }
+        if purge_volumes {
+            let n = self
+                .docker
+                .remove_environment_volumes(project, environment)
+                .await?;
+            tracing::info!("environnement {environment} : {n} volume(s) supprime(s)");
+        }
+
+        let mut serving = false;
+        for id in &ids {
+            let id = *id;
+            serving |= records.get(&id).is_some_and(|r| r.deployment.serving);
+            self.remove_prepare_volumes(Some(id)).await;
+            if let Err(e) = self.docker.remove_deployment_images(id).await {
+                tracing::warn!("deploiement {id} : images : {e}");
+            }
+            self.db.remove_deployment(id)?;
+            if self.db.remove_bundle(id).is_ok() {
+                self.remove_files(id);
+            }
+            let _ = self.db.remove_compose_updated(id, None);
+            let _ = self.db.remove_compose_created(id, None);
+            remove_path(Path::new(&format!("{}/{id}", self.cfg.builds_dir)));
+            remove_path(Path::new(&self.deploy_dir(id)));
+        }
+        // Ensembles Compose construits pour l'environnement et jamais
+        // deployes ici (leur nom est son projet Compose stable).
+        for id in self.db.bundle_ids()? {
+            if ids.contains(&id) || self.ops.is_running(id) {
+                continue;
+            }
+            let ours = self.db.bundle(id)?.is_some_and(|text| {
+                serde_json::from_str::<serde_json::Value>(&text)
+                    .ok()
+                    .and_then(|v| v.get("name")?.as_str().map(|n| n == stable))
+                    .unwrap_or(false)
+            });
+            if !ours {
+                continue;
+            }
+            if let Err(e) = self.docker.remove_deployment_images(id).await {
+                tracing::warn!("build {id} : images : {e}");
+            }
+            if self.db.remove_bundle(id).is_ok() {
+                self.remove_files(id);
+            }
+        }
+        if serving && let Err(e) = self.router.refresh(self.docker.as_ref(), &self.db).await {
+            tracing::warn!("{e}");
+        }
+        tracing::info!(
+            "environnement {environment} du projet {project} retire de ce serveur ({} deploiement(s))",
+            ids.len()
+        );
+        Ok(())
+    }
+
+    /// [`Deployer::remove_environment`] puis, s'il a abouti, accuse
+    /// `AgentToControl::EnvironmentRemoved` (aussi quand il n'y avait rien) ;
+    /// sur un echec, pas d'accuse : le plan de controle renvoie l'ordre.
+    pub async fn remove_environment_acked(
+        &self,
+        project: ProjectId,
+        environment: EnvironmentId,
+        purge_volumes: bool,
+        outbox: &mpsc::Sender<AgentToControl>,
+    ) {
+        match self
+            .remove_environment(project, environment, purge_volumes)
+            .await
+        {
+            Ok(()) => {
+                let _ = outbox
+                    .send(AgentToControl::EnvironmentRemoved {
+                        environment_id: environment,
+                    })
+                    .await;
+            }
+            Err(e) => {
+                tracing::warn!("environnement {environment} : retrait incomplet : {e}");
+            }
+        }
     }
 
     /// Balayage : reseaux de projet (`ciphera-p-<id>`) sans conteneur dont

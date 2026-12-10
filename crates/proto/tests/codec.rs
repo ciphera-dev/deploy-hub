@@ -138,6 +138,16 @@ fn control_messages() -> Vec<ControlToAgent> {
         signed_order(&ServerOp::SetSshKeys {
             keys: vec!["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA admin@poste".into()],
         }),
+        ControlToAgent::RemoveEnvironment {
+            project_id: ProjectId::new(),
+            environment_id: EnvironmentId::new(),
+            purge_volumes: false,
+        },
+        ControlToAgent::RemoveEnvironment {
+            project_id: ProjectId::new(),
+            environment_id: EnvironmentId::new(),
+            purge_volumes: true,
+        },
     ]
 }
 
@@ -341,6 +351,9 @@ fn agent_messages() -> Vec<AgentToControl> {
             role: NodeRole::Control,
             ..node_info()
         }),
+        AgentToControl::EnvironmentRemoved {
+            environment_id: EnvironmentId::new(),
+        },
     ];
     for outcome in [
         ServerOpOutcome::Done,
@@ -881,6 +894,57 @@ fn v7_variants_are_appended_in_order() {
     assert_eq!(frame[4], 10);
 }
 
+/// Retrait d'un environnement (v8, non publiee) : en fin d'enum, apres
+/// `SignedServerOp` (20) et `ServerOpResult` (10) ; aller-retour.
+#[test]
+fn remove_environment_is_appended_in_v8() {
+    let project_id = ProjectId::new();
+    let environment_id = EnvironmentId::new();
+    for purge_volumes in [false, true] {
+        let msg = ControlToAgent::RemoveEnvironment {
+            project_id,
+            environment_id,
+            purge_volumes,
+        };
+        let frame = codec::encode(&msg).unwrap();
+        assert_eq!(frame[4], 21, "rang de RemoveEnvironment");
+        assert_eq!(codec::decode::<ControlToAgent>(&frame).unwrap(), msg);
+        assert_eq!(msg.validate(), Ok(()));
+    }
+    let msg = AgentToControl::EnvironmentRemoved { environment_id };
+    let frame = codec::encode(&msg).unwrap();
+    assert_eq!(frame[4], 11, "rang de EnvironmentRemoved");
+    assert_eq!(codec::decode::<AgentToControl>(&frame).unwrap(), msg);
+    assert_eq!(msg.validate(), Ok(()));
+}
+
+/// Jamais envoye a un agent v6 ou v7 : il ne le lirait pas.
+#[test]
+fn min_version_gates_remove_environment() {
+    for purge_volumes in [false, true] {
+        let msg = ControlToAgent::RemoveEnvironment {
+            project_id: ProjectId::new(),
+            environment_id: EnvironmentId::new(),
+            purge_volumes,
+        };
+        assert_eq!(min_version(&msg), 8);
+    }
+    // Les ordres de retrait plus anciens restent en v6 (repli).
+    assert_eq!(
+        min_version(&ControlToAgent::RemoveProject {
+            project_id: ProjectId::new(),
+            purge_volumes: false,
+        }),
+        6
+    );
+    assert_eq!(
+        min_version(&ControlToAgent::RemoveDeployment {
+            deployment_id: DeploymentId::new(),
+        }),
+        6
+    );
+}
+
 #[test]
 fn negotiate_accepts_6_to_8_only() {
     assert_eq!(PROTO_VERSION, 8);
@@ -904,7 +968,9 @@ fn min_version_gates_server_op() {
     for msg in control_messages() {
         match &msg {
             ControlToAgent::ServerOp { .. } => {}
-            ControlToAgent::SignedServerOp { .. } => assert_eq!(min_version(&msg), 8),
+            ControlToAgent::SignedServerOp { .. } | ControlToAgent::RemoveEnvironment { .. } => {
+                assert_eq!(min_version(&msg), 8, "{msg:?}")
+            }
             ControlToAgent::Build(spec) if spec.build_args.is_some() => {
                 assert_eq!(min_version(&msg), 8, "{msg:?}")
             }
@@ -1508,7 +1574,8 @@ fn fuzz_seed_signed_server_op_is_current() {
 
 /// Graines du fuzz pour les autres variantes v7/v8 (`ServerOp` non signe,
 /// ordres signes de chaque action, `NodeInfo`, `ServerOpResult` de chaque
-/// issue, `Build` avec `build_args`) : trames completes et valides, a
+/// issue, `Build` avec `build_args`, `RemoveEnvironment` avec et sans purge,
+/// `EnvironmentRemoved`) : trames completes et valides, a
 /// identifiants fixes, pour que libFuzzer parte de chaque nouvelle forme.
 /// Regenerer : `CIPHERA_BLESS_FUZZ_SEEDS=1 cargo test -p proto --test codec`.
 #[test]
@@ -1556,6 +1623,16 @@ fn fuzz_seeds_v7_v8_are_current() {
     // Aucun jeton, meme factice, dans un fichier versionne.
     spec.git_token = None;
     control.push(("build-with-build-args".into(), ControlToAgent::Build(spec)));
+    for (name, purge_volumes) in [("keep-volumes", false), ("purge-volumes", true)] {
+        control.push((
+            format!("remove-environment-{name}"),
+            ControlToAgent::RemoveEnvironment {
+                project_id: ProjectId(Uuid::from_u128(2)),
+                environment_id: EnvironmentId(Uuid::from_u128(3)),
+                purge_volumes,
+            },
+        ));
+    }
 
     let outcomes = [
         ("done", ServerOpOutcome::Done),
@@ -1566,8 +1643,15 @@ fn fuzz_seeds_v7_v8_are_current() {
         ("refused", ServerOpOutcome::Refused("politique".into())),
         ("failed", ServerOpOutcome::Failed("apt : code 100".into())),
     ];
-    let mut agent: Vec<(String, AgentToControl)> =
-        vec![("node-info".into(), AgentToControl::NodeInfo(node_info()))];
+    let mut agent: Vec<(String, AgentToControl)> = vec![
+        ("node-info".into(), AgentToControl::NodeInfo(node_info())),
+        (
+            "environment-removed".into(),
+            AgentToControl::EnvironmentRemoved {
+                environment_id: EnvironmentId(Uuid::from_u128(3)),
+            },
+        ),
+    ];
     for (name, outcome) in outcomes {
         agent.push((
             format!("server-op-result-{name}"),

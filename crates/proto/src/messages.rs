@@ -1225,7 +1225,7 @@ pub fn min_version(msg: &ControlToAgent) -> u16 {
             | ServerOp::ResetRootPassword => 7,
         },
         ControlToAgent::Build(spec) if spec.build_args.is_some() => 8,
-        ControlToAgent::SignedServerOp { .. } => 8,
+        ControlToAgent::SignedServerOp { .. } | ControlToAgent::RemoveEnvironment { .. } => 8,
         ControlToAgent::Hello { .. }
         | ControlToAgent::Deploy(_)
         | ControlToAgent::Stop { .. }
@@ -1432,6 +1432,21 @@ pub enum ControlToAgent {
     SignedServerOp {
         signed: shared::opsig::SignedOp,
     },
+    /// Retire l'environnement `environment_id` du projet `project_id` de ce
+    /// noeud (fin d'un deplacement, environnement supprime) : operations en
+    /// cours de l'environnement annulees, ses conteneurs, images, etat local
+    /// et son ensemble Compose supprimes ; ses volumes seulement avec
+    /// `purge_volumes`. Rien d'un autre environnement du projet n'est touche,
+    /// et le projet reste accepte sur le noeud (l'environnement peut y
+    /// revenir). Reponse `AgentToControl::EnvironmentRemoved`, aussi quand
+    /// il n'y avait rien. Jamais envoye a un agent v6 ou v7 (`min_version`) :
+    /// repli sur `RemoveDeployment`. Ajoute apres `SignedServerOp`, en
+    /// dernier (v8).
+    RemoveEnvironment {
+        project_id: ProjectId,
+        environment_id: EnvironmentId,
+        purge_volumes: bool,
+    },
 }
 
 /// Agent -> plan de controle.
@@ -1477,5 +1492,11 @@ pub enum AgentToControl {
     ServerOpResult {
         op_id: Uuid,
         outcome: ServerOpOutcome,
+    },
+    /// Accuse de `ControlToAgent::RemoveEnvironment` : plus rien de
+    /// l'environnement sur ce noeud (ou rien a retirer). Ajoute apres
+    /// `ServerOpResult`, en dernier (v8).
+    EnvironmentRemoved {
+        environment_id: EnvironmentId,
     },
 }

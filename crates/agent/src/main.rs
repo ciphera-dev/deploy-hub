@@ -332,6 +332,29 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             .await;
                     });
                 }
+                // Environnement retire de ce serveur (fin d'un deplacement,
+                // environnement supprime) : seulement ce qui lui appartient,
+                // volumes sur demande ; le projet reste accepte. Accuse
+                // `EnvironmentRemoved` seulement si tout est parti, aussi
+                // quand il n'y avait rien (environnement inconnu ici).
+                ControlToAgent::RemoveEnvironment {
+                    project_id,
+                    environment_id,
+                    purge_volumes,
+                } => {
+                    let deployer = deployer.clone();
+                    let outbox = outbox_tx.clone();
+                    tokio::spawn(async move {
+                        deployer
+                            .remove_environment_acked(
+                                project_id,
+                                environment_id,
+                                purge_volumes,
+                                &outbox,
+                            )
+                            .await
+                    });
+                }
                 ControlToAgent::Logs {
                     target,
                     tail,
@@ -501,5 +524,6 @@ fn kind(msg: &ControlToAgent) -> &'static str {
         ControlToAgent::TrustedCas { .. } => "trusted-cas",
         ControlToAgent::ServerOp { .. } => "server-op",
         ControlToAgent::SignedServerOp { .. } => "signed-server-op",
+        ControlToAgent::RemoveEnvironment { .. } => "remove-environment",
     }
 }

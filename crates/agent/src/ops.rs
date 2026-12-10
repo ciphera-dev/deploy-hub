@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use proto::Stage;
-use shared::ids::{DeploymentId, ProjectId};
+use shared::ids::{DeploymentId, EnvironmentId, ProjectId};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -40,6 +40,9 @@ struct Entry {
     kind: OpKind,
     /// Projet de l'operation, s'il est connu (retrait d'un projet).
     project: Option<ProjectId>,
+    /// Environnement de l'operation, s'il est connu (retrait d'un
+    /// environnement).
+    environment: Option<EnvironmentId>,
     generation: u64,
     handle: Option<JoinHandle<()>>,
     /// Bascule commencee : l'operation n'est plus interrompue.
@@ -169,6 +172,23 @@ impl Operations {
         W: FnOnce(Ticket) -> F,
         F: Future<Output = ()> + Send + 'static,
     {
+        self.spawn_scoped(id, kind, project, None, work)
+    }
+
+    /// Comme `spawn_in`, pour une operation de l'environnement `environment`
+    /// du projet `project` (`of_environment`).
+    pub fn spawn_scoped<W, F>(
+        &self,
+        id: DeploymentId,
+        kind: OpKind,
+        project: Option<ProjectId>,
+        environment: Option<EnvironmentId>,
+        work: W,
+    ) -> Result<(), Busy>
+    where
+        W: FnOnce(Ticket) -> F,
+        F: Future<Output = ()> + Send + 'static,
+    {
         // Verrou tenu pendant le lancement : la tache ne peut pas retirer
         // son entree avant qu'elle soit inseree.
         let mut reg = self.lock();
@@ -196,6 +216,7 @@ impl Operations {
             Entry {
                 kind,
                 project,
+                environment,
                 generation,
                 handle: Some(handle),
                 switching: false,
@@ -270,6 +291,24 @@ impl Operations {
             .entries
             .iter()
             .filter(|(_, e)| e.project == Some(project))
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// Deploiements de l'environnement `environment` du projet `project`
+    /// dont une operation est en cours (environnement connu seulement).
+    pub fn of_environment(
+        &self,
+        project: ProjectId,
+        environment: EnvironmentId,
+    ) -> Vec<DeploymentId> {
+        let mut ids: Vec<_> = self
+            .lock()
+            .entries
+            .iter()
+            .filter(|(_, e)| e.project == Some(project) && e.environment == Some(environment))
             .map(|(id, _)| *id)
             .collect();
         ids.sort();
