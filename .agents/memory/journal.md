@@ -748,3 +748,14 @@ Chaque entrée indique l'agent qui l'a écrite.
     - `wait_route` avant l'émission.
   - **API :** paramètre `?environment=` ; codes 409 `no_node_ip` et `no_server`.
   - **Plan :** précisions ajoutées pour les tâches 6 et 8, en-tête corrigé.
+
+- 2026-12-10 (claude) — Tranche 2, P05 intégrée (jusqu'à 533f18b, PR #24, CI 27/27). Revue : tour 1 et tour 2 approuvés, tour 3 relu par l'orchestrateur.
+  - **Protocole v8 :**
+    - `ControlToAgent::RemoveEnvironment { project_id, environment_id, purge_volumes, deployments }` (rang 21, `min_version` 8, au plus 1024 déploiements) ;
+    - `AgentToControl::EnvironmentRemoved` (rang 11).
+  - **Agent :**
+    - `remove_environment` ne retire que ce qui appartient à l'environnement, et les volumes seulement sur purge (D6) ;
+    - liste de déploiements vérifiée identifiant par identifiant ;
+    - un seul retrait à la fois, opérations de l'environnement refusées pendant le retrait ;
+    - état local v8 avec la colonne `environment_id`.
+  - **Suivis :** reportés dans le plan (tâches 6 et 8).
