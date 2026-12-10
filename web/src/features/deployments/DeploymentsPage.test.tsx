@@ -11,7 +11,7 @@ import { DEPLOYMENTS, queuedDeployment } from "@/mocks/fixtures/deployments";
 import { PROJECT_SUMMARIES } from "@/mocks/fixtures/projects";
 
 let role = "owner";
-let posts: { path: string; csrf: string | null; body: unknown }[];
+let posts: { path: string; csrf: string | null; body: unknown; env?: string | null }[];
 let deployments: typeof DEPLOYMENTS;
 let listFails = false;
 let listHtml = false;
@@ -24,7 +24,7 @@ const server = setupServer(
     if (listHtml) return new HttpResponse("<!doctype html><html></html>", { headers: { "Content-Type": "text/html" } });
     if (listFails) return HttpResponse.json({ error: { code: "bad", message: "x" } }, { status: 422 });
     const q = new URL(request.url).searchParams;
-    return HttpResponse.json(deployments.filter((d) => (!q.get("status") || d.status === q.get("status")) && (!q.get("project") || d.project_id === q.get("project"))));
+    return HttpResponse.json(deployments.filter((d) => (!q.get("status") || d.status === q.get("status")) && (!q.get("project") || d.project_id === q.get("project")) && (!q.get("environment") || d.environment === q.get("environment"))));
   }),
   http.get("*/api/deployments/:id", ({ params }) => {
     const found = deployments.find((d) => d.id === params.id);
@@ -205,7 +205,8 @@ it("aucune API derrière : le lien profond garde l'entrée active de la navigati
   meHtml = true;
   mount("/deployments");
   expect(await screen.findByRole("heading", { name: "Déploiements" }, { timeout: 5000 })).toBeInTheDocument();
-  await new Promise((r) => setTimeout(r, 1500));
+  // Attente explicite (et non un délai fixe) : la liste a fini en erreur, la page est restée en place.
+  expect(await screen.findByRole("alert")).toHaveTextContent("Chargement des déploiements impossible pour le moment.");
   expect(screen.getByRole("heading", { name: "Déploiements" })).toBeInTheDocument();
   expect(within(screen.getByRole("navigation", { name: "Navigation principale" })).getByRole("link", { name: /Déploiements/ })).toHaveAttribute("aria-current", "page");
 });
@@ -217,4 +218,49 @@ it("un succès sans retour arrière possible (serveur quitté) n'affiche pas « 
   fireEvent.keyDown(within(rowOf(4812)).getByRole("button", { name: "Actions de #4812" }), { key: "Enter" });
   expect(await screen.findByRole("menuitem", { name: /Redéployer/ })).toBeInTheDocument();
   expect(screen.queryByRole("menuitem", { name: /Revenir à cette version/ })).toBeNull();
+});
+
+// m3 (revue P11) : la garde « déjà en cours » ne compte que l'environnement visé.
+const stagingRunning = () => DEPLOYMENTS.map((d) => (d.number === 4821 ? { ...d, environment: "staging", environment_id: "00000000-0000-4000-8000-0000000000a2" } : d));
+const lastEnv = () => posts.at(-1)?.env;
+
+it("« Déployer un projet » vise la production : un déploiement de staging en cours ne le bloque pas", async () => {
+  deployments = stagingRunning();
+  server.use(
+    http.post("*/api/projects/:id/redeploy", async ({ request, params }) => {
+      posts.push({ path: new URL(request.url).pathname, csrf: request.headers.get("x-csrf-token"), body: null, env: new URL(request.url).searchParams.get("env") });
+      return HttpResponse.json(queuedDeployment(String(params.id)), { status: 201 });
+    }),
+  );
+  mount("/deployments");
+  const trigger = await screen.findByRole("button", { name: "Déployer un projet" });
+  await screen.findByText(/#4821/);
+  fireEvent.keyDown(trigger, { key: "Enter" });
+  fireEvent.click(await screen.findByRole("menuitem", { name: /ciphera-web/ }));
+  expect(await screen.findByText("Déploiement #4900 lancé")).toBeInTheDocument();
+  expect(posts.map((p) => p.path)).toEqual([`/api/projects/${PROJECT_SUMMARIES[0]!.id}/redeploy`]);
+  expect(lastEnv()).toBe("production");
+});
+
+it("« Redéployer » d'une ligne vise l'environnement de la ligne, et seul celui-ci compte pour la garde", async () => {
+  deployments = stagingRunning();
+  server.use(
+    http.post("*/api/projects/:id/redeploy", async ({ request, params }) => {
+      posts.push({ path: new URL(request.url).pathname, csrf: request.headers.get("x-csrf-token"), body: null, env: new URL(request.url).searchParams.get("env") });
+      return HttpResponse.json(queuedDeployment(String(params.id)), { status: 201 });
+    }),
+  );
+  mount("/deployments");
+  await loaded();
+  // Ligne de staging, en cours : la garde bloque.
+  fireEvent.keyDown(within(rowOf(4821)).getByRole("button", { name: "Actions de #4821" }), { key: "Enter" });
+  fireEvent.click(await screen.findByRole("menuitem", { name: /Redéployer/ }));
+  expect(await screen.findByText("Un déploiement est déjà en cours")).toBeInTheDocument();
+  expect(posts).toHaveLength(0);
+  // Ligne de production du même projet : rien en cours en production, le déploiement part.
+  fireEvent.keyDown(within(rowOf(4818)).getByRole("button", { name: "Actions de #4818" }), { key: "Enter" });
+  fireEvent.click(await screen.findByRole("menuitem", { name: /Redéployer/ }));
+  expect(await screen.findByText("Déploiement #4900 lancé")).toBeInTheDocument();
+  expect(posts).toHaveLength(1);
+  expect(lastEnv()).toBe("production");
 });

@@ -131,7 +131,7 @@ export function DeployRow({ deployment: d, open, onToggle, actions }: { deployme
             label={`Actions de #${d.number}`}
             width={230}
             items={[
-              { icon: "RotateCw", label: "Redéployer", disabled: !actions.canRedeploy, onSelect: () => void actions.redeploy(d.project_id) },
+              { icon: "RotateCw", label: "Redéployer", disabled: !actions.canRedeploy, onSelect: () => void actions.redeploy(d.project_id, d.environment) },
               // Succès sans retour arrière possible (image restée sur un serveur quitté, P08) : pas d'entrée.
               ...(d.status === "success" && !d.can_rollback ? [] : [{ icon: "Undo2" as const, label: "Revenir à cette version", disabled: !actions.canDeploy || !(d.status === "success" && d.can_rollback && !d.current), onSelect: () => setConfirm(true) }]),
               {
@@ -155,7 +155,7 @@ export function DeployRow({ deployment: d, open, onToggle, actions }: { deployme
                 <FailureCause message={d.error} />
               </div>
               {actions.canDeploy && (
-                <Button size="sm" disabled={actions.busy || !actions.canRedeploy} onClick={() => void actions.redeploy(d.project_id)}>
+                <Button size="sm" disabled={actions.busy || !actions.canRedeploy} onClick={() => void actions.redeploy(d.project_id, d.environment)}>
                   Relancer
                 </Button>
               )}

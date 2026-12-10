@@ -17,7 +17,19 @@ const IDLE = WEB_DEPLOYMENTS.filter((d) => d.number !== 4821);
 let role = "developer";
 let list: typeof DEPLOYMENTS;
 let listReply: (() => Response) | null;
-let delay = 0;
+// Réponses de GET /api/deployments retenues jusqu'à `release()` : les états intermédiaires
+// (chargement, vérification en cours) s'observent par des attentes explicites, jamais par un
+// délai fixe qui dépend de la charge de la machine (m10, revue P11).
+let held: Promise<void> | null = null;
+let release: () => void = () => undefined;
+function hold() {
+  held = new Promise<void>((resolve) => {
+    release = () => {
+      held = null;
+      resolve();
+    };
+  });
+}
 let activeFails = false;
 let posts: { path: string; csrf: string | null; body: unknown }[];
 
@@ -28,7 +40,7 @@ const server = setupServer(
     return found ? HttpResponse.json(projectDetail(found)) : HttpResponse.json({ error: { code: "not_found", message: "Projet introuvable." } }, { status: 404 });
   }),
   http.get("*/api/deployments", async ({ request }) => {
-    if (delay) await new Promise((r) => setTimeout(r, delay));
+    if (held) await held;
     if (listReply) return listReply();
     if (activeFails && new URL(request.url).searchParams.get("status")) return HttpResponse.json({ error: { code: "bad", message: "x" } }, { status: 422 });
     const status = new URL(request.url).searchParams.get("status");
@@ -54,12 +66,15 @@ beforeEach(() => {
   role = "developer";
   list = WEB_DEPLOYMENTS;
   listReply = null;
-  delay = 0;
+  release();
   activeFails = false;
   posts = [];
   setCsrfToken("csrf-1");
 });
-afterEach(() => server.resetHandlers());
+afterEach(() => {
+  release();
+  server.resetHandlers();
+});
 
 function mount() {
   const router = createAppRouter(createMemoryHistory({ initialEntries: [`/projects/${WEB.id}/deployments`] }));
@@ -184,18 +199,20 @@ it("liste en échec : message d'erreur, pas de zone blanche", async () => {
 });
 
 it("liste en chargement : état de chargement affiché", async () => {
-  delay = 300;
+  hold();
   mount();
   expect(await screen.findByText("Chargement des déploiements…", {}, { timeout: 5000 })).toBeInTheDocument();
+  release();
   await ready();
 });
 
 it("garde : Redéployer reste inactif tant que la liste charge, avec une explication", async () => {
-  delay = 400;
+  hold();
   mount();
   const button = await screen.findByRole("button", { name: "Redéployer" }, { timeout: 5000 });
   expect(button).toBeDisabled();
   expect(button).toHaveAttribute("title", "Vérification des déploiements en cours…");
+  release();
   await ready();
   await waitFor(() => expect(screen.getAllByRole("button", { name: "Redéployer" }).every((b) => !b.hasAttribute("disabled"))).toBe(true));
 });
@@ -228,11 +245,13 @@ it("deux clics rapides sur Redéployer : un seul POST", async () => {
   await ready();
   const button = screen.getAllByRole("button", { name: "Redéployer" }).find((b) => !panel().contains(b))!;
   await waitFor(() => expect(button).toBeEnabled());
-  delay = 200;
+  // Vérification « déjà en cours » retenue : le second clic arrive pendant la première action.
+  hold();
   fireEvent.click(button);
   fireEvent.click(button);
-  await waitFor(() => expect(posts).toHaveLength(1));
-  await new Promise((r) => setTimeout(r, 600));
+  release();
+  // Fin explicite de l'action (message affiché) : un second POST aurait déjà été envoyé.
+  expect(await screen.findByText("Déploiement #4900 lancé")).toBeInTheDocument();
   expect(posts).toHaveLength(1);
 });
 

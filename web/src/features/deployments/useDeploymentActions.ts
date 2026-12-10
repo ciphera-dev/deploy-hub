@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { useToast } from "@/design-system";
 import { fetchMe, ME_QUERY_KEY, MFA_PENDING } from "@/features/auth/api";
+import { PRODUCTION } from "@/features/environments/api";
 import { PROJECTS_QUERY_KEY } from "@/features/projects/api";
 
 import { activeQueryKey, cancelDeployment, createDeployment, DEPLOYMENTS_QUERY_KEY, hasActiveDeployment, deploymentsQueryKey, fetchDeployments, pollWhileActive, rollbackDeployment, type ActionResult, type Deployment } from "./api";
@@ -21,7 +22,9 @@ export const GUARD_MESSAGE = "Un déploiement est déjà en cours";
 /**
  * Actions sur les déploiements (ProjectDeployments.jsx : redeploy, cancel, rollback), avec le garde
  * « déjà en cours ». `environment` : environnement visé par « Redéployer » et par le garde (production
- * par défaut côté serveur).
+ * par défaut côté serveur). Hors d'une page de projet (page Déploiements), « Redéployer » vise
+ * l'environnement donné à l'appel (celui de la ligne), sinon la production, et le garde ne compte que
+ * cet environnement : un déploiement de staging ne bloque pas la production.
  */
 export function useDeploymentActions(projectId: string | undefined, environment?: string) {
   const client = useQueryClient();
@@ -44,7 +47,7 @@ export function useDeploymentActions(projectId: string | undefined, environment?
   // Même clé que la liste du projet : une seule requête.
   const env = projectId ? environment : undefined;
   const list = useQuery({ queryKey: deploymentsQueryKey(projectId, env), queryFn: () => fetchDeployments(projectId, undefined, 200, env), refetchInterval: (q) => pollWhileActive(q.state.data) });
-  const runningFor = (id: string | undefined) => inProgress(list.data?.filter((d) => d.project_id === id));
+  const runningFor = (id: string | undefined, environment?: string) => inProgress(list.data?.filter((d) => d.project_id === id && (!environment || d.environment === environment)));
   // Un projet en ligne reste `running` pendant un redéploiement : sa ligne et son en-tête
   // (statut, « Dernier déploiement en échec ») sont relus quand les déploiements cessent d'être actifs.
   const active = projectId ? runningFor(projectId) : inProgress(list.data);
@@ -67,19 +70,22 @@ export function useDeploymentActions(projectId: string | undefined, environment?
     /** Déploiement en file ou en cours sur le projet. */
     running: runningFor(projectId),
     busy,
-    /** Redéploie le projet ; sans effet (message) si un déploiement est déjà en cours. */
     /** « Redéployer » possible : rôle suffisant et liste connue (état inconnu = on n'agit pas). */
     canRedeploy: canDeploy && list.isSuccess,
     /** Explication quand l'état est inconnu (chargement ou erreur). */
     redeployHint: list.isSuccess ? undefined : list.isError ? "Liste des déploiements indisponible." : "Vérification des déploiements en cours…",
-    redeploy: (id = projectId) =>
+    /**
+     * Redéploie le projet (dans la page du projet : son environnement ; ailleurs : `environment`, sinon
+     * la production) ; sans effet (message) si un déploiement y est déjà en cours.
+     */
+    redeploy: (id = projectId, environment?: string) =>
       guarded(async () => {
       if (!id || !list.isSuccess) return null;
+      const target = id === projectId ? env : (environment ?? PRODUCTION);
       // Le serveur fait foi : un déploiement a pu démarrer depuis le dernier rafraîchissement.
       let active: boolean;
       try {
-        const target = id === projectId ? env : undefined;
-        active = runningFor(id) || (await client.fetchQuery({ queryKey: activeQueryKey(id, target), queryFn: () => hasActiveDeployment(id, target), staleTime: 0 }));
+        active = runningFor(id, target) || (await client.fetchQuery({ queryKey: activeQueryKey(id, target), queryFn: () => hasActiveDeployment(id, target), staleTime: 0 }));
       } catch {
         flash("Vérification impossible. Réessayez.", 5000);
         return null;
@@ -88,7 +94,7 @@ export function useDeploymentActions(projectId: string | undefined, environment?
         flash(GUARD_MESSAGE);
         return null;
       }
-      return run(() => createDeployment(id, id === projectId ? env : undefined), (d) => `Déploiement #${d.number} lancé`);
+      return run(() => createDeployment(id, target), (d) => `Déploiement #${d.number} lancé`);
       }),
     cancel: (d: Deployment) => guarded(() => run(() => cancelDeployment(d.id), (x) => (x.status === "cancelled" ? `#${x.number} annulé` : `Annulation de #${x.number} demandée`))),
     rollback: (d: Deployment) => guarded(() => run(() => rollbackDeployment(d.id), (x) => `Rollback vers #${d.number} lancé (#${x.number})`)),
