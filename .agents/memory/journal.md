@@ -782,3 +782,11 @@ Chaque entrée indique l'agent qui l'a écrite.
   - **Push ignoré :** enregistré comme ligne `cancelled`, exclue des statistiques par `deployments::LAUNCHED`.
   - **Dates :** `started_at` est désormais en millisecondes.
   - **Décision :** les deploy hooks auront une colonne `environment_id`, fixée à la création du hook (tâche 13).
+
+- 2026-12-10 (claude) — Tranche 2 : P08 intégrée (96b1d4f..45f3e2b, PR #27, CI 27/27, revue en 3 tours).
+  - **Gestes :** déplacement en deux temps (démarrer, terminer, annuler) et suppression d'un environnement ; Projects admin, step-up, précontrôle sans consommer d'essai, audit.
+  - **Serveurs :** IP publiques modifiables (422 `ip_not_public`), `GET /api/servers/{id}/environments`, révocation refusée (409 `server_has_environments`) par l'API et la CLI.
+  - **Migration 0052** (additive) : `environment_removals` (liste figée, nom, `merged`), `servers.public_ip_edited_at`.
+  - **Revue :** I1 puis I2 (ordres et lectures visaient le serveur abandonné après une annulation) corrigés par `environments::served()`.
+  - **Orchestrateur :** lettre 0.11.26 sur main (3d5bf39, RUSTSEC-2026-0665 à 0669) ; branche rebasée.
+  - **Suivis :** reportés dans le plan (tâches 12 et 13).

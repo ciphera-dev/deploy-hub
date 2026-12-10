@@ -1634,3 +1634,9 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
   - `cargo audit` : aucune vulnérabilité, seulement les 7 avertissements « non maintenu » déjà admis ;
   - `cargo deny check advisories` : ok.
 - **À retenir :** `pin-project-lite 0.2.17` est signalé « yanked » par cargo, mais cargo-deny ne le bloque pas et `cargo update` ne propose pas d'autre version. À revoir s'il devient bloquant.
+
+## 2026-12-10 — Tranche 2 P08 : déploiement servi et gestes pendant un déplacement
+- **Décision :** `environments::served(expr)` est la seule définition du déploiement qui sert un environnement : le dernier succès non nettoyé fait sur le serveur courant ou sur `moving_from` (réutilise `SERVER_OR_LOCAL`). Redémarrer, Arrêter, journaux, services, statuts, badge « actuel » et variables non appliquées passent tous par elle.
+- **Pendant un déplacement (m9) :** Redémarrer et Arrêter visent le succès le plus récent, donc l'ancien serveur jusqu'au premier succès sur le nouveau, puis le nouveau. L'autre serveur continue de servir jusqu'à la fin du déplacement ; le panneau (P12) le signale.
+- **Autres choix acceptés en revue :** codes 409 `same_server`, `server_offline`, `not_moving` ; domaine généré recréé à la fin du déplacement ; une annulation ne purge jamais de volumes (`volumes_left_on`) ; les plages d'IP de documentation restent admises comme publiques ; un accusé de retrait reçu après une fusion (`environment_removals.merged`) ne ferme pas la ligne et fait renvoyer l'ordre fusionné.
+- **Pourquoi :** après l'annulation d'un déplacement, plusieurs requêtes prenaient le dernier succès quel que soit son serveur et envoyaient des ordres au serveur abandonné (revue P08, I1 et I2).
