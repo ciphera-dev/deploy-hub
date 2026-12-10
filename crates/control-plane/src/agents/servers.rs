@@ -212,7 +212,8 @@ pub struct Changes {
 ///
 /// IP changees : notees fixees par un administrateur (l'enrolement ne les
 /// propose plus) et domaine genere recree pour chaque environnement place
-/// sur le serveur hors deplacement (`domains::regenerate_environment`).
+/// sur le serveur hors deplacement (`domains::regenerate_environment`,
+/// certificat demande tout de suite : geste d'administrateur, decision P13a).
 /// Rend les hotes supprimes, dont les certificats sont a retirer apres la
 /// validation (`domains::remove_certificates`, puis `push_routes`).
 pub async fn update(
@@ -316,7 +317,7 @@ pub async fn update(
             .await?;
             for environment in environments {
                 removed_hosts.extend(
-                    crate::domain::domains::regenerate_environment(&mut tx, cfg, environment)
+                    crate::domain::domains::regenerate_environment(&mut tx, cfg, environment, true)
                         .await?,
                 );
             }
@@ -500,7 +501,8 @@ pub async fn sync_local_public_ips(db: &PgPool, cfg: &Config) -> sqlx::Result<()
 /// unicast globale seulement (ni privee, ni CGNAT `100.64.0.0/10`, ni
 /// boucle locale, lien local, multidiffusion, diffusion, plages reservees ;
 /// en IPv6, `2000::/3` seulement, hors adresses de transition 6to4
-/// `2002::/16` et Teredo `2001::/32`, qui ne designent pas l'hote). Une
+/// `2002::/16` et Teredo `2001::/32`, qui ne designent pas l'hote, et hors
+/// `2001:2::/48`, `2001:10::/28` et `2001:20::/28`). Une
 /// IPv4 vue en `::ffff:a.b.c.d` est rendue sous sa forme IPv4. Derriere un
 /// NAT, l'adresse du lien n'est pas celle que le DNS doit viser : un
 /// administrateur la corrige. Meme regle pour une adresse saisie par un
@@ -530,11 +532,18 @@ pub fn suggested_public_ip(observed: IpAddr) -> Option<IpAddr> {
             (!reserved).then_some(IpAddr::V4(v4))
         }
         IpAddr::V6(v6) => {
-            let [a, b, ..] = v6.segments();
+            let [a, b, c, ..] = v6.segments();
             let global = (a & 0xe000) == 0x2000;
             let six_to_four = a == 0x2002;
             let teredo = a == 0x2001 && b == 0;
-            (global && !six_to_four && !teredo).then_some(IpAddr::V6(v6))
+            // Bancs d'essai 2001:2::/48, ORCHID 2001:10::/28 et ORCHIDv2
+            // 2001:20::/28 (adresses speciales de l'IANA : jamais celle d'un
+            // hote joignable, revue P08).
+            let benchmarking = a == 0x2001 && b == 0x0002 && c == 0;
+            let orchid = a == 0x2001 && (b & 0xfff0) == 0x0010;
+            let orchid_v2 = a == 0x2001 && (b & 0xfff0) == 0x0020;
+            let special = six_to_four || teredo || benchmarking || orchid || orchid_v2;
+            (global && !special).then_some(IpAddr::V6(v6))
         }
     }
 }

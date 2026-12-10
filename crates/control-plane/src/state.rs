@@ -37,6 +37,9 @@ pub struct AppState {
     /// Resolution DNS de la verification des domaines (remplacable dans les
     /// tests).
     pub dns: Arc<dyn DnsResolver>,
+    /// Bornes des resolutions de l'etat d'un deplacement : plafond global et
+    /// cache court par environnement.
+    pub move_dns: Arc<crate::http::environments::MoveDnsLimits>,
     /// Domaine du panneau (etat en base, charge au demarrage) et ouverture
     /// de l'acces 8443.
     pub panel: PanelSwitch,

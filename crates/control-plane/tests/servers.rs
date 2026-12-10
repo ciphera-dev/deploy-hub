@@ -2121,6 +2121,9 @@ async fn public_ip_must_be_public() {
             json!({ "public_ipv6": "::ffff:203.0.113.9" }),
             "ip_not_public",
         ),
+        (json!({ "public_ipv6": "2001:2::1" }), "ip_not_public"),
+        (json!({ "public_ipv6": "2001:10::1" }), "ip_not_public"),
+        (json!({ "public_ipv6": "2001:20::1" }), "ip_not_public"),
         // Famille ou forme : validation.
         (json!({ "public_ipv4": "2a01:4f8::1" }), "validation_failed"),
         (json!({ "public_ipv6": "203.0.113.9" }), "validation_failed"),

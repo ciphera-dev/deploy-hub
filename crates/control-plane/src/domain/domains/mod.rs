@@ -319,7 +319,7 @@ pub async fn list(
     environment: Uuid,
 ) -> sqlx::Result<Option<ProjectDomains>> {
     let found: Option<(bool, String)> = sqlx::query_as(
-        "SELECT p.generated_domain, e.name FROM projects p \
+        "SELECT e.generated_domain, e.name FROM projects p \
          JOIN environments e ON e.project_id = p.id WHERE p.id = $1 AND e.id = $2",
     )
     .bind(project)
@@ -380,18 +380,8 @@ pub async fn primary_host(
     .await
 }
 
-/// Environnement de production du projet, verrouille (ecritures de domaines
+/// Environnement `environment` du projet, verrouille (ecritures de domaines
 /// serialisees par environnement : domaine principal unique).
-async fn production(conn: &mut PgConnection, project: Uuid) -> Result<Uuid> {
-    sqlx::query_scalar("SELECT id FROM environments WHERE project_id = $1 AND name = $2 FOR UPDATE")
-        .bind(project)
-        .bind(PRODUCTION)
-        .fetch_optional(conn)
-        .await?
-        .ok_or(DomainError::NotFound("Projet introuvable."))
-}
-
-/// Environnement `environment` du projet, verrouille comme [`production`].
 async fn environment_of(conn: &mut PgConnection, project: Uuid, environment: Uuid) -> Result<Uuid> {
     sqlx::query_scalar("SELECT id FROM environments WHERE id = $1 AND project_id = $2 FOR UPDATE")
         .bind(environment)
@@ -680,15 +670,18 @@ async fn panel_host(conn: &mut PgConnection, hosts: &[String]) -> sqlx::Result<b
         .await
 }
 
-/// Domaine genere de l'environnement (si le projet l'active et que le
-/// serveur de l'environnement a une IP publique, [`target_ips`]) : un seul
-/// par environnement. Rien si l'hote est deja pris.
+/// Domaine genere de l'environnement (s'il l'active,
+/// `environments.generated_domain`, et que son serveur a une IP publique,
+/// [`target_ips`]) : un seul par environnement. Rien si l'hote est deja
+/// pris.
 ///
-/// `immediate` : creation du projet ou de l'environnement, premiere
-/// emission tout de suite. Une recreation (reactivation, renommage) reporte
-/// la premiere tentative d'un jour : desactiver puis reactiver ne contourne
-/// pas la limite d'une tentative par jour face aux limites de debit de
-/// l'autorite.
+/// `immediate` : creation du projet ou de l'environnement, ou geste
+/// d'administrateur confirme (fin de deplacement, IP publique changee :
+/// [`regenerate_environment`]), premiere emission tout de suite. Une
+/// recreation a la portee de tout developpeur (reactivation, renommage du
+/// projet) reporte la premiere tentative d'un jour : desactiver puis
+/// reactiver ne contourne pas la limite d'une tentative par jour face aux
+/// limites de debit de l'autorite.
 pub async fn ensure_generated(
     conn: &mut PgConnection,
     cfg: &Config,
@@ -696,7 +689,7 @@ pub async fn ensure_generated(
     immediate: bool,
 ) -> sqlx::Result<()> {
     let row: Option<(Uuid, String, String, bool)> = sqlx::query_as(
-        "SELECT p.id, p.name, e.name, p.generated_domain \
+        "SELECT p.id, p.name, e.name, e.generated_domain \
          FROM environments e \
          JOIN projects p ON p.id = e.project_id \
          WHERE e.id = $1",
@@ -783,23 +776,25 @@ async fn environments_of(conn: &mut PgConnection, project: Uuid) -> sqlx::Result
     .await
 }
 
-/// Supprime les domaines generes du projet ; renvoie leurs hotes, dont les
-/// certificats sont a retirer du proxy une fois la transaction validee
+/// Supprime le domaine genere de l'environnement ; renvoie ses hotes, dont
+/// les certificats sont a retirer du proxy une fois la transaction validee
 /// ([`remove_certificates`]).
-async fn delete_generated(conn: &mut PgConnection, project: Uuid) -> sqlx::Result<Vec<String>> {
-    sqlx::query_scalar("DELETE FROM domains WHERE project_id = $1 AND generated RETURNING host")
-        .bind(project)
+async fn delete_generated(conn: &mut PgConnection, environment: Uuid) -> sqlx::Result<Vec<String>> {
+    sqlx::query_scalar("DELETE FROM domains WHERE environment_id = $1 AND generated RETURNING host")
+        .bind(environment)
         .fetch_all(conn)
         .await
 }
 
 /// Recree le domaine genere de l'environnement (serveur ou IP publique
-/// changes) ; renvoie les hotes supprimes, dont les certificats sont a
-/// retirer.
+/// changes, projet renomme) ; renvoie les hotes supprimes, dont les
+/// certificats sont a retirer. `immediate` : voir [`ensure_generated`]
+/// (vrai pour un geste d'administrateur confirme, decision P13a).
 pub async fn regenerate_environment(
     conn: &mut PgConnection,
     cfg: &Config,
     environment: Uuid,
+    immediate: bool,
 ) -> sqlx::Result<Vec<String>> {
     let mut removed: Vec<String> = sqlx::query_scalar(
         "DELETE FROM domains WHERE environment_id = $1 AND generated RETURNING host",
@@ -807,7 +802,7 @@ pub async fn regenerate_environment(
     .bind(environment)
     .fetch_all(&mut *conn)
     .await?;
-    ensure_generated(conn, cfg, environment, false).await?;
+    ensure_generated(conn, cfg, environment, immediate).await?;
     // Meme hote recree (nom et IP inchanges) : son certificat reste sur le
     // proxy, que la nouvelle ligne reprendra.
     let kept: Vec<String> =
@@ -828,36 +823,45 @@ pub async fn regenerate(
 ) -> sqlx::Result<Vec<String>> {
     let mut removed = Vec::new();
     for environment in environments_of(conn, project).await? {
-        removed.extend(regenerate_environment(conn, cfg, environment).await?);
+        removed.extend(regenerate_environment(conn, cfg, environment, false).await?);
     }
     Ok(removed)
 }
 
-/// Active ou desactive le domaine genere du projet (tous ses
-/// environnements) ; renvoie les hotes supprimes, dont les certificats sont
-/// a retirer.
+/// Active ou desactive le domaine genere de l'environnement `environment`
+/// du projet (lui seul) ; renvoie les hotes supprimes, dont les certificats
+/// sont a retirer. Le reglage de la production est recopie dans
+/// `projects.generated_domain` (lu par l'export de l'organisation).
 pub async fn set_generated(
     conn: &mut PgConnection,
     cfg: &Config,
     project: Uuid,
+    environment: Uuid,
     enabled: bool,
 ) -> Result<Vec<String>> {
-    let production = production(conn, project).await?;
-    if enabled && target_ips(conn, cfg, Some(production)).await? == (None, None) {
-        return Err(no_ip(conn, Some(production)).await?);
+    environment_of(conn, project, environment).await?;
+    if enabled && target_ips(conn, cfg, Some(environment)).await? == (None, None) {
+        return Err(no_ip(conn, Some(environment)).await?);
     }
-    sqlx::query("UPDATE projects SET generated_domain = $2 WHERE id = $1")
-        .bind(project)
-        .bind(enabled)
-        .execute(&mut *conn)
-        .await?;
+    let name: String = sqlx::query_scalar(
+        "UPDATE environments SET generated_domain = $2 WHERE id = $1 RETURNING name",
+    )
+    .bind(environment)
+    .bind(enabled)
+    .fetch_one(&mut *conn)
+    .await?;
+    if name == PRODUCTION {
+        sqlx::query("UPDATE projects SET generated_domain = $2 WHERE id = $1")
+            .bind(project)
+            .bind(enabled)
+            .execute(&mut *conn)
+            .await?;
+    }
     if enabled {
-        for environment in environments_of(conn, project).await? {
-            ensure_generated(conn, cfg, environment, false).await?;
-        }
+        ensure_generated(conn, cfg, environment, false).await?;
         Ok(Vec::new())
     } else {
-        Ok(delete_generated(conn, project).await?)
+        Ok(delete_generated(conn, environment).await?)
     }
 }
 
@@ -1359,8 +1363,8 @@ pub fn move_pending(
 /// si la bascule n'est pas finie ([`move_pending`] : au moins une adresse de
 /// l'ancien, aucune etrangere), `Elsewhere` sinon (aucune adresse, ou une
 /// adresse ni a l'un ni a l'autre), `Unknown` si l'IP du nouveau serveur
-/// est inconnue, ou si celle de l'ancien l'est et que le DNS ne vise pas
-/// deja le nouveau.
+/// est inconnue, ou si celle de l'ancien l'est et que le DNS rend des
+/// adresses qui ne sont pas toutes au nouveau.
 pub fn move_dns(
     target: (Option<IpAddr>, Option<IpAddr>),
     old: (Option<IpAddr>, Option<IpAddr>),
@@ -1375,8 +1379,13 @@ pub fn move_dns(
     }
     // IP de l'ancien serveur inconnue : une adresse etrangere au nouveau peut
     // etre la sienne, on ne sait pas trancher entre `Old` et `Elsewhere`.
+    // Aucune adresse, en revanche, ne vise ni l'un ni l'autre (revue P12).
     if old == (None, None) {
-        return MoveDns::Unknown;
+        return if found.is_empty() {
+            MoveDns::Elsewhere
+        } else {
+            MoveDns::Unknown
+        };
     }
     if move_pending(target, old, found) {
         MoveDns::Old
@@ -1438,7 +1447,9 @@ mod tests {
             move_dns(new, (None, None), &[ip("198.51.100.9"), ip("203.0.113.20")]),
             MoveDns::Unknown
         );
-        assert_eq!(move_dns(new, (None, None), &[]), MoveDns::Unknown);
+        // Aucune adresse : ce ne peut pas etre l'ancien serveur, quelle que
+        // soit son IP (revue P12).
+        assert_eq!(move_dns(new, (None, None), &[]), MoveDns::Elsewhere);
         assert_eq!(
             move_dns(new, (None, None), &[ip("203.0.113.20")]),
             MoveDns::New

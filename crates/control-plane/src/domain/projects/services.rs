@@ -35,7 +35,8 @@ pub struct Facts {
     pub down: bool,
     /// Un deploiement de l'environnement est en file ou en cours.
     pub active: bool,
-    /// Le dernier deploiement termine de l'environnement a echoue.
+    /// Le dernier deploiement termine de l'environnement sur un serveur qui le
+    /// sert (`environments::on_serving_server`) a echoue.
     pub last_failed: bool,
 }
 
@@ -101,21 +102,25 @@ pub async fn list(
     if exists.is_none() {
         return Ok(None);
     }
-    // Requete fixe : `served` ne recoit qu'une expression du code.
+    // Requete fixe : `served` et `on_serving_server` ne recoivent que des
+    // expressions du code. Echec : dernier deploiement termine fait sur un
+    // serveur qui sert l'environnement (un echec sur un serveur quitte ne
+    // compte pas, revue P08).
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT s.id, s.name, e.name AS environment, s.internal_port, s.stopped_deployment, \
                 cur.id AS serving, cur.server_id, cur.number, cur.image, cur.container_running, \
                 s.run_as, s.read_only_rootfs, cur.runs_as_root, \
                 EXISTS (SELECT 1 FROM deployments a WHERE a.environment_id = e.id \
                         AND a.status IN ('queued', 'running')) AS active, \
-                COALESCE((SELECT l.status = 'failed' FROM deployments l WHERE l.environment_id = e.id \
-                          AND l.status IN ('success', 'failed') \
-                          ORDER BY l.finished_at DESC NULLS LAST, l.number DESC LIMIT 1), false) AS last_failed \
+                COALESCE((SELECT f.status = 'failed' FROM deployments f WHERE f.environment_id = e.id \
+                          AND f.status IN ('success', 'failed') AND {on_server} \
+                          ORDER BY f.finished_at DESC NULLS LAST, f.number DESC LIMIT 1), false) AS last_failed \
          FROM services s JOIN environments e ON e.id = s.environment_id \
          LEFT JOIN LATERAL (SELECT c.id, c.server_id, c.number, c.image, c.container_running, c.runs_as_root FROM deployments c \
-              WHERE c.id = {}) cur ON true \
+              WHERE c.id = {served}) cur ON true \
          WHERE e.project_id = $1 ORDER BY e.created_at, e.name, s.name",
-        environments::served("e.id")
+        served = environments::served("e.id"),
+        on_server = environments::on_serving_server("f", "e"),
     )))
     .bind(project)
     .fetch_all(&mut *conn)

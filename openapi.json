@@ -1300,6 +1300,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "environment",
+            "in": "query",
+            "description": "Nom de l'environnement dont le domaine genere est active ou coupe, lui seul (defaut : production)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -1314,7 +1323,7 @@
         },
         "responses": {
           "200": {
-            "description": "Domaines du projet",
+            "description": "Domaines de l'environnement",
             "content": {
               "application/json": {
                 "schema": {
@@ -1327,10 +1336,10 @@
             "description": "Role insuffisant (developer et plus)"
           },
           "404": {
-            "description": "Projet introuvable"
+            "description": "`not_found` (projet introuvable) ou `environment_not_found`"
           },
           "409": {
-            "description": "Activation : production sans aucun serveur (no_server), ou IP publique de son serveur distant inconnue (no_node_ip)"
+            "description": "Activation : environnement sans aucun serveur (no_server), ou IP publique de son serveur distant inconnue (no_node_ip)"
           },
           "422": {
             "description": "IP publique du noeud inconnue"
@@ -3638,7 +3647,7 @@
             "description": "Role insuffisant, ou jeton CSRF absent ou invalide"
           },
           "404": {
-            "description": "Projet introuvable"
+            "description": "`not_found` (projet introuvable) ou `environment_not_found` (environnement inconnu dans ce projet ; controle fait avant le mot de passe)"
           },
           "409": {
             "description": "`too_many_hooks` : 20 deploy hooks au plus par projet"
@@ -4156,7 +4165,7 @@
         "tags": [
           "projects"
         ],
-        "summary": "Etat d'un deplacement en cours (viewer et plus) : dernier deploiement\nsur le nouveau serveur et, pour chaque domaine, ou vise son DNS (ancien\nou nouveau serveur), resolu au moment de la requete.",
+        "summary": "Etat d'un deplacement en cours (viewer et plus) : dernier deploiement\nsur le nouveau serveur et, pour chaque domaine, ou vise son DNS (ancien\nou nouveau serveur), resolu au moment de la requete ou repris d'une\nresolution de moins de 10 s. Au-dela des plafonds de resolution (par\nrequete et pour tout le serveur), un domaine est rendu `unknown`.",
         "operationId": "environment_move_status",
         "parameters": [
           {
@@ -5471,7 +5480,7 @@
             "description": "Pas proprietaire, ou jeton CSRF absent ou invalide"
           },
           "409": {
-            "description": "`link_not_reachable` (lien agent en boucle locale), `public_ip_unknown` (IP publique inconnue ou inutilisable : boucle locale, non specifiee, diffusion, multicast, lien-local), `public_ip_not_ipv4` (IP publique IPv6 : l'acces direct du panneau n'ecoute qu'en IPv4), `link_family_mismatch` (le lien n'ecoute pas en IPv4), `too_many_pending` (10 jetons en attente au plus), `name_taken` (nom deja pris), `second_factor_unavailable`"
+            "description": "`link_not_reachable` (lien agent en boucle locale), `public_ip_unknown` (IP publique inconnue ou inutilisable : boucle locale, non specifiee, diffusion, multicast, lien-local), `public_ip_not_ipv4` (IP publique IPv6 : l'acces direct du panneau n'ecoute qu'en IPv4), `link_family_mismatch` (le lien n'ecoute pas en IPv4), `too_many_pending` (10 jetons en attente au plus), `name_taken` (nom deja pris), `ops_signer_unavailable` (cle de signature des ordres indisponible : aucun serveur ne peut etre ajoute ; controle fait avant le mot de passe), `second_factor_unavailable`"
           },
           "422": {
             "description": "Nom ou mot de passe invalide, ou nom reserve"
@@ -8248,7 +8257,7 @@
         "tags": [
           "projects"
         ],
-        "summary": "Declenche un deploiement de la production. Route publique : le secret\npasse dans l'en-tete `X-Ciphera-Hook-Token` (ou `?token=dh_…`, deconseille). Hook\ninconnu, expire et secret faux repondent le meme 404 (comparaison a temps\nconstant). Limite : 5 echecs par (IP, hook) et 50 par IP en 15 min.",
+        "summary": "Declenche un deploiement de l'environnement du hook (fixe a sa creation,\njamais choisi par l'URL). Route publique : le secret\npasse dans l'en-tete `X-Ciphera-Hook-Token` (ou `?token=dh_…`, deconseille). Hook\ninconnu, expire et secret faux repondent le meme 404 (comparaison a temps\nconstant). Limite : 5 echecs par (IP, hook) et 50 par IP en 15 min.",
         "operationId": "trigger_deploy_hook",
         "parameters": [
           {
@@ -8297,7 +8306,7 @@
             "description": "Hook inconnu, expire ou secret invalide"
           },
           "409": {
-            "description": "`server_revoked` : serveur de la production revoque ; `no_server` : aucun serveur attribue a la production (un serveur seulement hors ligne garde la mise en file)"
+            "description": "`server_revoked` : serveur de l'environnement du hook revoque ; `no_server` : aucun serveur attribue a cet environnement (un serveur seulement hors ligne garde la mise en file)"
           },
           "429": {
             "description": "Trop de tentatives (`Retry-After`), ou `too_many_queued` : 10 deploiements deja en file"
@@ -9623,7 +9632,8 @@
           "id",
           "name",
           "path",
-          "created_at"
+          "created_at",
+          "environment"
         ],
         "properties": {
           "created_at": {
@@ -9636,6 +9646,10 @@
               "null"
             ],
             "description": "Nom de l'auteur."
+          },
+          "environment": {
+            "type": "string",
+            "description": "Nom de l'environnement deploye par le hook, fixe a sa creation\n(`production` pour les hooks crees avant les environnements)."
           },
           "expires_at": {
             "type": [
@@ -10799,7 +10813,7 @@
           },
           "status": {
             "type": "string",
-            "description": "`queued` (nouveau deploiement) ou `already_queued` (un deploiement de\nla production attend deja de demarrer : il prendra le dernier commit)."
+            "description": "`queued` (nouveau deploiement) ou `already_queued` (un deploiement de\nl'environnement du hook attend deja de demarrer : il prendra le\ndernier commit)."
           }
         }
       },
@@ -11420,6 +11434,13 @@
             "format": "password",
             "description": "Code du second facteur (application d'authentification ou code de\nsecours) : exige si le compte en a un.",
             "maxLength": 64
+          },
+          "environment": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Nom de l'environnement que le hook deploie (absent : `production`).\nFixe a la creation : l'URL du hook ne le choisit jamais."
           },
           "expires_at": {
             "type": [
@@ -12306,7 +12327,7 @@
           },
           "generated_domain": {
             "type": "boolean",
-            "description": "Domaine genere active pour ce projet."
+            "description": "Domaine genere active pour cet environnement."
           },
           "node_ip": {
             "type": [
@@ -14433,14 +14454,14 @@
       },
       "UpdateProjectDomains": {
         "type": "object",
-        "description": "Corps de `PATCH /api/domains?project=` : reglages du projet.",
+        "description": "Corps de `PATCH /api/domains?project=&environment=` : reglages de\nl'environnement.",
         "required": [
           "generated_domain"
         ],
         "properties": {
           "generated_domain": {
             "type": "boolean",
-            "description": "Active ou desactive le domaine genere."
+            "description": "Active ou desactive le domaine genere de l'environnement."
           }
         },
         "additionalProperties": false

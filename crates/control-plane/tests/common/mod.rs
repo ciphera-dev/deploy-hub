@@ -214,6 +214,7 @@ pub async fn state() -> (AppState, TestDb) {
             logs: control_plane::domain::logs::hub::LogHub::new(agents.clone(), redaction),
             agents,
             dns: Arc::new(PublicDns),
+            move_dns: Arc::default(),
             panel: control_plane::domain::domains::panel::PanelSwitch::default(),
             ip_allowlist: Default::default(),
             access: Default::default(),

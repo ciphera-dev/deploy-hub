@@ -931,6 +931,14 @@ fn suggested_public_ip_ignores_private_and_cgnat() {
         "::",
         "ff02::1",
         "::ffff:10.0.0.1",
+        // Bancs d'essai 2001:2::/48, ORCHID 2001:10::/28 et ORCHIDv2
+        // 2001:20::/28 : jamais l'adresse d'un hote joignable.
+        "2001:2::1",
+        "2001:2:0:ffff::1",
+        "2001:10::1",
+        "2001:1f:ffff::1",
+        "2001:20::1",
+        "2001:2f:ffff::1",
     ] {
         let ip: IpAddr = private.parse().unwrap();
         assert_eq!(servers::suggested_public_ip(ip), None, "{private}");
@@ -939,6 +947,11 @@ fn suggested_public_ip_ignores_private_and_cgnat() {
     assert_eq!(servers::suggested_public_ip(public), Some(public));
     let v6: IpAddr = "2a01:4f8::1".parse().unwrap();
     assert_eq!(servers::suggested_public_ip(v6), Some(v6));
+    // Voisines des plages refusees, et documentation (choix P08) : admises.
+    for public in ["2001:2:1::1", "2001:30::1", "2001:4860::1", "2001:db8::1"] {
+        let ip: IpAddr = public.parse().unwrap();
+        assert_eq!(servers::suggested_public_ip(ip), Some(ip), "{public}");
+    }
     // IPv4 vue en `::ffff:a.b.c.d` (ecoute sur `::`) : forme canonique.
     let mapped: IpAddr = "::ffff:203.0.113.7".parse().unwrap();
     assert_eq!(servers::suggested_public_ip(mapped), Some(public));

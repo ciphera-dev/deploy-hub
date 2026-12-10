@@ -376,9 +376,11 @@ pub async fn create_with(
     sqlx::query("SAVEPOINT environment_insert")
         .execute(&mut *conn)
         .await?;
+    // Domaine genere : reglage de la source, comme les autres.
     let inserted = sqlx::query(
-        "INSERT INTO environments (id, project_id, name, server_id, branch, created_by) \
-         VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO environments (id, project_id, name, server_id, branch, created_by, \
+                                   generated_domain) \
+         SELECT $1, $2, $3, $4, $5, $6, s.generated_domain FROM environments s WHERE s.id = $7",
     )
     .bind(id)
     .bind(project)
@@ -386,6 +388,7 @@ pub async fn create_with(
     .bind(new.server)
     .bind(branch)
     .bind(new.actor)
+    .bind(source)
     .execute(&mut *conn)
     .await;
     if let Err(e) = inserted {
@@ -652,15 +655,27 @@ pub const SUCCEEDED_ON_TARGET: &str = "EXISTS (SELECT 1 FROM deployments x \
 /// Alias internes prefixes `sv_` : l'expression peut viser les alias de la
 /// requete englobante (`d`, `e`, `s`…) sans etre masquee.
 pub fn served(environment: &str) -> String {
-    let current = SERVER_OR_LOCAL.replace("e.server_id", "sv_e.server_id");
+    let on_server = on_serving_server("sv_d", "sv_e");
     format!(
         "(SELECT sv_d.id FROM deployments sv_d \
           JOIN environments sv_e ON sv_e.id = sv_d.environment_id \
           WHERE sv_d.environment_id = {environment} AND sv_d.status = 'success' \
-            AND sv_d.cleaned_at IS NULL \
-            AND (sv_d.server_id IS NULL OR sv_d.server_id = sv_e.moving_from \
-                 OR sv_d.server_id = {current}) \
+            AND sv_d.cleaned_at IS NULL AND {on_server} \
           ORDER BY sv_d.finished_at DESC, sv_d.number DESC LIMIT 1)"
+    )
+}
+
+/// Condition SQL : le deploiement d'alias `deployment` a ete fait sur un
+/// serveur qui sert l'environnement d'alias `environment` (son serveur
+/// courant, [`SERVER_OR_LOCAL`], ou pendant un deplacement le serveur
+/// quitte ; sans serveur : enregistre avant la v0.2, compte pour le serveur
+/// courant). Meme regle que [`served`]. Alias fixes du code, jamais une
+/// donnee.
+pub fn on_serving_server(deployment: &str, environment: &str) -> String {
+    let current = SERVER_OR_LOCAL.replace("e.server_id", &format!("{environment}.server_id"));
+    format!(
+        "({deployment}.server_id IS NULL OR {deployment}.server_id = {environment}.moving_from \
+          OR {deployment}.server_id = {current})"
     )
 }
 
@@ -1055,7 +1070,9 @@ pub async fn start_move(
 /// Termine le deplacement, une fois un deploiement reussi sur le nouveau
 /// serveur ([`EnvError::MoveNotReady`] sinon ; [`EnvError::NotMoving`]
 /// hors deplacement) : l'ancien serveur ne sert plus, le domaine genere est
-/// recree avec l'IP du nouveau, et l'environnement est retire de l'ancien
+/// recree avec l'IP du nouveau (certificat demande tout de suite : geste
+/// d'administrateur confirme, decision P13a), et l'environnement est retire
+/// de l'ancien
 /// (`RemoveEnvironment`, volumes seulement avec `purge_volumes` ; sinon ils
 /// restent, signales). Audit `environment.move.finish`.
 pub async fn finish_move(
@@ -1074,7 +1091,8 @@ pub async fn finish_move(
         .bind(environment)
         .execute(&mut *tx)
         .await?;
-    let removed_hosts = domains::regenerate_environment(&mut tx, &state.cfg, environment).await?;
+    let removed_hosts =
+        domains::regenerate_environment(&mut tx, &state.cfg, environment, true).await?;
     queue_removal(&mut tx, environment, old, purge_volumes, Reason::Moved).await?;
     let hosts = hosts_of(&mut tx, environment).await?;
     audit_env(
@@ -1221,7 +1239,21 @@ pub async fn delete(
 /// et pas encore nettoyes (precision P05 : seulement ceux-la, les plus
 /// recents d'abord, [`proto::MAX_REMOVE_DEPLOYMENTS`] au plus), figes ici :
 /// un environnement supprime perd ses deploiements en cascade. Une demande
-/// repetee fusionne avec la precedente (purge si l'une la demande).
+/// repetee fusionne avec la precedente (purge si l'une la demande) ; la
+/// liste fusionnee garde d'abord la nouvelle (les plus recents), puis
+/// l'ancienne, sans doublon ni deploiement nettoye entre-temps, dans cet
+/// ordre jusqu'au plafond (revue P08, m5).
+///
+/// Une ligne n'est fusionnee qu'une fois avant son accuse, d'ou un simple
+/// drapeau `merged` plutot qu'un compteur de generation (revue P08) : une
+/// demande de retrait sur un serveur ne nait que d'un depart (fin de
+/// deplacement pour l'ancien serveur, annulation pour le nouveau) ou de la
+/// suppression ; revenir sur ce serveur est refuse tant que le retrait
+/// attend son accuse ([`EnvError::RemovalPending`]), donc aucun second
+/// depart n'y est possible, et la suppression est le dernier geste sur
+/// l'environnement. La seule fusion possible est donc un depart suivi de la
+/// suppression. Si un nouveau geste rendait deux fusions possibles, passer
+/// `merged` a un compteur.
 ///
 /// Sans purge, si l'environnement a tourne sur ce serveur, ses volumes y
 /// restent : ligne `environment_leftovers` (re)ouverte (`purged_at` remis
@@ -1262,9 +1294,12 @@ async fn queue_removal(
              reason = EXCLUDED.reason, \
              environment_name = EXCLUDED.environment_name, \
              requested_at = now(), \
-             deployments = ARRAY(SELECT DISTINCT u.d \
-                 FROM unnest(EXCLUDED.deployments || environment_removals.deployments) AS u(d) \
-                 LIMIT $6)",
+             deployments = ARRAY(SELECT u.d \
+                 FROM unnest(EXCLUDED.deployments || environment_removals.deployments) \
+                      WITH ORDINALITY AS u(d, n) \
+                 WHERE NOT EXISTS (SELECT 1 FROM deployments c \
+                                   WHERE c.id = u.d AND c.cleaned_at IS NOT NULL) \
+                 GROUP BY u.d ORDER BY min(u.n) LIMIT $6)",
     )
     .bind(environment)
     .bind(server)
@@ -1317,6 +1352,19 @@ struct Removal {
     reason: String,
 }
 
+/// Colonnes d'une [`Removal`] (table `environment_removals` d'alias `r`).
+/// Les deploiements nettoyes depuis la demande (retires entre-temps, par
+/// exemple par la retention) sortent de la liste envoyee, dans l'ordre de
+/// la ligne (revue P08, m5) ; ceux qui n'existent plus en base (environnement
+/// supprime, deploiements partis en cascade) y restent : leurs conteneurs
+/// sont peut-etre encore sur le serveur.
+const REMOVAL_COLUMNS: &str = "r.environment_id, r.project_id, r.purge_volumes, \
+     ARRAY(SELECT u.d FROM unnest(r.deployments) WITH ORDINALITY AS u(d, n) \
+           WHERE NOT EXISTS (SELECT 1 FROM deployments c \
+                             WHERE c.id = u.d AND c.cleaned_at IS NOT NULL) \
+           ORDER BY u.n) AS deployments, \
+     r.environment_name, r.reason";
+
 /// Envoie a `server` les retraits d'environnement qu'il n'a pas encore
 /// confirmes (apres un geste, et a chaque reconnexion par `reconcile`).
 /// Agent v8 : `RemoveEnvironment`, la ligne attend l'accuse ([`removed`]).
@@ -1326,10 +1374,11 @@ struct Removal {
 /// signales (`environment_leftovers`), meme si la purge etait demandee.
 /// Agent absent ou file pleine : renvoye a la reconnexion.
 pub async fn send_removals(state: &AppState, server: Uuid) -> sqlx::Result<()> {
-    let rows: Vec<Removal> = sqlx::query_as(
-        "SELECT environment_id, project_id, purge_volumes, deployments, environment_name, reason \
-         FROM environment_removals WHERE server_id = $1 ORDER BY requested_at, environment_id",
-    )
+    // Requete fixe : `REMOVAL_COLUMNS` est une constante du code.
+    let rows: Vec<Removal> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {REMOVAL_COLUMNS} FROM environment_removals r \
+         WHERE r.server_id = $1 ORDER BY r.requested_at, r.environment_id"
+    )))
     .bind(server)
     .fetch_all(&state.db)
     .await?;
@@ -1338,10 +1387,10 @@ pub async fn send_removals(state: &AppState, server: Uuid) -> sqlx::Result<()> {
 
 /// Renvoie a `server` le retrait de `environment` seul (voir [`removed`]).
 async fn send_removal(state: &AppState, server: Uuid, environment: Uuid) -> sqlx::Result<()> {
-    let rows: Vec<Removal> = sqlx::query_as(
-        "SELECT environment_id, project_id, purge_volumes, deployments, environment_name, reason \
-         FROM environment_removals WHERE server_id = $1 AND environment_id = $2",
-    )
+    let rows: Vec<Removal> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {REMOVAL_COLUMNS} FROM environment_removals r \
+         WHERE r.server_id = $1 AND r.environment_id = $2"
+    )))
     .bind(server)
     .bind(environment)
     .fetch_all(&state.db)

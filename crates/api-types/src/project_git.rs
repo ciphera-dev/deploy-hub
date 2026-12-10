@@ -61,6 +61,9 @@ pub struct DeployHook {
     /// RFC 3339 ; au-dela, le hook est refuse comme un secret faux. Absent :
     /// le hook n'expire pas (hooks crees avant l'expiration).
     pub expires_at: Option<String>,
+    /// Nom de l'environnement deploye par le hook, fixe a sa creation
+    /// (`production` pour les hooks crees avant les environnements).
+    pub environment: String,
 }
 
 /// Corps de `POST /api/projects/{id}/deploy-hooks`.
@@ -81,6 +84,10 @@ pub struct NewDeployHook {
     /// la creation.
     #[serde(default)]
     pub expires_at: Option<String>,
+    /// Nom de l'environnement que le hook deploie (absent : `production`).
+    /// Fixe a la creation : l'URL du hook ne le choisit jamais.
+    #[serde(default)]
+    pub environment: Option<String>,
 }
 
 impl fmt::Debug for NewDeployHook {
@@ -90,6 +97,7 @@ impl fmt::Debug for NewDeployHook {
             .field("password", &"<masque>")
             .field("code", &self.code.as_ref().map(|_| "<masque>"))
             .field("expires_at", &self.expires_at)
+            .field("environment", &self.environment)
             .finish()
     }
 }
@@ -140,7 +148,8 @@ pub struct CreatedDeployHook {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct HookTriggered {
     /// `queued` (nouveau deploiement) ou `already_queued` (un deploiement de
-    /// la production attend deja de demarrer : il prendra le dernier commit).
+    /// l'environnement du hook attend deja de demarrer : il prendra le
+    /// dernier commit).
     pub status: String,
     pub deployment_id: String,
 }
@@ -217,7 +226,7 @@ pub fn list_deploy_hooks() {}
     responses(
         (status = 201, description = "Deploy hook cree", body = CreatedDeployHook),
         (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
-        (status = 404, description = "Projet introuvable"),
+        (status = 404, description = "`not_found` (projet introuvable) ou `environment_not_found` (environnement inconnu dans ce projet ; controle fait avant le mot de passe)"),
         (status = 401, description = "`invalid_credentials` (mot de passe incorrect), `second_factor_required` (code du second facteur absent) ou `invalid_code`"),
         (status = 409, description = "`too_many_hooks` : 20 deploy hooks au plus par projet"),
         (status = 422, description = "Nom, mot de passe ou date d'expiration invalide"),
@@ -269,7 +278,8 @@ pub fn update_deploy_hook() {}
 #[allow(dead_code)]
 pub fn delete_deploy_hook() {}
 
-/// Declenche un deploiement de la production. Route publique : le secret
+/// Declenche un deploiement de l'environnement du hook (fixe a sa creation,
+/// jamais choisi par l'URL). Route publique : le secret
 /// passe dans l'en-tete `X-Ciphera-Hook-Token` (ou `?token=dh_…`, deconseille). Hook
 /// inconnu, expire et secret faux repondent le meme 404 (comparaison a temps
 /// constant). Limite : 5 echecs par (IP, hook) et 50 par IP en 15 min.
@@ -285,7 +295,7 @@ pub fn delete_deploy_hook() {}
     responses(
         (status = 202, description = "Deploiement mis en file", body = HookTriggered),
         (status = 404, description = "Hook inconnu, expire ou secret invalide"),
-        (status = 409, description = "`server_revoked` : serveur de la production revoque ; `no_server` : aucun serveur attribue a la production (un serveur seulement hors ligne garde la mise en file)"),
+        (status = 409, description = "`server_revoked` : serveur de l'environnement du hook revoque ; `no_server` : aucun serveur attribue a cet environnement (un serveur seulement hors ligne garde la mise en file)"),
         (status = 429, description = "Trop de tentatives (`Retry-After`), ou `too_many_queued` : 10 deploiements deja en file"),
     )
 )]

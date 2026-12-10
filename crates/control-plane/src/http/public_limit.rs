@@ -268,15 +268,14 @@ impl PublicLimits {
         self.tables().enroll_failures.record(Instant::now());
     }
 
-    /// Enrolement impossible (503, lien agent ferme ou mal configure) :
-    /// compte comme un echec dans le budget de l'instance ; `Some(n)` au
-    /// plus une fois par fenetre, a journaliser (n refus depuis la ligne
-    /// precedente).
+    /// Enrolement impossible (503, lien agent ferme ou mal configure, cle
+    /// des ordres absente) : panne de l'instance, pas un essai d'un
+    /// attaquant, donc hors du budget d'echecs (revue P10 ; un 503 sur lien
+    /// ferme suppose un jeton valide, et la limite par adresse borne deja les
+    /// rafales). `Some(n)` au plus une fois par fenetre, a journaliser (n
+    /// refus depuis la ligne precedente).
     pub fn enroll_unavailable(&self) -> Option<u32> {
-        let now = Instant::now();
-        let mut tables = self.tables();
-        tables.enroll_failures.record(now);
-        tables.enroll_unavailable.hit(now)
+        self.tables().enroll_unavailable.hit(Instant::now())
     }
 
     /// Appel d'une route de detection GitHub par le compte `user`, compte
@@ -436,7 +435,7 @@ mod tests {
     /// 503 : une ligne au premier, puis au plus une par fenetre avec le
     /// nombre de refus depuis la precedente ; chacun compte dans le budget.
     #[test]
-    fn enroll_unavailable_is_counted_and_logged_once_per_window() {
+    fn enroll_unavailable_is_logged_once_per_window_and_not_counted() {
         let mut log = LogOnce::default();
         let now = Instant::now();
         assert_eq!(log.hit(now), Some(1));
@@ -450,11 +449,13 @@ mod tests {
         );
         assert_eq!(log.hit(now + WINDOW), None);
 
+        // Un 503 est une panne de l'instance, pas un essai d'attaquant : il
+        // n'entame pas le budget d'echecs (revue P10).
         let limits = PublicLimits::default();
         for _ in 0..ENROLL_GLOBAL {
             let _ = limits.enroll_unavailable();
         }
-        assert!(limits.enroll_budget().is_err(), "503 comptes");
+        assert!(limits.enroll_budget().is_ok(), "503 non comptes");
     }
 
     /// IPv6 /64 numero `i` (un /48 en contient 65 536).

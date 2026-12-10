@@ -75,6 +75,7 @@ struct Row {
     created_at: String,
     last_used_at: Option<String>,
     expires_at: Option<String>,
+    environment: String,
 }
 
 impl From<Row> for DeployHook {
@@ -87,17 +88,24 @@ impl From<Row> for DeployHook {
             created_at: r.created_at,
             last_used_at: r.last_used_at,
             expires_at: r.expires_at,
+            environment: r.environment,
         }
     }
 }
+
+/// Environnement d'un hook (alias `e`, jointure externe) : un hook sans
+/// environnement (d'avant la migration 0053) vise la production.
+const ENVIRONMENT: &str = "COALESCE(e.name, 'production')";
 
 fn select() -> String {
     format!(
         "SELECT h.id, h.name, u.name AS created_by, \
                 to_char(h.created_at AT TIME ZONE 'UTC', {TS}) AS created_at, \
                 to_char(h.last_used_at AT TIME ZONE 'UTC', {TS}) AS last_used_at, \
-                to_char(h.expires_at AT TIME ZONE 'UTC', {TS}) AS expires_at \
-         FROM deploy_hooks h LEFT JOIN users u ON u.id = h.created_by"
+                to_char(h.expires_at AT TIME ZONE 'UTC', {TS}) AS expires_at, \
+                {ENVIRONMENT} AS environment \
+         FROM deploy_hooks h LEFT JOIN users u ON u.id = h.created_by \
+         LEFT JOIN environments e ON e.id = h.environment_id"
     )
 }
 
@@ -129,9 +137,12 @@ pub async fn count(conn: &mut PgConnection, project: Uuid) -> sqlx::Result<i64> 
         .await
 }
 
+/// Nouveau hook du projet, qui deploiera `environment` (un environnement de
+/// ce projet : la cle etrangere `deploy_hooks_environment_fk` le garantit).
 pub async fn insert(
     conn: &mut PgConnection,
     project: Uuid,
+    environment: Uuid,
     name: &str,
     token: &str,
     created_by: Uuid,
@@ -139,11 +150,14 @@ pub async fn insert(
 ) -> sqlx::Result<Uuid> {
     let id = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO deploy_hooks (id, project_id, name, token_hash, created_by, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, COALESCE($6::timestamptz, now() + make_interval(days => $7)))",
+        "INSERT INTO deploy_hooks (id, project_id, environment_id, name, token_hash, created_by, \
+                                   expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, \
+                 COALESCE($7::timestamptz, now() + make_interval(days => $8)))",
     )
     .bind(id)
     .bind(project)
+    .bind(environment)
     .bind(name)
     .bind(hash_token(token))
     .bind(created_by)
@@ -279,14 +293,28 @@ pub async fn delete(conn: &mut PgConnection, project: Uuid, id: Uuid) -> sqlx::R
     )
 }
 
-/// Projet et empreinte du hook `id`. Un hook expire garde sa ligne mais n'a
-/// plus d'empreinte valable : `verify` le traite comme un secret faux.
-pub async fn lookup(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<Option<(Uuid, Vec<u8>)>> {
-    sqlx::query_as(
-        "SELECT project_id, CASE WHEN expires_at IS NOT NULL AND expires_at <= now() \
-                THEN ''::bytea ELSE token_hash END \
-         FROM deploy_hooks WHERE id = $1",
-    )
+/// Hook retrouve par son identifiant (route publique).
+#[derive(Debug, sqlx::FromRow)]
+pub struct Found {
+    pub project: Uuid,
+    /// Nom de l'environnement deploye, fixe a la creation du hook.
+    pub environment: String,
+    /// Empreinte du secret ; vide si le hook a expire.
+    pub token_hash: Vec<u8>,
+}
+
+/// Projet, environnement et empreinte du hook `id`. Un hook expire garde sa
+/// ligne mais n'a plus d'empreinte valable : `verify` le traite comme un
+/// secret faux.
+pub async fn lookup(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<Option<Found>> {
+    // Requete fixe : `ENVIRONMENT` est une constante du code.
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT h.project_id AS project, {ENVIRONMENT} AS environment, \
+                CASE WHEN h.expires_at IS NOT NULL AND h.expires_at <= now() \
+                THEN ''::bytea ELSE h.token_hash END AS token_hash \
+         FROM deploy_hooks h LEFT JOIN environments e ON e.id = h.environment_id \
+         WHERE h.id = $1"
+    )))
     .bind(id)
     .fetch_optional(conn)
     .await

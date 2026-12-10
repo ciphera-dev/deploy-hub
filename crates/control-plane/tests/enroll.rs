@@ -1116,9 +1116,9 @@ impl Write for Sink {
 
 /// Lien agent en boucle locale (installation mono-serveur) : un jeton bidon
 /// est refuse (403, compte) sans jamais voir le 503 ; un jeton valide recoit
-/// 503, compte lui aussi, si bien qu'une rafale venue de nombreuses adresses
-/// epuise le budget (429 pour les bidons) ; une seule ligne `error` par
-/// minute, sans jeton ni adresse.
+/// 503, qui n'entame pas le budget d'echecs (panne de l'instance, revue
+/// P10) ; seuls les jetons bidons l'epuisent (429 ensuite) ; une seule
+/// ligne `error` par minute, sans jeton ni adresse.
 #[tokio::test]
 async fn loopback_link_keeps_bogus_tokens_bounded_and_logs_once() {
     use control_plane::http::public_limit::ENROLL_GLOBAL;
@@ -1137,8 +1137,17 @@ async fn loopback_link_keeps_bogus_tokens_bounded_and_logs_once() {
         let r = inst.post_from(&peer, &t.token, &csr).await;
         assert_eq!(r.status, 503, "jeton valide, lien ferme : {}", r.raw);
     }
+    // Les 503 ne comptent pas : un jeton bidon est encore examine.
     let r = inst.post_from("192.0.2.200:1000", "cj_y", &csr).await;
-    assert_eq!(r.status, 429, "503 comptes dans le budget : {}", r.raw);
+    assert_eq!(r.status, 403, "503 hors du budget : {}", r.raw);
+    // Les refus, eux, l'epuisent.
+    for i in 2..ENROLL_GLOBAL {
+        let peer = format!("198.51.102.{}:1000", i);
+        let r = inst.post_from(&peer, "cj_z", &csr).await;
+        assert_eq!(r.status, 403, "jeton bidon : {}", r.raw);
+    }
+    let r = inst.post_from("192.0.2.201:1000", "cj_w", &csr).await;
+    assert_eq!(r.status, 429, "budget epuise par les refus : {}", r.raw);
     let r = inst.post_from("192.0.2.50:1000", &t.token, &csr).await;
     assert_eq!(r.status, 503, "jeton valide, budget epuise : {}", r.raw);
 
