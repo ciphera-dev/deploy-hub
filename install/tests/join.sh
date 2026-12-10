@@ -243,6 +243,9 @@ no_trace_of() { # <chaine> <journal d'install.sh>
 absent_from_ps_while() { # <pid> <motifs>
 	local seen=0
 	while kill -0 "$1" 2>/dev/null; do
+		# pgrep -f mettrait le motif dans son argv, que ps verrait : grep -f lit
+		# les motifs dans un fichier.
+		# shellcheck disable=SC2009
 		if ps -eo args= | grep -qF -f "$2"; then
 			seen=1
 		fi
