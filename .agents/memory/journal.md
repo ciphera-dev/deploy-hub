@@ -790,3 +790,9 @@ Chaque entrée indique l'agent qui l'a écrite.
   - **Revue :** I1 puis I2 (ordres et lectures visaient le serveur abandonné après une annulation) corrigés par `environments::served()`.
   - **Orchestrateur :** lettre 0.11.26 sur main (3d5bf39, RUSTSEC-2026-0665 à 0669) ; branche rebasée.
   - **Suivis :** reportés dans le plan (tâches 12 et 13).
+
+- 2026-12-10 (claude) — Tranche 2 : P09 intégrée (fec6c46, PR #28, CI 27/27, revue approuvée au premier tour).
+  - **Proxy :** `CIPHERA_PROXY_PANEL_REDIRECT` (`on` par défaut, `off`, toute autre valeur refusée au démarrage) ; avec `off`, un hôte IP reçoit le 404 sobre sans `Location`.
+  - **Nœud :** drop-in `ciphera-proxy.service.d/10-node.conf` (root 0644) posé par `install.sh` et l'updater (exigé dans l'archive d'un nœud, remis au retour arrière), retiré par `uninstall.sh`.
+  - **Tests :** les tests du proxy ne compilent que sous Unix ; vérifiés par la CI Linux (PR brouillon), `join.sh` dans `install-docker`.
+  - **Suivis :** reportés dans le plan (tâche 13).
