@@ -910,6 +910,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         agents,
         github,
         dns: Arc::new(control_plane::domain::domains::SystemResolver),
+        move_dns: Arc::default(),
         panel: PanelSwitch::load(&db).await?,
         ip_allowlist: Default::default(),
         access: Default::default(),

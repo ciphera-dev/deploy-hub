@@ -386,7 +386,7 @@ pub struct JoinTokenStatus {
         (status = 201, description = "Jeton cree", body = CreatedJoinToken),
         (status = 401, description = "`invalid_credentials` (mot de passe incorrect), `second_factor_required` (code du second facteur absent) ou `invalid_code`"),
         (status = 403, description = "Pas proprietaire, ou jeton CSRF absent ou invalide"),
-        (status = 409, description = "`link_not_reachable` (lien agent en boucle locale), `public_ip_unknown` (IP publique inconnue ou inutilisable : boucle locale, non specifiee, diffusion, multicast, lien-local), `public_ip_not_ipv4` (IP publique IPv6 : l'acces direct du panneau n'ecoute qu'en IPv4), `link_family_mismatch` (le lien n'ecoute pas en IPv4), `too_many_pending` (10 jetons en attente au plus), `name_taken` (nom deja pris), `second_factor_unavailable`"),
+        (status = 409, description = "`link_not_reachable` (lien agent en boucle locale), `public_ip_unknown` (IP publique inconnue ou inutilisable : boucle locale, non specifiee, diffusion, multicast, lien-local), `public_ip_not_ipv4` (IP publique IPv6 : l'acces direct du panneau n'ecoute qu'en IPv4), `link_family_mismatch` (le lien n'ecoute pas en IPv4), `too_many_pending` (10 jetons en attente au plus), `name_taken` (nom deja pris), `ops_signer_unavailable` (cle de signature des ordres indisponible : aucun serveur ne peut etre ajoute ; controle fait avant le mot de passe), `second_factor_unavailable`"),
         (status = 422, description = "Nom ou mot de passe invalide, ou nom reserve"),
         (status = 429, description = "Trop de tentatives de mot de passe"),
     )

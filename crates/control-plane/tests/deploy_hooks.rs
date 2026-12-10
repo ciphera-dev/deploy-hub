@@ -1397,3 +1397,144 @@ async fn hook_to_revoked_server_is_refused_offline_is_queued() {
     assert_eq!(r.code(), "server_revoked");
     assert_eq!(count(&state, "SELECT count(*) FROM deployments").await, 1);
 }
+
+// --- Deploy hooks par environnement (v0.2, tranche 2, P13a) -----------------
+
+/// Environnement `staging` (branche `develop`) du projet, sur le serveur
+/// local ; renvoie son identifiant.
+async fn staging(state: &AppState, project: Uuid) -> Uuid {
+    let server = local_server(state).await;
+    let dev = login(state, "developer").await;
+    let r = send(
+        state,
+        &dev,
+        "POST",
+        &format!("/api/projects/{project}/environments"),
+        Some(json!({ "name": "staging", "server_id": server, "branch": "develop" })),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+    Uuid::parse_str(r.json()["environment"]["id"].as_str().unwrap()).unwrap()
+}
+
+async fn deployment_environment(state: &AppState, deployment: &Value) -> Uuid {
+    sqlx::query_scalar("SELECT environment_id FROM deployments WHERE id = $1::uuid")
+        .bind(deployment.as_str().unwrap())
+        .fetch_one(&state.db)
+        .await
+        .unwrap()
+}
+
+/// L'environnement d'un hook se choisit a sa creation (production par
+/// defaut) ; l'URL publique ne le choisit jamais.
+#[tokio::test]
+async fn hook_deploys_the_environment_chosen_at_creation() {
+    let (state, _pg) = common::state().await;
+    let (project, production) = git_project(&state, "web").await;
+    let staging = staging(&state, project).await;
+    let admin = login(&state, "admin").await;
+    let r = send(
+        &state,
+        &admin,
+        "POST",
+        &format!("/api/projects/{project}/deploy-hooks"),
+        Some(json!({ "name": "CI staging", "password": PASSWORD, "environment": "staging" })),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+    let created = r.json();
+    assert_eq!(created["hook"]["environment"], "staging", "{created}");
+    let audit: Value =
+        sqlx::query_scalar("SELECT detail FROM audit_events WHERE action = 'deploy_hook.create'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(audit["environment"], "staging", "{audit}");
+    assert_eq!(audit["environment_id"], staging.to_string(), "{audit}");
+
+    // Parametres d'environnement dans l'URL : ignores.
+    let path = format!(
+        "{}?token={}&env=production&environment=production",
+        created["url_path"].as_str().unwrap(),
+        created["token"].as_str().unwrap()
+    );
+    let r = trigger(&state, &path, "198.51.100.31:4000").await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    assert_eq!(
+        deployment_environment(&state, &r.json()["deployment_id"]).await,
+        staging
+    );
+    let branch: String = sqlx::query_scalar("SELECT branch FROM deployments WHERE id = $1::uuid")
+        .bind(r.json()["deployment_id"].as_str().unwrap())
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(branch, "develop");
+
+    // Sans environnement : la production.
+    let other = create_hook(&state, project).await;
+    assert_eq!(other["hook"]["environment"], "production");
+    let path = format!(
+        "{}?token={}",
+        other["url_path"].as_str().unwrap(),
+        other["token"].as_str().unwrap()
+    );
+    let r = trigger(&state, &path, "198.51.100.32:4000").await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    assert_eq!(
+        deployment_environment(&state, &r.json()["deployment_id"]).await,
+        production
+    );
+
+    // La liste dit l'environnement de chaque hook.
+    let r = send(
+        &state,
+        &admin,
+        "GET",
+        &format!("/api/projects/{project}/deploy-hooks"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let envs: Vec<String> = r
+        .json()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["environment"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(envs, ["staging", "production"]);
+}
+
+/// Environnement inconnu, ou d'un autre projet : 404 avant le mot de
+/// passe (aucun essai consomme), rien n'est cree.
+#[tokio::test]
+async fn hook_for_an_unknown_environment_is_refused() {
+    let (state, _pg) = common::state().await;
+    let (project, _) = git_project(&state, "web").await;
+    let (other, _) = git_project(&state, "api").await;
+    staging(&state, other).await;
+    let admin = login(&state, "admin").await;
+    for name in ["staging", "Pas valide", ""] {
+        let r = send(
+            &state,
+            &admin,
+            "POST",
+            &format!("/api/projects/{project}/deploy-hooks"),
+            Some(json!({ "name": "CI", "password": "faux", "environment": name })),
+        )
+        .await;
+        assert_eq!(r.status, 404, "{name} : {}", r.raw);
+        assert_eq!(r.code(), "environment_not_found", "{name}");
+    }
+    assert_eq!(count(&state, "SELECT count(*) FROM deploy_hooks").await, 0);
+    assert_eq!(
+        count(
+            &state,
+            "SELECT count(*) FROM audit_events WHERE action = 'deploy_hook.create.failure'"
+        )
+        .await,
+        0,
+        "mot de passe jamais verifie"
+    );
+}

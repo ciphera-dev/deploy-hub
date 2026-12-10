@@ -407,7 +407,9 @@ pub struct MoveStatus {
 
 /// Etat d'un deplacement en cours (viewer et plus) : dernier deploiement
 /// sur le nouveau serveur et, pour chaque domaine, ou vise son DNS (ancien
-/// ou nouveau serveur), resolu au moment de la requete.
+/// ou nouveau serveur), resolu au moment de la requete ou repris d'une
+/// resolution de moins de 10 s. Au-dela des plafonds de resolution (par
+/// requete et pour tout le serveur), un domaine est rendu `unknown`.
 #[utoipa::path(
     get,
     path = "/api/projects/{id}/environments/{env}/move",

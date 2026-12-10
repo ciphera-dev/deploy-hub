@@ -23,9 +23,15 @@
 //!    404, apres la meme comparaison a temps constant (`hooks::verify`) ;
 //! 4. secret valide : au plus `public_limit::HOOK_PER_HOOK` declenchements
 //!    par minute et par hook (429 au-dela) ;
-//! 5. sinon un deploiement `hook` de la production, par le meme chemin que
-//!    le redeploiement (`orchestrator::request`), sans doublon : un
-//!    deploiement deja en file est reutilise (`already_queued`).
+//! 5. sinon un deploiement `hook` de l'environnement du hook, par le meme
+//!    chemin que le redeploiement (`orchestrator::request`), sans doublon :
+//!    un deploiement deja en file est reutilise (`already_queued`).
+//!
+//! L'environnement d'un hook (`environment`, production par defaut) est
+//! choisi a sa creation, dans le projet du chemin seulement (404
+//! `environment_not_found` sinon, avant le step-up) ; l'URL publique ne le
+//! choisit jamais : le secret ne sert qu'a deployer cet environnement. Le
+//! hook disparait avec son environnement (cle etrangere en cascade).
 
 use api_types::project_git::{CreatedDeployHook, HookTriggered, NewDeployHook, UpdateDeployHook};
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -48,7 +54,6 @@ use crate::auth::{internal, rate_limit};
 use crate::authz::{Require, lvl, res};
 use crate::domain::deployments::orchestrator::{self, Guard, Origin, Requested};
 use crate::domain::projects::hooks;
-use crate::domain::projects::store::PRODUCTION;
 use crate::state::AppState;
 
 const MAX_BODY: usize = 4 * 1024;
@@ -99,6 +104,21 @@ async fn audit(
     project: Uuid,
     hook: Uuid,
 ) -> Result<(), ApiError> {
+    audit_detail(
+        conn,
+        actor,
+        action,
+        json!({ "project_id": project, "hook_id": hook }),
+    )
+    .await
+}
+
+async fn audit_detail(
+    conn: &mut PgConnection,
+    actor: Uuid,
+    action: &str,
+    detail: serde_json::Value,
+) -> Result<(), ApiError> {
     sqlx::query(
         "INSERT INTO audit_events (id, actor_id, action, target, detail) \
          VALUES ($1, $2, $3, 'deploy_hook', $4)",
@@ -106,7 +126,7 @@ async fn audit(
     .bind(Uuid::new_v4())
     .bind(actor)
     .bind(action)
-    .bind(json!({ "project_id": project, "hook_id": hook }))
+    .bind(detail)
     .execute(conn)
     .await
     .map_err(|e| internal("audit des deploy hooks", e))?;
@@ -159,7 +179,13 @@ async fn create(
             .acquire()
             .await
             .map_err(|e| internal("connexion a la base", e))?;
-        create_checks(&mut conn, id, input.expires_at.as_deref()).await?;
+        create_checks(
+            &mut conn,
+            id,
+            input.environment.as_deref(),
+            input.expires_at.as_deref(),
+        )
+        .await?;
     }
     // Step-up : un hook declenche des deploiements sans session.
     let proof = match step_up::verify(
@@ -181,11 +207,18 @@ async fn create(
         .await
         .map_err(|e| internal("transaction des deploy hooks", e))?;
     // Memes controles dans la transaction (etat change pendant le step-up).
-    create_checks(&mut tx, id, input.expires_at.as_deref()).await?;
+    let environment = create_checks(
+        &mut tx,
+        id,
+        input.environment.as_deref(),
+        input.expires_at.as_deref(),
+    )
+    .await?;
     let token = hooks::generate().map_err(|e| internal("generateur aleatoire", e))?;
     let hook = hooks::insert(
         &mut tx,
         id,
+        environment,
         &name,
         &token,
         auth.user.id,
@@ -194,11 +227,22 @@ async fn create(
     .await
     .map_err(|e| internal("creation du deploy hook", e))?;
     proof.commit(&mut tx).await?;
-    audit(&mut tx, auth.user.id, "deploy_hook.create", id, hook).await?;
     let created = hooks::get(&mut tx, hook)
         .await
         .map_err(|e| internal("lecture du deploy hook", e))?
         .ok_or_else(hook_not_found)?;
+    audit_detail(
+        &mut tx,
+        auth.user.id,
+        "deploy_hook.create",
+        json!({
+            "project_id": id,
+            "hook_id": hook,
+            "environment_id": environment,
+            "environment": created.environment,
+        }),
+    )
+    .await?;
     tx.commit()
         .await
         .map_err(|e| internal("transaction des deploy hooks", e))?;
@@ -220,13 +264,23 @@ async fn create(
     Ok(res)
 }
 
-/// Controles de la creation : projet, date d'expiration, nombre de hooks.
+/// Controles de la creation : projet, environnement vise (dans ce projet
+/// seulement, verrouille jusqu'a la fin de la transaction), date
+/// d'expiration, nombre de hooks. Rend l'environnement.
 async fn create_checks(
     conn: &mut PgConnection,
     project: Uuid,
+    environment: Option<&str>,
     expires_at: Option<&str>,
-) -> Result<(), ApiError> {
+) -> Result<Uuid, ApiError> {
     project_exists(&mut *conn, project).await?;
+    let environment = super::environments::requested(&mut *conn, project, environment).await?;
+    // Environnement garde jusqu'a l'insertion (sa suppression attend).
+    sqlx::query("SELECT 1 FROM environments WHERE id = $1 FOR KEY SHARE")
+        .bind(environment)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| internal("verrou de l'environnement", e))?;
     if let Some(at) = expires_at {
         check_expiry(&mut *conn, at).await?;
     }
@@ -240,7 +294,7 @@ async fn create_checks(
             "20 deploy hooks au plus par projet.",
         ));
     }
-    Ok(())
+    Ok(environment)
 }
 
 /// Date d'expiration refusee : 422 ; erreur de base : 500.
@@ -446,8 +500,17 @@ async fn trigger(
         None => None,
     };
     // Toujours la meme comparaison, hook connu ou non.
-    let valid = hooks::verify(found.as_ref().map(|(_, h)| h.as_slice()), &token);
-    let (Some(id), Some((project, _)), true) = (id, found, valid) else {
+    let valid = hooks::verify(found.as_ref().map(|f| f.token_hash.as_slice()), &token);
+    let (
+        Some(id),
+        Some(hooks::Found {
+            project,
+            environment,
+            ..
+        }),
+        true,
+    ) = (id, found, valid)
+    else {
         return Err(hook_not_found());
     };
     rate_limit::mark_success(&mut conn, attempt)
@@ -463,16 +526,17 @@ async fn trigger(
         .map_err(|e| internal("date du deploy hook", e))?;
     drop(conn);
 
+    // Environnement fixe a la creation du hook ; rien de la requete.
     let requested = orchestrator::request(
         &state,
         project,
-        PRODUCTION,
+        &environment,
         Origin::Hook(id),
         Guard::ReuseQueued,
     )
     .await
     .map_err(|e| match e {
-        // Projet sans environnement production : rien a deployer.
+        // Environnement disparu entre-temps : rien a deployer.
         orchestrator::RequestError::NotFound => hook_not_found(),
         other => super::deployments::request_error("deploy hook", other),
     })?;

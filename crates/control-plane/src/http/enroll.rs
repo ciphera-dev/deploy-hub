@@ -10,7 +10,8 @@
 //!    applique pendant la lecture, avant l'analyse), champ inconnu refuse
 //!    (400 ; 413 au-dela) ;
 //! 2. budget d'echecs de l'instance (`public_limit::ENROLL_GLOBAL` echecs par
-//!    minute, toutes adresses confondues, 503 compris) : une fois epuise,
+//!    minute, toutes adresses confondues ; un 503, panne de l'instance, n'y
+//!    compte pas) : une fois epuise,
 //!    seul un appel dont le jeton peut encore aboutir est traite (une lecture
 //!    par index, avant la CSR), les autres recoivent 429 ; l'epuisement est
 //!    journalise en `warn` une fois par minute au plus (nombre d'echecs
@@ -130,8 +131,8 @@ async fn enroll_agent(
     if matches!(outcome, Err(EnrollError::Refused | EnrollError::InvalidCsr)) {
         limits.enroll_failed();
     }
-    // 503 compte aussi (un jeton valide qui insiste epuise le budget comme
-    // un autre echec) ; une ligne `error` par minute au plus.
+    // 503 : panne de l'instance, hors du budget d'echecs (revue P10) ; une
+    // ligne `error` par minute au plus.
     let unavailable_log = match &outcome {
         Err(EnrollError::Unavailable(_)) => limits.enroll_unavailable(),
         _ => None,

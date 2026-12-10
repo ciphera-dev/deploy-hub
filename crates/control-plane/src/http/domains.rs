@@ -1,6 +1,6 @@
 //! Domaines d'un projet :
 //! - `GET /api/domains?project=&environment=` (Read : viewer et plus) ;
-//! - `POST /api/domains?project=&environment=`, `PATCH /api/domains?project=`, `PATCH|DELETE /api/domains/{id}`,
+//! - `POST /api/domains?project=&environment=`, `PATCH /api/domains?project=&environment=`, `PATCH|DELETE /api/domains/{id}`,
 //!   `POST /api/domains/{id}/{verify,renew,primary,redirect}` (Write :
 //!   developer, ops, admin, owner).
 //!
@@ -27,7 +27,6 @@ use uuid::Uuid;
 use crate::auth::internal;
 use crate::authz::{Level, Require, Resource, Role, allowed, lvl, res};
 use crate::domain::domains::{self, DomainError, acme, dns};
-use crate::domain::projects::store::PRODUCTION;
 use crate::http::panel_host;
 use crate::state::AppState;
 
@@ -109,11 +108,10 @@ fn project_id(query: &Result<Query<ProjectQuery>, QueryRejection>) -> Result<Uui
         .ok_or_else(project_not_found)
 }
 
-fn environment_not_found() -> ApiError {
-    ApiError::new(404, "environment_not_found", "Environnement introuvable.")
-}
-
-/// Projet et environnement demandes (`environment` absent : production).
+/// Projet et environnement demandes (`environment` absent : production),
+/// par la regle commune des routes qui visent un environnement par son nom
+/// (`environments::requested` : 404 `environment_not_found`, ou `not_found`
+/// pour un projet inconnu).
 async fn project_environment(
     conn: &mut PgConnection,
     query: &Result<Query<ProjectQuery>, QueryRejection>,
@@ -122,32 +120,9 @@ async fn project_environment(
     let name = query
         .as_ref()
         .ok()
-        .and_then(|Query(q)| q.environment.as_deref())
-        .unwrap_or(PRODUCTION);
-    if shared::validate::name(name).is_err() {
-        return Err(environment_not_found());
-    }
-    let found = domains::environment_id(conn, project, name)
-        .await
-        .map_err(db("environnement du domaine"))?;
-    match found {
-        Some(environment) => Ok((project, environment)),
-        // Projet inconnu : 404 du projet, comme avant les environnements.
-        None if name == PRODUCTION => Err(project_not_found()),
-        None => {
-            let exists: bool =
-                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM projects WHERE id = $1)")
-                    .bind(project)
-                    .fetch_one(&mut *conn)
-                    .await
-                    .map_err(db("lecture du projet"))?;
-            Err(if exists {
-                environment_not_found()
-            } else {
-                project_not_found()
-            })
-        }
-    }
+        .and_then(|Query(q)| q.environment.as_deref());
+    let environment = super::environments::requested(conn, project, name).await?;
+    Ok((project, environment))
 }
 
 fn domain_id(id: &str) -> Result<Uuid, ApiError> {
@@ -255,9 +230,8 @@ async fn create(
 }
 
 /// `PATCH /api/domains?project=&environment=` : domaine genere active ou
-/// non, pour **tout le projet** (chaque environnement). La reponse liste
-/// les domaines de l'environnement demande (production par defaut), resolu
-/// avant toute ecriture.
+/// non pour l'environnement demande seulement (production par defaut),
+/// resolu avant toute ecriture ; la reponse liste ses domaines.
 async fn update_project(
     State(state): State<AppState>,
     auth: Require<res::Domains, lvl::Write>,
@@ -266,18 +240,25 @@ async fn update_project(
 ) -> Result<Response, ApiError> {
     let Json(input) = body.map_err(|_| unprocessable("Corps de requête invalide."))?;
     let mut tx = begin(&state).await?;
-    let (project, listed) = project_environment(&mut tx, &query).await?;
-    let removed = domains::set_generated(&mut tx, &state.cfg, project, input.generated_domain)
-        .await
-        .map_err(domain_error)?;
+    let (project, environment) = project_environment(&mut tx, &query).await?;
+    let removed = domains::set_generated(
+        &mut tx,
+        &state.cfg,
+        project,
+        environment,
+        input.generated_domain,
+    )
+    .await
+    .map_err(domain_error)?;
+    let list = project_domains(&state, &mut tx, project, environment).await?;
     audit(
         &mut tx,
         auth.user.id,
         "domain.generated",
-        json!({ "project_id": project, "enabled": input.generated_domain }),
+        json!({ "project_id": project, "environment_id": environment,
+                "environment": list.environment, "enabled": input.generated_domain }),
     )
     .await?;
-    let list = project_domains(&state, &mut tx, project, listed).await?;
     tx.commit().await.map_err(db("transaction des domaines"))?;
     domains::remove_certificates(&state, &removed);
     domains::push_routes(&state).await;

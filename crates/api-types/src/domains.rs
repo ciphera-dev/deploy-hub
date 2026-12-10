@@ -77,7 +77,7 @@ pub struct ProjectDomains {
     /// IPv6 du serveur de l'environnement (cible AAAA) quand `node_ip` est
     /// une IPv4 ; absente sinon.
     pub node_ip6: Option<String>,
-    /// Domaine genere active pour ce projet.
+    /// Domaine genere active pour cet environnement.
     pub generated_domain: bool,
     pub domains: Vec<Domain>,
 }
@@ -124,11 +124,12 @@ pub struct UpdateDomain {
     pub healthcheck_path: Option<String>,
 }
 
-/// Corps de `PATCH /api/domains?project=` : reglages du projet.
+/// Corps de `PATCH /api/domains?project=&environment=` : reglages de
+/// l'environnement.
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateProjectDomains {
-    /// Active ou desactive le domaine genere.
+    /// Active ou desactive le domaine genere de l'environnement.
     pub generated_domain: bool,
 }
 
@@ -182,13 +183,16 @@ fn create_domain() {}
     patch,
     path = "/api/domains",
     tag = "domains",
-    params(("project" = String, Query, description = "Identifiant du projet")),
+    params(
+        ("project" = String, Query, description = "Identifiant du projet"),
+        ("environment" = Option<String>, Query, description = "Nom de l'environnement dont le domaine genere est active ou coupe, lui seul (defaut : production)"),
+    ),
     request_body = UpdateProjectDomains,
     responses(
-        (status = 200, description = "Domaines du projet", body = ProjectDomains),
+        (status = 200, description = "Domaines de l'environnement", body = ProjectDomains),
         (status = 403, description = "Role insuffisant (developer et plus)"),
-        (status = 404, description = "Projet introuvable"),
-        (status = 409, description = "Activation : production sans aucun serveur (no_server), ou IP publique de son serveur distant inconnue (no_node_ip)"),
+        (status = 404, description = "`not_found` (projet introuvable) ou `environment_not_found`"),
+        (status = 409, description = "Activation : environnement sans aucun serveur (no_server), ou IP publique de son serveur distant inconnue (no_node_ip)"),
         (status = 422, description = "IP publique du noeud inconnue"),
     )
 )]

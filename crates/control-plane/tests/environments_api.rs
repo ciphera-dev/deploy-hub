@@ -2720,3 +2720,249 @@ async fn move_status_is_readable_by_a_viewer_and_bounded() {
     .await;
     assert_eq!(r.status, 404, "{}", r.raw);
 }
+
+// --- Suivis de la tranche 2 (P13a) -----------------------------------------
+
+/// Etat du certificat du domaine genere de l'environnement.
+async fn generated_cert_status(state: &AppState, environment: Uuid) -> String {
+    sqlx::query_scalar("SELECT cert_status FROM domains WHERE environment_id = $1 AND generated")
+        .bind(environment)
+        .fetch_one(&state.db)
+        .await
+        .unwrap()
+}
+
+/// Domaine genere recree par un geste d'administrateur confirme (changement
+/// d'IP, fin de deplacement) : certificat demande tout de suite, sans le
+/// report d'un jour d'une reactivation (decision P13a).
+#[tokio::test]
+async fn domain_regenerated_by_an_admin_gesture_is_certified_at_once() {
+    let mut p = placement_setup().await;
+    let r = send(
+        &p.state,
+        &p.admin,
+        "PATCH",
+        &format!("/api/servers/{}", p.a),
+        Some(json!({ "public_ipv4": "203.0.113.50" })),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(
+        hosts_of(&p.state, p.staging).await,
+        ["staging.web.203.0.113.50.sslip.io"]
+    );
+    assert_eq!(generated_cert_status(&p.state, p.staging).await, "issuing");
+
+    p.moved_and_ready().await;
+    let r = p.finish(false).await;
+    assert_eq!(r.status, 204, "{}", r.raw);
+    assert_eq!(
+        hosts_of(&p.state, p.staging).await,
+        ["staging.web.203.0.113.20.sslip.io"]
+    );
+    assert_eq!(generated_cert_status(&p.state, p.staging).await, "issuing");
+}
+
+/// Etat du service de l'environnement `env` (liste des services).
+async fn service_state(p: &Placement, env: &str) -> Value {
+    let r = send(
+        &p.state,
+        &p.admin,
+        "GET",
+        &format!("/api/projects/{}/services?env={env}", p.project),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    r.json()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["environment"] == env)
+        .map(|s| s["state"].clone())
+        .unwrap_or_else(|| panic!("service de {env} absent : {}", r.raw))
+}
+
+async fn mark_failed(state: &AppState, deployment: Uuid) {
+    sqlx::query("UPDATE deployments SET status = 'failed' WHERE id = $1")
+        .bind(deployment)
+        .execute(&state.db)
+        .await
+        .unwrap();
+}
+
+/// `last_failed` des services : seul compte un echec sur le serveur qui
+/// sert l'environnement (`environments::served`), pas sur un serveur quitte.
+#[tokio::test]
+async fn service_failure_counts_only_on_the_serving_server() {
+    let p = placement_setup().await;
+    assert_eq!(service_state(&p, "staging").await, "none");
+    // Echec sur B, que staging n'occupe pas (deplacement annule) : ignore.
+    let on_b = past_deployment(&p.state, p.staging, p.b).await;
+    mark_failed(&p.state, on_b).await;
+    assert_eq!(service_state(&p, "staging").await, "none");
+    // Echec sur A, son serveur : signale.
+    let on_a = past_deployment(&p.state, p.staging, p.a).await;
+    mark_failed(&p.state, on_a).await;
+    assert_eq!(service_state(&p, "staging").await, "failed");
+}
+
+/// Retrait renvoye (reconnexion) : les deploiements nettoyes depuis la
+/// demande ne sont plus listes.
+#[tokio::test]
+async fn resent_removal_skips_cleaned_deployments() {
+    let mut p = placement_setup().await;
+    let old = past_deployment(&p.state, p.staging, p.a).await;
+    let older = past_deployment(&p.state, p.staging, p.a).await;
+    p.moved_and_ready().await;
+    let r = p.finish(false).await;
+    assert_eq!(r.status, 204, "{}", r.raw);
+    let mut sent = env_removals(&drain(&mut p.rx_a));
+    for (_, _, list) in &mut sent {
+        list.sort();
+    }
+    let mut both = vec![old, older];
+    both.sort();
+    assert_eq!(sent, vec![(p.staging, false, both)]);
+
+    sqlx::query("UPDATE deployments SET cleaned_at = now() WHERE id = $1")
+        .bind(older)
+        .execute(&p.state.db)
+        .await
+        .unwrap();
+    control_plane::domain::environments::send_removals(&p.state, p.a)
+        .await
+        .unwrap();
+    assert_eq!(
+        env_removals(&drain(&mut p.rx_a)),
+        vec![(p.staging, false, vec![old])]
+    );
+}
+
+/// Fusion de deux demandes de retrait (fin de deplacement puis suppression) :
+/// un deploiement nettoye entre-temps sort de la liste fusionnee.
+#[tokio::test]
+async fn merged_removal_drops_cleaned_deployments() {
+    let mut p = placement_setup().await;
+    let kept = past_deployment(&p.state, p.staging, p.a).await;
+    let cleaned = past_deployment(&p.state, p.staging, p.a).await;
+    p.moved_and_ready().await;
+    let r = p.finish(false).await;
+    assert_eq!(r.status, 204, "{}", r.raw);
+    drain(&mut p.rx_a);
+    sqlx::query("UPDATE deployments SET cleaned_at = now() WHERE id = $1")
+        .bind(cleaned)
+        .execute(&p.state.db)
+        .await
+        .unwrap();
+
+    let r = send(
+        &p.state,
+        &p.admin,
+        "DELETE",
+        &p.path(""),
+        Some(confirmed(json!({ "purge_volumes": true }))),
+    )
+    .await;
+    assert_eq!(r.status, 204, "{}", r.raw);
+    let stored: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT unnest(deployments) FROM environment_removals \
+         WHERE environment_id = $1 AND server_id = $2",
+    )
+    .bind(p.staging)
+    .bind(p.a)
+    .fetch_all(&p.state.db)
+    .await
+    .unwrap();
+    assert_eq!(stored, vec![kept]);
+    // Environnement supprime (deploiements partis en cascade) : la liste
+    // envoyee garde ce qui n'a pas ete nettoye.
+    assert_eq!(
+        env_removals(&drain(&mut p.rx_a)),
+        vec![(p.staging, true, vec![kept])]
+    );
+}
+
+/// Deux lectures rapprochees de l'etat d'un deplacement ne relancent pas
+/// les resolutions ; un domaine ajoute, si.
+#[tokio::test]
+async fn move_status_reuses_recent_resolutions() {
+    let mut p = placement_setup().await;
+    let dns = std::sync::Arc::new(MoveDns::default());
+    dns.set("neuf.example.com", &["203.0.113.20"]);
+    dns.set("ancien.example.com", &["198.51.100.9"]);
+    p.state.dns = dns.clone();
+    add_domain(&p.state, p.staging, "neuf.example.com").await;
+    add_domain(&p.state, p.staging, "ancien.example.com").await;
+    let r = p.start_move(p.b).await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    let viewer = login(&p.state, "viewer").await;
+
+    let first = send(&p.state, &viewer, "GET", &p.path("/move"), None).await;
+    assert_eq!(first.status, 200, "{}", first.raw);
+    assert_eq!(dns.calls(), 2);
+    let second = send(&p.state, &viewer, "GET", &p.path("/move"), None).await;
+    assert_eq!(second.status, 200, "{}", second.raw);
+    assert_eq!(dns.calls(), 2, "resolutions reprises du cache");
+    assert_eq!(first.json()["domains"], second.json()["domains"]);
+
+    add_domain(&p.state, p.staging, "autre.example.com").await;
+    let third = send(&p.state, &viewer, "GET", &p.path("/move"), None).await;
+    assert_eq!(third.status, 200, "{}", third.raw);
+    assert_eq!(dns.calls(), 5, "liste changee : nouvelle resolution");
+}
+
+/// Plafond global des resolutions en cours, toutes requetes confondues :
+/// une resolution qui ne repond pas garde sa place jusqu'a son delai.
+#[tokio::test]
+async fn move_status_resolutions_are_capped_globally() {
+    use control_plane::http::environments::{MOVE_DNS_DEADLINE, MoveDnsLimits};
+    let mut p = placement_setup().await;
+    let dns = std::sync::Arc::new(MoveDns::default());
+    for host in ["a.example.com", "b.example.com", "c.example.com"] {
+        dns.hanging.lock().unwrap().push(host.into());
+        add_domain(&p.state, p.staging, host).await;
+    }
+    p.state.dns = dns.clone();
+    p.state.move_dns = std::sync::Arc::new(MoveDnsLimits::new(2));
+    let qa = image_environment(&p.state, &p.admin, &p.project, "qa", p.a).await;
+    add_domain(&p.state, qa, "d.example.com").await;
+    let r = p.start_move(p.b).await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    let r = send(
+        &p.state,
+        &p.admin,
+        "POST",
+        &format!("/api/projects/{}/environments/qa/move", p.project),
+        Some(confirmed(json!({ "server_id": p.b }))),
+    )
+    .await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+
+    let started = std::time::Instant::now();
+    let r = send(&p.state, &p.admin, "GET", &p.path("/move"), None).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert!(started.elapsed() < MOVE_DNS_DEADLINE + Duration::from_secs(3));
+    assert_eq!(dns.calls(), 2, "deux places seulement");
+    // Les deux places sont encore prises : l'autre environnement attend
+    // sans rien lancer, et son domaine reste inconnu.
+    let r = send(
+        &p.state,
+        &p.admin,
+        "GET",
+        &format!("/api/projects/{}/environments/qa/move", p.project),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(dns.calls(), 2);
+    let custom: Vec<Value> = r.json()["domains"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["generated"] == false)
+        .cloned()
+        .collect();
+    assert_eq!(custom.len(), 1);
+    assert_eq!(custom[0]["dns"], "unknown");
+}

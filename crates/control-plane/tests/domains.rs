@@ -2931,47 +2931,96 @@ async fn unknown_environment_is_404_on_get() {
     }
 }
 
+/// Domaines generes du projet, tries.
+async fn generated_hosts(state: &AppState, project: Uuid) -> Vec<String> {
+    sqlx::query_scalar("SELECT host FROM domains WHERE project_id = $1 AND generated ORDER BY host")
+        .bind(project)
+        .fetch_all(&state.db)
+        .await
+        .unwrap()
+}
+
+/// Le domaine genere s'active ou se coupe par environnement
+/// (`?environment=`, production par defaut), jamais pour tout le projet.
 #[tokio::test]
-async fn enabling_the_generated_domain_covers_every_environment() {
+async fn generated_domain_is_set_per_environment() {
     let env = Env::new().await;
     let dev = login(&env.state, "developer").await;
     let (a, _a_rx) = remote(&env, Some(REMOTE_IP)).await;
     let p = project(&env.state, &dev, "all").await;
-    add_environment(&env.state, p, "staging", a).await;
-    let r = send(
-        &env.state,
-        &dev,
-        "PATCH",
-        &format!("/api/domains?project={p}"),
-        Some(json!({ "generated_domain": false })),
-    )
-    .await;
+    let staging = add_environment(&env.state, p, "staging", a).await;
+    {
+        let mut conn = env.state.db.acquire().await.unwrap();
+        domains::ensure_generated(&mut conn, &env.state.cfg, staging, true)
+            .await
+            .unwrap();
+    }
+    let prod_host = "all.203.0.113.7.sslip.io";
+    let staging_host = "staging.all.198.51.100.9.sslip.io";
+    assert_eq!(
+        generated_hosts(&env.state, p).await,
+        vec![prod_host, staging_host]
+    );
+    let patch = |query: &'static str, enabled: bool| {
+        let state = env.state.clone();
+        let dev = dev.clone();
+        async move {
+            send(
+                &state,
+                &dev,
+                "PATCH",
+                &format!("/api/domains?project={p}{query}"),
+                Some(json!({ "generated_domain": enabled })),
+            )
+            .await
+        }
+    };
+
+    // Staging seul : la production garde le sien.
+    let r = patch("&environment=staging", false).await;
     assert_eq!(r.status, 200, "{}", r.raw);
-    let r = send(
-        &env.state,
-        &dev,
-        "PATCH",
-        &format!("/api/domains?project={p}&environment=staging"),
-        Some(json!({ "generated_domain": true })),
+    assert_eq!(r.json()["environment"], "staging");
+    assert_eq!(r.json()["generated_domain"], false);
+    assert_eq!(generated_hosts(&env.state, p).await, vec![prod_host]);
+    let audit: Value = sqlx::query_scalar(
+        "SELECT detail FROM audit_events WHERE action = 'domain.generated' ORDER BY at DESC LIMIT 1",
     )
-    .await;
-    assert_eq!(r.status, 200, "{}", r.raw);
-    // La reponse liste l'environnement demande.
-    domain(&r.json(), "staging.all.198.51.100.9.sslip.io");
-    let hosts: Vec<String> = sqlx::query_scalar(
-        "SELECT host FROM domains WHERE project_id = $1 AND generated ORDER BY host",
-    )
-    .bind(p)
-    .fetch_all(&env.state.db)
+    .fetch_one(&env.state.db)
     .await
     .unwrap();
-    assert_eq!(
-        hosts,
-        vec![
-            "all.203.0.113.7.sslip.io",
-            "staging.all.198.51.100.9.sslip.io"
-        ]
-    );
+    assert_eq!(audit["environment"], "staging", "{audit}");
+    assert_eq!(audit["environment_id"], staging.to_string(), "{audit}");
+
+    // Sans parametre : la production seulement.
+    let r = patch("", false).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(r.json()["environment"], "production");
+    assert!(generated_hosts(&env.state, p).await.is_empty());
+    let l = list(&env.state, &dev, p).await;
+    assert_eq!(l["generated_domain"], false);
+
+    // Reactiver staging ne touche pas la production.
+    let r = patch("&environment=staging", true).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    domain(&r.json(), staging_host);
+    assert_eq!(generated_hosts(&env.state, p).await, vec![staging_host]);
+
+    // Environnement inconnu : 404, rien ne change.
+    let r = patch("&environment=qa", false).await;
+    assert_eq!(r.status, 404, "{}", r.raw);
+    assert_eq!(r.json()["error"]["code"], "environment_not_found");
+    assert_eq!(generated_hosts(&env.state, p).await, vec![staging_host]);
+
+    // Un nouvel environnement reprend le reglage de sa source (production,
+    // coupee ici).
+    let qa = add_environment(&env.state, p, "qa", a).await;
+    let qa_flag: bool =
+        sqlx::query_scalar("SELECT generated_domain FROM environments WHERE id = $1")
+            .bind(qa)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert!(!qa_flag);
 }
 
 #[tokio::test]

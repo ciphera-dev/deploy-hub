@@ -1195,7 +1195,9 @@ export interface paths {
         /**
          * Etat d'un deplacement en cours (viewer et plus) : dernier deploiement
          *     sur le nouveau serveur et, pour chaque domaine, ou vise son DNS (ancien
-         *     ou nouveau serveur), resolu au moment de la requete.
+         *     ou nouveau serveur), resolu au moment de la requete ou repris d'une
+         *     resolution de moins de 10 s. Au-dela des plafonds de resolution (par
+         *     requete et pour tout le serveur), un domaine est rendu `unknown`.
          */
         get: operations["environment_move_status"];
         put?: never;
@@ -2280,7 +2282,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Declenche un deploiement de la production. Route publique : le secret
+         * Declenche un deploiement de l'environnement du hook (fixe a sa creation,
+         *     jamais choisi par l'URL). Route publique : le secret
          *     passe dans l'en-tete `X-Ciphera-Hook-Token` (ou `?token=dh_…`, deconseille). Hook
          *     inconnu, expire et secret faux repondent le meme 404 (comparaison a temps
          *     constant). Limite : 5 echecs par (IP, hook) et 50 par IP en 15 min.
@@ -2889,6 +2892,11 @@ export interface components {
             /** @description Nom de l'auteur. */
             created_by?: string | null;
             /**
+             * @description Nom de l'environnement deploye par le hook, fixe a sa creation
+             *     (`production` pour les hooks crees avant les environnements).
+             */
+            environment: string;
+            /**
              * @description RFC 3339 ; au-dela, le hook est refuse comme un secret faux. Absent :
              *     le hook n'expire pas (hooks crees avant l'expiration).
              */
@@ -3394,7 +3402,8 @@ export interface components {
             deployment_id: string;
             /**
              * @description `queued` (nouveau deploiement) ou `already_queued` (un deploiement de
-             *     la production attend deja de demarrer : il prendra le dernier commit).
+             *     l'environnement du hook attend deja de demarrer : il prendra le
+             *     dernier commit).
              */
             status: string;
         };
@@ -3690,6 +3699,11 @@ export interface components {
              *     secours) : exige si le compte en a un.
              */
             code?: string | null;
+            /**
+             * @description Nom de l'environnement que le hook deploie (absent : `production`).
+             *     Fixe a la creation : l'URL du hook ne le choisit jamais.
+             */
+            environment?: string | null;
             /**
              * @description RFC 3339, dans le futur et dans les 365 jours. Absent : 90 jours apres
              *     la creation.
@@ -4093,7 +4107,7 @@ export interface components {
             domains: components["schemas"]["Domain"][];
             /** @description Environnement liste (`production` sans parametre `environment`). */
             environment: string;
-            /** @description Domaine genere active pour ce projet. */
+            /** @description Domaine genere active pour cet environnement. */
             generated_domain: boolean;
             /**
              * @description IP publique du serveur de l'environnement (cible des enregistrements
@@ -5042,9 +5056,12 @@ export interface components {
             build?: components["schemas"]["Build"] | null;
             name?: string | null;
         };
-        /** @description Corps de `PATCH /api/domains?project=` : reglages du projet. */
+        /**
+         * @description Corps de `PATCH /api/domains?project=&environment=` : reglages de
+         *     l'environnement.
+         */
         UpdateProjectDomains: {
-            /** @description Active ou desactive le domaine genere. */
+            /** @description Active ou desactive le domaine genere de l'environnement. */
             generated_domain: boolean;
         };
         /** @description Reponse 202 de `POST /api/system/update`. */
@@ -6462,6 +6479,8 @@ export interface operations {
             query: {
                 /** @description Identifiant du projet */
                 project: string;
+                /** @description Nom de l'environnement dont le domaine genere est active ou coupe, lui seul (defaut : production) */
+                environment?: string;
             };
             header?: never;
             path?: never;
@@ -6473,7 +6492,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Domaines du projet */
+            /** @description Domaines de l'environnement */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -6489,14 +6508,14 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Projet introuvable */
+            /** @description `not_found` (projet introuvable) ou `environment_not_found` */
             404: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
             };
-            /** @description Activation : production sans aucun serveur (no_server), ou IP publique de son serveur distant inconnue (no_node_ip) */
+            /** @description Activation : environnement sans aucun serveur (no_server), ou IP publique de son serveur distant inconnue (no_node_ip) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -8516,7 +8535,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Projet introuvable */
+            /** @description `not_found` (projet introuvable) ou `environment_not_found` (environnement inconnu dans ce projet ; controle fait avant le mot de passe) */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -9986,7 +10005,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description `link_not_reachable` (lien agent en boucle locale), `public_ip_unknown` (IP publique inconnue ou inutilisable : boucle locale, non specifiee, diffusion, multicast, lien-local), `public_ip_not_ipv4` (IP publique IPv6 : l'acces direct du panneau n'ecoute qu'en IPv4), `link_family_mismatch` (le lien n'ecoute pas en IPv4), `too_many_pending` (10 jetons en attente au plus), `name_taken` (nom deja pris), `second_factor_unavailable` */
+            /** @description `link_not_reachable` (lien agent en boucle locale), `public_ip_unknown` (IP publique inconnue ou inutilisable : boucle locale, non specifiee, diffusion, multicast, lien-local), `public_ip_not_ipv4` (IP publique IPv6 : l'acces direct du panneau n'ecoute qu'en IPv4), `link_family_mismatch` (le lien n'ecoute pas en IPv4), `too_many_pending` (10 jetons en attente au plus), `name_taken` (nom deja pris), `ops_signer_unavailable` (cle de signature des ordres indisponible : aucun serveur ne peut etre ajoute ; controle fait avant le mot de passe), `second_factor_unavailable` */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -12541,7 +12560,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description `server_revoked` : serveur de la production revoque ; `no_server` : aucun serveur attribue a la production (un serveur seulement hors ligne garde la mise en file) */
+            /** @description `server_revoked` : serveur de l'environnement du hook revoque ; `no_server` : aucun serveur attribue a cet environnement (un serveur seulement hors ligne garde la mise en file) */
             409: {
                 headers: {
                     [name: string]: unknown;

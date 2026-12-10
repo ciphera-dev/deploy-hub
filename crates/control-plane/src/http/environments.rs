@@ -69,7 +69,7 @@ use crate::domain::domains;
 use crate::domain::environments::{
     self as envs, EnvError, Environment, NewEnvironment, ServerRefusal,
 };
-use crate::domain::projects::store::{self, PRODUCTION, Production};
+use crate::domain::projects::store::{self, PRODUCTION};
 use crate::domain::variables::{self as vars, VarError};
 use crate::state::AppState;
 
@@ -82,6 +82,87 @@ pub const MOVE_DNS_LIMIT: usize = 20;
 /// Etat d'un deplacement : duree maximale de l'ensemble des resolutions
 /// (un nom qui n'a pas repondu a temps est rendu `unknown`).
 pub const MOVE_DNS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// Etat d'un deplacement : resolutions en cours au plus, toutes requetes et
+/// tous environnements confondus (au-dela, le nom est rendu `unknown` sans
+/// etre resolu).
+pub const MOVE_DNS_GLOBAL: usize = 64;
+
+/// Etat d'un deplacement : une resolution garde sa place au plus ce temps,
+/// meme apres la reponse de la requete qui l'a lancee (au-dela, la tache
+/// est abandonnee ; `getaddrinfo` peut encore finir dans son fil).
+pub const MOVE_DNS_HOLD: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Etat d'un deplacement : duree de vie des resolutions gardees par
+/// environnement (deux lectures rapprochees, ou plusieurs onglets ouverts,
+/// ne relancent rien).
+pub const MOVE_DNS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Adresses d'un nom ; `None` : non resolu (panne, delai, plafond, domaine
+/// genere).
+type Resolved = Option<Vec<std::net::IpAddr>>;
+
+/// Resolutions gardees pour un environnement.
+struct CachedDns {
+    at: std::time::Instant,
+    /// Domaines resolus (hote, genere), dans l'ordre de la reponse.
+    domains: Vec<(String, bool)>,
+    resolved: Vec<Resolved>,
+}
+
+/// Bornes des resolutions de l'etat d'un deplacement (revue P12, m1) : un
+/// plafond global de resolutions en cours ([`MOVE_DNS_GLOBAL`]) et un cache
+/// court par environnement ([`MOVE_DNS_CACHE_TTL`]). En memoire seulement.
+pub struct MoveDnsLimits {
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+    cache: std::sync::Mutex<std::collections::HashMap<Uuid, CachedDns>>,
+}
+
+impl Default for MoveDnsLimits {
+    fn default() -> Self {
+        Self::new(MOVE_DNS_GLOBAL)
+    }
+}
+
+impl MoveDnsLimits {
+    /// `permits` resolutions en cours au plus.
+    pub fn new(permits: usize) -> Self {
+        Self {
+            permits: std::sync::Arc::new(tokio::sync::Semaphore::new(permits)),
+            cache: std::sync::Mutex::default(),
+        }
+    }
+
+    fn cache(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<Uuid, CachedDns>> {
+        // Un panic pendant une ecriture du cache ne laisse rien d'incoherent.
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Resolutions recentes de `environment`, si ses domaines n'ont pas
+    /// change.
+    fn cached(&self, environment: Uuid, domains: &[(String, bool)]) -> Option<Vec<Resolved>> {
+        self.cache()
+            .get(&environment)
+            .filter(|c| c.at.elapsed() < MOVE_DNS_CACHE_TTL && c.domains == domains)
+            .map(|c| c.resolved.clone())
+    }
+
+    /// Garde les resolutions de `environment` ; oublie celles qui ont expire.
+    fn store(&self, environment: Uuid, domains: Vec<(String, bool)>, resolved: Vec<Resolved>) {
+        let mut cache = self.cache();
+        cache.retain(|_, c| c.at.elapsed() < MOVE_DNS_CACHE_TTL);
+        cache.insert(
+            environment,
+            CachedDns {
+                at: std::time::Instant::now(),
+                domains,
+                resolved,
+            },
+        );
+    }
+}
 
 /// Format RFC 3339 des dates (`to_char`), comme les autres reponses.
 const TS: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'";
@@ -263,40 +344,18 @@ async fn server_view(
     }))
 }
 
-/// Etat des deploiements d'un environnement (memes regles que le statut
-/// d'un projet, `store::project_status` et `store::refine`).
-#[derive(sqlx::FromRow)]
-struct Activity {
-    serving: bool,
-    active: bool,
-    last_finished: Option<String>,
-    served: Option<Uuid>,
-    served_server: Option<Uuid>,
-    served_stopped: bool,
-    served_running: Option<bool>,
-    last_at: Option<String>,
-    domains: i64,
-}
-
-async fn activity(conn: &mut PgConnection, environment: Uuid) -> sqlx::Result<Activity> {
+/// Date du dernier deploiement lance et nombre de domaines d'un
+/// environnement (son statut vient de `store::environment_status`, la seule
+/// regle du statut d'un environnement).
+async fn activity(
+    conn: &mut PgConnection,
+    environment: Uuid,
+) -> sqlx::Result<(Option<String>, i64)> {
+    // Requete fixe : `TS` et `LAUNCHED` sont des constantes du code.
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT srv.id IS NOT NULL AS serving, \
-                EXISTS (SELECT 1 FROM deployments d WHERE d.environment_id = $1 \
-                        AND d.status IN ('queued', 'running')) AS active, \
-                (SELECT d.status FROM deployments d WHERE d.environment_id = $1 \
-                 AND d.status IN ('success', 'failed') \
-                 ORDER BY d.finished_at DESC NULLS LAST, d.number DESC LIMIT 1) AS last_finished, \
-                srv.id AS served, srv.server_id AS served_server, \
-                EXISTS (SELECT 1 FROM services s WHERE s.environment_id = $1 \
-                        AND s.stopped_deployment = srv.id) AS served_stopped, \
-                srv.container_running AS served_running, \
-                (SELECT to_char(max(d.created_at) AT TIME ZONE 'UTC', {TS}) \
-                 FROM deployments d WHERE d.environment_id = $1 AND {LAUNCHED}) AS last_at, \
-                (SELECT count(*) FROM domains m WHERE m.environment_id = $1) AS domains \
-         FROM (SELECT 1) one \
-         LEFT JOIN LATERAL (SELECT c.id, c.server_id, c.container_running FROM deployments c \
-              WHERE c.id = {served}) srv ON true",
-        served = envs::served("$1")
+        "SELECT (SELECT to_char(max(d.created_at) AT TIME ZONE 'UTC', {TS}) \
+                 FROM deployments d WHERE d.environment_id = $1 AND {LAUNCHED}), \
+                (SELECT count(*) FROM domains m WHERE m.environment_id = $1)"
     )))
     .bind(environment)
     .fetch_one(conn)
@@ -325,18 +384,8 @@ async fn view(
         },
         _ => None,
     };
-    let a = activity(conn, env.id).await?;
-    let served = a.served.map(|_| Production {
-        stopped: a.served_stopped,
-        connected: a
-            .served_server
-            .is_some_and(|s| state.agents.is_connected(ServerId(s))),
-        running: a.served_running,
-    });
-    let status: ProjectStatus = store::refine(
-        store::project_status(a.serving, a.active, a.last_finished.as_deref()),
-        served,
-    );
+    let (last_at, domains) = activity(conn, env.id).await?;
+    let status: ProjectStatus = store::environment_status(conn, &state.agents, env.id).await?;
     let volumes_left_on: Vec<String> = sqlx::query_scalar(
         "SELECT s.name FROM environment_leftovers l JOIN servers s ON s.id = l.server_id \
          WHERE l.environment_id = $1 AND l.purged_at IS NULL ORDER BY s.name",
@@ -350,9 +399,9 @@ async fn view(
         server,
         branch: env.branch,
         moving,
-        domains: u32::try_from(a.domains).unwrap_or(u32::MAX),
+        domains: u32::try_from(domains).unwrap_or(u32::MAX),
         status,
-        last_deployment_at: a.last_at,
+        last_deployment_at: last_at,
         volumes_left_on,
     })
 }
@@ -835,7 +884,8 @@ struct MoveDeploymentRow {
 /// `GET /api/projects/{id}/environments/{env}/move` : dernier deploiement
 /// fait pour le nouveau serveur depuis le debut du deplacement, et cible DNS
 /// de chaque domaine (resolue maintenant, hors transaction, au plus
-/// [`MOVE_DNS_LIMIT`] noms en parallele et [`MOVE_DNS_DEADLINE`] en tout).
+/// [`MOVE_DNS_LIMIT`] noms en parallele et [`MOVE_DNS_DEADLINE`] en tout, ou
+/// reprise du cache de [`MoveDnsLimits`]).
 /// Les journaux ne nomment ni domaine ni adresse.
 async fn move_status(
     State(state): State<AppState>,
@@ -892,16 +942,26 @@ async fn move_status(
         (deployment, domains, new_ips, old_ips)
     };
 
-    // Resolutions hors de toute connexion a la base, en parallele, bornees.
-    let resolved = resolve_bounded(&state, &domains).await;
+    // Resolutions hors de toute connexion a la base, en parallele, bornees,
+    // et reprises du cache si l'environnement a ete lu il y a peu.
+    let resolved = match state.move_dns.cached(environment, &domains) {
+        Some(resolved) => resolved,
+        None => {
+            let resolved = resolve_bounded(&state, &domains).await;
+            state
+                .move_dns
+                .store(environment, domains.clone(), resolved.clone());
+            resolved
+        }
+    };
     let domains = domains
         .into_iter()
         .zip(resolved)
         .map(|((host, generated), found)| MoveDomain {
             dns: (!generated).then(|| match found {
-                Some(Ok(ips)) => domains::move_dns(new_ips, old_ips, &ips),
-                // Panne du resolveur, delai depasse ou nom au-dela du plafond.
-                _ => MoveDns::Unknown,
+                Some(ips) => domains::move_dns(new_ips, old_ips, &ips),
+                // Panne du resolveur, delai depasse ou nom au-dela d'un plafond.
+                None => MoveDns::Unknown,
             }),
             host,
             generated,
@@ -923,14 +983,11 @@ async fn move_status(
 }
 
 /// Resout les domaines personnalises (au plus [`MOVE_DNS_LIMIT`]), en
-/// parallele, en [`MOVE_DNS_DEADLINE`] au total. `None` : non resolu (genere,
-/// au-dela du plafond, ou pas de reponse a temps).
-async fn resolve_bounded(
-    state: &AppState,
-    domains: &[(String, bool)],
-) -> Vec<Option<std::io::Result<Vec<std::net::IpAddr>>>> {
-    let mut out: Vec<Option<std::io::Result<Vec<std::net::IpAddr>>>> =
-        domains.iter().map(|_| None).collect();
+/// parallele, en [`MOVE_DNS_DEADLINE`] au total, dans la limite des places
+/// globales ([`MOVE_DNS_GLOBAL`]). `None` : non resolu (genere, au-dela d'un
+/// plafond, panne ou pas de reponse a temps).
+async fn resolve_bounded(state: &AppState, domains: &[(String, bool)]) -> Vec<Resolved> {
+    let mut out: Vec<Resolved> = domains.iter().map(|_| None).collect();
     let mut set = tokio::task::JoinSet::new();
     for (i, (host, _)) in domains
         .iter()
@@ -938,19 +995,31 @@ async fn resolve_bounded(
         .filter(|(_, (_, generated))| !generated)
         .take(MOVE_DNS_LIMIT)
     {
+        // Plus de place : le nom reste `unknown`, sans attendre.
+        let Ok(permit) = state.move_dns.permits.clone().try_acquire_owned() else {
+            break;
+        };
         let dns = state.dns.clone();
         let host = host.clone();
-        set.spawn(async move { (i, dns.resolve(&host).await) });
+        set.spawn(async move {
+            // La place n'est rendue qu'a la fin de la resolution (ou au bout
+            // de MOVE_DNS_HOLD), meme si la requete a deja repondu : des
+            // lectures repetees ne peuvent pas empiler les resolutions.
+            let found = tokio::time::timeout(MOVE_DNS_HOLD, dns.resolve(&host)).await;
+            drop(permit);
+            (i, found.ok().and_then(Result::ok))
+        });
     }
     let _ = tokio::time::timeout(MOVE_DNS_DEADLINE, async {
         while let Some(joined) = set.join_next().await {
             if let Ok((i, found)) = joined {
-                out[i] = Some(found);
+                out[i] = found;
             }
         }
     })
     .await;
-    // Noms restes sans reponse : abandonnes (taches annulees a la sortie).
-    set.abort_all();
+    // Noms restes sans reponse : la tache continue seule jusqu'a
+    // MOVE_DNS_HOLD, en gardant sa place.
+    set.detach_all();
     out
 }
