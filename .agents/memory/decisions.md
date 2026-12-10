@@ -1640,3 +1640,7 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 - **Pendant un déplacement (m9) :** Redémarrer et Arrêter visent le succès le plus récent, donc l'ancien serveur jusqu'au premier succès sur le nouveau, puis le nouveau. L'autre serveur continue de servir jusqu'à la fin du déplacement ; le panneau (P12) le signale.
 - **Autres choix acceptés en revue :** codes 409 `same_server`, `server_offline`, `not_moving` ; domaine généré recréé à la fin du déplacement ; une annulation ne purge jamais de volumes (`volumes_left_on`) ; les plages d'IP de documentation restent admises comme publiques ; un accusé de retrait reçu après une fusion (`environment_removals.merged`) ne ferme pas la ligne et fait renvoyer l'ordre fusionné.
 - **Pourquoi :** après l'annulation d'un déplacement, plusieurs requêtes prenaient le dernier succès quel que soit son serveur et envoyaient des ordres au serveur abandonné (revue P08, I1 et I2).
+
+## 2026-12-10 — Commande d'ajout de serveur en `--join-prompt`
+- **Décision :** la réponse de création d'un jeton garde sa forme (`command` = commande à lancer, `join` = chaîne de jonction), mais `command` utilise `--join-prompt` et ne contient plus la chaîne. Le panneau affiche la chaîne à part, à coller à l'invite.
+- **Pourquoi :** avec `--join <chaîne>`, la chaîne restait visible dans la liste des processus et le journal de `sudo` (P10). Garder la forme de la réponse évite de casser la CLI et les clients existants.

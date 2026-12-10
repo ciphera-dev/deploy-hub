@@ -802,3 +802,10 @@ Chaque entrée indique l'agent qui l'a écrite.
   - **Agent :** `MissingOpsKey` avant toute écriture ; `ops.pub` et `server-id` toujours réécrits de façon atomique ; en root, compte `ciphera-agent` exigé et chown obligatoire ; `CIPHERA_AGENT_TRUST_DIR` ignorée en root.
   - **install.sh :** `--join-file` (contrôles sur le descripteur ouvert, effacé une fois la chaîne reconnue, jamais un fichier refusé), `--join-prompt`, avertissement pour `--join <chaîne>`, `--join=` refusé, trace `set -x` coupée.
   - **Suivis couverts :** T09 (compte, chown), T10 (`--join-prompt`, `--join-file`, `set +x`, `--join=`), T17, m1, T12. Restants reportés dans le plan (tâches 11 et 13).
+
+- 2026-12-10 (claude) — Tranche 2 : P11 intégrée (a36db89..2cf29d9, PR #30, CI 27/27, revue en 2 tours).
+  - **Panneau :** sélecteur d'environnement (pastilles en déplacement, hors ligne, drainage, révoqué, sans serveur), choix dans l'URL `?env=` suivi par tous les onglets (Services et Journaux compris), les actions et les clés de cache.
+  - **Nouvel environnement :** nom, branche, serveur (indisponibles grisés avec la raison), copie des réglages, copie des secrets réservée à admin et propriétaire, secrets à fournir après création. Choix du serveur dans « Nouveau projet ».
+  - **API :** `ProjectSummary.environments` (additif) ; onglets Tous / Production / Staging / autres dans la liste des projets.
+  - **Jonction :** `enroll.rs` produit `command` en `--join-prompt`, sans la chaîne (restée dans `join`).
+  - **Revue :** I1 (aucun test ne vérifiait que Redémarrer et Redéployer visent l'environnement choisi) corrigé. Suivis reportés dans le plan (tâches 12 et 13).
