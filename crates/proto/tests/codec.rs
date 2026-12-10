@@ -142,11 +142,13 @@ fn control_messages() -> Vec<ControlToAgent> {
             project_id: ProjectId::new(),
             environment_id: EnvironmentId::new(),
             purge_volumes: false,
+            deployments: Vec::new(),
         },
         ControlToAgent::RemoveEnvironment {
             project_id: ProjectId::new(),
             environment_id: EnvironmentId::new(),
             purge_volumes: true,
+            deployments: vec![DeploymentId::new(), DeploymentId::new()],
         },
     ]
 }
@@ -900,11 +902,15 @@ fn v7_variants_are_appended_in_order() {
 fn remove_environment_is_appended_in_v8() {
     let project_id = ProjectId::new();
     let environment_id = EnvironmentId::new();
-    for purge_volumes in [false, true] {
+    for (purge_volumes, deployments) in [
+        (false, Vec::new()),
+        (true, vec![DeploymentId::new(), DeploymentId::new()]),
+    ] {
         let msg = ControlToAgent::RemoveEnvironment {
             project_id,
             environment_id,
             purge_volumes,
+            deployments,
         };
         let frame = codec::encode(&msg).unwrap();
         assert_eq!(frame[4], 21, "rang de RemoveEnvironment");
@@ -926,6 +932,7 @@ fn min_version_gates_remove_environment() {
             project_id: ProjectId::new(),
             environment_id: EnvironmentId::new(),
             purge_volumes,
+            deployments: vec![DeploymentId::new()],
         };
         assert_eq!(min_version(&msg), 8);
     }
@@ -1623,13 +1630,25 @@ fn fuzz_seeds_v7_v8_are_current() {
     // Aucun jeton, meme factice, dans un fichier versionne.
     spec.git_token = None;
     control.push(("build-with-build-args".into(), ControlToAgent::Build(spec)));
-    for (name, purge_volumes) in [("keep-volumes", false), ("purge-volumes", true)] {
+    // Sans puis avec des deploiements connus du plan de controle.
+    for (name, purge_volumes, deployments) in [
+        ("keep-volumes", false, Vec::new()),
+        (
+            "purge-volumes",
+            true,
+            vec![
+                DeploymentId(Uuid::from_u128(4)),
+                DeploymentId(Uuid::from_u128(5)),
+            ],
+        ),
+    ] {
         control.push((
             format!("remove-environment-{name}"),
             ControlToAgent::RemoveEnvironment {
                 project_id: ProjectId(Uuid::from_u128(2)),
                 environment_id: EnvironmentId(Uuid::from_u128(3)),
                 purge_volumes,
+                deployments,
             },
         ));
     }

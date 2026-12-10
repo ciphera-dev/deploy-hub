@@ -341,6 +341,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     project_id,
                     environment_id,
                     purge_volumes,
+                    deployments,
                 } => {
                     let deployer = deployer.clone();
                     let outbox = outbox_tx.clone();
@@ -350,6 +351,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 project_id,
                                 environment_id,
                                 purge_volumes,
+                                &deployments,
                                 &outbox,
                             )
                             .await

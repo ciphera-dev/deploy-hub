@@ -138,6 +138,10 @@ pub const BUILD_WAIT: Duration = Duration::from_secs(60);
 pub const NETWORK_SWEEP_EVERY: Duration = Duration::from_secs(3600);
 /// Message d'un ordre recu pour un projet supprime.
 const PROJECT_REMOVED: &str = "projet supprime de ce serveur : ordre refuse";
+/// Message d'un ordre recu pour un environnement en cours de retrait
+/// (`RemoveEnvironment`) : le plan de controle le renvoie plus tard.
+const ENVIRONMENT_REMOVING: &str =
+    "environnement en cours de retrait de ce serveur : ordre refuse, a renvoyer apres le retrait";
 /// Journal d'un deploiement Compose en echec ou annule : les services deja
 /// en place qu'il avait relances sont revenus a leur etat servi.
 pub const RESTORED: &str = "services dépendants restaurés";
@@ -333,6 +337,39 @@ pub struct Deployer<D, P, C, S: RouteSink> {
     /// Un verrou par projet Compose stable : mises a jour de ses services,
     /// restaurations et bascules passent une a une.
     stable_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Environnements en cours de retrait (`RemoveEnvironment`) : nombre
+    /// d'ordres en cours ou en attente, et verrou qui les fait passer un a
+    /// un. Aucune operation n'y est lancee tant qu'un retrait est en cours
+    /// (marque posee sous le verrou de `removed`, comme l'inscription d'une
+    /// operation).
+    removing: Mutex<HashMap<(ProjectId, EnvironmentId), Removal>>,
+}
+
+/// Retrait d'un environnement en cours : ordres en cours ou en attente, et
+/// verrou qui les fait passer un a un.
+#[derive(Default)]
+struct Removal {
+    pending: usize,
+    lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// Marque « retrait en cours » d'un environnement, levee a la fin de
+/// l'ordre (meme interrompu).
+struct RemovingMark<'a> {
+    map: &'a Mutex<HashMap<(ProjectId, EnvironmentId), Removal>>,
+    key: (ProjectId, EnvironmentId),
+}
+
+impl Drop for RemovingMark<'_> {
+    fn drop(&mut self) {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = map.get_mut(&self.key) {
+            r.pending = r.pending.saturating_sub(1);
+            if r.pending == 0 {
+                map.remove(&self.key);
+            }
+        }
+    }
 }
 
 impl<D, P, C, S> Deployer<D, P, C, S>
@@ -361,6 +398,7 @@ where
             removed: Mutex::new(HashSet::new()),
             compose_runs: Mutex::new(HashMap::new()),
             stable_locks: Mutex::new(HashMap::new()),
+            removing: Mutex::new(HashMap::new()),
         }
     }
 
@@ -391,8 +429,13 @@ where
         self.compose_runs.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn removing(&self) -> std::sync::MutexGuard<'_, HashMap<(ProjectId, EnvironmentId), Removal>> {
+        self.removing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Lance l'operation `id` (de l'environnement `environment` s'il est
-    /// connu), sauf pour un projet retire (`None`).
+    /// connu), sauf pour un projet retire ou un environnement en cours de
+    /// retrait (`Err` : message du refus).
     fn spawn_op<W, F>(
         &self,
         id: DeploymentId,
@@ -400,16 +443,21 @@ where
         project: Option<ProjectId>,
         environment: Option<EnvironmentId>,
         work: W,
-    ) -> Option<Result<(), Busy>>
+    ) -> Result<Result<(), Busy>, &'static str>
     where
         W: FnOnce(Ticket) -> F,
         F: std::future::Future<Output = ()> + Send + 'static,
     {
         let removed = self.removed();
         if project.is_some_and(|p| removed.contains(&p)) {
-            return None;
+            return Err(PROJECT_REMOVED);
         }
-        Some(self.ops.spawn_scoped(id, kind, project, environment, work))
+        if let (Some(p), Some(e)) = (project, environment)
+            && self.removing().contains_key(&(p, e))
+        {
+            return Err(ENVIRONMENT_REMOVING);
+        }
+        Ok(self.ops.spawn_scoped(id, kind, project, environment, work))
     }
 
     pub fn ops(&self) -> &Operations {
@@ -496,15 +544,15 @@ where
                 },
             );
             let busy = match spawned {
-                Some(Ok(())) => return,
-                Some(Err(busy)) => busy,
-                None => {
-                    tracing::info!("deploiement {id} : {PROJECT_REMOVED}");
+                Ok(Ok(())) => return,
+                Ok(Err(busy)) => busy,
+                Err(refused) => {
+                    tracing::info!("deploiement {id} : {refused}");
                     ProgressSink::new(id, outbox)
                         .stage(
                             Stage::Start,
                             StageStatus::Failed {
-                                message: PROJECT_REMOVED.into(),
+                                message: refused.into(),
                             },
                         )
                         .await;
@@ -591,19 +639,22 @@ where
                 }
             },
         );
-        let Some(spawned) = spawned else {
-            tracing::info!("build {id} : {PROJECT_REMOVED}");
-            tokio::spawn(async move {
-                ProgressSink::new(id, log)
-                    .stage(
-                        Stage::Build,
-                        StageStatus::Failed {
-                            message: PROJECT_REMOVED.into(),
-                        },
-                    )
-                    .await;
-            });
-            return;
+        let spawned = match spawned {
+            Ok(spawned) => spawned,
+            Err(refused) => {
+                tracing::info!("build {id} : {refused}");
+                tokio::spawn(async move {
+                    ProgressSink::new(id, log)
+                        .stage(
+                            Stage::Build,
+                            StageStatus::Failed {
+                                message: refused.into(),
+                            },
+                        )
+                        .await;
+                });
+                return;
+            }
         };
         if spawned.is_err() {
             tracing::info!("build {id} deja en cours : ordre en double ignore");
@@ -1980,22 +2031,33 @@ where
     /// `ControlToAgent::RemoveEnvironment` : retire de ce noeud
     /// l'environnement `environment` du projet `project` (fin d'un
     /// deplacement, environnement supprime). Ses operations en cours sont
-    /// annulees et nettoyees ; puis les conteneurs de ses deploiements (etat
-    /// local : projet et environnement donnes au `Deploy`) et ceux de son
-    /// projet Compose stable (`compose_project_name`, services non exposes
-    /// compris), son etat local, les images de ses deploiements et les
-    /// ensembles Compose construits pour lui sont supprimes ; ses volumes
-    /// seulement avec `purge_volumes` (sinon gardes, conteneurs retires sans
-    /// leurs volumes anonymes). Routes recalculees si un deploiement servi
-    /// part.
+    /// annulees et nettoyees ; puis les conteneurs de ses deploiements et
+    /// ceux de son projet Compose stable (`compose_project_name`, services
+    /// non exposes compris), son etat local, les images de ses deploiements
+    /// et les ensembles Compose construits pour lui sont supprimes ; ses
+    /// volumes seulement avec `purge_volumes` (sinon gardes, conteneurs
+    /// retires sans leurs volumes anonymes). Routes recalculees si un
+    /// deploiement servi part.
+    ///
+    /// Deploiements de l'environnement : ceux que l'etat local lui rattache
+    /// (projet et environnement donnes au `Deploy`), ceux de son projet
+    /// Compose stable, et ceux de `listed` (connus du plan de controle pour
+    /// cet environnement sur ce noeud : couvre les deploiements enregistres
+    /// sans environnement, avant la mise a jour de l'agent). Un deploiement
+    /// de `listed` que l'etat local, une operation en cours, son ensemble
+    /// Compose ou les etiquettes de ses conteneurs rangent dans un autre
+    /// projet ou un autre environnement est ignore (journal).
     ///
     /// Rien d'autre n'est touche : ni les autres environnements du projet,
     /// ni son reseau `ciphera-p-<id>` (balaye quand il ne sert plus,
-    /// `sweep_networks`), ni l'etat de son buildkitd, ni un deploiement dont
-    /// l'environnement n'est pas connu (etat ecrit avant que l'agent ne le
-    /// garde, hors projet Compose stable : garde et signale). Le projet
-    /// n'est pas marque retire : l'environnement peut revenir sur ce noeud.
+    /// `sweep_networks`), ni l'etat de son buildkitd. Le projet n'est pas
+    /// marque retire : l'environnement peut revenir sur ce noeud.
     /// Environnement inconnu : rien a faire, `Ok`.
+    ///
+    /// Un seul retrait a la fois par environnement : un second ordre attend
+    /// la fin du premier, puis se rejoue (sans effet s'il ne reste rien).
+    /// Pendant un retrait, toute operation de l'environnement est refusee
+    /// (`spawn_op`, echec rapporte au plan de controle).
     ///
     /// L'etat local n'est efface qu'une fois les conteneurs et volumes
     /// retires de Docker : sur un echec, il reste et l'erreur empeche
@@ -2005,9 +2067,84 @@ where
         project: ProjectId,
         environment: EnvironmentId,
         purge_volumes: bool,
+        listed: &[DeploymentId],
+    ) -> Result<(), DeployError> {
+        let key = (project, environment);
+        // Marque posee sous le verrou de `removed`, comme l'inscription d'une
+        // operation : toute operation lancee avant est vue par l'annulation,
+        // toute operation lancee apres est refusee.
+        let lock = {
+            let _removed = self.removed();
+            let mut removing = self.removing();
+            let entry = removing.entry(key).or_default();
+            entry.pending += 1;
+            entry.lock.clone()
+        };
+        let _mark = RemovingMark {
+            map: &self.removing,
+            key,
+        };
+        let _one = lock.lock().await;
+        self.remove_environment_now(project, environment, purge_volumes, listed)
+            .await
+    }
+
+    /// Le conteneur `c` peut appartenir a l'environnement : sans projet ou
+    /// du projet `project`, et hors de tout projet Compose ou dans `stable`.
+    fn container_in_scope(
+        c: &crate::docker::ManagedContainer,
+        project: &str,
+        stable: &str,
+    ) -> bool {
+        c.labels
+            .get(PROJECT_LABEL)
+            .is_none_or(|p| p.is_empty() || p == project)
+            && c.labels
+                .get(COMPOSE_LABEL)
+                .is_none_or(|s| s.is_empty() || s == stable)
+    }
+
+    /// Nom de l'ensemble Compose garde pour le build `id`, s'il existe.
+    fn bundle_name(&self, id: DeploymentId) -> Result<Option<String>, StateError> {
+        Ok(self.db.bundle(id)?.and_then(|text| {
+            serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| v.get("name")?.as_str().map(String::from))
+        }))
+    }
+
+    async fn remove_environment_now(
+        &self,
+        project: ProjectId,
+        environment: EnvironmentId,
+        purge_volumes: bool,
+        listed: &[DeploymentId],
     ) -> Result<(), DeployError> {
         let stable = compose_project_name(project, environment);
-        for id in self.ops.of_environment(project, environment) {
+        let label = project.to_string();
+        let foreign = |id: DeploymentId, why: &str| {
+            tracing::warn!(
+                "environnement {environment} : deploiement {id} de la liste ignore ({why})"
+            );
+        };
+
+        // Operations : celles de l'environnement, et celles des deploiements
+        // de la liste dont la portee n'en contredit pas.
+        let mut running = self.ops.of_environment(project, environment);
+        for id in listed {
+            match self.ops.scope(*id) {
+                None => {}
+                Some((p, e))
+                    if p.is_none_or(|p| p == project) && e.is_none_or(|e| e == environment) =>
+                {
+                    running.push(*id)
+                }
+                Some(_) => foreign(*id, "operation d'un autre projet ou environnement"),
+            }
+        }
+        running.sort();
+        running.dedup();
+        for id in running {
             if let Cancel::Cancelled(..) = self.ops.cancel(id, |_| ()).await {
                 self.cleanup(id).await;
                 tracing::info!("environnement {environment} retire : operation {id} annulee");
@@ -2025,11 +2162,11 @@ where
             let _ = self.db.remove_compose_updated(id, None);
         }
 
-        // Deploiements de l'environnement : par l'etat local, et par
+        // Deploiements de l'environnement : par l'etat local, par
         // l'etiquette de son projet Compose stable (deploiements Compose
-        // enregistres sans environnement). Un deploiement que l'etat local
-        // range dans un autre environnement n'est jamais pris.
-        let label = project.to_string();
+        // enregistres sans environnement), et par la liste du plan de
+        // controle. Un deploiement que l'etat local range dans un autre
+        // projet ou un autre environnement n'est jamais pris.
         let ensemble = self
             .docker
             .list_managed(&[
@@ -2043,18 +2180,54 @@ where
             .into_iter()
             .map(|r| (r.deployment.deployment_id, r))
             .collect();
+        let ours = |id: &DeploymentId| {
+            records.get(id).is_none_or(|r| {
+                r.project.is_none_or(|p| p == project)
+                    && r.environment.is_none_or(|e| e == environment)
+            })
+        };
         let mut ids: Vec<DeploymentId> = records
             .values()
             .filter(|r| r.project == Some(project) && r.environment == Some(environment))
             .map(|r| r.deployment.deployment_id)
             .chain(ensemble.iter().filter_map(container_deployment))
-            .filter(|id| {
-                records.get(id).is_none_or(|r| {
-                    r.project.is_none_or(|p| p == project)
-                        && r.environment.is_none_or(|e| e == environment)
-                })
-            })
+            .filter(|id| ours(id))
             .collect();
+        // Liste du plan de controle : enregistrement, operation, ensemble
+        // Compose et conteneurs ne doivent pas la contredire.
+        let mut doomed: Vec<crate::docker::ManagedContainer> = ensemble;
+        for &id in listed {
+            if ids.contains(&id) {
+                continue;
+            }
+            if !ours(&id) {
+                foreign(id, "range dans un autre projet ou environnement");
+                continue;
+            }
+            if self.ops.scope(id).is_some_and(|(p, e)| {
+                p.is_some_and(|p| p != project) || e.is_some_and(|e| e != environment)
+            }) {
+                foreign(id, "operation d'un autre projet ou environnement");
+                continue;
+            }
+            if self.bundle_name(id)?.is_some_and(|n| n != stable) {
+                foreign(id, "ensemble Compose d'un autre environnement");
+                continue;
+            }
+            let label = id.to_string();
+            let containers = self
+                .docker
+                .list_managed(&[(DEPLOYMENT_LABEL, label.as_str())])
+                .await?;
+            if containers
+                .iter()
+                .any(|c| !Self::container_in_scope(c, &project.to_string(), &stable))
+            {
+                foreign(id, "conteneur d'un autre projet ou environnement");
+                continue;
+            }
+            ids.push(id);
+        }
         ids.sort();
         ids.dedup();
         let unknown = records
@@ -2067,26 +2240,43 @@ where
             .count();
         if unknown > 0 {
             tracing::warn!(
-                "projet {project} : {unknown} deploiement(s) sans environnement connu gardes                  (retire(s) par le plan de controle s'il le faut)"
+                "projet {project} : {unknown} deploiement(s) sans environnement connu, absent(s) \
+                 de la liste du plan de controle : garde(s)"
             );
         }
 
-        // Docker d'abord : conteneurs, puis volumes sur demande.
-        let mut doomed: Vec<crate::docker::ManagedContainer> = ensemble;
+        // Docker d'abord : conteneurs, puis volumes sur demande. Un
+        // deploiement dont un conteneur sort de l'environnement est garde en
+        // entier (conteneurs et etat local).
+        let mut kept: Vec<DeploymentId> = Vec::new();
         for id in &ids {
             // Liste illisible : erreur (jamais un etat local efface alors
             // que des conteneurs restent).
             let label = id.to_string();
-            for c in self
+            let containers = self
                 .docker
                 .list_managed(&[(DEPLOYMENT_LABEL, label.as_str())])
-                .await?
+                .await?;
+            if let Some(c) = containers
+                .iter()
+                .find(|c| !Self::container_in_scope(c, &project.to_string(), &stable))
             {
+                tracing::warn!(
+                    "environnement {environment} : deploiement {id} garde, conteneur {} hors \
+                     de l'environnement",
+                    c.name
+                );
+                kept.push(*id);
+                continue;
+            }
+            for c in containers {
                 if !doomed.iter().any(|d| d.id == c.id) {
                     doomed.push(c);
                 }
             }
         }
+        ids.retain(|id| !kept.contains(id));
+        doomed.retain(|c| container_deployment(c).is_none_or(|d| !kept.contains(&d)));
         let mut failure: Option<DeployError> = None;
         for c in &doomed {
             // Bac a sable `railpack prepare` : avec son volume de sortie ;
@@ -2138,13 +2328,7 @@ where
             if ids.contains(&id) || self.ops.is_running(id) {
                 continue;
             }
-            let ours = self.db.bundle(id)?.is_some_and(|text| {
-                serde_json::from_str::<serde_json::Value>(&text)
-                    .ok()
-                    .and_then(|v| v.get("name")?.as_str().map(|n| n == stable))
-                    .unwrap_or(false)
-            });
-            if !ours {
+            if self.bundle_name(id)?.as_deref() != Some(stable.as_str()) {
                 continue;
             }
             if let Err(e) = self.docker.remove_deployment_images(id).await {
@@ -2172,10 +2356,11 @@ where
         project: ProjectId,
         environment: EnvironmentId,
         purge_volumes: bool,
+        listed: &[DeploymentId],
         outbox: &mpsc::Sender<AgentToControl>,
     ) {
         match self
-            .remove_environment(project, environment, purge_volumes)
+            .remove_environment(project, environment, purge_volumes, listed)
             .await
         {
             Ok(()) => {

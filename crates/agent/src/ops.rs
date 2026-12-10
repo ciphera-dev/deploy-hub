@@ -315,6 +315,15 @@ impl Operations {
         ids
     }
 
+    /// Projet et environnement (s'ils sont connus) de l'operation en cours
+    /// de `id` ; `None` si aucune.
+    pub fn scope(&self, id: DeploymentId) -> Option<(Option<ProjectId>, Option<EnvironmentId>)> {
+        self.lock()
+            .entries
+            .get(&id)
+            .map(|e| (e.project, e.environment))
+    }
+
     /// Deploiements dont une operation est en cours.
     pub fn in_progress(&self) -> Vec<DeploymentId> {
         let mut ids: Vec<_> = self.lock().entries.keys().copied().collect();

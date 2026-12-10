@@ -81,6 +81,12 @@ pub struct FakeDocker {
     pub fail_recreate: AtomicBool,
     /// Duree de `recreate` (restauration lente).
     pub recreate_delay: Mutex<std::time::Duration>,
+    /// Duree de `remove` et `remove_with_volumes` (retrait lent).
+    pub remove_delay: Mutex<std::time::Duration>,
+    /// Suppressions de conteneur en cours, et leur plus grand nombre
+    /// simultane.
+    pub removing_now: std::sync::atomic::AtomicUsize,
+    pub max_removing: std::sync::atomic::AtomicUsize,
 }
 
 impl FakeDocker {
@@ -192,6 +198,19 @@ impl FakeDocker {
             .lock()
             .unwrap()
             .insert(container.to_string(), health);
+    }
+
+    /// Suppression d'un conteneur, lente si `remove_delay` est donne ;
+    /// compte les suppressions simultanees.
+    async fn slow_remove(&self) {
+        let delay = *self.remove_delay.lock().unwrap();
+        if delay.is_zero() {
+            return;
+        }
+        let now = self.removing_now.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_removing.fetch_max(now, Ordering::SeqCst);
+        tokio::time::sleep(delay).await;
+        self.removing_now.fetch_sub(1, Ordering::SeqCst);
     }
 
     async fn maybe_hang(&self) {
@@ -339,6 +358,7 @@ impl DockerOps for FakeDocker {
 
     async fn remove(&self, id: &ContainerId) -> Result<(), DockerError> {
         self.calls.lock().unwrap().push(format!("remove:{}", id.0));
+        self.slow_remove().await;
         if self.fail_remove.load(Ordering::SeqCst) {
             return Err(DockerError::Api(format!("suppression de {} refusee", id.0)));
         }
@@ -352,6 +372,7 @@ impl DockerOps for FakeDocker {
             .lock()
             .unwrap()
             .push(format!("remove-v:{}", id.0));
+        self.slow_remove().await;
         if self.fail_remove.load(Ordering::SeqCst) {
             return Err(DockerError::Api(format!("suppression de {} refusee", id.0)));
         }

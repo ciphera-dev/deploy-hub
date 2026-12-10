@@ -304,7 +304,9 @@ fn version_6_database_is_migrated() {
         // de la version 8.
         let conn = rusqlite::Connection::open(&path.0).unwrap();
         conn.execute_batch(
-            "DROP TABLE compose_updated;              ALTER TABLE deployments DROP COLUMN environment_id;              PRAGMA user_version = 6;",
+            "DROP TABLE compose_updated;
+             ALTER TABLE deployments DROP COLUMN environment_id;
+             PRAGMA user_version = 6;",
         )
         .unwrap();
     }

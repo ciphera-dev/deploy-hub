@@ -1436,7 +1436,11 @@ pub enum ControlToAgent {
     /// noeud (fin d'un deplacement, environnement supprime) : operations en
     /// cours de l'environnement annulees, ses conteneurs, images, etat local
     /// et son ensemble Compose supprimes ; ses volumes seulement avec
-    /// `purge_volumes`. Rien d'un autre environnement du projet n'est touche,
+    /// `purge_volumes`. `deployments` : deploiements que le plan de controle
+    /// sait faits sur ce noeud pour cet environnement, retires aussi (ceux
+    /// que l'agent a enregistres sans environnement) ; jamais un deploiement
+    /// que l'etat local de l'agent range dans un autre projet ou un autre
+    /// environnement. Rien d'un autre environnement du projet n'est touche,
     /// et le projet reste accepte sur le noeud (l'environnement peut y
     /// revenir). Reponse `AgentToControl::EnvironmentRemoved`, aussi quand
     /// il n'y avait rien. Jamais envoye a un agent v6 ou v7 (`min_version`) :
@@ -1446,6 +1450,7 @@ pub enum ControlToAgent {
         project_id: ProjectId,
         environment_id: EnvironmentId,
         purge_volumes: bool,
+        deployments: Vec<DeploymentId>,
     },
 }
 
