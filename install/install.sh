@@ -722,8 +722,10 @@ read_join_prompt() {
 	tty_state=$(stty -g </dev/tty) || die "--join-prompt : etat du terminal illisible (stty)"
 	trap 'stty "$tty_state" </dev/tty 2>/dev/null || :' EXIT
 	trap 'exit 1' HUP INT TERM
-	printf 'Chaine de jonction (cj1_..., rien ne s affiche pendant la saisie) : ' >/dev/tty
+	# Echo coupe avant l'invite : rien de ce qui est tape des qu'elle
+	# s'affiche ne reste a l'ecran.
 	stty -echo </dev/tty || die "--join-prompt : impossible de couper l'echo du terminal"
+	printf 'Chaine de jonction (cj1_..., rien ne s affiche pendant la saisie) : ' >/dev/tty
 	join_string=
 	read -r join_string </dev/tty || :
 	stty "$tty_state" </dev/tty || :
@@ -739,12 +741,17 @@ read_join_prompt() {
 # verifie sur ce descripteur (stat -L de /proc/self/fd/8, qui designe le
 # fichier ouvert, meme si le chemin change ensuite) ; ce qui est lu est ce
 # qui a ete verifie. L'inode du chemin (sans suivre de lien) doit etre celui
-# du descripteur : un lien est refuse, meme vers un fichier de root. Un
-# chemin qui n'est pas un fichier ordinaire (FIFO, peripherique) est refuse
-# avant l'ouverture, qui pourrait bloquer. Une fois la chaine reconnue
-# (forme cj1_...), le fichier est efface, que l'installation reussisse ou
-# non ; un fichier refuse (droits, proprietaire, contenu) n'est jamais
-# efface : ce pourrait etre un autre fichier de root.
+# du descripteur : un lien est refuse, meme vers un fichier de root. Les
+# dossiers du chemin sont d'abord resolus (cd -P) : le chemin suivi ensuite
+# n'en contient plus aucun lien, et un dossier remplace par un lien avant
+# l'ouverture ou avant l'effacement est refuse. Un chemin qui n'est pas un
+# fichier ordinaire (FIFO, peripherique) est refuse avant l'ouverture ; une
+# FIFO glissee au dernier moment ne bloque pas : l'ouverture se fait en
+# lecture-ecriture (<>), qui ne l'attend pas, et le type est verifie sur le
+# descripteur avant toute lecture. Une fois la chaine reconnue (forme
+# cj1_...), le fichier est efface, que l'installation reussisse ou non ; un
+# fichier refuse (droits, proprietaire, contenu) n'est jamais efface : ce
+# pourrait etre un autre fichier de root.
 read_join_file() {
 	[ "$join_source" = file ] || return 0
 	jf_path=$join_file
@@ -752,7 +759,14 @@ read_join_file() {
 		die "--join-file : $jf_path est un lien symbolique, refuse (donner le fichier lui-meme)"
 	fi
 	[ -f "$jf_path" ] || die "--join-file : $jf_path absent ou n'est pas un fichier ordinaire"
-	exec 8<"$jf_path"
+	jf_dir=$(dirname -- "$jf_path") && jf_base=$(basename -- "$jf_path") &&
+		jf_dir=$(cd -P -- "$jf_dir" 2>/dev/null && pwd -P) ||
+		die "--join-file : dossier de $jf_path illisible"
+	jf_path=${jf_dir%/}/$jf_base
+	join_file_dirs_unlinked
+	[ ! -L "$jf_path" ] && [ -f "$jf_path" ] ||
+		die "--join-file : $jf_path a change pendant la lecture (lien ou remplacement), refuse"
+	exec 8<>"$jf_path"
 	jf_meta=$(stat -L -c '%d:%i|%u|%a|%s|%F' /proc/self/fd/8) ||
 		die "--join-file : $jf_path illisible (stat)"
 	jf_ident=${jf_meta%%|*}
@@ -781,11 +795,31 @@ read_join_file() {
 	read -r join_string <&8 || :
 	exec 8<&-
 	check_join_string
-	# Chaine reconnue : fichier efface, s'il est toujours celui qui a ete lu.
+	# Chaine reconnue : fichier efface, s'il est toujours celui qui a ete lu,
+	# au meme endroit (aucun dossier du chemin devenu un lien).
+	join_file_dirs_unlinked
 	[ "$(stat -c '%d:%i' -- "$jf_path" 2>/dev/null)" = "$jf_ident" ] ||
 		die "--join-file : $jf_path a change pendant la lecture, non efface : a examiner"
 	rm -f -- "$jf_path" || die "--join-file : effacement de $jf_path impossible"
 	say "chaine de jonction lue dans $jf_path (fichier efface)"
+}
+
+# Dossiers de jf_dir (chemin deja resolu par cd -P, donc sans lien) : un
+# lien apparu depuis signale un dossier remplace, refuse.
+join_file_dirs_unlinked() {
+	jf_walk=
+	jf_rest=${jf_dir#/}
+	while [ -n "$jf_rest" ]; do
+		jf_part=${jf_rest%%/*}
+		case "$jf_rest" in
+		*/*) jf_rest=${jf_rest#*/} ;;
+		*) jf_rest= ;;
+		esac
+		[ -n "$jf_part" ] || continue
+		jf_walk=$jf_walk/$jf_part
+		[ ! -L "$jf_walk" ] ||
+			die "--join-file : le dossier $jf_walk est devenu un lien symbolique, refuse"
+	done
 }
 
 # Forme de la chaine de jonction (le contenu, jamais affiche, est verifie
@@ -1200,8 +1234,8 @@ install_files() {
 	mv -f "$SHARE_DIR/.units.list.new" "$SHARE_DIR/units.list"
 	if [ -n "$PROXY_DROPIN" ]; then
 		install -d -m 0755 -o root -g root "$PROXY_DROPIN_DIR"
-		install -m 0644 -o root -g root "$pkg_dir/systemd/$PROXY_DROPIN" "$PROXY_DROPIN_DIR/.10-node.conf.new"
-		mv -f "$PROXY_DROPIN_DIR/.10-node.conf.new" "$PROXY_DROPIN_DEST"
+		install -m 0644 -o root -g root "$pkg_dir/systemd/$PROXY_DROPIN" "$PROXY_DROPIN_DIR/.${PROXY_DROPIN_DEST##*/}.new"
+		mv -f "$PROXY_DROPIN_DIR/.${PROXY_DROPIN_DEST##*/}.new" "$PROXY_DROPIN_DEST"
 	fi
 	install -m 0644 -o root -g root "$pkg_dir/systemd/$TMPFILES" "$TMPFILES_DEST"
 	systemd-tmpfiles --create "$TMPFILES_DEST" || die "creation des dossiers de sockets impossible"

@@ -86,20 +86,28 @@ pub fn account_ids(name: &str) -> Option<(u32, u32)> {
     }
 }
 
-/// UID effectif lu dans `/proc` (Linux) ; en cas de doute, pas root.
+/// UID effectif 0, lu par l'appel systeme `geteuid` (fiable meme si `/proc`
+/// est absent ou illisible).
 #[cfg(unix)]
 pub fn running_as_root() -> bool {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find_map(|l| l.strip_prefix("Uid:"))
-                .and_then(|l| l.split_whitespace().nth(1).map(|euid| euid == "0"))
-        })
-        .unwrap_or(false)
+    rustix::process::geteuid().is_root()
 }
 
 #[cfg(not(unix))]
 pub fn running_as_root() -> bool {
     false
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    /// Meme reponse que `id -u` : l'UID effectif, pas une lecture de `/proc`.
+    #[test]
+    fn running_as_root_matches_the_effective_uid() {
+        let out = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .expect("id -u");
+        let uid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        assert_eq!(super::running_as_root(), uid == "0", "uid effectif {uid}");
+    }
 }
