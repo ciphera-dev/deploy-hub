@@ -1644,3 +1644,9 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 ## 2026-12-10 — Commande d'ajout de serveur en `--join-prompt`
 - **Décision :** la réponse de création d'un jeton garde sa forme (`command` = commande à lancer, `join` = chaîne de jonction), mais `command` utilise `--join-prompt` et ne contient plus la chaîne. Le panneau affiche la chaîne à part, à coller à l'invite.
 - **Pourquoi :** avec `--join <chaîne>`, la chaîne restait visible dans la liste des processus et le journal de `sudo` (P10). Garder la forme de la réponse évite de casser la CLI et les clients existants.
+
+## 2026-12-10 — Tranche 2 : découpage de la tâche 13
+- **Contexte :** la tâche 13 (durcissement et documentation) a accumulé les suivis des revues P07 à P12, côté serveur, installeur et panneau.
+- **Décision :** elle est découpée en trois parties : P13a (suivis serveur et installeur, dont `deploy_hooks.environment_id`), P13b (suivis du panneau), puis P13c (ADR 0005, `environnements.md`, modèle de menaces, revue de sécurité de la tranche, suite complète). P13a et P13b avancent en parallèle (une seule compilation cargo à la fois), P13c en dernier.
+- **Choix tranchés pour P13a :** le domaine généré recréé par un geste d'administrateur confirmé (fin de déplacement, changement d'IP) demande son certificat tout de suite (`immediate = true`) ; le panneau suit toujours les droits de l'API (`matrix.rs`), jamais l'inverse.
+- **Pourquoi :** une seule tâche aurait mêlé code, interface et documentation, avec un risque élevé de coupure en cours de route ; trois PR plus petites se relisent mieux.
