@@ -19,7 +19,12 @@ ALTER TABLE environment_removals
     -- Nom au moment de la demande (vide pour une ligne plus ancienne).
     ADD COLUMN environment_name text
         CONSTRAINT environment_removals_name
-        CHECK (environment_name IS NULL OR environment_name ~ '^[a-z0-9][a-z0-9-]{0,62}$');
+        CHECK (environment_name IS NULL OR environment_name ~ '^[a-z0-9][a-z0-9-]{0,62}$'),
+    -- Ligne fusionnee avec une nouvelle demande depuis le dernier envoi :
+    -- l'accuse suivant peut repondre a l'ordre d'avant (sans la purge ou
+    -- sans les deploiements ajoutes). Il ne ferme pas la ligne, il fait
+    -- renvoyer l'ordre fusionne (precision P08, revue m1).
+    ADD COLUMN merged           boolean NOT NULL DEFAULT false;
 
 -- 2. servers : IP publiques fixees par un administrateur. Une fois posee,
 -- l'enrolement ne propose plus l'adresse vue sur le lien (precision P02 :

@@ -635,6 +635,21 @@ pub const SUCCEEDED_ON_TARGET: &str = "EXISTS (SELECT 1 FROM deployments x \
        AND x.status = 'success' \
        AND x.created_at >= e.move_started_at)";
 
+/// Condition SQL (alias `d` : la ligne `deployments`, `e` : son
+/// environnement) : le deploiement peut encore servir l'environnement. Il
+/// n'est pas nettoye, et il a ete fait sur le serveur courant de
+/// l'environnement ([`SERVER_OR_LOCAL`]) ou, pendant un deplacement, sur le
+/// serveur quitte (`moving_from`, qui sert jusqu'a la fin du deplacement).
+/// Un succes sans serveur (enregistre avant la v0.2) compte pour le serveur
+/// courant, comme dans la retention. Un succes sur un serveur quitte
+/// (deplacement termine ou annule) ne compte plus : ses conteneurs sont
+/// retires ou en cours de retrait.
+pub const SERVES: &str = "(d.cleaned_at IS NULL \
+     AND (d.server_id IS NULL OR d.server_id = e.moving_from \
+          OR d.server_id = COALESCE(e.server_id, \
+             (SELECT l.id FROM servers l WHERE l.kind = 'local' AND l.revoked_at IS NULL \
+              ORDER BY l.created_at LIMIT 1))))";
+
 /// L'environnement, en cours de deplacement, a-t-il reussi un deploiement
 /// sur son nouveau serveur depuis le debut du deplacement ? `false` hors
 /// deplacement ou pour un environnement inconnu.
@@ -1229,6 +1244,7 @@ async fn queue_removal(
          SELECT e.id, e.project_id, $2, $3, $4, $5, e.name FROM environments e WHERE e.id = $1 \
          ON CONFLICT (environment_id, server_id) DO UPDATE SET \
              purge_volumes = environment_removals.purge_volumes OR EXCLUDED.purge_volumes, \
+             merged = true, \
              reason = EXCLUDED.reason, \
              environment_name = EXCLUDED.environment_name, \
              requested_at = now(), \
@@ -1303,6 +1319,23 @@ pub async fn send_removals(state: &AppState, server: Uuid) -> sqlx::Result<()> {
     .bind(server)
     .fetch_all(&state.db)
     .await?;
+    send_rows(state, server, rows).await
+}
+
+/// Renvoie a `server` le retrait de `environment` seul (voir [`removed`]).
+async fn send_removal(state: &AppState, server: Uuid, environment: Uuid) -> sqlx::Result<()> {
+    let rows: Vec<Removal> = sqlx::query_as(
+        "SELECT environment_id, project_id, purge_volumes, deployments, environment_name, reason \
+         FROM environment_removals WHERE server_id = $1 AND environment_id = $2",
+    )
+    .bind(server)
+    .bind(environment)
+    .fetch_all(&state.db)
+    .await?;
+    send_rows(state, server, rows).await
+}
+
+async fn send_rows(state: &AppState, server: Uuid, rows: Vec<Removal>) -> sqlx::Result<()> {
     for row in rows {
         let order = ControlToAgent::RemoveEnvironment {
             project_id: ProjectId(row.project_id),
@@ -1390,19 +1423,46 @@ async fn legacy_removal(state: &AppState, server: Uuid, row: &Removal) -> sqlx::
 /// (purge faite : volumes notes effaces), et les deploiements termines de
 /// l'environnement sur ce serveur sont nettoyes. Un accuse sans retrait en
 /// attente (autre serveur, accuse rejoue) est ignore.
+///
+/// L'accuse ne dit pas a quel ordre il repond : si la ligne a ete fusionnee
+/// avec une nouvelle demande (`merged`, par exemple une purge ajoutee
+/// apres un premier envoi sans purge), il peut repondre a l'ordre d'avant.
+/// La ligne reste alors ouverte, sans rien noter, et l'ordre fusionne est
+/// renvoye : seul l'accuse suivant la ferme.
 pub async fn removed(state: &AppState, server: Uuid, environment: Uuid) -> sqlx::Result<()> {
     let mut tx = state.db.begin().await?;
-    let purge: Option<bool> = sqlx::query_scalar(
-        "DELETE FROM environment_removals WHERE environment_id = $1 AND server_id = $2 \
-         RETURNING purge_volumes",
+    let merged: Option<bool> = sqlx::query_scalar(
+        "SELECT merged FROM environment_removals \
+         WHERE environment_id = $1 AND server_id = $2 FOR UPDATE",
     )
     .bind(environment)
     .bind(server)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(purge) = purge else {
-        return Ok(());
-    };
+    match merged {
+        None => return Ok(()),
+        Some(true) => {
+            sqlx::query(
+                "UPDATE environment_removals SET merged = false \
+                 WHERE environment_id = $1 AND server_id = $2",
+            )
+            .bind(environment)
+            .bind(server)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return send_removal(state, server, environment).await;
+        }
+        Some(false) => {}
+    }
+    let purge: bool = sqlx::query_scalar(
+        "DELETE FROM environment_removals WHERE environment_id = $1 AND server_id = $2 \
+         RETURNING purge_volumes",
+    )
+    .bind(environment)
+    .bind(server)
+    .fetch_one(&mut *tx)
+    .await?;
     if purge {
         sqlx::query(
             "UPDATE environment_leftovers SET purged_at = GREATEST(now(), left_at) \

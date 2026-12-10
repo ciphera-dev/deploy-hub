@@ -2107,3 +2107,241 @@ async fn changing_public_ip_regenerates_generated_domains() {
     assert_eq!(audit[0]["public_ipv4"], "203.0.113.50");
     assert_eq!(audit[0]["previous_public_ipv4"], "198.51.100.9");
 }
+
+// --- Tour 2 de revue : I1, m1, m2 ----------------------------------------
+
+/// Ordres `Restart` et `StopContainers` recus (deploiements vises).
+fn restarts(orders: &[ControlToAgent]) -> Vec<Uuid> {
+    orders
+        .iter()
+        .filter_map(|o| match o {
+            ControlToAgent::Restart { deployment_id } => Some(deployment_id.0),
+            _ => None,
+        })
+        .collect()
+}
+
+fn stops(orders: &[ControlToAgent]) -> Vec<Uuid> {
+    orders
+        .iter()
+        .filter_map(|o| match o {
+            ControlToAgent::StopContainers { deployment_id } => Some(deployment_id.0),
+            _ => None,
+        })
+        .collect()
+}
+
+impl Placement {
+    /// `POST /api/projects/{id}/restart?env=staging`
+    async fn restart(&self) -> common::api::Reply {
+        send(
+            &self.state,
+            &self.admin,
+            "POST",
+            &format!("/api/projects/{}/restart?env=staging", self.project),
+            None,
+        )
+        .await
+    }
+
+    /// Arret du premier service de `staging`.
+    async fn stop_service(&self) -> common::api::Reply {
+        let service: Uuid = sqlx::query_scalar(
+            "SELECT id FROM services WHERE environment_id = $1 ORDER BY created_at LIMIT 1",
+        )
+        .bind(self.staging)
+        .fetch_one(&self.state.db)
+        .await
+        .unwrap();
+        send(
+            &self.state,
+            &self.admin,
+            "POST",
+            &format!("/api/projects/{}/services/{service}/stop", self.project),
+            None,
+        )
+        .await
+    }
+}
+
+/// Revue I1 : apres l'annulation d'un deplacement, Redemarrer et Arreter
+/// visent le deploiement de l'ancien serveur, qui sert de nouveau ; rien ne
+/// part vers le serveur abandonne (en cours de vidage, P05).
+#[tokio::test]
+async fn cancel_then_restart_targets_the_old_server() {
+    let mut p = placement_setup().await;
+    let on_a = past_deployment(&p.state, p.staging, p.a).await;
+    p.moved_and_ready().await;
+    let r = p.cancel().await;
+    assert_eq!(r.status, 204, "{}", r.raw);
+    drain(&mut p.rx_a);
+    drain(&mut p.rx_b);
+
+    let r = p.restart().await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    assert_eq!(restarts(&drain(&mut p.rx_a)), vec![on_a]);
+    assert!(
+        drain(&mut p.rx_b).is_empty(),
+        "rien vers le serveur abandonne"
+    );
+
+    let r = p.stop_service().await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    assert_eq!(r.json()["deployment_id"], on_a.to_string());
+    assert_eq!(stops(&drain(&mut p.rx_a)), vec![on_a]);
+    assert!(
+        drain(&mut p.rx_b).is_empty(),
+        "rien vers le serveur abandonne"
+    );
+    // Le statut decrit le serveur qui sert : A.
+    let view = view_of(&p.state, &p.admin, &p.project, "staging").await;
+    assert_eq!(view["status"], "stopped", "{view}");
+}
+
+/// Revue m9 (decision) : pendant un deplacement, Redemarrer et Arreter
+/// visent le deploiement servi le plus recent parmi les deux serveurs :
+/// l'ancien tant que rien n'a reussi sur le nouveau, puis le nouveau (le
+/// panneau doit dire que l'ancien sert encore jusqu'a la fin).
+#[tokio::test]
+async fn restart_during_a_move_targets_the_latest_serving_server() {
+    let mut p = placement_setup().await;
+    let on_a = past_deployment(&p.state, p.staging, p.a).await;
+    let r = p.start_move(p.b).await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    drain(&mut p.rx_a);
+    drain(&mut p.rx_b);
+    let r = p.restart().await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    assert_eq!(restarts(&drain(&mut p.rx_a)), vec![on_a]);
+    assert!(restarts(&drain(&mut p.rx_b)).is_empty());
+
+    run_jobs(&p.state).await;
+    let launched = launches(&drain(&mut p.rx_b));
+    succeed(&p.state, p.b, launched[0]).await;
+    drain(&mut p.rx_a);
+    drain(&mut p.rx_b);
+    let r = p.restart().await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    assert_eq!(restarts(&drain(&mut p.rx_b)), vec![launched[0]]);
+    assert!(restarts(&drain(&mut p.rx_a)).is_empty());
+}
+
+/// Revue m2 : un geste refuse est refuse avant la demande du mot de passe ;
+/// un mauvais mot de passe sur un geste refuse ne coute aucun essai (rien
+/// d'audite en echec de confirmation).
+#[tokio::test]
+async fn refused_gestures_never_check_the_password() {
+    let p = placement_setup().await;
+    let r = send(
+        &p.state,
+        &p.admin,
+        "POST",
+        &p.path("/move"),
+        Some(json!({ "server_id": p.a, "password": "mauvais" })),
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.code()),
+        (409, json!("same_server")),
+        "{}",
+        r.raw
+    );
+    let r = send(
+        &p.state,
+        &p.admin,
+        "DELETE",
+        &format!("/api/projects/{}/environments/production", p.project),
+        Some(json!({ "purge_volumes": false, "password": "mauvais" })),
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.code()),
+        (409, json!("production_environment")),
+        "{}",
+        r.raw
+    );
+    let r = send(
+        &p.state,
+        &p.admin,
+        "POST",
+        &p.path("/move/finish"),
+        Some(json!({ "purge_volumes": false, "password": "mauvais" })),
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.code()),
+        (409, json!("not_moving")),
+        "{}",
+        r.raw
+    );
+    let failures: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE action LIKE 'environment.%failure'",
+    )
+    .fetch_one(&p.state.db)
+    .await
+    .unwrap();
+    assert_eq!(failures, 0, "aucun essai de mot de passe consomme");
+}
+
+/// Revue m1 : un retrait sans purge envoye, puis fusionne avec une
+/// suppression qui exige la purge. L'accuse qui suit peut etre celui du
+/// premier ordre : il ne clot pas la demande et ne note pas les volumes
+/// purges ; l'ordre avec purge est renvoye, et seul l'accuse suivant clot.
+#[tokio::test]
+async fn an_early_ack_never_closes_a_removal_that_now_purges() {
+    let mut p = placement_setup().await;
+    past_deployment(&p.state, p.staging, p.a).await;
+    p.moved_and_ready().await;
+    let r = p.finish(false).await;
+    assert_eq!(r.status, 204, "{}", r.raw);
+    assert_eq!(env_removals(&drain(&mut p.rx_a)).len(), 1);
+    let r = send(
+        &p.state,
+        &p.admin,
+        "DELETE",
+        &p.path(""),
+        Some(confirmed(json!({ "purge_volumes": true }))),
+    )
+    .await;
+    assert_eq!(r.status, 204, "{}", r.raw);
+    let sent = env_removals(&drain(&mut p.rx_a));
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].1, "ordre renvoye avec la purge");
+    let purged = |state: AppState, env: Uuid, server: Uuid| async move {
+        let at: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT purged_at::text FROM environment_leftovers \
+             WHERE environment_id = $1 AND server_id = $2",
+        )
+        .bind(env)
+        .bind(server)
+        .fetch_optional(&state.db)
+        .await
+        .unwrap();
+        at.flatten().is_some()
+    };
+
+    // Premier accuse : peut-etre celui de l'ordre sans purge.
+    agent_says(&p.state, p.a, environment_removed(p.staging)).await;
+    assert_eq!(
+        pending_removals(&p.state, p.staging)
+            .await
+            .into_iter()
+            .filter(|r| r.0 == p.a)
+            .collect::<Vec<_>>(),
+        vec![(p.a, true, "deleted".to_string())]
+    );
+    assert!(!purged(p.state.clone(), p.staging, p.a).await);
+    let resent = env_removals(&drain(&mut p.rx_a));
+    assert_eq!(resent.len(), 1, "ordre avec purge renvoye");
+    assert!(resent[0].1);
+
+    // Accuse suivant : la purge est faite.
+    agent_says(&p.state, p.a, environment_removed(p.staging)).await;
+    assert!(
+        pending_removals(&p.state, p.staging)
+            .await
+            .iter()
+            .all(|r| r.0 != p.a)
+    );
+    assert!(purged(p.state.clone(), p.staging, p.a).await);
+}

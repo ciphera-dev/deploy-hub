@@ -15,6 +15,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::domain::deployments::lock_environment;
+use crate::domain::environments;
 use crate::domain::metrics;
 use crate::state::AppState;
 
@@ -200,15 +201,23 @@ pub async fn update_security(
     Ok(true)
 }
 
-/// Deploiement servi d'un environnement et son serveur (s'il en a un).
+/// Deploiement servi d'un environnement et son serveur (s'il en a un) :
+/// le dernier succes qui sert encore ([`environments::SERVES`]). Pendant un
+/// deplacement, c'est celui de l'ancien serveur jusqu'au premier succes sur
+/// le nouveau, puis celui du nouveau ; apres une annulation, de nouveau
+/// celui de l'ancien serveur.
 pub async fn serving(
     conn: &mut PgConnection,
     environment: Uuid,
 ) -> sqlx::Result<Option<(Uuid, Option<Uuid>)>> {
-    sqlx::query_as(
-        "SELECT id, server_id FROM deployments WHERE environment_id = $1 AND status = 'success' \
-         ORDER BY finished_at DESC, number DESC LIMIT 1",
-    )
+    // Requete fixe : `SERVES` est une constante.
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT d.id, d.server_id FROM deployments d \
+         JOIN environments e ON e.id = d.environment_id \
+         WHERE d.environment_id = $1 AND d.status = 'success' AND {SERVES} \
+         ORDER BY d.finished_at DESC, d.number DESC LIMIT 1",
+        SERVES = environments::SERVES
+    )))
     .bind(environment)
     .fetch_optional(conn)
     .await
