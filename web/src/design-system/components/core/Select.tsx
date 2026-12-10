@@ -14,6 +14,8 @@ export interface SelectOption {
   badge?: string;
   /** option d'action (ex. "Autre…") : police sans empattement, meme avec `mono` */
   action?: boolean;
+  /** option visible mais non selectionnable (la raison va dans `hint` ou `badge`) */
+  disabled?: boolean;
 }
 
 export interface SelectProps {
@@ -89,6 +91,7 @@ export function Select({ options = [], items, value, onChange, icon, bare = fals
             <SelectItem
               key={o.value}
               value={o.value}
+              disabled={o.disabled}
               className="data-[highlighted]:!bg-[var(--surface-control-hover)]"
               aside={
                 o.hint || o.badge ? (
@@ -102,7 +105,7 @@ export function Select({ options = [], items, value, onChange, icon, bare = fals
                   </span>
                 ) : undefined
               }
-              style={{ padding: "7px 8px", paddingRight: rich ? 28 : 8, borderRadius: 6, font: `400 13px/1.2 ${o.action ? "var(--font-sans)" : font}`, color: o.value === cur ? "var(--text-strong)" : "var(--text-muted)", background: o.value === cur ? "var(--surface-selected)" : "transparent", cursor: "pointer", whiteSpace: "nowrap" }}
+              style={{ padding: "7px 8px", paddingRight: rich ? 28 : 8, borderRadius: 6, font: `400 13px/1.2 ${o.action ? "var(--font-sans)" : font}`, color: o.value === cur ? "var(--text-strong)" : "var(--text-muted)", background: o.value === cur ? "var(--surface-selected)" : "transparent", cursor: o.disabled ? "not-allowed" : "pointer", whiteSpace: "nowrap" }}
             >
               {o.label ?? o.value}
             </SelectItem>

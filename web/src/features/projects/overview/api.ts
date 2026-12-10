@@ -7,17 +7,21 @@ export type ProjectService = components["schemas"]["ProjectService"];
 export type ServiceState = components["schemas"]["ServiceState"];
 export type Sparkline = components["schemas"]["Sparkline"];
 
-export const overviewQueryKey = (projectId: string) => ["projects", projectId, "overview"] as const;
-export const servicesQueryKey = (projectId: string) => ["projects", projectId, "services"] as const;
+/** Aperçu et services d'un environnement (production par défaut). */
+export const overviewQueryKey = (projectId: string, env = "production") => ["projects", projectId, "overview", env] as const;
+export const servicesQueryKey = (projectId: string, env = "production") => ["projects", projectId, "services", env] as const;
 
-/** GET /api/projects/{id}/overview (viewer et plus). */
-export async function fetchOverview(projectId: string): Promise<ProjectOverviewData> {
-  return unwrap(await api.GET("/api/projects/{id}/overview", { params: { path: { id: projectId } } }));
+/**
+ * GET /api/projects/{id}/overview?env= (viewer et plus). `production` de la réponse est le
+ * déploiement servi de l'environnement demandé (nom de champ hérité de la v0.1).
+ */
+export async function fetchOverview(projectId: string, env = "production"): Promise<ProjectOverviewData> {
+  return unwrap(await api.GET("/api/projects/{id}/overview", { params: { path: { id: projectId }, query: { env } } }));
 }
 
-/** GET /api/projects/{id}/services (viewer et plus). */
-export async function fetchServices(projectId: string): Promise<ProjectService[]> {
-  return unwrap(await api.GET("/api/projects/{id}/services", { params: { path: { id: projectId } } }));
+/** GET /api/projects/{id}/services?env= (viewer et plus). */
+export async function fetchServices(projectId: string, env = "production"): Promise<ProjectService[]> {
+  return unwrap(await api.GET("/api/projects/{id}/services", { params: { path: { id: projectId }, query: { env } } }));
 }
 
 /** Format de `run_as` : `uid` ou `uid:gid` numériques (comme le serveur). */

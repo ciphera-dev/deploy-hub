@@ -79,7 +79,9 @@ async function addServer(name = "srv-fra-02") {
   return dialog;
 }
 
-const COMMAND = createdJoinToken().command;
+const JOIN = createdJoinToken().join;
+/** Commande affichée : la chaîne est saisie à l'invite (`--join-prompt`), jamais sur la ligne de commande. */
+const COMMAND = createdJoinToken().command.replace(` --join ${JOIN}`, " --join-prompt");
 
 it("affiche la commande une fois le mot de passe confirmé", async () => {
   const { router, client } = mount();
@@ -88,10 +90,15 @@ it("affiche la commande une fois le mot de passe confirmé", async () => {
   await waitFor(() => expect(within(dialog).getByLabelText("Votre mot de passe")).toHaveFocus());
   submitPassword(dialog);
   expect(await within(dialog).findByText(COMMAND)).toBeInTheDocument();
+  expect(COMMAND).toMatch(/--join-prompt$/);
+  expect(COMMAND).not.toContain("cj1_");
+  // Chaîne de jonction à part, à coller quand l'installeur la demande.
+  expect(within(dialog).getByText(JOIN)).toBeInTheDocument();
+  expect(within(dialog).getByText(/coller quand l'installeur la demande/)).toBeInTheDocument();
   expect(created).toEqual([{ name: "srv-fra-02", password: PASSWORD }]);
   expect(within(dialog).getByRole("timer")).toHaveTextContent(/expire dans (59|60):\d\d/);
   expect(within(dialog).getByRole("status")).toHaveTextContent("En attente du serveur");
-  await waitFor(() => expect(within(dialog).getByRole("button", { name: "Copier" })).toHaveFocus());
+  await waitFor(() => expect(within(dialog).getAllByRole("button", { name: "Copier" })[0]).toHaveFocus());
 
   // La commande contient le jeton : ni stockage du navigateur, ni URL, ni cache de react-query.
   const stored = [...Object.values({ ...localStorage }), ...Object.values({ ...sessionStorage })].join("\n");

@@ -1,0 +1,6 @@
+/* Environnements d'un projet : fenetre « Nouvel environnement ». */
+.env-stack { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
+.env-stack--tight { gap: 8px; }
+.env-keys { margin: 0; padding: 0; list-style: none; display: flex; flex-wrap: wrap; gap: 6px; }
+.env-keys li { display: inline-flex; align-items: center; height: 24px; padding: 0 8px; border-radius: var(--radius-sm); background: var(--surface-selected); color: var(--text-strong); font: 400 12px/1 var(--font-mono); overflow-wrap: anywhere; }
+.env-link { align-self: flex-start; display: inline-flex; align-items: center; gap: 6px; color: var(--text-strong); font: 500 12px/1.4 var(--font-sans); }

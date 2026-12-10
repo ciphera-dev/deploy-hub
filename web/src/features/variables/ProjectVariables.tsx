@@ -4,6 +4,7 @@ import { useRef, useState, type CSSProperties } from "react";
 import { Badge, Button, Icon, IconButton, Tabs, useToast } from "@/design-system";
 import { fetchMe, ME_QUERY_KEY, MFA_PENDING } from "@/features/auth/api";
 import { useDeploymentActions } from "@/features/deployments/useDeploymentActions";
+import { useEnvironment } from "@/features/environments/useEnvironment";
 import type { Project } from "@/features/projects/api";
 import { timeAgo } from "@/features/projects/format";
 import { ApiError } from "@/lib/api/errors";
@@ -17,8 +18,8 @@ import "./variables.css";
 
 // Port de prototypes/dashboard/ProjectVariables.jsx (structure, libellés, tokens).
 // Écarts imposés par le backend v0.1 :
-// - un seul environnement par projet (`production`) : onglets et pastilles
-//   d'environnement ne proposent que ceux du projet ;
+// - onglets et pastilles d'environnement : ceux du projet ; l'onglet choisi est
+//   l'environnement de l'URL (`?env=`), le même que celui de l'en-tête ;
 // - un secret n'est jamais relu (« Laisser vide pour conserver ») ; le .env
 //   téléchargé ne contient pas les secrets ;
 // - « non appliquée » vient du serveur (modifiée après la lecture des
@@ -141,13 +142,13 @@ function VarRow({ r, env, canEdit, onEdit, onDelete, reveal, setReveal, flash }:
 
 export function ProjectVariables({ project }: { project: Project }) {
   const envs = project.environments.map((e) => e.name);
-  const [env, setEnv] = useState(envs[0] ?? "production");
+  const { env, setEnv } = useEnvironment();
   const client = useQueryClient();
   const { flash } = useToast();
   const role = useRole();
   const canEdit = role === "owner" || role === "admin" || role === "developer";
   const isAdmin = role === "owner" || role === "admin";
-  const actions = useDeploymentActions(project.id);
+  const actions = useDeploymentActions(project.id, env);
   const query = useQuery({ queryKey: projectVariablesQueryKey(project.id, env), queryFn: () => fetchProjectVariables(project.id, env) });
   const status = useQuery({ queryKey: variablesStatusQueryKey(project.id, env), queryFn: () => fetchVariablesStatus(project.id, env) });
   // Liste réservée aux administrateurs (Variables › Admin) : aucune requête sinon.

@@ -3,13 +3,16 @@ import { createFileRoute, Link, Outlet } from "@tanstack/react-router";
 
 import { KEEP_PAGE_ON_REFETCH_ERROR } from "@/app/query-client";
 import { POLL_MS } from "@/features/deployments/api";
+import { validateEnvSearch } from "@/features/environments/useEnvironment";
 import { fetchProject, projectQueryKey } from "@/features/projects/api";
 import { ProjectDetail } from "@/features/projects/ProjectDetail";
 import { ApiError } from "@/lib/api/errors";
 import { pagePad } from "@/lib/responsive";
 
-// Pas de titre statique : ProjectDetail porte son propre en-tete.
+// Pas de titre statique : ProjectDetail porte son propre en-tete. `?env=` :
+// environnement choisi (production sans parametre), lu par tous les onglets.
 export const Route = createFileRoute("/_app/projects/$projectId")({
+  validateSearch: validateEnvSearch,
   component: ProjectLayout,
 });
 

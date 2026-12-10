@@ -84,6 +84,31 @@ it("nouvelle variable : POST avec le jeton CSRF et la sélection de projets", as
   });
 });
 
+it("noms d'environnement libres : un environnement créé dans un projet peut être visé", async () => {
+  server.use(http.get("*/api/variables", () => HttpResponse.json([...GLOBAL_VARIABLES, { ...GLOBAL_VARIABLES[0]!, id: "00000000-0000-4000-8000-0000000009a1", key: "QA_FLAG", environments: ["qa"] }])));
+  mount();
+  // Environnement lu dans les variables existantes : colonne et onglet de filtre.
+  const qaRow = await screen.findByTestId("gvar-QA_FLAG", {}, { timeout: 5000 });
+  expect(qaRow).toHaveTextContent("Qa");
+  screen.getByRole("button", { name: /^Qa/ }).click();
+  await waitFor(() => expect(screen.queryByTestId("gvar-SENTRY_DSN")).not.toBeInTheDocument());
+  screen.getByRole("button", { name: /^Tous/ }).click();
+  screen.getByRole("button", { name: "Nouvelle variable" }).click();
+  const dialog = await screen.findByRole("dialog", { name: "Nouvelle variable globale" });
+  fireEvent.change(within(dialog).getByLabelText("Clé"), { target: { value: "DEMO_URL" } });
+  fireEvent.change(within(dialog).getByLabelText("Valeur"), { target: { value: "https://demo.example.com" } });
+  // Nom invalide refusé ; nom libre valide ajouté et coché.
+  const other = within(dialog).getByRole("textbox", { name: "Autre environnement" });
+  fireEvent.change(other, { target: { value: "Demo!" } });
+  expect(within(dialog).getByRole("button", { name: "Ajouter l'environnement" })).toBeDisabled();
+  fireEvent.change(other, { target: { value: "demo" } });
+  within(dialog).getByRole("button", { name: "Ajouter l'environnement" }).click();
+  await waitFor(() => expect(within(dialog).getByRole("button", { name: "Demo" })).toHaveAttribute("aria-pressed", "true"));
+  within(dialog).getByRole("button", { name: "Enregistrer" }).click();
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect((posts[0]!.body as { environments: string[] }).environments).toEqual(["production", "preview", "staging", "qa", "demo"]);
+});
+
 it("secret : « Tous les projets » est désactivé, avec explication", async () => {
   mount();
   await screen.findByTestId("gvar-SENTRY_DSN", {}, { timeout: 5000 });

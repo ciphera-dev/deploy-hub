@@ -9,6 +9,7 @@ import { setCsrfToken } from "@/lib/api/csrf";
 import { COMPOSE_FILES, composeServices, GITHUB_BRANCHES, GITHUB_REPOS, ORDINARY, REFERENCE_ANALYSIS } from "@/mocks/fixtures/github";
 import { DEPLOYMENTS, queuedDeployment } from "@/mocks/fixtures/deployments";
 import { PROJECT_SUMMARIES, projectDetail } from "@/mocks/fixtures/projects";
+import { NODE_ID, SERVERS } from "@/mocks/fixtures/servers";
 
 import { NewProjectModal } from "./NewProjectModal";
 
@@ -130,6 +131,22 @@ it("Railpack : envoie la source Git et le build, avec le jeton CSRF", async () =
   expect(deployPosts).toEqual([{ path: `/api/projects/${PROJECT_SUMMARIES[0].id}/redeploy`, csrf: "csrf-1", body: null }]);
   fireEvent.click(screen.getByRole("button", { name: "Ouvrir le projet" }));
   expect(onOpen).toHaveBeenCalledWith(PROJECT_SUMMARIES[0].id);
+});
+
+it("un nouveau projet peut choisir son serveur", async () => {
+  server.use(http.get("*/api/servers", () => HttpResponse.json(SERVERS)));
+  renderModal();
+  pickRepository();
+  const field = await screen.findByRole("combobox", { name: "Serveur" });
+  // Serveur local proposé par défaut.
+  expect(field).toHaveTextContent("local");
+  fireEvent.keyDown(field, { key: "Enter" });
+  expect(await screen.findByRole("option", { name: /srv-ams-02/ })).toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(screen.getByRole("option", { name: /srv-fra-01/ }));
+  expect(field).toHaveTextContent("srv-fra-01");
+  await clickCreate();
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0].body).toMatchObject({ name: "web", server_id: NODE_ID });
 });
 
 it("Dockerfile : envoie le chemin du Dockerfile", async () => {

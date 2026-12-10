@@ -72,11 +72,11 @@ export async function deleteDeployHook(projectId: string, hookId: string): Promi
   return { ok: false, message: refusal(result.response.status, result.error, "Suppression impossible pour le moment. Réessayez.") };
 }
 
-/** POST /api/projects/{id}/restart (developer et plus) : redémarre le déploiement servi. */
-export async function restartProject(projectId: string): Promise<{ ok: true } | Failure> {
+/** POST /api/projects/{id}/restart?env= (developer et plus) : redémarre le déploiement servi de l'environnement. */
+export async function restartProject(projectId: string, env?: string): Promise<{ ok: true } | Failure> {
   let result;
   try {
-    result = await api.POST("/api/projects/{id}/restart", { params: { path: { id: projectId } } });
+    result = await api.POST("/api/projects/{id}/restart", { params: { path: { id: projectId }, ...(env ? { query: { env } } : {}) } });
   } catch {
     return { ok: false, message: "Serveur injoignable. Réessayez." };
   }

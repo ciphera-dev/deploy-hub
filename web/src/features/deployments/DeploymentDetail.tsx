@@ -2,6 +2,7 @@ import { Link } from "@tanstack/react-router";
 import { useState, type CSSProperties } from "react";
 
 import { Badge, Button, Icon, IconButton, initials, KeyValueList, Modal, StatusDot } from "@/design-system";
+import { envSearch } from "@/features/environments/useEnvironment";
 import { downloadDeploymentLogs, LogViewer } from "@/features/logs/LogViewer";
 import { timeAgo } from "@/features/projects/format";
 
@@ -54,7 +55,7 @@ export function RollbackModal({ deployment: d, onClose, onConfirm }: { deploymen
 }
 
 export function DeploymentActions({ deployment: d }: { deployment: Deployment }) {
-  const actions = useDeploymentActions(d.project_id);
+  const actions = useDeploymentActions(d.project_id, d.environment);
   const [confirm, setConfirm] = useState(false);
   if (!actions.canDeploy) return null;
   return (
@@ -91,7 +92,7 @@ export function DeploymentActions({ deployment: d }: { deployment: Deployment })
 function detailRows(d: Deployment) {
   const sha = shortSha(d.commit_sha);
   return [
-    { label: "Projet", value: <Link to="/projects/$projectId" params={{ projectId: d.project_id }} style={{ color: "var(--text-strong)" }}>{d.project_name}</Link> },
+    { label: "Projet", value: <Link to="/projects/$projectId" params={{ projectId: d.project_id }} search={envSearch(d.environment)} style={{ color: "var(--text-strong)" }}>{d.project_name}</Link> },
     { label: "Environnement", value: d.environment },
     { label: "Déclencheur", value: TRIGGER_VIEW[d.trigger].label },
     ...(sha ? [{ label: "Commit", value: mono(sha, "var(--text-strong)") }] : []),

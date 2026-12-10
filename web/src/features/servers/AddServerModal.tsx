@@ -21,6 +21,9 @@ import { countdown, nameProblem } from "./format";
 // disparaît dès que le serveur est ajouté, que le jeton expire ou que la
 // fenêtre se ferme. Tant qu'elle est affichée, la fenêtre ne se ferme qu'après
 // confirmation : le nom reste réservé jusqu'à l'expiration du jeton.
+// La commande affichée lit la chaîne de jonction à l'invite (`--join-prompt`,
+// saisie sans écho) : la chaîne n'apparaît jamais dans la liste des processus
+// du serveur ; elle est montrée à part, à coller quand l'installeur la demande.
 
 /** Refus du lien des agents (agents::enroll::LinkRefusal) : rien à corriger dans la fenêtre. */
 const LINK_REFUSALS = new Set(["link_not_reachable", "public_ip_unknown", "public_ip_not_ipv4", "link_family_mismatch"]);
@@ -33,10 +36,20 @@ const DESCRIPTION: Record<Step["kind"], string> = {
   name: "L'agent Ciphera s'installe sur la machine à ajouter et rejoint ce panneau par un lien chiffré (QUIC, mTLS).",
   confirm: "Confirmez votre identité pour créer la commande d'installation. Elle n'est affichée qu'une fois.",
   link: "Aucun serveur distant ne pourrait joindre ce panneau pour le moment.",
-  command: "Lancez cette commande en root sur la machine à ajouter. Elle contient un jeton à usage unique : ne la partagez pas. Le nom reste réservé jusqu'à l'expiration du jeton.",
+  command: "Lancez cette commande en root sur la machine à ajouter, puis collez la chaîne de jonction quand elle est demandée. La chaîne contient un jeton à usage unique : ne la partagez pas. Le nom reste réservé jusqu'à l'expiration du jeton.",
   ready: "Le serveur a rejoint l'instance.",
   expired: "Le jeton n'a pas été utilisé à temps.",
 };
+
+/**
+ * Commande `--join-prompt` tirée de la commande du panneau (`… --join <chaîne>`), et chaîne à
+ * coller à l'invite. Forme inattendue : commande du panneau telle quelle, sans chaîne à part.
+ */
+export function promptCommand(token: Pick<CreatedJoinToken, "command" | "join">): { command: string; join: string | null } {
+  const suffix = ` --join ${token.join}`;
+  if (!token.join || !token.command.endsWith(suffix)) return { command: token.command, join: null };
+  return { command: `${token.command.slice(0, -suffix.length)} --join-prompt`, join: token.join };
+}
 
 /** Heure locale d'une échéance : « 14:32 ». */
 const clock = (iso: string) => new Date(iso).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
@@ -205,10 +218,17 @@ export function AddServerModal({ onClose }: { onClose: () => void }) {
         footer = <Button onClick={onClose}>Fermer la fenêtre</Button>;
         break;
       }
+      const shown = promptCommand(step.token);
       body = (
         <div className="srv-stack srv-stack--gap">
-          <span className="srv-label">Commande à lancer sur le serveur</span>
-          <CodeBlock code={step.token.command} />
+          <span className="srv-label">{shown.join ? "1. Commande à lancer sur le serveur" : "Commande à lancer sur le serveur"}</span>
+          <CodeBlock code={shown.command} />
+          {shown.join && (
+            <>
+              <span className="srv-label">2. Chaîne de jonction, à coller quand l'installeur la demande (la saisie reste masquée)</span>
+              <CodeBlock code={shown.join} />
+            </>
+          )}
           <span role="timer" className="srv-label">
             Le jeton expire dans {countdown(step.token.expires_at, now)}
           </span>

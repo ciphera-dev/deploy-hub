@@ -8,6 +8,8 @@ import { timeAgo } from "@/features/projects/format";
 import { copyText } from "@/lib/clipboard";
 import { gridCols, pagePad, tableMin } from "@/lib/responsive";
 
+import { ENV_NAME_RE } from "@/features/environments/api";
+
 import { createGlobalVariable, deleteGlobalVariable, download, ENVIRONMENTS, envLabel, exportGlobalVariables, fetchGlobalVariables, GLOBAL_VARIABLES_QUERY_KEY, parseDotenv, shortSecretKeys, shortSecretNotice, updateGlobalVariable, type GlobalVariable } from "./api";
 
 // Port de prototypes/dashboard/GlobalVariables.jsx (structure, libellés, tokens).
@@ -19,10 +21,18 @@ import { createGlobalVariable, deleteGlobalVariable, download, ENVIRONMENTS, env
 //   (tous environnements ; tous projets, ou la liste actuelle des projets
 //   pour un secret) ;
 // - un secret ne vise jamais « tous les projets » (le serveur le refuse) ;
-//   l'écran Projet propose « Appliquer à ce projet ».
+//   l'écran Projet propose « Appliquer à ce projet » ;
+// - noms d'environnement libres (16 au plus par variable) : ceux de la maquette,
+//   ceux déjà visés par une variable, et tout nom saisi dans la fenêtre.
 
 const lbl: CSSProperties = { font: "400 12px/1 var(--font-sans)", color: "var(--text-subtle)" };
-const ENVS: string[] = [...ENVIRONMENTS];
+/** Plafond du serveur : 16 environnements par variable. */
+const MAX_ENVS = 16;
+
+/** Environnements connus : ceux de la maquette puis ceux des variables existantes, sans doublon. */
+function knownEnvironments(rows: GlobalVariable[]): string[] {
+  return [...new Set<string>([...ENVIRONMENTS, ...rows.flatMap((r) => r.environments)])];
+}
 const COLS = "minmax(0,1.4fr) minmax(0,1.5fr) minmax(0,1.3fr) 110px 110px 96px";
 const IMPORT_SAMPLE = "# Collez le contenu d'un fichier .env\nAPI_URL=https://api.example.com\nFEATURE_FLAGS=charts,logs\n";
 
@@ -52,16 +62,26 @@ function WideButton({ icon, label, onClick, solid }: { icon: IconName; label: st
   );
 }
 
-function VarModal({ initial, projects, onClose, onSave }: { initial?: GlobalVariable; projects: ProjectSummary[]; onClose: () => void; onSave: (d: Saved) => void }) {
+function VarModal({ initial, projects, known, onClose, onSave }: { initial?: GlobalVariable; projects: ProjectSummary[]; known: string[]; onClose: () => void; onSave: (d: Saved) => void }) {
   const [k, setK] = useState(initial?.key ?? "");
   const [v, setV] = useState(initial && !initial.secret ? (initial.value ?? "") : "");
   const [secret, setSecret] = useState(initial?.secret ?? false);
-  const [envs, setEnvs] = useState<string[]>(initial?.environments ?? [...ENVS]);
+  const [envs, setEnvs] = useState<string[]>(initial?.environments ?? known.slice(0, MAX_ENVS));
+  const [choices, setChoices] = useState<string[]>(() => [...new Set([...known, ...(initial?.environments ?? [])])]);
+  const [other, setOther] = useState("");
+  const otherName = other.trim();
+  const otherOk = ENV_NAME_RE.test(otherName) && !choices.includes(otherName);
+  const addOther = () => {
+    if (!otherOk) return;
+    setChoices((c) => [...c, otherName]);
+    setEnvs((e) => [...e, otherName]);
+    setOther("");
+  };
   // Un secret nomme ses projets : « Tous les projets » est réservé aux publiques.
   const [all, setAll] = useState((!initial || initial.all_projects) && !initial?.secret);
   const [proj, setProj] = useState<string[]>(initial?.projects ?? []);
   const tog = (arr: string[], set: (x: string[]) => void, x: string) => set(arr.includes(x) ? arr.filter((y) => y !== x) : [...arr, x]);
-  const ok = !!k && (!!v || !!initial?.secret) && envs.length > 0 && (all || proj.length > 0);
+  const ok = !!k && (!!v || !!initial?.secret) && envs.length > 0 && envs.length <= MAX_ENVS && (all || proj.length > 0);
   return (
     <Modal
       title={initial ? "Modifier la variable" : "Nouvelle variable globale"}
@@ -93,7 +113,15 @@ function VarModal({ initial, projects, onClose, onSave }: { initial?: GlobalVari
         />
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <span style={lbl}>Environnements</span>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>{ENVS.map((e) => chip(envs.includes(e), envLabel(e), () => tog(envs, setEnvs, e)))}</div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>{choices.map((e) => chip(envs.includes(e), envLabel(e), () => tog(envs, setEnvs, e)))}</div>
+          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "flex-end", gap: 8 }}>
+            <TextField label="Autre environnement" mono placeholder="qa" value={other} onChange={setOther} style={{ flex: "1 1 180px" }} />
+            <Button icon="Plus" disabled={!otherOk} onClick={addOther}>
+              Ajouter l'environnement
+            </Button>
+          </div>
+          {otherName && !ENV_NAME_RE.test(otherName) && <span style={lbl}>Minuscules, chiffres et tirets, sans tiret au début.</span>}
+          {envs.length > MAX_ENVS && <span style={lbl}>16 environnements au plus par variable.</span>}
         </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <span style={lbl}>Projets</span>
@@ -136,7 +164,7 @@ function ImportModal({ noProjects, onClose, onImport }: { noProjects: boolean; o
   );
 }
 
-function GRow({ r, i, rev, toggle, edit, copy, del, used }: { r: GlobalVariable; i: number; rev: boolean; toggle: () => void; edit: () => void; copy: () => void; del: () => void; used: number }) {
+function GRow({ r, i, rev, toggle, edit, copy, del, used, envs }: { r: GlobalVariable; i: number; rev: boolean; toggle: () => void; edit: () => void; copy: () => void; del: () => void; used: number; envs: string[] }) {
   const [h, setH] = useState(false);
   return (
     <div data-testid={`gvar-${r.key}`} onMouseEnter={() => setH(true)} onMouseLeave={() => setH(false)} style={{ display: "grid", gridTemplateColumns: COLS, gap: 16, alignItems: "center", minHeight: 54, padding: "0 12px 0 18px", borderTop: i ? "1px solid rgba(255,255,255,.06)" : "none", background: h ? "rgba(255,255,255,.02)" : "transparent" }}>
@@ -160,7 +188,7 @@ function GRow({ r, i, rev, toggle, edit, copy, del, used }: { r: GlobalVariable;
         </span>
       )}
       <span style={{ display: "inline-flex", flexWrap: "wrap", width: "fit-content", maxWidth: "100%", padding: 2, gap: 2, borderRadius: 8, background: "var(--surface-raised)", border: "1px solid var(--border-subtle)" }}>
-        {ENVS.map((e) => {
+        {envs.map((e) => {
           const on = r.environments.includes(e);
           return (
             <span key={e} title={envLabel(e)} style={{ height: 20, display: "flex", alignItems: "center", padding: "0 7px", borderRadius: 6, background: on ? "var(--surface-selected)" : "transparent", font: "500 11px/1 var(--font-sans)", color: on ? "var(--text-strong)" : "var(--text-faint)" }}>
@@ -206,6 +234,7 @@ function GlobalVariables() {
   const busy = useRef(false);
   const rows = query.data ?? [];
   const projects = projectsQuery.data ?? [];
+  const ENVS = knownEnvironments(rows);
   const list = rows.filter((r) => (env === "Tous" || r.environments.includes(env)) && r.key.toLowerCase().includes(q.toLowerCase()));
   const close = () => setModal(null);
   const refresh = () => client.invalidateQueries({ queryKey: GLOBAL_VARIABLES_QUERY_KEY });
@@ -237,7 +266,7 @@ function GlobalVariables() {
       const short: string[] = [];
       for (const [key, value] of pairs) {
         // Un secret nomme ses projets : la liste actuelle, jamais « tous ».
-        const result = await createGlobalVariable({ key, value, secret, environments: [...ENVS], all_projects: !secret, projects: secret ? projects.map((p) => p.id) : [] });
+        const result = await createGlobalVariable({ key, value, secret, environments: ENVS.slice(0, MAX_ENVS), all_projects: !secret, projects: secret ? projects.map((p) => p.id) : [] });
         if (!result.ok) {
           flash(`${key} : ${result.message}`, 5000);
           break;
@@ -363,6 +392,7 @@ function GlobalVariables() {
             }}
             del={() => void del(r)}
             used={r.all_projects ? projects.length : r.projects.length}
+            envs={ENVS}
           />
         ))}
         {!list.length && (
@@ -372,7 +402,7 @@ function GlobalVariables() {
           </div>
         )}
       </div>
-      {modal?.type === "edit" && <VarModal initial={modal.row} projects={projects} onClose={close} onSave={(d) => void save(modal.row, d)} />}
+      {modal?.type === "edit" && <VarModal initial={modal.row} projects={projects} known={ENVS} onClose={close} onSave={(d) => void save(modal.row, d)} />}
       {modal?.type === "import" && <ImportModal noProjects={projects.length === 0} onClose={close} onImport={(r, s) => void importRows(r, s)} />}
     </div>
   );

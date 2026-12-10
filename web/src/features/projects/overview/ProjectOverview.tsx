@@ -4,6 +4,7 @@ import type { CSSProperties, ReactNode } from "react";
 import { Badge, Button, Icon, StatusDot } from "@/design-system";
 import { StatusIcon } from "@/features/deployments/DeploymentTimeline";
 import { deploymentTitle, formatDuration, shortSha, STATUS_VIEW as DEPLOYMENT_STATUS } from "@/features/deployments/format";
+import { envLabel } from "@/features/variables/api";
 import { gridCols, pagePad } from "@/lib/responsive";
 
 import type { Project } from "../api";
@@ -17,6 +18,8 @@ import { formatCount, formatMs, formatPercent, imageLabel, kpiValue, PROJECT_ICO
 // disponibilité) et le CPU arrivent avec les métriques : en attendant, « — »
 // et des séries vides. Sans domaine configuré, le nom de domaine est remplacé
 // par une mention ; le message de commit (non stocké) par le titre du déploiement.
+// Environnement choisi (`?env=`) : `overview.production` est le déploiement servi
+// de cet environnement (nom de champ de la v0.1), titré du nom de l'environnement.
 
 const hair = "1px solid var(--border-subtle)";
 const lbl: CSSProperties = { font: "400 12px/1 var(--font-sans)", color: "var(--text-subtle)" };
@@ -35,11 +38,13 @@ function kpis(m: ProjectOverviewData["metrics"]): Kpi[] {
   ];
 }
 
-export function ProjectOverview({ project, overview }: { project: Project; overview: ProjectOverviewData }) {
+export function ProjectOverview({ project, overview, env = "production" }: { project: Project; overview: ProjectOverviewData; env?: string }) {
   const navigate = useNavigate();
-  const go = (tab: "logs" | "deployments" | "services") => void navigate({ to: `/projects/$projectId/${tab}`, params: { projectId: project.id } });
+  const go = (tab: "logs" | "deployments" | "services") => void navigate({ to: `/projects/$projectId/${tab}`, params: { projectId: project.id }, search: true });
   const prod = overview.production;
-  const branch = prod?.branch ?? (project.source.type === "git" ? project.source.branch : null);
+  const title = envLabel(env);
+  const envBranch = project.environments.find((e) => e.name === env)?.branch;
+  const branch = prod?.branch ?? envBranch ?? (env === "production" && project.source.type === "git" ? project.source.branch : null);
   const cells: [string, ReactNode][] = [
     ["Commit", <span key="commit" style={{ display: "flex", alignItems: "center", gap: 6 }}><Icon name="GitCommitHorizontal" size={13} color="var(--text-subtle)" />{mono(shortSha(prod?.commit_sha) ?? "—", "var(--text-strong)")}</span>],
     ["Branche", <span key="branch" style={{ display: "flex", alignItems: "center", gap: 6 }}><Icon name="GitBranch" size={13} color="var(--text-subtle)" />{mono(branch ?? "—", "var(--text-strong)")}</span>],
@@ -49,12 +54,12 @@ export function ProjectOverview({ project, overview }: { project: Project; overv
   ];
   return (
     <div className="r-page" style={{ ...pagePad("24px 32px 40px 34px"), display: "flex", flexDirection: "column", gap: 20 }}>
-      <section aria-label="Production" style={{ ...card, overflow: "hidden" }}>
+      <section aria-label={title} style={{ ...card, overflow: "hidden" }}>
         <div style={{ display: "flex", flexWrap: "wrap", alignItems: "flex-start", gap: 16, padding: "22px 22px 20px" }}>
           <StatusIcon status={PROJECT_ICON[overview.status]} size={36} />
           <div style={{ display: "flex", flexDirection: "column", gap: 10, flex: "1 1 220px", minWidth: 0 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-              <span style={lbl}>Production</span>
+              <span style={lbl}>{title}</span>
               {prod && <Badge tone="positive">Actuel</Badge>}
             </div>
             {overview.domain ? (
@@ -127,7 +132,7 @@ export function ProjectOverview({ project, overview }: { project: Project; overv
           </div>
           {(overview.activity ?? []).length === 0 && <div style={{ padding: "12px 18px", borderTop: hair, ...lbl }}>Aucun déploiement pour l'instant.</div>}
           {(overview.activity ?? []).map((d) => (
-            <Link key={d.id} to="/projects/$projectId/deployments" params={{ projectId: project.id }} style={{ display: "grid", gridTemplateColumns: "22px minmax(0,1fr) auto", gap: 12, alignItems: "center", padding: "12px 18px", borderTop: hair, cursor: "pointer", textDecoration: "none" }}>
+            <Link key={d.id} to="/projects/$projectId/deployments" params={{ projectId: project.id }} search style={{ display: "grid", gridTemplateColumns: "22px minmax(0,1fr) auto", gap: 12, alignItems: "center", padding: "12px 18px", borderTop: hair, cursor: "pointer", textDecoration: "none" }}>
               <StatusIcon status={d.status} size={22} />
               <div style={{ display: "flex", flexDirection: "column", gap: 5, minWidth: 0 }}>
                 <span style={{ font: "500 13px/1.1 var(--font-sans)", color: "var(--text-strong)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{deploymentTitle(d)}</span>

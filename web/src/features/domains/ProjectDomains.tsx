@@ -326,8 +326,10 @@ function RouteForm({ fixedName, form, set, services, primary }: { fixedName?: bo
   );
 }
 
-function AddDomainModal({ project, data, edit, onClose, onDone }: { project: Project; data: Domains; edit?: Domain; onClose: () => void; onDone: (message: string) => void }) {
-  const services = project.services.map((s) => s.name);
+function AddDomainModal({ project, env, data, edit, onClose, onDone }: { project: Project; env: string; data: Domains; edit?: Domain; onClose: () => void; onDone: (message: string) => void }) {
+  // Services de l'environnement affiché : un domaine sert un service de son environnement.
+  const envServices = project.services.filter((s) => s.environment === env);
+  const services = envServices.map((s) => s.name);
   const primary = data.domains.find((d) => d.primary)?.host ?? null;
   const knownPort = (svc: string) => data.domains.find((d) => d.service_name === svc && d.internal_port)?.internal_port;
   const firstSvc = edit?.service_name ?? services[0] ?? "";
@@ -341,7 +343,7 @@ function AddDomainModal({ project, data, edit, onClose, onDone }: { project: Pro
   const [pending, setPending] = useState(false);
   const name = form.name.trim().toLowerCase();
   const valid = HOST_RE.test(name);
-  const serviceId = project.services.find((s) => s.name === form.svc)?.id;
+  const serviceId = envServices.find((s) => s.name === form.svc)?.id;
   const port = form.port ? Number(form.port) : undefined;
 
   async function submitEdit() {
@@ -358,7 +360,7 @@ function AddDomainModal({ project, data, edit, onClose, onDone }: { project: Pro
     setPending(true);
     setError(null);
     const redirect = form.mode === "redirect";
-    const r = await createDomain(project.id, { host: name, path_prefix: redirect ? "/" : form.path, service_id: serviceId ?? null, internal_port: redirect ? null : (port ?? null), redirect, www: form.www && isApex(name) });
+    const r = await createDomain(project.id, { host: name, path_prefix: redirect ? "/" : form.path, service_id: serviceId ?? null, internal_port: redirect ? null : (port ?? null), redirect, www: form.www && isApex(name) }, env);
     setPending(false);
     if (!r.ok) return setError(r.message);
     setCreated(r.data as Domain);
@@ -371,7 +373,7 @@ function AddDomainModal({ project, data, edit, onClose, onDone }: { project: Pro
       const r = await deleteDomain(created.id);
       if (!r.ok) return setError(r.message);
       if (form.www && isApex(name)) {
-        const www = (await fetchDomains(project.id).catch(() => null))?.domains.find((d) => d.host === "www." + name);
+        const www = (await fetchDomains(project.id, env).catch(() => null))?.domains.find((d) => d.host === "www." + name);
         if (www) await deleteDomain(www.id);
       }
       setCreated(null);
@@ -477,19 +479,20 @@ function CloudflareSoon() {
   );
 }
 
-export function ProjectDomains({ project }: { project: Project }) {
+export function ProjectDomains({ project, env = "production" }: { project: Project; env?: string }) {
   const client = useQueryClient();
   const { flash } = useToast();
   const role = useRole();
   const canWrite = role != null && WRITERS.includes(role);
-  const key = domainsQueryKey(project.id);
-  const query = useQuery({ queryKey: key, queryFn: () => fetchDomains(project.id) });
+  const key = domainsQueryKey(project.id, env);
+  const query = useQuery({ queryKey: key, queryFn: () => fetchDomains(project.id, env) });
   const [open, setOpen] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [modal, setModal] = useState<{ edit?: Domain } | null>(null);
   const [confirm, setConfirm] = useState<Domain | null>(null);
 
-  const refresh = () => client.invalidateQueries({ queryKey: key });
+  // Tous les environnements : le domaine généré s'active pour tout le projet.
+  const refresh = () => client.invalidateQueries({ queryKey: ["projects", project.id, "domains"] });
   const done = (r: { ok: true } | { ok: false; message: string }, message: string) => {
     flash(r.ok ? message : r.message);
     void refresh();
@@ -547,6 +550,16 @@ export function ProjectDomains({ project }: { project: Project }) {
           </div>
         )}
       </div>
+      <p data-hint="dns-target" style={{ ...lbl, margin: 0, paddingLeft: 12, lineHeight: 1.5 }}>
+        {data.node_ip ? (
+          <>
+            Les domaines de l'environnement {mono(data.environment, "var(--text-body)")} visent son serveur : A {mono(data.node_ip, "var(--text-body)")}
+            {data.node_ip6 && <> · AAAA {mono(data.node_ip6, "var(--text-body)")}</>}
+          </>
+        ) : (
+          <>IP publique du serveur de l'environnement {mono(data.environment, "var(--text-body)")} inconnue : les enregistrements DNS s'afficheront quand elle sera renseignée (page du serveur, ou CIPHERA_PUBLIC_IP pour le serveur local).</>
+        )}
+      </p>
       <div style={{ borderTop: hair }}>
         <div className="r-grid r-hide-md" style={{ ...COLS, gap: 16, padding: "12px 12px", borderBottom: hair, ...lbl }}>
           <span>Domaine / chemin</span>
@@ -563,6 +576,7 @@ export function ProjectDomains({ project }: { project: Project }) {
       {modal && (
         <AddDomainModal
           project={project}
+          env={env}
           data={data}
           edit={modal.edit}
           onClose={() => {

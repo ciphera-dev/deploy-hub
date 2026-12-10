@@ -190,6 +190,26 @@ const SCENARIOS: Scenario[] = [
     },
   },
   { name: "projet", path: `/projects/${P1}`, ready: text("Activité récente") },
+  {
+    name: "projet-selecteur-ouvert",
+    path: `/projects/${P1}`,
+    ready: text("Activité récente"),
+    act: async (page) => {
+      await page.getByRole("combobox", { name: "Environnement" }).click();
+      await expect(page.getByRole("option", { name: /^staging/ })).toBeVisible();
+    },
+  },
+  {
+    name: "nouvel-environnement",
+    path: `/projects/${P1}`,
+    ready: text("Activité récente"),
+    act: async (page) => {
+      await page.getByRole("combobox", { name: "Environnement" }).click();
+      await page.getByRole("option", { name: /Nouvel environnement/ }).click();
+      const dialog = page.getByRole("dialog", { name: "Nouvel environnement" });
+      await expect(dialog.getByRole("combobox", { name: "Serveur" })).toBeVisible();
+    },
+  },
   { name: "projet-services", path: `/projects/${P1}/services`, ready: heading("ciphera-web") },
   { name: "projet-deploiements", path: `/projects/${P1}/deployments`, ready: heading("ciphera-web") },
   { name: "projet-journaux", path: `/projects/${P1}/logs`, ready: heading("ciphera-web") },

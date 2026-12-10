@@ -7,7 +7,7 @@ export type ProjectDomains = components["schemas"]["ProjectDomains"];
 export type NewDomain = components["schemas"]["NewDomain"];
 export type UpdateDomain = components["schemas"]["UpdateDomain"];
 
-export const domainsQueryKey = (projectId: string) => ["projects", projectId, "domains"] as const;
+export const domainsQueryKey = (projectId: string, environment = "production") => ["projects", projectId, "domains", environment] as const;
 
 type Failure = { ok: false; message: string; code?: string };
 const UNREACHABLE: Failure = { ok: false, message: "Serveur injoignable. Réessayez." };
@@ -20,9 +20,9 @@ function refusal(status: number, error: unknown, fallback: string): Failure {
   return { ok: false, message: fallback, code };
 }
 
-/** GET /api/domains?project= (viewer et plus). */
-export async function fetchDomains(projectId: string): Promise<ProjectDomains> {
-  return unwrap(await api.GET("/api/domains", { params: { query: { project: projectId } } }));
+/** GET /api/domains?project=&environment= (viewer et plus) : `node_ip` est l'IP du serveur de l'environnement. */
+export async function fetchDomains(projectId: string, environment = "production"): Promise<ProjectDomains> {
+  return unwrap(await api.GET("/api/domains", { params: { query: { project: projectId, environment } } }));
 }
 
 async function run<T>(call: () => Promise<{ data?: T; error?: unknown; response: Response }>, fallback: string): Promise<{ ok: true; data: T } | Failure> {
@@ -36,12 +36,12 @@ async function run<T>(call: () => Promise<{ data?: T; error?: unknown; response:
   return refusal(result.response.status, result.error, fallback);
 }
 
-/** POST /api/domains?project= : domaine ajouté, DNS à vérifier. */
-export function createDomain(projectId: string, body: NewDomain) {
-  return run(() => api.POST("/api/domains", { params: { query: { project: projectId } }, body }), "Ajout impossible pour le moment. Réessayez.");
+/** POST /api/domains?project=&environment= : domaine ajouté à l'environnement, DNS à vérifier. */
+export function createDomain(projectId: string, body: NewDomain, environment = "production") {
+  return run(() => api.POST("/api/domains", { params: { query: { project: projectId, environment } }, body }), "Ajout impossible pour le moment. Réessayez.");
 }
 
-/** PATCH /api/domains?project= : domaine généré activé ou non. */
+/** PATCH /api/domains?project= : domaine généré activé ou non, pour tous les environnements du projet. */
 export function setGeneratedDomain(projectId: string, enabled: boolean) {
   return run(() => api.PATCH("/api/domains", { params: { query: { project: projectId } }, body: { generated_domain: enabled } }), "Modification impossible pour le moment. Réessayez.");
 }

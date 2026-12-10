@@ -5,6 +5,7 @@ import { composeAnalysisQueryKey, composeFilesQueryKey, composeServicesQueryKey,
 import { Badge, Button, Icon, Modal, RadioCard, Select, StatusDot, Switch, TextField, type IconName } from "@/design-system";
 
 import { createDeployment, DEPLOYMENTS_QUERY_KEY, deploymentQueryKey, fetchDeployment, isActive, POLL_MS, type Deployment } from "@/features/deployments/api";
+import { defaultServer, ServerField, useServerChoices } from "@/features/environments/ServerField";
 import { gridCols } from "@/lib/responsive";
 
 import { createProject, type Build, type NewProject, type Project } from "./api";
@@ -18,8 +19,10 @@ import { timeAgo } from "./format";
 // l'instance (`/api/git/providers/github/repos`) ; sans App connectee (ou sans
 // depot installe), saisie libre du depot. Retires de la maquette faute de
 // backend en v0.1 : dossier racine, commandes Railpack, variables
-// d'environnement, serveur cible, deploiement automatique et previews (aucun
-// champ de l'API). La creation lance le premier deploiement (POST
+// d'environnement, deploiement automatique et previews (aucun champ de l'API).
+// Serveur de l'environnement production : choisi parmi les serveurs en ligne et
+// non draines (les autres grises avec leur raison), le serveur local par defaut ;
+// sans liste des serveurs, le champ est masque et le serveur choisit. La creation lance le premier deploiement (POST
 // /api/projects/{id}/redeploy) et l'etape finale suit son avancement
 // (DeployProgress, GET /api/deployments/{id} toutes les 3 s).
 // Fournisseurs sans prise en charge : tuiles visibles mais desactivees, badge
@@ -143,6 +146,10 @@ export function NewProjectModal({ onClose, onOpen, onCreated, onOpenDeployment }
   // Source image : exécuter sans root (uid 1000:1000). L'USER de l'image n'est pas lisible à la création : décoché par défaut.
   const [nonRoot, setNonRoot] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const servers = useServerChoices();
+  const serverList = servers.data ?? null;
+  const [serverId, setServerId] = useState("");
+  const effServer = serverId || defaultServer(serverList);
   const [created, setCreated] = useState<Project | null>(null);
   const [first, setFirst] = useState<Deployment | null>(null);
   const [launchError, setLaunchError] = useState<string | null>(null);
@@ -234,6 +241,7 @@ export function NewProjectModal({ onClose, onOpen, onCreated, onOpenDeployment }
   const submit = async () => {
     const build: Build = kind === "railpack" ? { kind } : kind === "dockerfile" ? { kind, path: dockerfilePath.trim() } : { kind, path: effPath.trim(), service: effService.trim() };
     const body: NewProject = isImage ? { name: name.trim(), source: { type: "image", image: source.trim() } } : { name: name.trim(), source: { type: "git", repository: source.trim(), branch: effBranch.trim() }, build };
+    if (serverList && effServer) body.server_id = effServer;
     if (!isImage && kind === "compose") {
       if (typeof port === "number" && !Number.isNaN(port)) body.internal_port = port;
       const variables = variablesToSend(analysis, varInputs, secretMode);
@@ -380,6 +388,7 @@ export function NewProjectModal({ onClose, onOpen, onCreated, onOpenDeployment }
               )}
             </div>
             <TextField label="Nom du projet" value={name} onChange={setName} hint="Minuscules, chiffres et tirets." />
+            {serverList && <ServerField servers={serverList} value={effServer} onChange={setServerId} />}
             {isImage && <Switch label="Exécuter sans root (recommandé)" description="Le conteneur tourne sous l'utilisateur 1000:1000 au lieu de celui de l'image. Si l'image déclare déjà un USER non root, laissez décoché. Modifiable ensuite dans Sécurité." checked={nonRoot} onChange={setNonRoot} />}
             {!isImage && (
               <>

@@ -79,7 +79,7 @@ function SecurityModal({ project, s, onClose, onDone }: { project: Project; s: P
 }
 
 /** `Projects:Write` : développeur, admin, owner (ops lit seulement). */
-function useCanWriteProjects(): boolean {
+export function useCanWriteProjects(): boolean {
   const me = useQuery({ queryKey: ME_QUERY_KEY, queryFn: fetchMe, retryOnMount: false, refetchOnMount: false });
   return !!me.data && me.data !== MFA_PENDING && ["developer", "admin", "owner"].includes(me.data.role);
 }
@@ -204,7 +204,7 @@ export function ProjectServices({ project, services, onChanged }: { project: Pro
       </div>
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(min(300px,100%),1fr))", gap: 12 }}>
         {services.map((s) => (
-          <ServiceCard key={s.id} project={project} s={s} canDeploy={canDeploy} onDone={onChanged} onLogs={() => void navigate({ to: "/projects/$projectId/logs", params: { projectId: project.id } })} />
+          <ServiceCard key={s.id} project={project} s={s} canDeploy={canDeploy} onDone={onChanged} onLogs={() => void navigate({ to: "/projects/$projectId/logs", params: { projectId: project.id }, search: true })} />
         ))}
         <button type="button" disabled title={V02} style={{ ...card, minHeight: 220, borderStyle: "dashed", borderColor: "var(--border-strong)", background: "transparent", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 10, cursor: "not-allowed", color: "var(--text-muted)", opacity: 0.6 }}>
           <span style={{ width: 36, height: 36, borderRadius: 99, border: "1px dashed var(--gray-500)", display: "flex", alignItems: "center", justifyContent: "center" }}>

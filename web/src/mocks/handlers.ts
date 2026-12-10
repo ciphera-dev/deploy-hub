@@ -6,11 +6,12 @@ import { OVERVIEW } from "./fixtures/dashboard";
 import { DEPLOYMENTS, queuedDeployment } from "./fixtures/deployments";
 import { liveMetrics, LOCAL_ID, serverMetrics } from "./fixtures/monitoring";
 import { WEB_DOMAINS } from "./fixtures/domains";
+import { environmentServer, STAGING_DOMAINS, WEB_ENVIRONMENTS, webProjectWithEnvironments } from "./fixtures/environments";
 import { createdHook, DEPLOY_HOOKS, gitSettings } from "./fixtures/git";
 import { COMPOSE_FILES, composeServices, GITHUB_BRANCHES, GITHUB_REPOS, githubScenario, REFERENCE_ANALYSIS } from "./fixtures/github";
 import { emptyOverview, WEB_OVERVIEW, WEB_SERVICES } from "./fixtures/overview";
 import { PROJECT_SUMMARIES, projectDetail } from "./fixtures/projects";
-import { createdJoinToken, joinTokenStatus, LINK_NOT_REACHABLE, SERVERS, serverOperation, serverOperations, SSH_KEYS } from "./fixtures/servers";
+import { createdJoinToken, joinTokenStatus, LINK_NOT_REACHABLE, LOCAL_SERVER_ID, SERVERS, serverOperation, serverOperations, SSH_KEYS } from "./fixtures/servers";
 import { DANGER, DEPLOY, GENERAL, NOTIFICATIONS, PANEL_DOMAIN, SECURITY, TEAM_INVITATIONS, TEAM_MEMBERS, WORKSPACE } from "./fixtures/settings";
 import { exportedGlobals, GLOBAL_VARIABLES, PROJECT_VARIABLES } from "./fixtures/variables";
 
@@ -72,6 +73,27 @@ function startDemoOp(id: string, kind: ServerOperation["kind"], version?: string
   if (kind === "ssh_keys") s.ssh_keys_status = "sent";
   return HttpResponse.json({ op_id: op.id }, { status: 202 });
 }
+
+// Environnements de la demonstration : ceux de `ciphera-web` (production, staging, qa), la
+// production seule pour les autres projets ; « Nouvel environnement » en ajoute pour la session.
+type EnvironmentView = (typeof WEB_ENVIRONMENTS)[number];
+const demoEnvironments = new Map<string, EnvironmentView[]>();
+function environmentsOf(projectId: string): EnvironmentView[] {
+  if (!demoEnvironments.has(projectId)) {
+    const found = PROJECT_SUMMARIES.find((p) => p.id === projectId);
+    demoEnvironments.set(projectId, projectId === PROJECT_SUMMARIES[0]!.id ? WEB_ENVIRONMENTS.map((e) => ({ ...e })) : [{ ...WEB_ENVIRONMENTS[0]!, id: projectId.replace(/.$/, "e"), status: found?.status ?? "none", domains: 1, last_deployment_at: null }]);
+  }
+  return demoEnvironments.get(projectId)!;
+}
+/** Detail d'un projet avec ses environnements de la session. */
+function projectWithEnvironments(summary: (typeof PROJECT_SUMMARIES)[number]) {
+  const base = summary.id === PROJECT_SUMMARIES[0]!.id ? webProjectWithEnvironments() : projectDetail(summary);
+  const known = new Set(base.environments.map((e) => e.name));
+  const extra = environmentsOf(summary.id).filter((e) => !known.has(e.name));
+  return { ...base, environments: [...base.environments, ...extra.map((e) => ({ id: e.id, name: e.name, server_id: e.server?.id ?? null, branch: e.branch ?? null, status: e.status }))] };
+}
+/** Environnement demande d'une lecture (`env` ou `environment`), production par defaut. */
+const envParam = (request: Request, name = "env") => new URL(request.url).searchParams.get(name) ?? "production";
 
 // Espace de la demonstration, modifiable pendant la session (fenetre « Modifier l'espace »).
 let workspace = { ...WORKSPACE };
@@ -160,7 +182,7 @@ export const handlers: AnyHandler[] = [
     return HttpResponse.json(joinTokenStatus(age < 8000 ? "pending" : age < 14_000 ? "connecting" : "ready", expiresAt));
   }),
   http.get("*/api/overview", ({ request }) => HttpResponse.json({ ...OVERVIEW, period: new URL(request.url).searchParams.get("period") === "7d" ? "7d" : "30d" })),
-  http.get("*/api/domains", () => HttpResponse.json(WEB_DOMAINS)),
+  http.get("*/api/domains", ({ request }) => HttpResponse.json(envParam(request, "environment") === "production" ? WEB_DOMAINS : { ...STAGING_DOMAINS, environment: envParam(request, "environment") })),
   http.patch("*/api/domains", () => HttpResponse.json(WEB_DOMAINS)),
   http.post("*/api/domains", () => HttpResponse.json({ ...WEB_DOMAINS.domains[2]!, id: "00000000-0000-4000-8000-0000000000df", host: "new.example.com", path_prefix: "/", dns_status: "pending", dns_error: null }, { status: 201 })),
   http.post("*/api/domains/:id/verify", ({ params }) => HttpResponse.json(WEB_DOMAINS.domains.find((d) => d.id === params.id) ?? WEB_DOMAINS.domains[0])),
@@ -194,13 +216,31 @@ export const handlers: AnyHandler[] = [
   http.get("*/api/projects", () => HttpResponse.json(PROJECT_SUMMARIES)),
   http.get("*/api/projects/:id", ({ params }) => {
     const found = PROJECT_SUMMARIES.find((p) => p.id === params.id);
-    return found ? HttpResponse.json(projectDetail(found)) : HttpResponse.json({ error: { code: "not_found", message: "Projet introuvable." } }, { status: 404 });
+    return found ? HttpResponse.json(projectWithEnvironments(found)) : HttpResponse.json({ error: { code: "not_found", message: "Projet introuvable." } }, { status: 404 });
+  }),
+  http.get("*/api/projects/:id/environments", ({ params }) => {
+    const found = PROJECT_SUMMARIES.find((p) => p.id === params.id);
+    return found ? HttpResponse.json(environmentsOf(found.id)) : HttpResponse.json({ error: { code: "not_found", message: "Projet introuvable." } }, { status: 404 });
+  }),
+  http.post("*/api/projects/:id/environments", async ({ params, request }) => {
+    const found = PROJECT_SUMMARIES.find((p) => p.id === params.id);
+    if (!found) return HttpResponse.json({ error: { code: "not_found", message: "Projet introuvable." } }, { status: 404 });
+    const body = (await request.json()) as { name: string; server_id: string; branch?: string | null; copy_secrets?: boolean };
+    const list = environmentsOf(found.id);
+    if (list.some((e) => e.name === body.name)) return HttpResponse.json({ error: { code: "name_taken", message: "Ce nom d'environnement est déjà pris dans ce projet." } }, { status: 409 });
+    if (body.branch && list.some((e) => e.branch === body.branch)) return HttpResponse.json({ error: { code: "branch_in_use", message: "Cette branche est déjà suivie par un autre environnement du projet." } }, { status: 409 });
+    const server = demoServers.find((s) => s.id === body.server_id) ?? demoServers.find((s) => s.id === LOCAL_SERVER_ID)!;
+    if (server.draining) return HttpResponse.json({ error: { code: "server_draining", message: "Ce serveur est en drainage : il ne reçoit plus de nouvel environnement." } }, { status: 409 });
+    const created: EnvironmentView = { id: crypto.randomUUID(), name: body.name, server: environmentServer(server.id), branch: body.branch ?? null, moving: null, domains: 1, status: "none", last_deployment_at: null, volumes_left_on: [] };
+    list.push(created);
+    return HttpResponse.json({ environment: created, secrets_to_provide: body.copy_secrets ? [] : ["DATABASE_URL", "STRIPE_SECRET_KEY"] }, { status: 201 });
   }),
   http.get("*/api/deployments", ({ request }) => {
     const url = new URL(request.url);
     const project = url.searchParams.get("project");
     const status = url.searchParams.get("status");
-    return HttpResponse.json(DEPLOYMENTS.filter((d) => (!project || d.project_id === project) && (!status || d.status === status)));
+    const environment = url.searchParams.get("environment");
+    return HttpResponse.json(DEPLOYMENTS.filter((d) => (!project || d.project_id === project) && (!environment || d.environment === environment) && (!status || d.status === status)));
   }),
   http.get("*/api/deployments/:id", ({ params }) => {
     const found = DEPLOYMENTS.find((d) => d.id === params.id);
@@ -222,14 +262,19 @@ export const handlers: AnyHandler[] = [
   http.post("*/api/projects/:id/deploy-hooks", async ({ request }) => HttpResponse.json(createdHook(((await request.json()) as { name: string }).name), { status: 201 })),
   http.delete("*/api/projects/:id/deploy-hooks/:hookId", () => new HttpResponse(null, { status: 204 })),
   http.post("*/api/projects/:id/restart", () => HttpResponse.json({ deployment_id: DEPLOYMENTS[0].id }, { status: 202 })),
-  http.get("*/api/projects/:id/overview", ({ params }) => {
+  http.get("*/api/projects/:id/overview", ({ params, request }) => {
     const found = PROJECT_SUMMARIES.find((p) => p.id === params.id);
     if (!found) return HttpResponse.json({ error: { code: "not_found", message: "Projet introuvable." } }, { status: 404 });
+    const env = envParam(request);
+    if (!environmentsOf(found.id).some((e) => e.name === env)) return HttpResponse.json({ error: { code: "environment_not_found", message: "Environnement introuvable." } }, { status: 404 });
+    if (env !== "production") return HttpResponse.json(emptyOverview(serviceOf(found, env)));
     return HttpResponse.json(found.id === WEB_OVERVIEW.activity?.[0]?.project_id ? WEB_OVERVIEW : emptyOverview(serviceOf(found)));
   }),
-  http.get("*/api/projects/:id/services", ({ params }) => {
+  http.get("*/api/projects/:id/services", ({ params, request }) => {
     const found = PROJECT_SUMMARIES.find((p) => p.id === params.id);
     if (!found) return HttpResponse.json({ error: { code: "not_found", message: "Projet introuvable." } }, { status: 404 });
+    const env = envParam(request);
+    if (env !== "production") return HttpResponse.json(projectWithEnvironments(found).services.filter((s) => s.environment === env).map((s) => ({ ...serviceOf(found, env), id: s.id, name: s.name })));
     return HttpResponse.json(found.id === WEB_OVERVIEW.activity?.[0]?.project_id ? WEB_SERVICES : [serviceOf(found)]);
   }),
   http.post("*/api/projects/:id/services/:sid/:action", () => HttpResponse.json({ deployment_id: DEPLOYMENTS[1].id }, { status: 202 })),
@@ -264,8 +309,8 @@ export const handlers: AnyHandler[] = [
   http.delete("*/api/workspace/avatar", () => new HttpResponse(null, { status: 204 })),
 ];
 
-/** Service unique d'un projet de la liste, jamais déployé. */
-function serviceOf(summary: (typeof PROJECT_SUMMARIES)[number]) {
+/** Service unique d'un projet de la liste (de l'environnement demandé), jamais déployé. */
+function serviceOf(summary: (typeof PROJECT_SUMMARIES)[number], environment = "production") {
   const service = projectDetail(summary).services[0]!;
-  return { ...service, state: "none" as const, replicas: { running: 0, desired: 1 } };
+  return { ...service, environment, state: "none" as const, replicas: { running: 0, desired: 1 } };
 }

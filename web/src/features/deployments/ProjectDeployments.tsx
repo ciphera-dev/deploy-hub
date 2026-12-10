@@ -11,8 +11,8 @@ import { StatusIcon } from "./DeploymentTimeline";
 import { deploymentTitle, TRIGGER_VIEW } from "./format";
 
 // ProjectDeployments.jsx : timeline des déploiements du projet à gauche, détail
-// du déploiement sélectionné à droite. Écarts : pas d'onglets d'environnement
-// (production seul en v0.1), ni message de commit, avatar ou lien « Visiter »
+// du déploiement sélectionné à droite. Environnement choisi dans l'en-tête du
+// projet (`?environment=` toujours passé). Écarts : ni message de commit, avatar ou lien « Visiter »
 // (absents de l'API) ; l'avancement vient de l'API (rafraîchie toutes les 3 s
 // tant qu'un déploiement tourne), les logs en direct arrivent avec la Task 26.
 
@@ -65,9 +65,9 @@ function DeployItem({ deployment: d, on, last, onSelect }: { deployment: Deploym
   );
 }
 
-export function ProjectDeployments({ projectId }: { projectId: string }) {
+export function ProjectDeployments({ projectId, env = "production" }: { projectId: string; env?: string }) {
   const [sel, setSel] = useState<string | null>(null);
-  const query = useQuery({ queryKey: deploymentsQueryKey(projectId), queryFn: () => fetchDeployments(projectId), refetchInterval: (q) => pollWhileActive(q.state.data) });
+  const query = useQuery({ queryKey: deploymentsQueryKey(projectId, env), queryFn: () => fetchDeployments(projectId, undefined, 200, env), refetchInterval: (q) => pollWhileActive(q.state.data) });
   const list = query.data ?? [];
   const current = list.find((d) => d.id === sel) ?? list[0];
   return (
@@ -81,7 +81,7 @@ export function ProjectDeployments({ projectId }: { projectId: string }) {
           Chargement des déploiements…
         </div>
       ) : !current ? (
-        <div style={{ ...lbl, padding: "16px 12px" }}>Aucun déploiement pour ce projet.</div>
+        <div style={{ ...lbl, padding: "16px 12px" }}>{env === "production" ? "Aucun déploiement pour ce projet." : `Aucun déploiement pour l'environnement ${env}.`}</div>
       ) : (
         <div className="r-grid" style={{ ...gridCols("minmax(300px,380px) minmax(0,1fr)", { md: "minmax(0,1fr)" }), gap: 24, alignItems: "start" }}>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>

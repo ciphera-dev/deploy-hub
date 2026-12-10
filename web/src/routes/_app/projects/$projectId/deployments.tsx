@@ -1,6 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 
 import { ProjectDeployments } from "@/features/deployments/ProjectDeployments";
+import { useEnvironment } from "@/features/environments/useEnvironment";
 
 export const Route = createFileRoute("/_app/projects/$projectId/deployments")({
   component: DeploymentsTab,
@@ -8,5 +9,6 @@ export const Route = createFileRoute("/_app/projects/$projectId/deployments")({
 
 function DeploymentsTab() {
   const { projectId } = Route.useParams();
-  return <ProjectDeployments projectId={projectId} />;
+  const { env } = useEnvironment();
+  return <ProjectDeployments projectId={projectId} env={env} />;
 }

@@ -88,7 +88,7 @@ it("ajout : POST avec le jeton CSRF, enregistrements DNS, vérification puis cer
   fireEvent.change(within(dialog).getByLabelText("Port interne"), { target: { value: "8080" } });
   fireEvent.click(within(dialog).getByRole("button", { name: "Continuer" }));
   await waitFor(() => expect(calls).toHaveLength(1));
-  expect(calls[0]).toMatchObject({ method: "POST", path: "/api/domains", query: `?project=${WEB.id}`, csrf: "csrf-1" });
+  expect(calls[0]).toMatchObject({ method: "POST", path: "/api/domains", query: `?project=${WEB.id}&environment=production`, csrf: "csrf-1" });
   expect(calls[0]!.body).toMatchObject({ host: "shop.exemple.com", path_prefix: "/", internal_port: 8080, redirect: false, www: false });
   expect(await within(dialog).findByText("203.0.113.10")).toBeInTheDocument();
   expect(within(dialog).getByRole("button", { name: "Ajouter le domaine" })).toBeDisabled();
