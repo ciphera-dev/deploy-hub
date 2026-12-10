@@ -459,7 +459,16 @@ async fn update(
         .begin()
         .await
         .map_err(|e| internal("transaction des environnements", e))?;
-    project_exists(&mut tx, project).await?;
+    // Verrou du projet (celui que prend `set_branch`) avant de lire
+    // l'environnement : la branche d'avant, auditee, est celle vue sous ce
+    // verrou, pas celle d'avant un changement concurrent.
+    let locked: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM projects WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(project)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| internal("verrou du projet", e))?;
+    locked.ok_or_else(project_not_found)?;
     // Cherche dans ce projet seulement.
     let env = envs::by_name(&mut tx, project, &name)
         .await

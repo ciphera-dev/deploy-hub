@@ -343,12 +343,17 @@ pub async fn get(
     let Some(r) = row else {
         return Ok(None);
     };
-    let environments: Vec<(Uuid, String, Option<Uuid>, Option<String>)> = sqlx::query_as(
-        "SELECT id, name, server_id, branch FROM environments WHERE project_id = $1          ORDER BY created_at, name",
-    )
-    .bind(id)
-    .fetch_all(&mut *conn)
-    .await?;
+    let environments: Vec<(Uuid, String, Option<Uuid>, Option<String>)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            // Lecture seule : serveur ou serveur local (sans ecrire le
+            // placement), comme `environments::list`.
+            "SELECT id, name, {} AS server_id, branch FROM environments \
+             WHERE project_id = $1 ORDER BY created_at, name",
+            crate::domain::environments::SERVER_OR_LOCAL
+        )))
+        .bind(id)
+        .fetch_all(&mut *conn)
+        .await?;
     let services: Vec<(Uuid, String, String)> = sqlx::query_as(
         "SELECT s.id, s.name, e.name FROM services s JOIN environments e ON e.id = s.environment_id \
          WHERE e.project_id = $1 ORDER BY e.created_at, e.name, s.name",

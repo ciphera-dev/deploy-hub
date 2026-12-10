@@ -135,6 +135,15 @@ async fn create_push(
     pushed: Option<&str>,
 ) -> sqlx::Result<()> {
     let mut tx = state.db.begin().await?;
+    // Ligne du projet en partage, avant le verrou de l'environnement (ordre
+    // des projets puis des environnements) : un changement de branche en
+    // cours (`environments::set_branch`, `FOR NO KEY UPDATE` du projet) est
+    // attendu, et la branche lue plus bas est la sienne. `FOR KEY SHARE`
+    // ne suffirait pas : il est compatible avec `FOR NO KEY UPDATE`.
+    sqlx::query("SELECT 1 FROM projects WHERE id = $1 FOR SHARE")
+        .bind(project)
+        .execute(&mut *tx)
+        .await?;
     lock_environment(&mut tx, environment).await?;
     let git: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM environments e JOIN git_sources g ON g.project_id = e.project_id \

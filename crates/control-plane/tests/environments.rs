@@ -1023,3 +1023,37 @@ async fn default_server_is_locked_until_the_project_is_created() {
     let mut conn = db.acquire().await.unwrap();
     assert_eq!(envs::default_server(&mut conn).await.unwrap(), None);
 }
+
+/// Precision P05 : le projet Compose d'un environnement sur un noeud ne
+/// garde que les 8 premiers caracteres de son identifiant. Un tirage dont
+/// le debut est deja pris dans le projet est refait.
+#[tokio::test]
+async fn create_draws_again_when_the_compose_prefix_is_taken() {
+    let (db, _pg) = common::database().await;
+    let secrets = secret_box();
+    let remote = add_server(&db, "remote").await;
+    let (project, prod) = add_project(&db, true, Some(remote)).await;
+    let actor = add_user(&db).await;
+    // Meme debut que production, fin differente.
+    let mut clash = *prod.as_bytes();
+    clash[15] ^= 0xff;
+    let clash = Uuid::from_bytes(clash);
+    assert_eq!(
+        &clash.simple().to_string()[..8],
+        &prod.simple().to_string()[..8]
+    );
+    let free = Uuid::new_v4();
+    let mut draws = vec![free, clash];
+    let mut tx = db.begin().await.unwrap();
+    let created = envs::create_with(
+        &mut tx,
+        &secrets,
+        project,
+        new_env("staging", remote, Some("develop"), actor),
+        || draws.pop().expect("deux tirages au plus"),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(created.id, free);
+}

@@ -2701,10 +2701,55 @@ async fn push_job_carries_its_branch() {
         .await
         .unwrap()
         .expect("tache deploy");
-    orchestrator::handle_deploy(&state, job).await.unwrap();
+    // Resultat verifie apres le comptage : un deploiement cree a tort
+    // tenterait d'appeler GitHub (injoignable ici), et l'echec doit se lire
+    // sur l'assertion du comptage.
+    let result = orchestrator::handle_deploy(&state, job).await;
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM deployments")
         .fetch_one(&state.db)
         .await
         .unwrap();
     assert_eq!(count, 0, "commit de develop jamais deploye comme feature");
+    assert!(result.is_ok(), "push ignore sans erreur");
+}
+
+/// Un changement de branche en cours quand la tache s'execute : la tache
+/// attend sa fin (verrou du projet) puis relit la branche, et ignore le
+/// push qui ne correspond plus.
+#[tokio::test]
+async fn push_waits_for_a_branch_change_in_progress() {
+    use control_plane::domain::deployments::orchestrator;
+    use control_plane::domain::environments as envs;
+    let (state, _pg) = common::state().await;
+    install_app(&state).await;
+    let (web, _prod) = project(&state, "web", "ciphera/web", "main").await;
+    let (staging, _server) = add_environment(&state, web, "staging", "develop").await;
+    let body = push_body("ciphera/web", "develop");
+    let r = webhook(
+        &state,
+        body.clone(),
+        Some(sign(WEBHOOK_SECRET, &body)),
+        "d-race",
+    )
+    .await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    let job = control_plane::jobs::claim(&state.db, &state.clock, "test")
+        .await
+        .unwrap()
+        .expect("tache deploy");
+
+    let mut change = state.db.begin().await.unwrap();
+    envs::set_branch(&mut change, staging, "feature")
+        .await
+        .unwrap();
+    let (result, ()) = tokio::join!(orchestrator::handle_deploy(&state, job), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        change.commit().await.unwrap();
+    });
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM deployments")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(count, 0, "branche relue apres le changement en cours");
+    assert!(result.is_ok(), "push ignore sans erreur");
 }

@@ -856,3 +856,100 @@ async fn environment_of_another_project_is_not_reachable() {
     .await;
     assert_eq!(bad.status, 404, "{}", bad.raw);
 }
+
+/// Les lectures n'ecrivent jamais le placement (regle du tour 2 de P04) :
+/// un environnement sans serveur est montre sur le serveur local ou il
+/// sera place, par la liste des environnements comme par le projet, et la
+/// colonne reste vide jusqu'au premier deploiement.
+#[tokio::test]
+async fn reading_environments_does_not_place_them() {
+    let (state, _pg) = common::state().await;
+    let viewer = login(&state, "viewer").await;
+    let dev = login(&state, "developer").await;
+    // Aucun serveur : production creee sans serveur.
+    let project = git_project(&state, &dev, "web").await;
+    let local = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO servers (id, name, kind, role, cert_fingerprint) \
+         VALUES ($1, 'local', 'local', 'control', $1::text)",
+    )
+    .bind(local)
+    .execute(&state.db)
+    .await
+    .unwrap();
+
+    let list = send(
+        &state,
+        &viewer,
+        "GET",
+        &format!("/api/projects/{project}/environments"),
+        None,
+    )
+    .await;
+    assert_eq!(list.status, 200, "{}", list.raw);
+    assert_eq!(list.json()[0]["server"]["id"], local.to_string());
+    let p = send(
+        &state,
+        &viewer,
+        "GET",
+        &format!("/api/projects/{project}"),
+        None,
+    )
+    .await;
+    assert_eq!(p.status, 200, "{}", p.raw);
+    assert_eq!(p.json()["environments"][0]["server_id"], local.to_string());
+    let stored: Option<Uuid> = sqlx::query_scalar(
+        "SELECT server_id FROM environments WHERE project_id = $1::uuid AND name = 'production'",
+    )
+    .bind(&project)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(stored, None, "une lecture n'ecrit pas le placement");
+}
+
+/// L'audit d'un changement de branche porte la branche lue sous le verrou
+/// du projet, pas celle d'avant un changement concurrent.
+#[tokio::test]
+async fn audit_keeps_the_branch_seen_under_the_lock() {
+    use control_plane::domain::environments as envs;
+    let (state, _pg) = common::state().await;
+    let dev = login(&state, "developer").await;
+    let project = git_project(&state, &dev, "web").await;
+    let remote = add_server(&state, "noeud-1", None).await;
+    let r = send(
+        &state,
+        &dev,
+        "POST",
+        &format!("/api/projects/{project}/environments"),
+        Some(staging(remote, "develop")),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+    let staging_id = environment_id(&state, &project, "staging").await.unwrap();
+
+    // Un autre changement de branche est en cours (non valide).
+    let mut other = state.db.begin().await.unwrap();
+    envs::set_branch(&mut other, staging_id, "concurrent")
+        .await
+        .unwrap();
+    let path = format!("/api/projects/{project}/environments/staging");
+    let (patched, ()) = tokio::join!(
+        send(
+            &state,
+            &dev,
+            "PATCH",
+            &path,
+            Some(json!({ "branch": "next" }))
+        ),
+        async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            other.commit().await.unwrap();
+        }
+    );
+    assert_eq!(patched.status, 200, "{}", patched.raw);
+    let audit = audits(&state, "environment.update").await;
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0]["previous_branch"], "concurrent");
+    assert_eq!(audit[0]["branch"], "next");
+}

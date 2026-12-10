@@ -150,14 +150,26 @@ struct Row {
     move_started_us: Option<i64>,
 }
 
+/// Expression SQL du serveur d'un environnement en lecture seule (colonne
+/// `server_id` de la ligne courante) : son serveur, sinon le serveur local
+/// ou il sera place (voir [`placed_server`]). Les lectures n'ecrivent
+/// jamais le placement.
+pub const SERVER_OR_LOCAL: &str = "COALESCE(server_id, \
+     (SELECT l.id FROM servers l WHERE l.kind = 'local' AND l.revoked_at IS NULL \
+      ORDER BY l.created_at LIMIT 1))";
+
 impl Row {
     /// Environnement ; ligne sans serveur placee d'abord sur le serveur
     /// local (sans serveur local, `server_id` reste vide).
-    async fn placed(self, conn: &mut PgConnection) -> sqlx::Result<Environment> {
-        let server_id = match self.server_id {
-            Some(s) => Some(s),
-            None => placed_server(conn, self.id).await?,
-        };
+    async fn placed(mut self, conn: &mut PgConnection) -> sqlx::Result<Environment> {
+        if self.server_id.is_none() {
+            self.server_id = placed_server(conn, self.id).await?;
+        }
+        self.into_environment()
+    }
+
+    fn into_environment(self) -> sqlx::Result<Environment> {
+        let server_id = self.server_id;
         Ok(Environment {
             id: self.id,
             project_id: self.project_id,
@@ -174,25 +186,26 @@ impl Row {
     }
 }
 
-/// Environnements du projet, du plus ancien au plus recent, tous rendus.
-/// Une ligne sans serveur est placee sur le serveur local ; sans serveur
-/// local, elle est rendue sans serveur (elle compte dans le plafond).
+/// Environnements du projet, du plus ancien au plus recent, tous rendus,
+/// **sans rien ecrire** : une ligne sans serveur est montree sur le serveur
+/// local ou elle sera placee ([`SERVER_OR_LOCAL`]) ; sans serveur local,
+/// elle est rendue sans serveur (elle compte dans le plafond).
 pub async fn list(conn: &mut PgConnection, project: Uuid) -> sqlx::Result<Vec<Environment>> {
+    // Requete fixe : `SERVER_OR_LOCAL` est une constante.
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLUMNS} FROM environments WHERE project_id = $1 ORDER BY created_at, name"
+        "SELECT id, project_id, name, {SERVER_OR_LOCAL} AS server_id, branch, moving_from, \
+                (extract(epoch FROM move_started_at) * 1000000)::int8 AS move_started_us \
+         FROM environments WHERE project_id = $1 ORDER BY created_at, name"
     )))
     .bind(project)
     .fetch_all(&mut *conn)
     .await?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        out.push(row.placed(conn).await?);
-    }
-    Ok(out)
+    rows.into_iter().map(Row::into_environment).collect()
 }
 
-/// Environnement `name` du projet (voir [`list`] pour une ligne sans
-/// serveur).
+/// Environnement `name` du projet. Chemins d'ecriture seulement : une
+/// ligne sans serveur y est placee sur le serveur local
+/// ([`placed_server`]) ; les lectures passent par [`list`].
 pub async fn by_name(
     conn: &mut PgConnection,
     project: Uuid,
@@ -279,6 +292,19 @@ pub async fn create(
     project: Uuid,
     new: NewEnvironment<'_>,
 ) -> Result<Created, EnvError> {
+    create_with(conn, secrets, project, new, Uuid::new_v4).await
+}
+
+/// [`create`] avec le tirage des identifiants donne (tests : forcer un
+/// debut d'identifiant deja pris dans le projet).
+#[doc(hidden)]
+pub async fn create_with(
+    conn: &mut PgConnection,
+    secrets: &SecretBox,
+    project: Uuid,
+    new: NewEnvironment<'_>,
+    draw: impl FnMut() -> Uuid,
+) -> Result<Created, EnvError> {
     validate::name(new.name).map_err(|_| EnvError::InvalidName)?;
     if new.name == PRODUCTION {
         return Err(EnvError::NameTaken);
@@ -315,7 +341,7 @@ pub async fn create(
     };
     let source = source.ok_or(EnvError::NotFound)?;
 
-    let id = fresh_id(conn, project).await?;
+    let id = fresh_id(conn, project, draw).await?;
     // Point de reprise : un nom ou une branche deja pris est rendu comme
     // tel, la transaction de l'appelant reste utilisable.
     sqlx::query("SAVEPOINT environment_insert")
@@ -395,13 +421,17 @@ fn distinct_id(taken: &[String], mut draw: impl FnMut() -> Uuid) -> Uuid {
 
 /// Identifiant d'un nouvel environnement du projet (verrouille par
 /// l'appelant) : voir [`distinct_id`].
-async fn fresh_id(conn: &mut PgConnection, project: Uuid) -> sqlx::Result<Uuid> {
+async fn fresh_id(
+    conn: &mut PgConnection,
+    project: Uuid,
+    draw: impl FnMut() -> Uuid,
+) -> sqlx::Result<Uuid> {
     let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM environments WHERE project_id = $1")
         .bind(project)
         .fetch_all(&mut *conn)
         .await?;
     let taken: Vec<String> = ids.into_iter().map(compose_prefix).collect();
-    Ok(distinct_id(&taken, Uuid::new_v4))
+    Ok(distinct_id(&taken, draw))
 }
 
 /// Variable d'un environnement telle qu'en base.
