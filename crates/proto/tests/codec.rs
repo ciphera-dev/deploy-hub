@@ -924,6 +924,32 @@ fn remove_environment_is_appended_in_v8() {
     assert_eq!(msg.validate(), Ok(()));
 }
 
+/// Liste des deploiements bornee a la reception : `MAX_REMOVE_DEPLOYMENTS`
+/// accepte, un de plus refuse (decodable, mais jamais execute).
+#[test]
+fn remove_environment_deployments_are_bounded() {
+    assert_eq!(MAX_REMOVE_DEPLOYMENTS, 1024);
+    let msg = |n: usize| ControlToAgent::RemoveEnvironment {
+        project_id: ProjectId::new(),
+        environment_id: EnvironmentId::new(),
+        purge_volumes: false,
+        deployments: (0..n).map(|_| DeploymentId::new()).collect(),
+    };
+    let edge = msg(MAX_REMOVE_DEPLOYMENTS);
+    assert_eq!(edge.validate(), Ok(()));
+    let frame = codec::encode(&edge).unwrap();
+    assert_eq!(codec::decode::<ControlToAgent>(&frame).unwrap(), edge);
+    let over = msg(MAX_REMOVE_DEPLOYMENTS + 1);
+    assert!(over.validate().is_err());
+    let frame = codec::encode(&over).unwrap();
+    assert!(
+        codec::decode::<ControlToAgent>(&frame)
+            .unwrap()
+            .validate()
+            .is_err()
+    );
+}
+
 /// Jamais envoye a un agent v6 ou v7 : il ne le lirait pas.
 #[test]
 fn min_version_gates_remove_environment() {

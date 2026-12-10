@@ -2121,6 +2121,9 @@ where
         listed: &[DeploymentId],
     ) -> Result<(), DeployError> {
         let stable = compose_project_name(project, environment);
+        // Ensembles : recherches en temps constant, liste dedoublonnee
+        // (au plus `proto::MAX_REMOVE_DEPLOYMENTS` a la reception).
+        let listed: std::collections::BTreeSet<DeploymentId> = listed.iter().copied().collect();
         let label = project.to_string();
         let foreign = |id: DeploymentId, why: &str| {
             tracing::warn!(
@@ -2130,20 +2133,22 @@ where
 
         // Operations : celles de l'environnement, et celles des deploiements
         // de la liste dont la portee n'en contredit pas.
-        let mut running = self.ops.of_environment(project, environment);
-        for id in listed {
-            match self.ops.scope(*id) {
+        let mut running: std::collections::BTreeSet<DeploymentId> = self
+            .ops
+            .of_environment(project, environment)
+            .into_iter()
+            .collect();
+        for &id in &listed {
+            match self.ops.scope(id) {
                 None => {}
                 Some((p, e))
                     if p.is_none_or(|p| p == project) && e.is_none_or(|e| e == environment) =>
                 {
-                    running.push(*id)
+                    running.insert(id);
                 }
-                Some(_) => foreign(*id, "operation d'un autre projet ou environnement"),
+                Some(_) => foreign(id, "operation d'un autre projet ou environnement"),
             }
         }
-        running.sort();
-        running.dedup();
         for id in running {
             if let Cancel::Cancelled(..) = self.ops.cancel(id, |_| ()).await {
                 self.cleanup(id).await;
@@ -2186,7 +2191,7 @@ where
                     && r.environment.is_none_or(|e| e == environment)
             })
         };
-        let mut ids: Vec<DeploymentId> = records
+        let mut ids: std::collections::BTreeSet<DeploymentId> = records
             .values()
             .filter(|r| r.project == Some(project) && r.environment == Some(environment))
             .map(|r| r.deployment.deployment_id)
@@ -2196,7 +2201,7 @@ where
         // Liste du plan de controle : enregistrement, operation, ensemble
         // Compose et conteneurs ne doivent pas la contredire.
         let mut doomed: Vec<crate::docker::ManagedContainer> = ensemble;
-        for &id in listed {
+        for &id in &listed {
             if ids.contains(&id) {
                 continue;
             }
@@ -2226,10 +2231,8 @@ where
                 foreign(id, "conteneur d'un autre projet ou environnement");
                 continue;
             }
-            ids.push(id);
+            ids.insert(id);
         }
-        ids.sort();
-        ids.dedup();
         let unknown = records
             .values()
             .filter(|r| {
@@ -2248,7 +2251,8 @@ where
         // Docker d'abord : conteneurs, puis volumes sur demande. Un
         // deploiement dont un conteneur sort de l'environnement est garde en
         // entier (conteneurs et etat local).
-        let mut kept: Vec<DeploymentId> = Vec::new();
+        let mut kept: HashSet<DeploymentId> = HashSet::new();
+        let mut seen: HashSet<String> = doomed.iter().map(|c| c.id.0.clone()).collect();
         for id in &ids {
             // Liste illisible : erreur (jamais un etat local efface alors
             // que des conteneurs restent).
@@ -2266,11 +2270,11 @@ where
                      de l'environnement",
                     c.name
                 );
-                kept.push(*id);
+                kept.insert(*id);
                 continue;
             }
             for c in containers {
-                if !doomed.iter().any(|d| d.id == c.id) {
+                if seen.insert(c.id.0.clone()) {
                     doomed.push(c);
                 }
             }

@@ -3833,6 +3833,99 @@ async fn remove_environment_ignores_listed_deployment_of_another_environment() {
     );
 }
 
+/// Identifiant de la liste dont l'operation en cours (build) appartient a
+/// un autre environnement : ni annule, ni nettoye.
+#[tokio::test(start_paused = true)]
+async fn remove_environment_ignores_listed_operation_of_another_environment() {
+    let bench = Bench::new();
+    bench.sync_routes().await;
+    let project = ProjectId::new();
+    let (staging, production) = (EnvironmentId::new(), EnvironmentId::new());
+    let (tx, _rx) = mpsc::channel(1024);
+    let build = DeploymentId::new();
+    bench.deployer.spawn_build(
+        BuildSpec {
+            project_id: Some(project),
+            environment_id: Some(production),
+            ..image_build(build)
+        },
+        build_cfg(&bench),
+        slow_pull(Duration::from_secs(3600)),
+        tx,
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(bench.deployer.ops().is_running(build));
+
+    bench
+        .deployer
+        .remove_environment(project, staging, true, &[build])
+        .await
+        .unwrap();
+
+    assert!(bench.deployer.ops().is_running(build), "build garde");
+    assert!(!bench.docker.calls().contains(&format!("rmi:{build}")));
+}
+
+/// Identifiant de la liste dont l'ensemble Compose garde porte le nom d'un
+/// autre environnement : ensemble et images gardes.
+#[tokio::test(start_paused = true)]
+async fn remove_environment_ignores_listed_bundle_of_another_environment() {
+    let bench = Bench::new();
+    bench.sync_routes().await;
+    let project = ProjectId::new();
+    let (staging, production) = (EnvironmentId::new(), EnvironmentId::new());
+    let build = DeploymentId::new();
+    bench
+        .db
+        .put_bundle(
+            build,
+            &built_as(&env_compose_bundle(project, production), build).to_string(),
+        )
+        .unwrap();
+
+    bench
+        .deployer
+        .remove_environment(project, staging, true, &[build])
+        .await
+        .unwrap();
+
+    assert!(bench.db.bundle(build).unwrap().is_some(), "ensemble garde");
+    assert!(!bench.docker.calls().contains(&format!("rmi:{build}")));
+}
+
+/// Identifiant de la liste sans etat local dont le conteneur porte le
+/// projet Compose stable d'un autre environnement : conteneur garde.
+#[tokio::test(start_paused = true)]
+async fn remove_environment_ignores_listed_container_of_another_environment() {
+    let bench = Bench::new();
+    bench.sync_routes().await;
+    let project = ProjectId::new();
+    let (staging, production) = (EnvironmentId::new(), EnvironmentId::new());
+    let id = DeploymentId::new();
+    let (label, deployment) = (project.to_string(), id.to_string());
+    let other_stable = compose_project_name(project, production);
+    bench.docker.add_container(
+        "cid-production-web",
+        "production-web-1",
+        &[
+            (PROJECT_LABEL, label.as_str()),
+            (COMPOSE_LABEL, other_stable.as_str()),
+            (DEPLOYMENT_LABEL, deployment.as_str()),
+        ],
+        None,
+    );
+
+    bench
+        .deployer
+        .remove_environment(project, staging, true, &[id])
+        .await
+        .unwrap();
+
+    assert!(bench.docker.container("cid-production-web").is_some());
+    let calls = bench.docker.calls();
+    assert!(!calls.contains(&format!("rmi:{id}")), "{calls:?}");
+}
+
 /// Ensemble Compose de l'environnement, nomme d'apres son projet stable.
 fn env_compose_bundle(project: ProjectId, env: EnvironmentId) -> Value {
     let stable = compose_project_name(project, env);

@@ -1052,6 +1052,10 @@ impl StageStatus {
 pub const MAX_NODE_INFO_FIELD: usize = 255;
 /// Nombre maximal de cles de `ServerOp::SetSshKeys`.
 pub const MAX_SSH_KEYS: usize = 64;
+/// Deploiements au plus dans un `RemoveEnvironment` (`deployments`),
+/// verifie a la reception : un retrait reste court (un appel a Docker par
+/// deploiement), et la retention n'en garde qu'une poignee par environnement.
+pub const MAX_REMOVE_DEPLOYMENTS: usize = 1024;
 /// Longueur maximale (octets) d'une cle de `ServerOp::SetSshKeys`.
 pub const MAX_SSH_KEY_LEN: usize = 1024;
 /// Longueur maximale (octets) du texte d'un `ServerOpOutcome`.
@@ -1259,6 +1263,13 @@ impl ControlToAgent {
                     return Err(Invalid("ordre signe trop long"));
                 }
                 decode_server_op(&signed.op).map(|_| ())
+            }
+            Self::RemoveEnvironment { deployments, .. } => {
+                if deployments.len() > MAX_REMOVE_DEPLOYMENTS {
+                    Err(Invalid("trop de deploiements a retirer"))
+                } else {
+                    Ok(())
+                }
             }
             _ => Ok(()),
         }
