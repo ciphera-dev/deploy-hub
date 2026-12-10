@@ -14,6 +14,16 @@ export function validateEnvSearch(search: Record<string, unknown>): EnvSearch {
   return typeof env === "string" && env !== PRODUCTION && ENV_NAME_RE.test(env) ? { env } : {};
 }
 
+/**
+ * `validateSearch` de la liste des projets (`/projects?env=staging`) : filtre d'environnement de la
+ * liste. Tout nom valide est gardé, `production` compris (onglet distinct de « Tous ») ; toute autre
+ * valeur est retirée.
+ */
+export function validateEnvFilter(search: Record<string, unknown>): EnvSearch {
+  const env = search.env;
+  return typeof env === "string" && ENV_NAME_RE.test(env) ? { env } : {};
+}
+
 /** Paramètres de recherche d'un lien vers un onglet du projet, pour garder l'environnement. */
 export const envSearch = (env: string): EnvSearch => (env === PRODUCTION ? {} : { env });
 

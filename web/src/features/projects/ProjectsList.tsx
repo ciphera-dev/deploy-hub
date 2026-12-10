@@ -8,6 +8,7 @@ import { KEEP_PAGE_ON_REFETCH_ERROR } from "@/app/query-client";
 import { Button, Icon, Menu, Tabs, type IconName } from "@/design-system";
 import { POLL_MS } from "@/features/deployments/api";
 import { stageLabel } from "@/features/deployments/format";
+import { envLabel } from "@/features/variables/api";
 
 import { fetchProjects, PROJECTS_QUERY_KEY, type ProjectSummary } from "./api";
 import { branchOf, buildLabel, CATEGORIES, CATEGORY_OF, failedBehindOnline, sourceLabel, statusLabel, timeAgo, type ProjectCategory } from "./format";
@@ -49,16 +50,18 @@ function environmentTabs(all: ProjectSummary[]): string[] {
   const names = new Set(all.flatMap((p) => (p.environments.length ? p.environments : [p.environment])));
   return [...names].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
 }
-const ENV_LABEL: Record<string, string> = { production: "Production", staging: "Staging" };
 type SortKey = "name" | "status" | "updated_at";
 
-export function ProjectsList({ open, openDeployment }: { open: (id: string, env?: string) => void; openDeployment?: (id: string) => void }) {
+/**
+ * `envFilter` : filtre d'environnement (absent : « Tous »), tenu par le parent (l'URL, `?env=`) ;
+ * `onEnvFilter` le change.
+ */
+export function ProjectsList({ open, openDeployment, envFilter, onEnvFilter }: { open: (id: string, env?: string) => void; openDeployment?: (id: string) => void; envFilter?: string; onEnvFilter: (env: string | undefined) => void }) {
   const queryClient = useQueryClient();
   // Relue tant qu'un deploiement est en cours : l'echec (ou la mise en ligne)
   // apparait sans recharger la page. Une relecture en echec garde la liste affichee.
   const projects = useQuery({ queryKey: PROJECTS_QUERY_KEY, queryFn: fetchProjects, meta: KEEP_PAGE_ON_REFETCH_ERROR, refetchInterval: (q) => (q.state.data?.some((p) => p.status === "building") ? POLL_MS : false) });
   const [tab, setTab] = useState<Filter>("all");
-  const [envTab, setEnvTab] = useState<string>("all");
   const [expanded, setExpanded] = useState<string | null>(null);
   const [hover, setHover] = useState<string | null>(null);
   const [sort, setSort] = useState<[SortKey, 1 | -1]>(["name", 1]);
@@ -68,7 +71,7 @@ export function ProjectsList({ open, openDeployment }: { open: (id: string, env?
   const envNames = environmentTabs(every);
   // Filtre par environnement seulement quand il y a autre chose que la production.
   const byEnv = envNames.length > 1;
-  const env = byEnv && envNames.includes(envTab) ? envTab : null;
+  const env = byEnv && envFilter && envNames.includes(envFilter) ? envFilter : null;
   const envsOf = (p: ProjectSummary) => (p.environments.length ? p.environments : [p.environment]);
   const all = env ? every.filter((p) => envsOf(p).includes(env)) : every;
   const inTab = (f: Filter) => (p: ProjectSummary) => f === "all" || CATEGORY_OF[p.status] === f;
@@ -117,9 +120,9 @@ export function ProjectsList({ open, openDeployment }: { open: (id: string, env?
         <div className="proj-tabs">
           <Tabs
             label="Filtrer les projets par environnement"
-            tabs={[{ value: "all", label: "Tous", count: every.length }, ...envNames.map((n) => ({ value: n, label: ENV_LABEL[n] ?? n, count: every.filter((p) => envsOf(p).includes(n)).length }))]}
+            tabs={[{ value: "all", label: "Tous", count: every.length }, ...envNames.map((n) => ({ value: n, label: envLabel(n), count: every.filter((p) => envsOf(p).includes(n)).length }))]}
             value={env ?? "all"}
-            onChange={setEnvTab}
+            onChange={(v) => onEnvFilter(v === "all" ? undefined : v)}
             style={{ minWidth: "max-content" }}
           />
         </div>

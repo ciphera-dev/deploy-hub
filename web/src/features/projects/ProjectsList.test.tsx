@@ -1,9 +1,13 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { createMemoryHistory } from "@tanstack/react-router";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 
+import { AppProviders, createAppQueryClient } from "@/app/providers";
+import { createAppRouter } from "@/app/router";
 import { ToastProvider } from "@/design-system";
 import { POLL_MS } from "@/features/deployments/api";
 import { setCsrfToken } from "@/lib/api/csrf";
@@ -14,6 +18,7 @@ import { ProjectsList } from "./ProjectsList";
 let projects: typeof PROJECT_SUMMARIES;
 let listCalls = 0;
 const server = setupServer(
+  http.get("*/api/me", () => HttpResponse.json({ id: "u1", name: "Alice Martin", email: "alice@example.com", role: "owner", csrf_token: "csrf-1" })),
   http.get("*/api/projects", () => {
     listCalls += 1;
     return HttpResponse.json(projects);
@@ -29,11 +34,17 @@ beforeEach(() => {
 });
 afterEach(() => server.resetHandlers());
 
+/** Filtre d'environnement tenu par le parent (l'URL dans l'application). */
+function WithFilter({ open }: { open: (id: string, env?: string) => void }) {
+  const [env, setEnv] = useState<string | undefined>();
+  return <ProjectsList open={open} envFilter={env} onEnvFilter={setEnv} />;
+}
+
 function renderList(open = vi.fn()) {
   render(
     <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
       <ToastProvider>
-        <ProjectsList open={open} />
+        <WithFilter open={open} />
       </ToastProvider>
     </QueryClientProvider>,
   );
@@ -186,7 +197,8 @@ it("onglets par environnement : Tous, Production, Staging puis les autres, avec 
   const open = renderList();
   await screen.findByText("ciphera-web");
   const tabs = screen.getByRole("tablist", { name: "Filtrer les projets par environnement" });
-  const names = ["Tous, 12", "Production, 12", "Staging, 2", "qa, 1"];
+  // Noms libres affichés comme onglets : première lettre en majuscule (`envLabel`), partout.
+  const names = ["Tous, 12", "Production, 12", "Staging, 2", "Qa, 1"];
   expect(within(tabs).getAllByRole("tab")).toEqual(names.map((name) => within(tabs).getByRole("tab", { name })));
   fireEvent.click(within(tabs).getByRole("tab", { name: /Staging/ }));
   expect(shown()).toEqual(["auth-service", "ciphera-web"]);
@@ -199,7 +211,7 @@ it("onglets par environnement : Tous, Production, Staging puis les autres, avec 
   // « Gérer » ouvre le projet sur cet environnement.
   fireEvent.click(web.getByRole("button", { name: "Gérer" }));
   expect(open).toHaveBeenCalledWith(PROJECT_SUMMARIES[0]!.id, "staging");
-  fireEvent.click(within(tabs).getByRole("tab", { name: /^qa/ }));
+  fireEvent.click(within(tabs).getByRole("tab", { name: /^Qa/ }));
   expect(shown()).toEqual(["ciphera-web"]);
   fireEvent.click(within(tabs).getByRole("tab", { name: /Production/ }));
   expect(shown()).toHaveLength(12);
@@ -214,4 +226,34 @@ it("sans autre environnement que la production, pas d'onglets d'environnement", 
   await screen.findByText("ciphera-web");
   expect(screen.queryByRole("tablist", { name: "Filtrer les projets par environnement" })).toBeNull();
   expect(within(rowOf("ciphera-web")).getByText("production · Railpack · main")).toBeInTheDocument();
+});
+
+function mountApp(url: string) {
+  const router = createAppRouter(createMemoryHistory({ initialEntries: [url] }));
+  render(<AppProviders router={router} client={createAppQueryClient(router)} />);
+  return router;
+}
+
+const envTabs = async () => screen.findByRole("tablist", { name: "Filtrer les projets par environnement" }, { timeout: 5000 });
+
+it("le filtre d'environnement vit dans l'URL : lu au chargement, écrit au clic", async () => {
+  const router = mountApp("/projects?env=staging");
+  const tabs = await envTabs();
+  expect(within(tabs).getByRole("tab", { name: "Staging, 2" })).toHaveAttribute("aria-selected", "true");
+  expect(shown()).toEqual(["auth-service", "ciphera-web"]);
+  fireEvent.click(within(tabs).getByRole("tab", { name: /^Qa/ }));
+  await waitFor(() => expect(router.state.location.search).toEqual({ env: "qa" }));
+  expect(shown()).toEqual(["ciphera-web"]);
+  fireEvent.click(within(tabs).getByRole("tab", { name: /^Production/ }));
+  await waitFor(() => expect(router.state.location.search).toEqual({ env: "production" }));
+  expect(shown()).toHaveLength(12);
+  fireEvent.click(within(tabs).getByRole("tab", { name: /^Tous/ }));
+  await waitFor(() => expect(router.state.location.search).toEqual({}));
+});
+
+it("un filtre d'environnement invalide dans l'URL est ignoré", async () => {
+  mountApp("/projects?env=Pas%20valide");
+  const tabs = await envTabs();
+  expect(within(tabs).getByRole("tab", { name: "Tous, 12" })).toHaveAttribute("aria-selected", "true");
+  expect(shown()).toHaveLength(12);
 });
