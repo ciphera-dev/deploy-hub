@@ -81,7 +81,7 @@ export function useDeploymentActions(projectId: string | undefined, environment?
     redeploy: (id = projectId, environment?: string) =>
       guarded(async () => {
       if (!id || !list.isSuccess) return null;
-      const target = id === projectId ? env : (environment ?? PRODUCTION);
+      const target = id === projectId ? env : environment || PRODUCTION;
       // Le serveur fait foi : un déploiement a pu démarrer depuis le dernier rafraîchissement.
       let active: boolean;
       try {
