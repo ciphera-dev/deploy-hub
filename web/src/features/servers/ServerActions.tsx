@@ -8,7 +8,7 @@ import { useStepUp } from "@/features/settings/StepUpModal";
 
 import { ApiError } from "@/lib/api/errors";
 
-import { fetchServerOp, isRunning, revokeServer, serverOpsQueryKey, serverQueryKey, SERVERS_QUERY_KEY, setDraining, startServerOp, type Failure, type Server, type ServerOperation, type ServerOpKind, type StepUp } from "./api";
+import { fetchServerEnvironments, fetchServerOp, hostedEnvironmentsMessage, isRunning, revokeServer, serverEnvironmentsQueryKey, serverOpsQueryKey, serverQueryKey, SERVERS_QUERY_KEY, setDraining, startServerOp, type Failure, type Server, type ServerOperation, type ServerOpKind, type StepUp } from "./api";
 import { OP_KIND_LABEL, opOutcome, REPORTED, validVersion } from "./format";
 
 // Actions de ServerManage.jsx (bouton « Redémarrer » et son menu, lien
@@ -230,13 +230,18 @@ export function ServerActions({
     modal = (
       <StepUpDialog
         title={`Révoquer ${s.name} ?`}
-        description="Le certificat de son agent est refusé dès maintenant et le serveur ne peut plus se reconnecter. Sa ligne et ses mesures restent pour l'historique. Pour le rajouter, il faudra un nouveau jeton."
+        description="Le certificat de son agent est refusé dès maintenant et le serveur ne peut plus se reconnecter. Les conteneurs déjà présents sur ce serveur y restent : le panneau ne peut plus les retirer. Sa ligne et ses mesures restent pour l'historique. Pour le rajouter, il faudra un nouveau jeton."
         action="Révoquer"
         icon="Ban"
         danger
         run={async (stepUp) => {
           const result = await revokeServer(s.id, stepUp);
-          return result.ok ? null : result;
+          if (result.ok) return null;
+          if (result.code !== "server_has_environments") return result;
+          // Environnements encore placés : la liste à jour, nommée projet par projet.
+          const hosted = await fetchServerEnvironments(s.id).catch(() => null);
+          void client.invalidateQueries({ queryKey: serverEnvironmentsQueryKey(s.id) });
+          return hosted?.length ? { ...result, message: hostedEnvironmentsMessage(hosted) } : result;
         }}
         onClose={close}
         onDone={() => {

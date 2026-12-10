@@ -41,6 +41,7 @@ import { Route as AuthVerifyEmailTokenRouteImport } from './routes/_auth/verify-
 import { Route as AppProjectsProjectIdIndexRouteImport } from './routes/_app/projects/$projectId/index'
 import { Route as AppProjectsProjectIdDeploymentsRouteImport } from './routes/_app/projects/$projectId/deployments'
 import { Route as AppProjectsProjectIdDomainsRouteImport } from './routes/_app/projects/$projectId/domains'
+import { Route as AppProjectsProjectIdEnvironmentsRouteImport } from './routes/_app/projects/$projectId/environments'
 import { Route as AppProjectsProjectIdGitRouteImport } from './routes/_app/projects/$projectId/git'
 import { Route as AppProjectsProjectIdLogsRouteImport } from './routes/_app/projects/$projectId/logs'
 import { Route as AppProjectsProjectIdServicesRouteImport } from './routes/_app/projects/$projectId/services'
@@ -207,6 +208,12 @@ const AppProjectsProjectIdDomainsRoute =
     path: '/domains',
     getParentRoute: () => AppProjectsProjectIdRoute,
   } as any)
+const AppProjectsProjectIdEnvironmentsRoute =
+  AppProjectsProjectIdEnvironmentsRouteImport.update({
+    id: '/environments',
+    path: '/environments',
+    getParentRoute: () => AppProjectsProjectIdRoute,
+  } as any)
 const AppProjectsProjectIdGitRoute = AppProjectsProjectIdGitRouteImport.update({
   id: '/git',
   path: '/git',
@@ -260,6 +267,7 @@ export interface FileRoutesByFullPath {
   '/verify-email/': typeof AuthVerifyEmailIndexRoute
   '/projects/$projectId/deployments': typeof AppProjectsProjectIdDeploymentsRoute
   '/projects/$projectId/domains': typeof AppProjectsProjectIdDomainsRoute
+  '/projects/$projectId/environments': typeof AppProjectsProjectIdEnvironmentsRoute
   '/projects/$projectId/git': typeof AppProjectsProjectIdGitRoute
   '/projects/$projectId/logs': typeof AppProjectsProjectIdLogsRoute
   '/projects/$projectId/services': typeof AppProjectsProjectIdServicesRoute
@@ -293,6 +301,7 @@ export interface FileRoutesByTo {
   '/verify-email': typeof AuthVerifyEmailIndexRoute
   '/projects/$projectId/deployments': typeof AppProjectsProjectIdDeploymentsRoute
   '/projects/$projectId/domains': typeof AppProjectsProjectIdDomainsRoute
+  '/projects/$projectId/environments': typeof AppProjectsProjectIdEnvironmentsRoute
   '/projects/$projectId/git': typeof AppProjectsProjectIdGitRoute
   '/projects/$projectId/logs': typeof AppProjectsProjectIdLogsRoute
   '/projects/$projectId/services': typeof AppProjectsProjectIdServicesRoute
@@ -332,6 +341,7 @@ export interface FileRoutesById {
   '/_auth/verify-email/': typeof AuthVerifyEmailIndexRoute
   '/_app/projects/$projectId/deployments': typeof AppProjectsProjectIdDeploymentsRoute
   '/_app/projects/$projectId/domains': typeof AppProjectsProjectIdDomainsRoute
+  '/_app/projects/$projectId/environments': typeof AppProjectsProjectIdEnvironmentsRoute
   '/_app/projects/$projectId/git': typeof AppProjectsProjectIdGitRoute
   '/_app/projects/$projectId/logs': typeof AppProjectsProjectIdLogsRoute
   '/_app/projects/$projectId/services': typeof AppProjectsProjectIdServicesRoute
@@ -369,6 +379,7 @@ export interface FileRouteTypes {
     | '/verify-email/'
     | '/projects/$projectId/deployments'
     | '/projects/$projectId/domains'
+    | '/projects/$projectId/environments'
     | '/projects/$projectId/git'
     | '/projects/$projectId/logs'
     | '/projects/$projectId/services'
@@ -402,6 +413,7 @@ export interface FileRouteTypes {
     | '/verify-email'
     | '/projects/$projectId/deployments'
     | '/projects/$projectId/domains'
+    | '/projects/$projectId/environments'
     | '/projects/$projectId/git'
     | '/projects/$projectId/logs'
     | '/projects/$projectId/services'
@@ -440,6 +452,7 @@ export interface FileRouteTypes {
     | '/_auth/verify-email/'
     | '/_app/projects/$projectId/deployments'
     | '/_app/projects/$projectId/domains'
+    | '/_app/projects/$projectId/environments'
     | '/_app/projects/$projectId/git'
     | '/_app/projects/$projectId/logs'
     | '/_app/projects/$projectId/services'
@@ -679,6 +692,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppProjectsProjectIdDomainsRouteImport
       parentRoute: typeof AppProjectsProjectIdRoute
     }
+    '/_app/projects/$projectId/environments': {
+      id: '/_app/projects/$projectId/environments'
+      path: '/environments'
+      fullPath: '/projects/$projectId/environments'
+      preLoaderRoute: typeof AppProjectsProjectIdEnvironmentsRouteImport
+      parentRoute: typeof AppProjectsProjectIdRoute
+    }
     '/_app/projects/$projectId/git': {
       id: '/_app/projects/$projectId/git'
       path: '/git'
@@ -727,6 +747,7 @@ const AppDeploymentsRouteWithChildren = AppDeploymentsRoute._addFileChildren(
 interface AppProjectsProjectIdRouteChildren {
   AppProjectsProjectIdDeploymentsRoute: typeof AppProjectsProjectIdDeploymentsRoute
   AppProjectsProjectIdDomainsRoute: typeof AppProjectsProjectIdDomainsRoute
+  AppProjectsProjectIdEnvironmentsRoute: typeof AppProjectsProjectIdEnvironmentsRoute
   AppProjectsProjectIdGitRoute: typeof AppProjectsProjectIdGitRoute
   AppProjectsProjectIdLogsRoute: typeof AppProjectsProjectIdLogsRoute
   AppProjectsProjectIdServicesRoute: typeof AppProjectsProjectIdServicesRoute
@@ -737,6 +758,7 @@ interface AppProjectsProjectIdRouteChildren {
 const AppProjectsProjectIdRouteChildren: AppProjectsProjectIdRouteChildren = {
   AppProjectsProjectIdDeploymentsRoute: AppProjectsProjectIdDeploymentsRoute,
   AppProjectsProjectIdDomainsRoute: AppProjectsProjectIdDomainsRoute,
+  AppProjectsProjectIdEnvironmentsRoute: AppProjectsProjectIdEnvironmentsRoute,
   AppProjectsProjectIdGitRoute: AppProjectsProjectIdGitRoute,
   AppProjectsProjectIdLogsRoute: AppProjectsProjectIdLogsRoute,
   AppProjectsProjectIdServicesRoute: AppProjectsProjectIdServicesRoute,

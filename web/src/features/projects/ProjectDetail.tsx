@@ -4,8 +4,9 @@ import { useRef, useState, type CSSProperties, type ReactNode } from "react";
 
 import { Button, Icon, StatusDot, useToast } from "@/design-system";
 import { useDeploymentActions } from "@/features/deployments/useDeploymentActions";
-import { PRODUCTION } from "@/features/environments/api";
+import { PRODUCTION, useEnvironments } from "@/features/environments/api";
 import { EnvironmentSelect } from "@/features/environments/EnvironmentSelect";
+import { MoveBanners } from "@/features/environments/MoveBanner";
 import { envSearch, useEnvironment } from "@/features/environments/useEnvironment";
 import { pagePad } from "@/lib/responsive";
 
@@ -28,7 +29,7 @@ const TAB_STYLE: CSSProperties = { flex: "none", whiteSpace: "nowrap", minHeight
 const COUNT: CSSProperties = { font: "400 11px/1 var(--font-sans)", color: "var(--text-faint)" };
 
 /** Onglets de la maquette ; `to` absent : l'ecran arrive avec une tache suivante. */
-const TABS = ["Services", "Déploiements", "Logs", "Variables", "Domaines", "Git"] as const;
+const TABS = ["Services", "Déploiements", "Logs", "Variables", "Domaines", "Git", "Environnements"] as const;
 
 const ACTIVE: CSSProperties = { ...TAB_STYLE, borderBottom: "1px solid var(--gray-950)", color: "var(--text-strong)" };
 const IDLE: CSSProperties = { ...TAB_STYLE, borderBottom: "1px solid transparent", color: "var(--text-subtle)" };
@@ -69,6 +70,10 @@ export function ProjectTabs({ project, env = PRODUCTION }: { project: Project; e
           <Link key={label} to="/projects/$projectId/git" params={{ projectId: project.id }} search={search} style={IDLE} activeProps={{ style: ACTIVE }}>
             {label}
           </Link>
+        ) : label === "Environnements" ? (
+          <Link key={label} to="/projects/$projectId/environments" params={{ projectId: project.id }} search={search} style={IDLE} activeProps={{ style: ACTIVE }}>
+            {label}
+          </Link>
         ) : (
           <span key={label} aria-disabled="true" title="Bientôt disponible" style={{ ...TAB_STYLE, borderBottom: "1px solid transparent", color: "var(--text-faint)", cursor: "not-allowed" }}>
             {label}
@@ -81,6 +86,7 @@ export function ProjectTabs({ project, env = PRODUCTION }: { project: Project; e
 
 export function ProjectDetail({ project, children }: { project: Project; children: ReactNode }) {
   const { env } = useEnvironment();
+  const environments = useEnvironments(project.id);
   const actions = useDeploymentActions(project.id, env);
   const { flash } = useToast();
   const client = useQueryClient();
@@ -156,6 +162,7 @@ export function ProjectDetail({ project, children }: { project: Project; childre
             )}
           </div>
         </div>
+        <MoveBanners project={project} environments={environments.data} />
         <ProjectTabs project={project} env={env} />
       </div>
       {current ? (

@@ -71,6 +71,8 @@ it("réglages chargés ; un chemin surveillé ajouté n'envoie que ce champ, ave
   expect(screen.getByDisplayValue("main")).toBeInTheDocument();
   expect(screen.getByDisplayValue("./")).toBeInTheDocument();
   expect(screen.queryByText("Modifications non enregistrées")).not.toBeInTheDocument();
+  // Les deploy hooks visent la production, quel que soit l'environnement choisi (P11, m2).
+  expect(screen.getByText(/Un deploy hook déploie toujours la production/)).toBeInTheDocument();
 
   fireEvent.change(watch, { target: { value: "docs/**" } });
   fireEvent.keyDown(watch, { key: "Enter" });

@@ -72,6 +72,14 @@ use crate::state::AppState;
 
 const MAX_BODY: usize = 4 * 1024;
 
+/// Etat d'un deplacement : domaines personnalises resolus au plus par
+/// requete (les suivants sont rendus `unknown`).
+pub const MOVE_DNS_LIMIT: usize = 20;
+
+/// Etat d'un deplacement : duree maximale de l'ensemble des resolutions
+/// (un nom qui n'a pas repondu a temps est rendu `unknown`).
+pub const MOVE_DNS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(6);
+
 /// Format RFC 3339 des dates (`to_char`), comme les autres reponses.
 const TS: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'";
 

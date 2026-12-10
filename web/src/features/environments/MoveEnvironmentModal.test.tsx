@@ -1,0 +1,206 @@
+import { createMemoryHistory } from "@tanstack/react-router";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { http, HttpResponse } from "msw";
+import { setupServer } from "msw/node";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+
+import { AppProviders, createAppQueryClient } from "@/app/providers";
+import { createAppRouter } from "@/app/router";
+import { setCsrfToken } from "@/lib/api/csrf";
+import { MOVE_DEPLOYMENT_ID, moveStatus, movingEnvironments, WEB_ENVIRONMENTS, webProjectWithEnvironments } from "@/mocks/fixtures/environments";
+import { emptyOverview, WEB_SERVICES } from "@/mocks/fixtures/overview";
+import { LOCAL_SERVER_ID, SERVERS } from "@/mocks/fixtures/servers";
+
+import { gestureMessage } from "./api";
+
+const WEB = webProjectWithEnvironments();
+// Mot de passe factice, assemblé à l'exécution.
+const PASSWORD = ["mdp", "factice", "move"].join("-");
+let role = "owner";
+let environments = WEB_ENVIRONMENTS;
+let status = moveStatus("running");
+let posts: { path: string; body: unknown; csrf: string | null }[] = [];
+let moveReply: () => Response = () => HttpResponse.json(movingEnvironments(false)[1], { status: 202 });
+
+const server = setupServer(
+  http.get("*/api/me", () => HttpResponse.json({ id: "u1", name: "Alice Martin", email: "alice@example.com", role, csrf_token: "csrf-1" })),
+  http.get("*/api/projects", () => HttpResponse.json([])),
+  http.get("*/api/projects/:id", () => HttpResponse.json(WEB)),
+  http.get("*/api/projects/:id/environments", () => HttpResponse.json(environments)),
+  http.get("*/api/projects/:id/environments/:env/move", () => HttpResponse.json(status)),
+  http.get("*/api/projects/:id/overview", () => HttpResponse.json(emptyOverview(WEB_SERVICES[0]!))),
+  http.get("*/api/deployments", () => HttpResponse.json([])),
+  http.get("*/api/servers", () => HttpResponse.json(SERVERS)),
+  http.post("*/api/projects/:id/environments/:env/move", async ({ request }) => {
+    posts.push({ path: "move", body: await request.json(), csrf: request.headers.get("x-csrf-token") });
+    const reply = moveReply();
+    if (reply.status === 202) environments = movingEnvironments(false);
+    return reply;
+  }),
+  http.post("*/api/projects/:id/environments/:env/move/finish", async ({ request }) => {
+    posts.push({ path: "finish", body: await request.json(), csrf: request.headers.get("x-csrf-token") });
+    environments = WEB_ENVIRONMENTS.map((e) => (e.name === "staging" ? { ...e, server: movingEnvironments(true)[1]!.server, volumes_left_on: ["srv-fra-01"] } : e));
+    return new HttpResponse(null, { status: 204 });
+  }),
+  http.delete("*/api/projects/:id/environments/:env/move", async ({ request }) => {
+    posts.push({ path: "cancel", body: await request.json(), csrf: request.headers.get("x-csrf-token") });
+    return new HttpResponse(null, { status: 204 });
+  }),
+  http.post("*/api/deployments/:id/cancel", ({ params }) => {
+    posts.push({ path: `cancel-deployment ${String(params.id)}`, body: null, csrf: null });
+    status = moveStatus("cancelled");
+    return new HttpResponse(null, { status: 204 });
+  }),
+);
+
+beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
+afterAll(() => server.close());
+beforeEach(() => {
+  setCsrfToken("csrf-1");
+  role = "owner";
+  environments = WEB_ENVIRONMENTS;
+  status = moveStatus("running");
+  posts = [];
+  moveReply = () => HttpResponse.json(movingEnvironments(false)[1], { status: 202 });
+  localStorage.clear();
+  sessionStorage.clear();
+});
+afterEach(() => {
+  cleanup();
+  server.resetHandlers();
+});
+
+function mount(url: string) {
+  const router = createAppRouter(createMemoryHistory({ initialEntries: [url] }));
+  const client = createAppQueryClient(router);
+  render(<AppProviders router={router} client={client} />);
+  return { router, client };
+}
+
+const banner = () => screen.findByRole("region", { name: "Déplacement de staging" }, { timeout: 10000 });
+
+it("déplacer demande le step-up puis affiche le bandeau", async () => {
+  const { client } = mount(`/projects/${WEB.id}/environments`);
+  const table = await screen.findByRole("table", { name: "Environnements du projet" }, { timeout: 10000 });
+  const staging = within(table).getByRole("row", { name: /^staging\b/ });
+  expect(screen.queryByRole("region", { name: /^Déplacement de/ })).toBeNull();
+  fireEvent.click(within(staging).getByRole("button", { name: "Déplacer staging" }));
+  const dialog = await screen.findByRole("dialog", { name: "Déplacer staging" });
+  // Le focus va au mot de passe ; le serveur actuel n'est pas proposé.
+  await waitFor(() => expect(within(dialog).getByLabelText("Votre mot de passe")).toHaveFocus());
+  const note = within(dialog).getByRole("note");
+  // Serveur proposé d'office : le serveur local (203.0.113.10).
+  expect(note).toHaveTextContent(
+    "Un déploiement est lancé sur le nouveau serveur. L'ancien continue à servir jusqu'à ce que vous terminiez. Les données des volumes ne sont pas copiées. Après le déplacement, faites pointer vos domaines vers 203.0.113.10.",
+  );
+  const go = within(dialog).getByRole("button", { name: "Déplacer" });
+  expect(go).toBeDisabled();
+  fireEvent.change(within(dialog).getByLabelText("Votre mot de passe"), { target: { value: PASSWORD } });
+  await waitFor(() => expect(go).toBeEnabled());
+  fireEvent.click(go);
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(posts).toEqual([{ path: "move", body: { server_id: LOCAL_SERVER_ID, password: PASSWORD }, csrf: "csrf-1" }]);
+
+  const region = await banner();
+  expect(within(region).getByText(/srv-fra-01 → local/)).toBeInTheDocument();
+  expect(await within(region).findByText("Déploiement #42 sur local : en cours.")).toBeInTheDocument();
+  const dns = within(region).getByRole("list", { name: "Domaines" });
+  expect(within(dns).getByText("staging.example.com").closest("li")).toHaveTextContent("vise encore l'ancien serveur");
+  expect(within(dns).getByText("api.staging.example.com").closest("li")).toHaveTextContent("vise le nouveau");
+  expect(within(dns).getByText("www.staging.example.com").closest("li")).toHaveTextContent("état DNS inconnu pour le moment");
+  // Arrêter et Redémarrer pendant un déplacement (P08) : l'autre serveur continue de servir.
+  expect(region).toHaveTextContent("l'autre serveur continue de servir jusqu'à la fin du déplacement");
+  expect(JSON.stringify(client.getMutationCache().getAll().map((m) => m.state))).not.toContain(PASSWORD);
+  expect(JSON.stringify({ ...localStorage, ...sessionStorage })).not.toContain(PASSWORD);
+});
+
+it("le bandeau suit le projet sur ses autres pages", async () => {
+  environments = movingEnvironments(false);
+  mount(`/projects/${WEB.id}`);
+  expect(await banner()).toBeInTheDocument();
+});
+
+it("« Terminer » reste inactif avant un déploiement réussi", async () => {
+  environments = movingEnvironments(false);
+  mount(`/projects/${WEB.id}/environments`);
+  const region = await banner();
+  expect(within(region).getByRole("button", { name: "Terminer le déplacement" })).toBeDisabled();
+  expect(within(region).getByText(/Terminer devient possible après un déploiement réussi sur local/)).toBeInTheDocument();
+});
+
+it("la case volumes est décochée par défaut", async () => {
+  environments = movingEnvironments(true);
+  status = moveStatus("success");
+  mount(`/projects/${WEB.id}/environments`);
+  const region = await banner();
+  const finish = within(region).getByRole("button", { name: "Terminer le déplacement" });
+  await waitFor(() => expect(finish).toBeEnabled());
+  fireEvent.click(finish);
+  const dialog = await screen.findByRole("dialog", { name: "Terminer le déplacement de staging ?" });
+  const volumes = within(dialog).getByRole("checkbox", { name: /Supprimer aussi les volumes sur l'ancien serveur/ });
+  expect(volumes).not.toBeChecked();
+  fireEvent.change(within(dialog).getByLabelText("Votre mot de passe"), { target: { value: PASSWORD } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Terminer le déplacement" }));
+  await waitFor(() => expect(posts).toEqual([{ path: "finish", body: { purge_volumes: false, password: PASSWORD }, csrf: "csrf-1" }]));
+  await waitFor(() => expect(screen.queryByRole("region", { name: "Déplacement de staging" })).toBeNull());
+});
+
+it("annuler un déplacement dont le déploiement est en file propose d'annuler ce déploiement", async () => {
+  environments = movingEnvironments(false);
+  status = moveStatus("queued");
+  mount(`/projects/${WEB.id}/environments`);
+  const region = await banner();
+  await within(region).findByText("Déploiement #42 sur local : en file.");
+  expect(within(region).getByRole("button", { name: "Annuler" })).toBeDisabled();
+  fireEvent.click(within(region).getByRole("button", { name: "Annuler le déploiement #42" }));
+  await waitFor(() => expect(posts).toEqual([{ path: `cancel-deployment ${MOVE_DEPLOYMENT_ID}`, body: null, csrf: null }]));
+  await waitFor(() => expect(within(region).getByRole("button", { name: "Annuler" })).toBeEnabled());
+  fireEvent.click(within(region).getByRole("button", { name: "Annuler" }));
+  const dialog = await screen.findByRole("dialog", { name: "Annuler le déplacement de staging ?" });
+  fireEvent.change(within(dialog).getByLabelText("Votre mot de passe"), { target: { value: PASSWORD } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Annuler le déplacement" }));
+  await waitFor(() => expect(posts.at(-1)).toEqual({ path: "cancel", body: { password: PASSWORD }, csrf: "csrf-1" }));
+});
+
+it("un développeur voit le bandeau sans ses boutons", async () => {
+  role = "developer";
+  environments = movingEnvironments(true);
+  mount(`/projects/${WEB.id}/environments`);
+  const region = await banner();
+  expect(within(region).queryByRole("button")).toBeNull();
+});
+
+it("un refus du déplacement s'explique", async () => {
+  moveReply = () => HttpResponse.json({ error: { code: "server_offline", message: "x" } }, { status: 409 });
+  mount(`/projects/${WEB.id}/environments`);
+  const table = await screen.findByRole("table", { name: "Environnements du projet" }, { timeout: 10000 });
+  fireEvent.click(within(within(table).getByRole("row", { name: /^staging\b/ })).getByRole("button", { name: "Déplacer staging" }));
+  const dialog = await screen.findByRole("dialog", { name: "Déplacer staging" });
+  fireEvent.change(within(dialog).getByLabelText("Votre mot de passe"), { target: { value: PASSWORD } });
+  await waitFor(() => expect(within(dialog).getByRole("button", { name: "Déplacer" })).toBeEnabled());
+  fireEvent.click(within(dialog).getByRole("button", { name: "Déplacer" }));
+  expect(await within(dialog).findByText(/L'agent du serveur choisi n'est pas connecté/)).toBeInTheDocument();
+  expect(within(dialog).getByLabelText("Votre mot de passe")).toHaveValue("");
+});
+
+describe("messages des refus", () => {
+  const msg = (status: number, code: string) => gestureMessage(status, code, "message du serveur");
+  it("chaque code de l'API a son message", () => {
+    const codes = ["same_server", "server_offline", "server_draining", "server_revoked", "unknown_server", "not_moving", "deployment_in_progress", "move_in_progress", "move_not_ready", "removal_pending", "production_environment", "second_factor_unavailable"];
+    const texts = codes.map((c) => msg(409, c));
+    expect(new Set(texts).size).toBe(codes.length);
+    for (const t of texts) expect(t).not.toBe("message du serveur");
+    expect(msg(409, "same_server")).toBe("L'environnement est déjà sur ce serveur : choisissez-en un autre.");
+    expect(msg(409, "not_moving")).toBe("Aucun déplacement n'est en cours pour cet environnement (il vient peut-être d'être terminé ou annulé).");
+  });
+  it("les échecs de confirmation sont expliqués", () => {
+    expect(msg(401, "invalid_credentials")).toBe("Mot de passe incorrect.");
+    expect(msg(401, "second_factor_required")).toMatch(/code de votre application/);
+    expect(msg(401, "invalid_code")).toBe("Code de vérification incorrect.");
+    expect(msg(429, "")).toMatch(/Trop de tentatives/);
+    expect(msg(403, "")).toMatch(/administrateur/);
+    expect(msg(0, "unreachable")).toMatch(/injoignable/);
+    // Code inconnu : message du serveur.
+    expect(msg(409, "autre_chose")).toBe("message du serveur");
+  });
+});

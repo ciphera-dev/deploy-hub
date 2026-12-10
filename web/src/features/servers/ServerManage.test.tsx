@@ -1,5 +1,5 @@
 import { createMemoryHistory } from "@tanstack/react-router";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from "vitest";
@@ -7,6 +7,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from "vitest";
 import { AppProviders, createAppQueryClient } from "@/app/providers";
 import { createAppRouter } from "@/app/router";
 import { setCsrfToken } from "@/lib/api/csrf";
+import { NODE_ENVIRONMENTS } from "@/mocks/fixtures/environments";
 import { serverMetrics } from "@/mocks/fixtures/monitoring";
 import { DRAINING_ID, LOCAL_SERVER_ID, NODE_ID, OFFLINE_ID, SERVERS, serverOperation, serverOperations, SSH_KEYS } from "@/mocks/fixtures/servers";
 
@@ -46,6 +47,7 @@ const server = setupServer(
   }),
   http.get("*/api/metrics", ({ request }) => HttpResponse.json(serverMetrics("24h", new URL(request.url).searchParams.get("server") ?? undefined))),
   http.get("*/api/ssh-keys", () => HttpResponse.json(SSH_KEYS)),
+  http.get("*/api/servers/:id/environments", ({ params }) => HttpResponse.json(params.id === NODE_ID ? NODE_ENVIRONMENTS : [])),
 );
 
 beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
@@ -254,6 +256,8 @@ it("révoquer : bouton du propriétaire, confirmé par mot de passe", async () =
   const { router } = mount(DRAINING_ID);
   fireEvent.click(within(await actions()).getByRole("button", { name: /^Révoquer le serveur/ }));
   const dialog = await screen.findByRole("dialog", { name: "Révoquer srv-ams-02 ?" });
+  // Les conteneurs restent sur le nœud révoqué (P08, m8).
+  expect(dialog).toHaveTextContent("Les conteneurs déjà présents sur ce serveur y restent");
   fireEvent.change(within(dialog).getByLabelText("Votre mot de passe"), { target: { value: PASSWORD } });
   fireEvent.click(within(dialog).getByRole("button", { name: "Révoquer" }));
   await waitFor(() => expect(router.state.location.pathname).toBe("/servers"));
@@ -283,4 +287,54 @@ it("serveur hors ligne : actions indisponibles, expliquées", async () => {
   const panel = await actions();
   expect(within(panel).getByText(/agent de ce serveur n'est pas connecté/)).toBeInTheDocument();
   expect(within(panel).getByRole("button", { name: /^Redémarrer/ })).toBeDisabled();
+});
+
+it("la révocation refusée liste les environnements", async () => {
+  server.use(http.delete("*/api/servers/:id", () => HttpResponse.json({ error: { code: "server_has_environments", message: "Ce serveur héberge encore des environnements." } }, { status: 409 })));
+  const { router } = mount(NODE_ID);
+  // Section « Environnements hébergés » : un lien vers chacun.
+  const hosted = await screen.findByRole("region", { name: "Environnements hébergés" });
+  expect(await within(hosted).findByRole("link", { name: "ciphera-web / staging" })).toHaveAttribute("href", expect.stringContaining("env=staging"));
+  expect(within(hosted).getByText("en partance")).toBeInTheDocument();
+  fireEvent.click(within(await actions()).getByRole("button", { name: /^Révoquer le serveur/ }));
+  const dialog = await screen.findByRole("dialog", { name: "Révoquer srv-fra-01 ?" });
+  fireEvent.change(within(dialog).getByLabelText("Votre mot de passe"), { target: { value: PASSWORD } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Révoquer" }));
+  const alert = await within(dialog).findByText(/Déplacez-les ou supprimez-les avant de révoquer ce serveur/);
+  expect(alert).toHaveTextContent("ciphera-web / staging, ciphera-web / preview");
+  expect(router.state.location.pathname).toBe(`/servers/${NODE_ID}`);
+});
+
+it("une IP privée est refusée avec l'explication", async () => {
+  let patched: unknown = null;
+  server.use(
+    http.patch("*/api/servers/:id", async ({ request }) => {
+      patched = await request.json();
+      return HttpResponse.json({ error: { code: "ip_not_public", message: "Adresse non publique." } }, { status: 422 });
+    }),
+  );
+  me = { ...owner, role: "admin" };
+  mount(NODE_ID);
+  const section = await screen.findByRole("region", { name: "Adresses IP publiques" });
+  const v4 = within(section).getByRole("textbox", { name: "IPv4 publique" });
+  expect(v4).toHaveValue("203.0.113.24");
+  fireEvent.change(v4, { target: { value: "10.0.0.5" } });
+  fireEvent.click(within(section).getByRole("button", { name: "Enregistrer les IP" }));
+  expect(await within(section).findByRole("alert")).toHaveTextContent("n'est pas une adresse publique");
+  expect(within(section).getByRole("alert")).toHaveTextContent("adresse privée (10.x, 172.16–31.x, 192.168.x)");
+  expect(patched).toEqual({ public_ipv4: "10.0.0.5", public_ipv6: "2001:db8::24" });
+});
+
+it("IP publiques : lecture seule hors administrateur et pour le serveur local", async () => {
+  me = { ...owner, role: "developer" };
+  mount(NODE_ID);
+  const section = await screen.findByRole("region", { name: "Adresses IP publiques" });
+  expect(within(section).queryByRole("textbox")).toBeNull();
+  expect(within(section).getByText("203.0.113.24")).toBeInTheDocument();
+  cleanup();
+  me = owner;
+  mount(LOCAL_SERVER_ID);
+  const local = await screen.findByRole("region", { name: "Adresses IP publiques" });
+  expect(within(local).queryByRole("textbox")).toBeNull();
+  expect(local).toHaveTextContent("configuration du panneau");
 });

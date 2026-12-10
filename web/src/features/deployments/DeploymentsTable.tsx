@@ -132,7 +132,8 @@ export function DeployRow({ deployment: d, open, onToggle, actions }: { deployme
             width={230}
             items={[
               { icon: "RotateCw", label: "Redéployer", disabled: !actions.canRedeploy, onSelect: () => void actions.redeploy(d.project_id) },
-              { icon: "Undo2", label: "Revenir à cette version", disabled: !actions.canDeploy || !(d.status === "success" && d.can_rollback && !d.current), onSelect: () => setConfirm(true) },
+              // Succès sans retour arrière possible (image restée sur un serveur quitté, P08) : pas d'entrée.
+              ...(d.status === "success" && !d.can_rollback ? [] : [{ icon: "Undo2" as const, label: "Revenir à cette version", disabled: !actions.canDeploy || !(d.status === "success" && d.can_rollback && !d.current), onSelect: () => setConfirm(true) }]),
               {
                 icon: "Copy",
                 label: "Copier le SHA",

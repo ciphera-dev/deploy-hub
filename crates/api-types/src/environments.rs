@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use zeroize::Zeroizing;
 
+use crate::deployments::DeploymentStatus;
 use crate::projects::ProjectStatus;
 
 /// Serveur d'un environnement.
@@ -355,3 +356,73 @@ pub fn cancel_environment_move() {}
 )]
 #[allow(dead_code)]
 pub fn delete_environment() {}
+
+/// Ou vise le DNS d'un domaine pendant un deplacement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MoveDns {
+    /// Chaque adresse est celle du nouveau serveur.
+    New,
+    /// Au moins une adresse est encore celle de l'ancien serveur (les
+    /// autres, s'il y en a, sont celles du nouveau).
+    Old,
+    /// Aucune adresse, ou une adresse qui n'est ni a l'un ni a l'autre.
+    Elsewhere,
+    /// Resolution impossible pour le moment, ou IP du nouveau serveur
+    /// inconnue.
+    Unknown,
+}
+
+/// Domaine d'un environnement en cours de deplacement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct MoveDomain {
+    pub host: String,
+    /// Domaine genere : il garde l'IP de l'ancien serveur et sera recree
+    /// avec celle du nouveau a la fin du deplacement (pas de resolution).
+    pub generated: bool,
+    /// Cible du DNS au moment de la requete ; absente pour un domaine
+    /// genere.
+    pub dns: Option<MoveDns>,
+}
+
+/// Dernier deploiement fait sur le nouveau serveur depuis le debut du
+/// deplacement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct MoveDeployment {
+    pub id: String,
+    /// Numero lisible (`#42`).
+    pub number: i64,
+    pub status: DeploymentStatus,
+}
+
+/// Reponse de `GET /api/projects/{id}/environments/{env}/move`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct MoveStatus {
+    /// Absent si aucun deploiement n'a encore ete enregistre sur le
+    /// nouveau serveur depuis le debut du deplacement.
+    pub deployment: Option<MoveDeployment>,
+    /// Domaines de l'environnement, generes d'abord puis par nom d'hote.
+    pub domains: Vec<MoveDomain>,
+}
+
+/// Etat d'un deplacement en cours (viewer et plus) : dernier deploiement
+/// sur le nouveau serveur et, pour chaque domaine, ou vise son DNS (ancien
+/// ou nouveau serveur), resolu au moment de la requete.
+#[utoipa::path(
+    get,
+    path = "/api/projects/{id}/environments/{env}/move",
+    tag = "projects",
+    params(
+        ("id" = String, Path, description = "Identifiant du projet"),
+        ("env" = String, Path, description = "Nom de l'environnement"),
+    ),
+    responses(
+        (status = 200, description = "Etat du deplacement", body = MoveStatus),
+        (status = 401, description = "Pas de session"),
+        (status = 403, description = "Role insuffisant"),
+        (status = 404, description = "Projet ou environnement introuvable"),
+        (status = 409, description = "`not_moving`"),
+    )
+)]
+#[allow(dead_code)]
+pub fn environment_move_status() {}

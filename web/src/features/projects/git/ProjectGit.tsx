@@ -315,7 +315,7 @@ function GitForm({ project, saved }: { project: Project; saved: GitSettings }) {
         </div>
       </Section>
 
-      <Section title="Deploy hooks" desc="URL secrète qui déclenche un déploiement par simple POST, depuis une CI externe ou un CMS." last>
+      <Section title="Deploy hooks" desc="URL secrète qui déclenche un déploiement par simple POST, depuis une CI externe ou un CMS. Un deploy hook déploie toujours la production, quel que soit l'environnement choisi en haut de la page." last>
         {!isAdmin ? (
           <span style={lbl}>Réservé aux administrateurs.</span>
         ) : hooks.isError ? (

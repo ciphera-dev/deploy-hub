@@ -6,7 +6,7 @@ import { OVERVIEW } from "./fixtures/dashboard";
 import { DEPLOYMENTS, queuedDeployment } from "./fixtures/deployments";
 import { liveMetrics, LOCAL_ID, serverMetrics } from "./fixtures/monitoring";
 import { WEB_DOMAINS } from "./fixtures/domains";
-import { environmentServer, STAGING_DOMAINS, WEB_ENVIRONMENTS, webProjectWithEnvironments } from "./fixtures/environments";
+import { environmentServer, moveStatus, STAGING_DOMAINS, WEB_ENVIRONMENTS, webProjectWithEnvironments } from "./fixtures/environments";
 import { createdHook, DEPLOY_HOOKS, gitSettings } from "./fixtures/git";
 import { COMPOSE_FILES, composeServices, GITHUB_BRANCHES, GITHUB_REPOS, githubScenario, REFERENCE_ANALYSIS } from "./fixtures/github";
 import { emptyOverview, WEB_OVERVIEW, WEB_SERVICES } from "./fixtures/overview";
@@ -122,7 +122,14 @@ export const handlers: AnyHandler[] = [
   http.patch("*/api/servers/:id", async ({ params, request }) => {
     const found = demoServers.find((s) => s.id === params.id);
     if (!found) return HttpResponse.json(SERVER_NOT_FOUND, { status: 404 });
-    const { draining } = (await request.json()) as { draining?: boolean };
+    const body = (await request.json()) as { draining?: boolean; public_ipv4?: string | null; public_ipv6?: string | null };
+    if ("public_ipv4" in body || "public_ipv6" in body) {
+      if (found.kind === "local") return HttpResponse.json({ error: { code: "local_server", message: "Le serveur local prend ses IP dans la configuration." } }, { status: 409 });
+      // Démonstration : adresses privées, partagées, de boucle ou de lien local refusées.
+      if (body.public_ipv4 && /^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(body.public_ipv4)) return HttpResponse.json({ error: { code: "ip_not_public", message: "Adresse non publique." } }, { status: 422 });
+      Object.assign(found, { public_ipv4: body.public_ipv4 ?? null, public_ipv6: body.public_ipv6 ?? null });
+    }
+    const { draining } = body;
     if (typeof draining === "boolean") Object.assign(found, { draining, status: draining ? "draining" : found.online ? "online" : "offline" });
     return HttpResponse.json(found);
   }),
@@ -133,6 +140,16 @@ export const handlers: AnyHandler[] = [
     return new HttpResponse(null, { status: 204 });
   }),
   http.get("*/api/servers/:id/ops", ({ params }) => HttpResponse.json(opsOf(String(params.id)))),
+  // Environnements placés sur un serveur (ou en partance) dans la session.
+  http.get("*/api/servers/:id/environments", ({ params }) =>
+    HttpResponse.json(
+      PROJECT_SUMMARIES.flatMap((p) =>
+        environmentsOf(p.id)
+          .filter((e) => e.server?.id === params.id || e.moving?.from.id === params.id)
+          .map((e) => ({ project_id: p.id, project: p.name, environment: e.name, moving: e.moving?.from.id === params.id })),
+      ),
+    ),
+  ),
   http.post("*/api/servers/:id/ops", async ({ params, request }) => {
     const body = (await request.json()) as { kind: ServerOperation["kind"]; version?: string };
     return startDemoOp(String(params.id), body.kind, body.version);
@@ -235,6 +252,57 @@ export const handlers: AnyHandler[] = [
     const created: EnvironmentView = { id: crypto.randomUUID(), name: body.name, server: environmentServer(server.id), branch: body.branch ?? null, moving: null, domains: 1, status: "none", last_deployment_at: null, volumes_left_on: [] };
     list.push(created);
     return HttpResponse.json({ environment: created, secrets_to_provide: body.copy_secrets ? [] : ["DATABASE_URL", "STRIPE_SECRET_KEY"] }, { status: 201 });
+  }),
+  // Réglages, déplacement et suppression d'un environnement (démonstration, sans confirmation réelle).
+  http.patch("*/api/projects/:id/environments/:env", async ({ params, request }) => {
+    const env = environmentsOf(String(params.id)).find((e) => e.name === params.env);
+    if (!env) return HttpResponse.json({ error: { code: "not_found", message: "Environnement introuvable." } }, { status: 404 });
+    if (env.name === "production") return HttpResponse.json({ error: { code: "production_branch_in_git_settings", message: "La branche de production se change dans les réglages Git du projet." } }, { status: 409 });
+    env.branch = ((await request.json()) as { branch: string }).branch;
+    return HttpResponse.json(env);
+  }),
+  http.delete("*/api/projects/:id/environments/:env", ({ params }) => {
+    const list = environmentsOf(String(params.id));
+    const index = list.findIndex((e) => e.name === params.env);
+    if (index < 0) return HttpResponse.json({ error: { code: "not_found", message: "Environnement introuvable." } }, { status: 404 });
+    if (list[index]!.name === "production") return HttpResponse.json({ error: { code: "production_environment", message: "L'environnement de production ne se supprime pas." } }, { status: 409 });
+    list.splice(index, 1);
+    return new HttpResponse(null, { status: 204 });
+  }),
+  http.get("*/api/projects/:id/environments/:env/move", ({ params }) => {
+    const env = environmentsOf(String(params.id)).find((e) => e.name === params.env);
+    if (!env?.moving) return HttpResponse.json({ error: { code: "not_moving", message: "Aucun déplacement n'est en cours." } }, { status: 409 });
+    return HttpResponse.json(moveStatus(env.moving.ready_to_finish ? "success" : "running"));
+  }),
+  http.post("*/api/projects/:id/environments/:env/move", async ({ params, request }) => {
+    const env = environmentsOf(String(params.id)).find((e) => e.name === params.env);
+    if (!env?.server) return HttpResponse.json({ error: { code: "not_found", message: "Environnement introuvable." } }, { status: 404 });
+    const { server_id } = (await request.json()) as { server_id: string };
+    if (env.moving) return HttpResponse.json({ error: { code: "move_in_progress", message: "Un déplacement est déjà en cours." } }, { status: 409 });
+    if (server_id === env.server.id) return HttpResponse.json({ error: { code: "same_server", message: "L'environnement est déjà sur ce serveur." } }, { status: 409 });
+    const target = demoServers.find((s) => s.id === server_id);
+    if (!target) return HttpResponse.json({ error: { code: "unknown_server", message: "Serveur introuvable." } }, { status: 422 });
+    if (!target.online) return HttpResponse.json({ error: { code: "server_offline", message: "Serveur hors ligne." } }, { status: 409 });
+    Object.assign(env, { moving: { from: env.server, started_at: new Date().toISOString(), ready_to_finish: false }, server: environmentServer(target.id) });
+    // Démonstration : le déploiement du nouveau serveur « réussit » au bout de 20 s.
+    setTimeout(() => {
+      if (env.moving) env.moving = { ...env.moving, ready_to_finish: true };
+    }, 20_000);
+    return HttpResponse.json(env, { status: 202 });
+  }),
+  http.post("*/api/projects/:id/environments/:env/move/finish", async ({ params, request }) => {
+    const env = environmentsOf(String(params.id)).find((e) => e.name === params.env);
+    if (!env?.moving) return HttpResponse.json({ error: { code: "not_moving", message: "Aucun déplacement n'est en cours." } }, { status: 409 });
+    if (!env.moving.ready_to_finish) return HttpResponse.json({ error: { code: "move_not_ready", message: "Pas encore prêt." } }, { status: 409 });
+    const { purge_volumes } = (await request.json()) as { purge_volumes?: boolean };
+    Object.assign(env, { volumes_left_on: purge_volumes ? env.volumes_left_on : [...env.volumes_left_on, env.moving.from.name], moving: null });
+    return new HttpResponse(null, { status: 204 });
+  }),
+  http.delete("*/api/projects/:id/environments/:env/move", ({ params }) => {
+    const env = environmentsOf(String(params.id)).find((e) => e.name === params.env);
+    if (!env?.moving) return HttpResponse.json({ error: { code: "not_moving", message: "Aucun déplacement n'est en cours." } }, { status: 409 });
+    Object.assign(env, { server: env.moving.from, moving: null });
+    return new HttpResponse(null, { status: 204 });
   }),
   http.get("*/api/deployments", ({ request }) => {
     const url = new URL(request.url);

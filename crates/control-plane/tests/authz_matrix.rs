@@ -177,6 +177,12 @@ const MATRIX: &[(&str, &str, Guard)] = &[
         "/api/projects/{id}/environments/{env}/move",
         R(Projects, A),
     ),
+    // Etat d'un deplacement (bandeau du panneau) : lecture.
+    (
+        "GET",
+        "/api/projects/{id}/environments/{env}/move",
+        R(Projects, Rd),
+    ),
     (
         "POST",
         "/api/projects/{id}/environments/{env}/move/finish",

@@ -1,16 +1,18 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from "react";
 
 import { KEEP_PAGE_ON_REFETCH_ERROR } from "@/app/query-client";
-import { Badge, Button, CopyButton, Icon, type IconName } from "@/design-system";
+import { Badge, Button, CopyButton, Icon, TextField, type IconName } from "@/design-system";
 import { fetchMe, ME_QUERY_KEY, MFA_PENDING } from "@/features/auth/api";
+import { FormError } from "@/features/auth/ui";
+import { envSearch } from "@/features/environments/useEnvironment";
 import { fetchMetrics, metricsQueryKey, REFRESH_MS } from "@/features/monitoring/api";
 import { diskPercent, formatBytes, formatPercent, pointLabel, SERIES_COLOR } from "@/features/monitoring/format";
 import { MultiChart } from "@/features/monitoring/MultiChart";
 import { ApiError } from "@/lib/api/errors";
 
-import { isRunning, useServer, useServerOps, type Server, type ServerOperation, type ServerStatus } from "./api";
+import { isRunning, LOCAL_SERVER_IPS, serverQueryKey, SERVERS_QUERY_KEY, setPublicIps, useServer, useServerEnvironments, useServerOps, type Server, type ServerOperation, type ServerStatus } from "./api";
 import { dateTime, displayAddress, NONE, OP_KIND_LABEL, opOutcome, REPORTED, STATUS_LABEL } from "./format";
 import { ROOT_PASSWORD_WINDOW_MS, RootPasswordModal, ServerActions, type Role } from "./ServerActions";
 import { ServerSshKeys } from "./SshKeysTab";
@@ -123,6 +125,91 @@ function Metrics({ server }: { server: Server }) {
               height={140}
             />
           )}
+        </>
+      )}
+    </section>
+  );
+}
+
+/** Environnements placés sur ce serveur (ou en partance), avec un lien vers chacun. */
+function HostedEnvironments({ server }: { server: Server }) {
+  const query = useServerEnvironments(server.id);
+  const list = query.data;
+  return (
+    <section aria-label="Environnements hébergés" className="srv-card srv-section">
+      <h2 className="srv-h2">Environnements hébergés</h2>
+      {!list ? (
+        <p className="srv-sub">{query.isError ? "Liste indisponible pour le moment." : "Chargement…"}</p>
+      ) : list.length === 0 ? (
+        <p className="srv-sub">Aucun environnement n'est placé sur ce serveur.</p>
+      ) : (
+        <ul className="srv-list srv-hosted">
+          {list.map((e) => (
+            <li key={`${e.project_id}/${e.environment}`} className="srv-hosted__item">
+              <Link to="/projects/$projectId" params={{ projectId: e.project_id }} search={envSearch(e.environment)} className="srv-link srv-mono">
+                {`${e.project} / ${e.environment}`}
+              </Link>
+              {e.moving && <Badge>en partance</Badge>}
+            </li>
+          ))}
+        </ul>
+      )}
+      <p className="srv-sub">Un serveur qui héberge des environnements ne se révoque pas : déplacez-les ou supprimez-les d'abord.</p>
+    </section>
+  );
+}
+
+/**
+ * IP publiques : celles que visent les enregistrements DNS des domaines de ses environnements.
+ * Modifiables par un administrateur pour un serveur distant ; le serveur local les prend dans la
+ * configuration du panneau. Le panneau refait chaque contrôle (adresse publique, rôle).
+ */
+function PublicIps({ server: s, admin }: { server: Server; admin: boolean }) {
+  const client = useQueryClient();
+  const [v4, setV4] = useState(s.public_ipv4 ?? "");
+  const [v6, setV6] = useState(s.public_ipv6 ?? "");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const [saved, setSaved] = useState("");
+  const editable = admin && s.kind === "remote" && s.status !== "revoked";
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    setErr("");
+    setSaved("");
+    const result = await setPublicIps(s.id, { public_ipv4: v4.trim() || null, public_ipv6: v6.trim() || null });
+    setBusy(false);
+    if (!result.ok) return setErr(result.message);
+    client.setQueryData(serverQueryKey(s.id), result.data);
+    void client.invalidateQueries({ queryKey: SERVERS_QUERY_KEY, exact: true });
+    setSaved("IP publiques enregistrées. Le domaine généré de ses environnements est recréé avec elles.");
+  };
+  return (
+    <section aria-label="Adresses IP publiques" className="srv-card srv-section">
+      <h2 className="srv-h2">Adresses IP publiques</h2>
+      <p className="srv-sub">Les enregistrements DNS des domaines de ses environnements doivent viser ces adresses.</p>
+      {editable ? (
+        <form className="srv-form" onSubmit={(e) => void submit(e)}>
+          <TextField label="IPv4 publique" mono autoComplete="off" placeholder="203.0.113.7" value={v4} onChange={(v) => { setV4(v); setErr(""); }} />
+          <TextField label="IPv6 publique" mono autoComplete="off" placeholder="2001:db8::7" value={v6} onChange={(v) => { setV6(v); setErr(""); }} hint="Laissez un champ vide pour effacer l'adresse." />
+          {err && <FormError>{err}</FormError>}
+          <p role="status" className="srv-sub">{saved}</p>
+          <Button type="submit" icon={busy ? "Loader" : "Check"} disabled={busy} style={{ alignSelf: "flex-start" }}>
+            Enregistrer les IP
+          </Button>
+        </form>
+      ) : (
+        <>
+          <dl className="srv-dl">
+            <Row label="IPv4">
+              <span className="srv-mono">{s.public_ipv4 ?? NONE}</span>
+            </Row>
+            <Row label="IPv6">
+              <span className="srv-mono">{s.public_ipv6 ?? NONE}</span>
+            </Row>
+          </dl>
+          {s.kind === "local" ? <p className="srv-sub">{LOCAL_SERVER_IPS}</p> : !admin && <p className="srv-sub">Seul un administrateur change ces adresses.</p>}
         </>
       )}
     </section>
@@ -294,6 +381,11 @@ export function ServerManage({ serverId }: { serverId: string }) {
           <p className="srv-sub">Les valeurs « déclaré par l'agent » viennent de l'agent du serveur : le panneau ne les vérifie pas.</p>
         </section>
         <ServerSshKeys server={s} role={role} ops={ops.data} onStarted={started} />
+      </div>
+
+      <div className="srv-grid">
+        <HostedEnvironments server={s} />
+        <PublicIps key={s.id} server={s} admin={role === "owner" || role === "admin"} />
       </div>
 
       <section aria-label="Historique des actions" className="srv-card srv-section">

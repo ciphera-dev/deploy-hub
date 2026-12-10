@@ -92,7 +92,9 @@ export function Select({ options = [], items, value, onChange, icon, bare = fals
               key={o.value}
               value={o.value}
               disabled={o.disabled}
-              className="data-[highlighted]:!bg-[var(--surface-control-hover)]"
+              // Option désactivée : pas d'opacité de 50 % héritée (la raison reste lisible), libellé
+              // estompé seul, curseur « interdit » visible (le clic reste ignoré par Radix).
+              className="data-[highlighted]:!bg-[var(--surface-control-hover)] data-[disabled]:!opacity-100 data-[disabled]:!pointer-events-auto"
               aside={
                 o.hint || o.badge ? (
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 8, marginLeft: "auto", paddingLeft: 16, minWidth: 0, overflow: "hidden" }}>
@@ -105,7 +107,7 @@ export function Select({ options = [], items, value, onChange, icon, bare = fals
                   </span>
                 ) : undefined
               }
-              style={{ padding: "7px 8px", paddingRight: rich ? 28 : 8, borderRadius: 6, font: `400 13px/1.2 ${o.action ? "var(--font-sans)" : font}`, color: o.value === cur ? "var(--text-strong)" : "var(--text-muted)", background: o.value === cur ? "var(--surface-selected)" : "transparent", cursor: o.disabled ? "not-allowed" : "pointer", whiteSpace: "nowrap" }}
+              style={{ padding: "7px 8px", paddingRight: rich ? 28 : 8, borderRadius: 6, font: `400 13px/1.2 ${o.action ? "var(--font-sans)" : font}`, color: o.disabled ? "var(--text-faint)" : o.value === cur ? "var(--text-strong)" : "var(--text-muted)", background: o.value === cur ? "var(--surface-selected)" : "transparent", cursor: o.disabled ? "not-allowed" : "pointer", whiteSpace: "nowrap" }}
             >
               {o.label ?? o.value}
             </SelectItem>

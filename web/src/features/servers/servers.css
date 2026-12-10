@@ -156,3 +156,7 @@
   .srv-op__when { grid-column: 2; }
   .srv-check { width: 22px; height: 22px; }
 }
+/* Environnements heberges par un serveur (tache 12). */
+.srv-hosted { display: flex; flex-direction: column; gap: 8px; }
+.srv-hosted__item { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.srv-hosted__item .srv-link { overflow-wrap: anywhere; }

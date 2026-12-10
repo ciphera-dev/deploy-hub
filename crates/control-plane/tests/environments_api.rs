@@ -2493,3 +2493,223 @@ async fn an_early_ack_never_closes_a_removal_that_now_purges() {
     );
     assert!(purged(p.state.clone(), p.staging, p.a).await);
 }
+
+// --- Etat d'un deplacement (tache 12, bandeau du panneau) ------------------
+
+/// Resolveur de test : reponses fixees par nom, pannes, noms qui ne
+/// repondent jamais ; compte les resolutions.
+#[derive(Default)]
+struct MoveDns {
+    answers: std::sync::Mutex<Vec<(String, Vec<std::net::IpAddr>)>>,
+    failing: std::sync::Mutex<Vec<String>>,
+    hanging: std::sync::Mutex<Vec<String>>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl MoveDns {
+    fn set(&self, host: &str, ips: &[&str]) {
+        self.answers.lock().unwrap().push((
+            host.into(),
+            ips.iter().map(|i| i.parse().unwrap()).collect(),
+        ));
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl control_plane::domain::domains::DnsResolver for MoveDns {
+    fn resolve<'a>(
+        &'a self,
+        host: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::io::Result<Vec<std::net::IpAddr>>> + Send + 'a>,
+    > {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let hang = self.hanging.lock().unwrap().iter().any(|h| h == host);
+        let fail = self.failing.lock().unwrap().iter().any(|h| h == host);
+        let found = self
+            .answers
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(h, _)| h == host)
+            .map(|(_, ips)| ips.clone())
+            .unwrap_or_default();
+        Box::pin(async move {
+            if hang {
+                std::future::pending::<()>().await;
+            }
+            if fail {
+                return Err(std::io::Error::other("panne du resolveur"));
+            }
+            Ok(found)
+        })
+    }
+}
+
+/// Domaine personnalise `host` de l'environnement, insere directement.
+async fn add_domain(state: &AppState, environment: Uuid, host: &str) {
+    sqlx::query(
+        "INSERT INTO domains (id, project_id, environment_id, host, dns_status) \
+         SELECT $1, project_id, id, $3, 'ok' FROM environments WHERE id = $2",
+    )
+    .bind(Uuid::new_v4())
+    .bind(environment)
+    .bind(host)
+    .execute(&state.db)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn move_status_reports_the_new_server_deployment_and_dns() {
+    let mut p = placement_setup().await;
+    let dns = std::sync::Arc::new(MoveDns::default());
+    // A : 198.51.100.9 (ancien), B : 203.0.113.20 (nouveau).
+    dns.set("neuf.example.com", &["203.0.113.20"]);
+    dns.set("ancien.example.com", &["198.51.100.9"]);
+    dns.set("moitie.example.com", &["198.51.100.9", "203.0.113.20"]);
+    dns.set("ailleurs.example.com", &["192.0.2.50"]);
+    dns.failing.lock().unwrap().push("panne.example.com".into());
+    p.state.dns = dns.clone();
+    for host in [
+        "neuf.example.com",
+        "ancien.example.com",
+        "moitie.example.com",
+        "ailleurs.example.com",
+        "panne.example.com",
+        "vide.example.com",
+    ] {
+        add_domain(&p.state, p.staging, host).await;
+    }
+
+    // Hors deplacement : rien a montrer, et aucune resolution.
+    let r = send(&p.state, &p.admin, "GET", &p.path("/move"), None).await;
+    assert_eq!(
+        (r.status, r.code()),
+        (409, json!("not_moving")),
+        "{}",
+        r.raw
+    );
+    assert_eq!(dns.calls(), 0);
+
+    let r = p.start_move(p.b).await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    let (id, number): (Uuid, i64) =
+        sqlx::query_as("SELECT id, number FROM deployments WHERE environment_id = $1")
+            .bind(p.staging)
+            .fetch_one(&p.state.db)
+            .await
+            .unwrap();
+
+    let r = send(&p.state, &p.admin, "GET", &p.path("/move"), None).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let v = r.json();
+    assert_eq!(v["deployment"]["id"], id.to_string(), "{v}");
+    assert_eq!(v["deployment"]["number"], number);
+    assert_eq!(v["deployment"]["status"], "queued");
+    let domains: Vec<(String, bool, Value)> = v["domains"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            (
+                d["host"].as_str().unwrap().to_string(),
+                d["generated"].as_bool().unwrap(),
+                d["dns"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        domains,
+        vec![
+            // Domaine genere d'abord, sans resolution.
+            (
+                "staging.web.198.51.100.9.sslip.io".to_string(),
+                true,
+                Value::Null
+            ),
+            ("ailleurs.example.com".into(), false, json!("elsewhere")),
+            ("ancien.example.com".into(), false, json!("old")),
+            // Bascule en cours (A ancien et A nouveau) : encore l'ancien.
+            ("moitie.example.com".into(), false, json!("old")),
+            ("neuf.example.com".into(), false, json!("new")),
+            // Panne du resolveur : inconnu, jamais un verdict.
+            ("panne.example.com".into(), false, json!("unknown")),
+            // Aucun enregistrement : ni l'un ni l'autre.
+            ("vide.example.com".into(), false, json!("elsewhere")),
+        ]
+    );
+    // Seuls les domaines personnalises sont resolus.
+    assert_eq!(dns.calls(), 6);
+
+    run_jobs(&p.state).await;
+    let launched = launches(&drain(&mut p.rx_b));
+    assert_eq!(launched, vec![id]);
+    succeed(&p.state, p.b, id).await;
+    let r = send(&p.state, &p.admin, "GET", &p.path("/move"), None).await;
+    assert_eq!(r.json()["deployment"]["status"], "success", "{}", r.raw);
+
+    // Termine : plus de deplacement.
+    let r = p.finish(false).await;
+    assert_eq!(r.status, 204, "{}", r.raw);
+    let r = send(&p.state, &p.admin, "GET", &p.path("/move"), None).await;
+    assert_eq!((r.status, r.code()), (409, json!("not_moving")));
+}
+
+#[tokio::test]
+async fn move_status_is_readable_by_a_viewer_and_bounded() {
+    use control_plane::http::environments::{MOVE_DNS_DEADLINE, MOVE_DNS_LIMIT};
+    let mut p = placement_setup().await;
+    let dns = std::sync::Arc::new(MoveDns::default());
+    dns.hanging.lock().unwrap().push("a-lent.example.com".into());
+    add_domain(&p.state, p.staging, "a-lent.example.com").await;
+    for i in 0..MOVE_DNS_LIMIT + 4 {
+        let host = format!("d{i:03}.example.com");
+        dns.set(&host, &["203.0.113.20"]);
+        add_domain(&p.state, p.staging, &host).await;
+    }
+    p.state.dns = dns.clone();
+    let r = p.start_move(p.b).await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+
+    let viewer = login(&p.state, "viewer").await;
+    let started = std::time::Instant::now();
+    let r = send(&p.state, &viewer, "GET", &p.path("/move"), None).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    // Delai borne : un nom qui ne repond pas ne retient pas la reponse.
+    assert!(
+        started.elapsed() < MOVE_DNS_DEADLINE + Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(dns.calls(), MOVE_DNS_LIMIT, "resolutions plafonnees");
+    let v = r.json();
+    let custom: Vec<&Value> = v["domains"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["generated"] == false)
+        .collect();
+    assert_eq!(custom.len(), MOVE_DNS_LIMIT + 5, "tous les domaines listes");
+    assert_eq!(custom[0]["host"], "a-lent.example.com");
+    assert_eq!(custom[0]["dns"], "unknown", "delai depasse : inconnu");
+    let new = custom.iter().filter(|d| d["dns"] == "new").count();
+    assert_eq!(new, MOVE_DNS_LIMIT - 1);
+    // Au-dela du plafond : non resolus, inconnus.
+    assert!(custom[MOVE_DNS_LIMIT..].iter().all(|d| d["dns"] == "unknown"));
+
+    // Controle d'acces objet : environnement d'un autre projet introuvable.
+    let other = image_project(&p.state, &p.admin, "autre", p.a).await;
+    let r = send(
+        &p.state,
+        &viewer,
+        "GET",
+        &format!("/api/projects/{other}/environments/staging/move"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 404, "{}", r.raw);
+}

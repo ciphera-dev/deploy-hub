@@ -209,3 +209,12 @@ it("aucune API derrière : le lien profond garde l'entrée active de la navigati
   expect(screen.getByRole("heading", { name: "Déploiements" })).toBeInTheDocument();
   expect(within(screen.getByRole("navigation", { name: "Navigation principale" })).getByRole("link", { name: /Déploiements/ })).toHaveAttribute("aria-current", "page");
 });
+
+it("un succès sans retour arrière possible (serveur quitté) n'affiche pas « Revenir à cette version »", async () => {
+  deployments = DEPLOYMENTS.map((d) => (d.number === 4812 ? { ...d, can_rollback: false } : d));
+  mount("/deployments");
+  await loaded();
+  fireEvent.keyDown(within(rowOf(4812)).getByRole("button", { name: "Actions de #4812" }), { key: "Enter" });
+  expect(await screen.findByRole("menuitem", { name: /Redéployer/ })).toBeInTheDocument();
+  expect(screen.queryByRole("menuitem", { name: /Revenir à cette version/ })).toBeNull();
+});

@@ -19,6 +19,7 @@ export type ServerOpStatus = components["schemas"]["ServerOpStatus"];
 export type SshKey = components["schemas"]["SshKey"];
 export type DeletedSshKey = components["schemas"]["DeletedSshKey"];
 export type CreatedServerOp = components["schemas"]["CreatedServerOp"];
+export type ServerEnvironment = components["schemas"]["ServerEnvironment"];
 
 export const SERVERS_QUERY_KEY = ["servers"] as const;
 export const joinTokenQueryKey = (id: string) => ["servers", "join-tokens", id] as const;
@@ -228,6 +229,46 @@ export async function fetchServerOp(id: string, opId: string, signal?: AbortSign
 /** PATCH /api/servers/{id} : drainage (admin). */
 export function setDraining(id: string, draining: boolean): Promise<Result<Server>> {
   return settle(() => api.PATCH("/api/servers/{id}", { params: { path: { id } }, body: { draining } }));
+}
+
+/** Messages des refus des IP publiques (PATCH /api/servers/{id}). */
+export const IP_NOT_PUBLIC =
+  "Cette adresse n'est pas une adresse publique. Une IP publique est l'adresse que vos enregistrements DNS visent : une adresse privée (10.x, 172.16–31.x, 192.168.x), partagée par l'opérateur (CGNAT, 100.64.x), de boucle locale ou de lien local n'est pas joignable depuis Internet.";
+export const LOCAL_SERVER_IPS = "Le serveur local prend ses IP publiques dans la configuration du panneau : elles ne se changent pas ici.";
+
+/**
+ * PATCH /api/servers/{id} `{ public_ipv4, public_ipv6 }` (administrateur, serveur distant) :
+ * `null` efface une adresse. Un changement recrée le domaine généré de ses environnements.
+ */
+export async function setPublicIps(id: string, ips: { public_ipv4: string | null; public_ipv6: string | null }): Promise<Result<Server>> {
+  const result = await settle(() => api.PATCH("/api/servers/{id}", { params: { path: { id } }, body: ips }));
+  if (result.ok) return result;
+  if (result.code === "ip_not_public") return { ...result, message: IP_NOT_PUBLIC };
+  if (result.code === "local_server") return { ...result, message: LOCAL_SERVER_IPS };
+  if (result.status === 422) return { ...result, message: `${result.message} Saisissez une adresse IPv4 (203.0.113.7) ou IPv6 (2001:db8::7), ou laissez le champ vide.` };
+  return result;
+}
+
+export const serverEnvironmentsQueryKey = (id: string) => ["servers", "environments", id] as const;
+
+/** GET /api/servers/{id}/environments : environnements placés sur ce serveur ou en partance. */
+export async function fetchServerEnvironments(id: string, signal?: AbortSignal): Promise<ServerEnvironment[]> {
+  return unwrap(await api.GET("/api/servers/{id}/environments", { params: { path: { id } }, signal }));
+}
+
+export function useServerEnvironments(serverId: string) {
+  return useQuery({
+    queryKey: serverEnvironmentsQueryKey(serverId),
+    queryFn: ({ signal }) => fetchServerEnvironments(serverId, signal),
+    refetchInterval: SERVERS_REFRESH_MS,
+    meta: KEEP_PAGE_ON_REFETCH_ERROR,
+  });
+}
+
+/** Message du refus de révocation : les environnements à déplacer, nommés `projet / environnement`. */
+export function hostedEnvironmentsMessage(list: ServerEnvironment[]): string {
+  const names = list.map((e) => `${e.project} / ${e.environment}`).join(", ");
+  return `Ce serveur héberge encore des environnements : ${names}. Déplacez-les ou supprimez-les avant de révoquer ce serveur.`;
 }
 
 /** DELETE /api/servers/{id} : révocation (propriétaire, confirmation renforcée). */

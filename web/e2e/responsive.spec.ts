@@ -73,6 +73,23 @@ async function stubApi(context: BrowserContext, extra: [RegExp, unknown][] = [])
   });
 }
 
+/** Deplacement de staging en cours (ecran « deplacement en cours ») : formes de l'API, donnees factices. */
+const SERVER = (id: string, name: string) => ({ id, name, online: true, draining: false, revoked: false });
+const LOCAL = SERVER("00000000-0000-4000-8000-00000000a001", "local");
+const MOVING_ENVIRONMENTS = [
+  { id: "00000000-0000-4000-8000-0000000000e1", name: "production", server: LOCAL, branch: null, moving: null, domains: 3, status: "running", last_deployment_at: "2026-12-09T08:00:00.000Z", volumes_left_on: [] },
+  { id: "00000000-0000-4000-8000-0000000000e2", name: "staging", server: LOCAL, branch: "develop", moving: { from: SERVER(SRV, "srv-fra-01"), started_at: "2026-12-10T09:00:00.000Z", ready_to_finish: false }, domains: 4, status: "running", last_deployment_at: "2026-12-10T09:00:00.000Z", volumes_left_on: ["srv-iad-01"] },
+];
+const MOVE_STATUS = {
+  deployment: { id: "00000000-0000-4000-8000-0000000000f1", number: 4822, status: "running" },
+  domains: [
+    { host: "staging.ciphera-web.203.0.113.24.sslip.io", generated: true, dns: null },
+    { host: "api.staging.example.com", generated: false, dns: "new" },
+    { host: "staging.example.com", generated: false, dns: "old" },
+    { host: "www.staging.example.com", generated: false, dns: "unknown" },
+  ],
+};
+
 interface Scenario {
   name: string;
   path: string;
@@ -209,6 +226,16 @@ const SCENARIOS: Scenario[] = [
       const dialog = page.getByRole("dialog", { name: "Nouvel environnement" });
       await expect(dialog.getByRole("combobox", { name: "Serveur" })).toBeVisible();
     },
+  },
+  { name: "environnements", path: `/projects/${P1}/environments`, ready: heading("Environnements") },
+  {
+    name: "deplacement-en-cours",
+    path: `/projects/${P1}/environments`,
+    ready: text("vise encore l'ancien serveur"),
+    stubs: [
+      [/\/api\/projects\/[^/]+\/environments\/staging\/move$/, MOVE_STATUS],
+      [/\/api\/projects\/[^/]+\/environments$/, MOVING_ENVIRONMENTS],
+    ],
   },
   { name: "projet-services", path: `/projects/${P1}/services`, ready: heading("ciphera-web") },
   { name: "projet-deploiements", path: `/projects/${P1}/deployments`, ready: heading("ciphera-web") },

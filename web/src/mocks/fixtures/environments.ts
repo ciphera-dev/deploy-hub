@@ -50,3 +50,37 @@ export const STAGING_DOMAINS: ProjectDomains = {
   node_ip6: "2001:db8::24",
   domains: [],
 };
+
+type MoveStatus = components["schemas"]["MoveStatus"];
+type ServerEnvironment = components["schemas"]["ServerEnvironment"];
+
+/** Identifiant du déploiement de staging sur le nouveau serveur pendant son déplacement. */
+export const MOVE_DEPLOYMENT_ID = "00000000-0000-4000-8000-0000000000f1";
+
+/** Environnements de `ciphera-web` pendant le déplacement de staging de srv-fra-01 vers le serveur local. */
+export function movingEnvironments(ready: boolean): EnvironmentView[] {
+  return WEB_ENVIRONMENTS.map((e) =>
+    e.name === "staging"
+      ? { ...e, server: environmentServer(LOCAL_SERVER_ID), status: "running", moving: { from: environmentServer(NODE_ID), started_at: "2026-12-10T09:00:00.000Z", ready_to_finish: ready } }
+      : e,
+  );
+}
+
+/** État du déplacement de staging : déploiement sur le nouveau serveur et cible DNS de chaque domaine. */
+export function moveStatus(status: "queued" | "running" | "success" | "failed" | "cancelled" | null): MoveStatus {
+  return {
+    deployment: status ? { id: MOVE_DEPLOYMENT_ID, number: 42, status } : null,
+    domains: [
+      { host: "staging.ciphera-web.203.0.113.24.sslip.io", generated: true, dns: null },
+      { host: "api.staging.example.com", generated: false, dns: "new" },
+      { host: "staging.example.com", generated: false, dns: "old" },
+      { host: "www.staging.example.com", generated: false, dns: "unknown" },
+    ],
+  };
+}
+
+/** Environnements hébergés par srv-fra-01 (GET /api/servers/{id}/environments). */
+export const NODE_ENVIRONMENTS: ServerEnvironment[] = [
+  { project_id: WEB!.id, project: WEB!.name, environment: "staging", moving: false },
+  { project_id: WEB!.id, project: WEB!.name, environment: "preview", moving: true },
+];
