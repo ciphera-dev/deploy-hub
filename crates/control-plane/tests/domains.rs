@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use common::api::{Reply, Req, call};
 use control_plane::auth::password;
 use control_plane::domain::domains::{self, DnsResolver};
+use control_plane::domain::environments::{self as envs, NewEnvironment};
 use control_plane::jobs::{self, JobKind};
 use control_plane::state::{AppState, Clock};
 use proto::{AgentToControl, CertificateOutcome, ControlToAgent, Route, TlsMode};
@@ -2241,4 +2242,499 @@ async fn regenerating_the_same_host_keeps_its_certificate() {
         .await
         .unwrap();
     assert!(removed.is_empty(), "{removed:?}");
+}
+
+// ---------------------------------------------------------------------------
+// v0.2, tranche 2 : routes, domaine genere, DNS et certificats propres au
+// serveur de l'environnement.
+
+/// IP publique (IPv4) d'un serveur distant de test.
+const REMOTE_IP: &str = "198.51.100.9";
+/// IP publique d'un second serveur distant.
+const OTHER_IP: &str = "198.51.100.10";
+
+/// Serveur distant enregistre (noeud), IP publique `ip`, agent simule
+/// connecte.
+async fn remote(env: &Env, ip: Option<&str>) -> (Uuid, mpsc::Receiver<ControlToAgent>) {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO servers (id, name, kind, role, cert_fingerprint, public_ipv4) \
+         VALUES ($1, $2, 'remote', 'node', $1::text, $3::inet)",
+    )
+    .bind(id)
+    .bind(format!("noeud-{}", id.simple()))
+    .bind(ip)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    let rx = env.state.agents.attach_channel(ServerId(id));
+    (id, rx)
+}
+
+/// Environnement de production du projet.
+async fn production_of(state: &AppState, project: Uuid) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM environments WHERE project_id = $1 AND name = 'production'")
+        .bind(project)
+        .fetch_one(&state.db)
+        .await
+        .unwrap()
+}
+
+/// Place l'environnement sur `server` (sans deplacement).
+async fn place(state: &AppState, environment: Uuid, server: Uuid) {
+    sqlx::query("UPDATE environments SET server_id = $2 WHERE id = $1")
+        .bind(environment)
+        .bind(server)
+        .execute(&state.db)
+        .await
+        .unwrap();
+}
+
+/// Deplacement en cours de l'environnement : de son serveur actuel vers `to`.
+async fn start_moving(state: &AppState, environment: Uuid, to: Uuid) {
+    sqlx::query(
+        "UPDATE environments SET moving_from = server_id, server_id = $2, \
+         move_started_at = now() WHERE id = $1",
+    )
+    .bind(environment)
+    .bind(to)
+    .execute(&state.db)
+    .await
+    .unwrap();
+}
+
+/// Deploiement reussi de l'environnement sur `server`.
+async fn succeeded_on(state: &AppState, project: Uuid, environment: Uuid, server: Uuid) {
+    sqlx::query(
+        "INSERT INTO deployments (id, project_id, environment_id, server_id, status, trigger, \
+         created_at, started_at, finished_at) \
+         VALUES ($1, $2, $3, $4, 'success', 'manual', now(), now(), now())",
+    )
+    .bind(Uuid::new_v4())
+    .bind(project)
+    .bind(environment)
+    .bind(server)
+    .execute(&state.db)
+    .await
+    .unwrap();
+}
+
+/// Environnement `name` du projet (image), place sur `server`, reglages
+/// copies de la production.
+async fn add_environment(state: &AppState, project: Uuid, name: &str, server: Uuid) -> Uuid {
+    let actor = Uuid::new_v4();
+    sqlx::query("INSERT INTO users (id, email, password_hash, role) VALUES ($1, $2, 'x', 'owner')")
+        .bind(actor)
+        .bind(format!("{actor}@example.test"))
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let mut tx = state.db.begin().await.unwrap();
+    let created = envs::create(
+        &mut tx,
+        &state.secrets,
+        project,
+        NewEnvironment {
+            name,
+            server,
+            branch: None,
+            copy_from: None,
+            copy_secrets: false,
+            actor,
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    created.id
+}
+
+/// Domaine en ligne (DNS verifie) de l'environnement, insere directement.
+async fn live_domain(state: &AppState, project: Uuid, environment: Uuid, host: &str) -> String {
+    let service: Uuid = sqlx::query_scalar(
+        "UPDATE services SET internal_port = 3000 WHERE environment_id = $1 RETURNING id",
+    )
+    .bind(environment)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO domains (id, project_id, environment_id, service_id, host, path_prefix, \
+         generated, is_primary, redirect, dns_status, dns_checked_at) \
+         VALUES ($1, $2, $3, $4, $5, '/', false, true, false, 'ok', now())",
+    )
+    .bind(id)
+    .bind(project)
+    .bind(environment)
+    .bind(service)
+    .bind(host)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    id.to_string()
+}
+
+async fn table(state: &AppState, server: Uuid) -> Vec<Route> {
+    let mut conn = state.db.acquire().await.unwrap();
+    domains::route_table(&mut conn, &state.cfg, server)
+        .await
+        .unwrap()
+}
+
+fn routed(routes: &[Route], host: &str) -> bool {
+    routes.iter().any(|r| r.host == host)
+}
+
+#[test]
+fn generated_hosts_name_the_environment_outside_production() {
+    let ip: IpAddr = REMOTE_IP.parse().unwrap();
+    assert_eq!(
+        domains::generated_host("web", "production", ip).as_deref(),
+        Some("web.198.51.100.9.sslip.io")
+    );
+    assert_eq!(
+        domains::generated_host("web", "staging", ip).as_deref(),
+        Some("staging.web.198.51.100.9.sslip.io")
+    );
+}
+
+#[tokio::test]
+async fn unplaced_environment_domain_is_routed_only_on_its_server() {
+    let env = Env::new().await;
+    let dev = login(&env.state, "developer").await;
+    let (a, _a_rx) = remote(&env, Some(REMOTE_IP)).await;
+    let p = project(&env.state, &dev, "never").await;
+    let prod = production_of(&env.state, p).await;
+    // Jamais deploye, place sur A : seul A sert son domaine.
+    place(&env.state, prod, a).await;
+    let host = "never.example.com";
+    live_domain(&env.state, p, prod, host).await;
+    assert!(routed(&table(&env.state, a).await, host));
+    assert!(!routed(&table(&env.state, env.server).await, host));
+}
+
+#[tokio::test]
+async fn staging_generated_host_uses_the_node_ip() {
+    let env = Env::new().await;
+    let dev = login(&env.state, "developer").await;
+    let (a, _a_rx) = remote(&env, Some(REMOTE_IP)).await;
+    let p = project_raw(&env.state, &dev, "web").await;
+    let staging = add_environment(&env.state, p, "staging", a).await;
+    let mut conn = env.state.db.acquire().await.unwrap();
+    domains::ensure_generated(&mut conn, &env.state.cfg, staging, true)
+        .await
+        .unwrap();
+    // Une seule fois par environnement.
+    domains::ensure_generated(&mut conn, &env.state.cfg, staging, true)
+        .await
+        .unwrap();
+    let hosts: Vec<(String, Uuid)> =
+        sqlx::query_as("SELECT host, environment_id FROM domains WHERE project_id = $1 AND generated ORDER BY host")
+            .bind(p)
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+    let prod = production_of(&env.state, p).await;
+    assert_eq!(
+        hosts,
+        vec![
+            ("staging.web.198.51.100.9.sslip.io".to_string(), staging),
+            ("web.203.0.113.7.sslip.io".to_string(), prod),
+        ]
+    );
+    let r = send(
+        &env.state,
+        &dev,
+        "GET",
+        &format!("/api/domains?project={p}&environment=staging"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let l = r.json();
+    assert_eq!(l["node_ip"], REMOTE_IP, "{l}");
+    let listed: Vec<&str> = l["domains"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["host"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, vec!["staging.web.198.51.100.9.sslip.io"]);
+}
+
+#[tokio::test]
+async fn production_generated_host_is_unchanged() {
+    let env = Env::new().await;
+    let dev = login(&env.state, "developer").await;
+    let p = project_raw(&env.state, &dev, "web").await;
+    let l = list(&env.state, &dev, p).await;
+    assert_eq!(l["node_ip"], NODE_IP);
+    domain(&l, "web.203.0.113.7.sslip.io");
+    assert_eq!(l["domains"].as_array().unwrap().len(), 1, "{l}");
+}
+
+#[tokio::test]
+async fn dns_is_checked_against_the_environment_server() {
+    let env = Env::new().await;
+    let dev = login(&env.state, "developer").await;
+    let (a, _a_rx) = remote(&env, Some(REMOTE_IP)).await;
+    let p = project(&env.state, &dev, "placed").await;
+    let prod = production_of(&env.state, p).await;
+    place(&env.state, prod, a).await;
+
+    let good = add_ok(&env.state, &dev, p, "good.example.com").await;
+    env.dns.set("good.example.com", &[REMOTE_IP]);
+    let r = verify(&env.state, &dev, &good).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(r.json()["dns_status"], "ok", "{}", r.raw);
+
+    // Vise le plan de controle, pas le serveur de l'environnement.
+    let bad = add_ok(&env.state, &dev, p, "bad.example.com").await;
+    env.dns.set("bad.example.com", &[NODE_IP]);
+    let r = verify(&env.state, &dev, &bad).await;
+    assert_eq!(r.json()["dns_status"], "error", "{}", r.raw);
+    let why = r.json()["dns_error"].as_str().unwrap().to_string();
+    assert!(why.contains(REMOTE_IP), "{why}");
+
+    // La liste donne l'IP du serveur de l'environnement.
+    assert_eq!(list(&env.state, &dev, p).await["node_ip"], REMOTE_IP);
+}
+
+#[tokio::test]
+async fn dns_on_old_server_during_move_is_not_negative() {
+    let mut env = Env::new().await;
+    let dev = login(&env.state, "developer").await;
+    let (a, _a_rx) = remote(&env, Some(REMOTE_IP)).await;
+    let (b, mut b_rx) = remote(&env, Some(OTHER_IP)).await;
+    let p = project(&env.state, &dev, "moving").await;
+    let prod = production_of(&env.state, p).await;
+    place(&env.state, prod, a).await;
+    let host = "moving.example.com";
+    let id = add_ok(&env.state, &dev, p, host).await;
+    env.dns.set(host, &[REMOTE_IP]);
+    let r = verify(&env.state, &dev, &id).await;
+    assert_eq!(r.json()["dns_status"], "ok", "{}", r.raw);
+
+    // Deplacement vers B pendant que le DNS vise encore A : la tache attend,
+    // sans verdict negatif ni echec compte.
+    start_moving(&env.state, prod, b).await;
+    for round in 1..=3u64 {
+        negative_round(&mut env, in_a_day(round)).await;
+        assert_eq!(dns_failures(&env.state, &id).await, 0, "verdict {round}");
+        let l = list(&env.state, &dev, p).await;
+        assert_eq!(domain(&l, host)["dns_status"], "ok", "verdict {round}");
+        let (_, failures, _) = queued_job(&env.state, &id).await;
+        assert_eq!(failures.as_deref(), Some("0"), "aucun echec compte");
+    }
+    assert!(
+        drain_rx(&mut b_rx)
+            .iter()
+            .all(|m| !matches!(m, ControlToAgent::IssueCertificate { .. })),
+        "certificat du nouveau serveur en attente"
+    );
+    // Une verification manuelle ne coupe pas non plus le domaine.
+    let r = verify(&env.state, &dev, &id).await;
+    assert_eq!(r.json()["dns_status"], "ok", "{}", r.raw);
+    // DNS bascule vers B : verdict positif.
+    env.dns.set(host, &[OTHER_IP]);
+    let r = verify(&env.state, &dev, &id).await;
+    assert_eq!(r.json()["dns_status"], "ok", "{}", r.raw);
+    // Ni l'ancien ni le nouveau : negatif.
+    env.dns.set(host, &["192.0.2.55"]);
+    let r = verify(&env.state, &dev, &id).await;
+    assert_eq!(r.json()["dns_status"], "error", "{}", r.raw);
+}
+
+/// Ordres en attente d'un agent simule (hors `RequestState`).
+fn drain_rx(rx: &mut mpsc::Receiver<ControlToAgent>) -> Vec<ControlToAgent> {
+    let mut out = Vec::new();
+    while let Ok(m) = rx.try_recv() {
+        if !matches!(m, ControlToAgent::RequestState) {
+            out.push(m);
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn old_server_keeps_routes_until_move_finishes() {
+    let env = Env::new().await;
+    let dev = login(&env.state, "developer").await;
+    let (a, _a_rx) = remote(&env, Some(REMOTE_IP)).await;
+    let (b, _b_rx) = remote(&env, Some(OTHER_IP)).await;
+    let p = project(&env.state, &dev, "keep").await;
+    let prod = production_of(&env.state, p).await;
+    place(&env.state, prod, a).await;
+    succeeded_on(&env.state, p, prod, a).await;
+    let host = "keep.example.com";
+    live_domain(&env.state, p, prod, host).await;
+    start_moving(&env.state, prod, b).await;
+    // Rien encore de reussi sur B : A sert toujours, B pas encore.
+    assert!(routed(&table(&env.state, a).await, host));
+    assert!(!routed(&table(&env.state, b).await, host));
+    assert!(!routed(&table(&env.state, env.server).await, host));
+}
+
+#[tokio::test]
+async fn new_server_gets_routes_after_first_success() {
+    let env = Env::new().await;
+    let dev = login(&env.state, "developer").await;
+    let (a, _a_rx) = remote(&env, Some(REMOTE_IP)).await;
+    let (b, _b_rx) = remote(&env, Some(OTHER_IP)).await;
+    let p = project(&env.state, &dev, "after").await;
+    let prod = production_of(&env.state, p).await;
+    place(&env.state, prod, a).await;
+    succeeded_on(&env.state, p, prod, a).await;
+    let host = "after.example.com";
+    live_domain(&env.state, p, prod, host).await;
+    start_moving(&env.state, prod, b).await;
+    succeeded_on(&env.state, p, prod, b).await;
+    // Premier succes sur B : les deux servent pendant le deplacement.
+    assert!(routed(&table(&env.state, a).await, host));
+    assert!(routed(&table(&env.state, b).await, host));
+    // Deplacement termine : seul B.
+    sqlx::query("UPDATE environments SET moving_from = NULL, move_started_at = NULL WHERE id = $1")
+        .bind(prod)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    assert!(!routed(&table(&env.state, a).await, host));
+    assert!(routed(&table(&env.state, b).await, host));
+}
+
+#[tokio::test]
+async fn issue_order_goes_to_the_environment_server() {
+    let mut env = Env::new().await;
+    let dev = login(&env.state, "developer").await;
+    let (a, mut a_rx) = remote(&env, Some(REMOTE_IP)).await;
+    let p = project(&env.state, &dev, "issued").await;
+    let prod = production_of(&env.state, p).await;
+    place(&env.state, prod, a).await;
+    let host = "issued.example.com";
+    let id = add_ok(&env.state, &dev, p, host).await;
+    env.dns.set(host, &[REMOTE_IP]);
+    let r = verify(&env.state, &dev, &id).await;
+    assert_eq!(r.json()["dns_status"], "ok", "{}", r.raw);
+    drain(&mut env);
+    drain_rx(&mut a_rx);
+
+    let job = claim_acme(&env.state, SystemTime::now()).await;
+    let state = env.state.clone();
+    let handler = tokio::spawn(async move { domains::acme::issue(&state, job).await });
+    let mut routes_seen = false;
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(10), a_rx.recv())
+            .await
+            .expect("ordre au serveur de l'environnement")
+            .unwrap();
+        match msg {
+            ControlToAgent::ApplyRoutes(routes) => routes_seen |= routed(&routes, host),
+            ControlToAgent::IssueCertificate { host: h } => {
+                assert_eq!(h, host);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(routes_seen, "table de A envoyee avant l'ordre");
+    env.state.agents.publish(
+        ServerId(a),
+        AgentToControl::Certificate {
+            host: host.into(),
+            outcome: CertificateOutcome::Issued {
+                not_after: unix(SystemTime::now()) + 90 * 86_400,
+                issuer: "R11".into(),
+            },
+        },
+    );
+    handler.await.unwrap().expect("emission reussie");
+    assert!(
+        drain(&mut env)
+            .iter()
+            .all(|m| !matches!(m, ControlToAgent::IssueCertificate { .. })),
+        "rien au serveur local"
+    );
+    let l = list(&env.state, &dev, p).await;
+    assert_eq!(domain(&l, host)["cert_status"], "active");
+}
+
+#[tokio::test]
+async fn domain_created_in_staging_belongs_to_staging() {
+    let env = Env::new().await;
+    let dev = login(&env.state, "developer").await;
+    let (a, _a_rx) = remote(&env, Some(REMOTE_IP)).await;
+    let p = project(&env.state, &dev, "split").await;
+    let staging = add_environment(&env.state, p, "staging", a).await;
+    let r = send(
+        &env.state,
+        &dev,
+        "POST",
+        &format!("/api/domains?project={p}&environment=staging"),
+        Some(json!({ "host": "staging.example.com", "internal_port": 3000 })),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+    let id = Uuid::parse_str(r.json()["id"].as_str().unwrap()).unwrap();
+    let (environment, service_env): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT d.environment_id, s.environment_id FROM domains d \
+         JOIN services s ON s.id = d.service_id WHERE d.id = $1",
+    )
+    .bind(id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!((environment, service_env), (staging, staging));
+    // Premier domaine de staging : son principal, sans toucher a production.
+    let r = send(
+        &env.state,
+        &dev,
+        "GET",
+        &format!("/api/domains?project={p}&environment=staging"),
+        None,
+    )
+    .await;
+    assert_eq!(domain(&r.json(), "staging.example.com")["primary"], true);
+    let prod = list(&env.state, &dev, p).await;
+    assert!(
+        prod["domains"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["host"] != "staging.example.com"),
+        "{prod}"
+    );
+    // Environnement inconnu : 404.
+    let r = send(
+        &env.state,
+        &dev,
+        "POST",
+        &format!("/api/domains?project={p}&environment=nope"),
+        Some(json!({ "host": "nope.example.com", "internal_port": 3000 })),
+    )
+    .await;
+    assert_eq!(r.status, 404, "{}", r.raw);
+}
+
+#[tokio::test]
+async fn verify_without_server_ip_explains() {
+    let env = Env::new().await;
+    let dev = login(&env.state, "developer").await;
+    let (a, _a_rx) = remote(&env, None).await;
+    let p = project(&env.state, &dev, "noip").await;
+    let prod = production_of(&env.state, p).await;
+    place(&env.state, prod, a).await;
+    let id = add_ok(&env.state, &dev, p, "noip.example.com").await;
+    env.dns.set("noip.example.com", &[NODE_IP]);
+    let r = verify(&env.state, &dev, &id).await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.json()["error"]["code"], "no_node_ip", "{}", r.raw);
+    assert_eq!(
+        r.json()["error"]["message"],
+        "IP publique du serveur inconnue : renseignez-la dans Serveurs"
+    );
+    // Rien n'est ecrit : le domaine reste a verifier.
+    let l = list(&env.state, &dev, p).await;
+    assert_eq!(domain(&l, "noip.example.com")["dns_status"], "pending");
+    assert!(l["node_ip"].is_null(), "{l}");
 }

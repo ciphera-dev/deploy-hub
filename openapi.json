@@ -1173,11 +1173,20 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "environment",
+            "in": "query",
+            "description": "Nom de l'environnement (defaut : production)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "Domaines du projet",
+            "description": "Domaines de l'environnement du projet",
             "content": {
               "application/json": {
                 "schema": {
@@ -1190,7 +1199,7 @@
             "description": "Role insuffisant"
           },
           "404": {
-            "description": "Projet introuvable"
+            "description": "Projet ou environnement introuvable"
           }
         },
         "security": [
@@ -1210,6 +1219,15 @@
             "in": "query",
             "description": "Identifiant du projet",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "environment",
+            "in": "query",
+            "description": "Nom de l'environnement (defaut : production)",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -1240,7 +1258,7 @@
             "description": "Role insuffisant (developer et plus)"
           },
           "404": {
-            "description": "Projet ou service introuvable"
+            "description": "Projet, environnement ou service introuvable"
           },
           "409": {
             "description": "Hote deja utilise, reserve au panneau ou par lequel la requete joint le panneau"
@@ -1574,7 +1592,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Resultat de la verification (A/AAAA vers l'IP du noeud) ; DNS correct : en ligne, certificat demande",
+            "description": "Resultat de la verification (A/AAAA vers les IP du serveur de l'environnement) ; DNS correct : en ligne, certificat demande",
             "content": {
               "application/json": {
                 "schema": {
@@ -1590,7 +1608,7 @@
             "description": "Domaine introuvable"
           },
           "409": {
-            "description": "Hote reserve au panneau, ou par lequel la requete joint le panneau (reserved_host)"
+            "description": "Hote reserve au panneau, ou par lequel la requete joint le panneau (reserved_host) ; IP publique du serveur distant inconnue (no_node_ip)"
           },
           "422": {
             "description": "Port interne manquant, ou IP du noeud inconnue"
@@ -11265,14 +11283,14 @@
               "string",
               "null"
             ],
-            "description": "IP publique du noeud (cible des enregistrements A/AAAA) ; absente si\nl'instance ne la connait pas (`CIPHERA_PUBLIC_IP`)."
+            "description": "IP publique du serveur de l'environnement (cible des enregistrements\nA/AAAA) ; absente si elle est inconnue (`CIPHERA_PUBLIC_IP` pour le\nserveur local, reglage du serveur pour un serveur distant)."
           },
           "node_ip6": {
             "type": [
               "string",
               "null"
             ],
-            "description": "IPv6 du noeud (cible AAAA, `CIPHERA_PUBLIC_IP6`) quand `node_ip` est\nune IPv4 ; absente sinon."
+            "description": "IPv6 du serveur de l'environnement (cible AAAA) quand `node_ip` est\nune IPv4 ; absente sinon."
           }
         }
       },

@@ -68,10 +68,11 @@ pub struct Domain {
 /// Domaines d'un projet et ce qu'il faut pour configurer le DNS.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
 pub struct ProjectDomains {
-    /// IP publique du noeud (cible des enregistrements A/AAAA) ; absente si
-    /// l'instance ne la connait pas (`CIPHERA_PUBLIC_IP`).
+    /// IP publique du serveur de l'environnement (cible des enregistrements
+    /// A/AAAA) ; absente si elle est inconnue (`CIPHERA_PUBLIC_IP` pour le
+    /// serveur local, reglage du serveur pour un serveur distant).
     pub node_ip: Option<String>,
-    /// IPv6 du noeud (cible AAAA, `CIPHERA_PUBLIC_IP6`) quand `node_ip` est
+    /// IPv6 du serveur de l'environnement (cible AAAA) quand `node_ip` est
     /// une IPv4 ; absente sinon.
     pub node_ip6: Option<String>,
     /// Domaine genere active pour ce projet.
@@ -142,11 +143,14 @@ pub struct DomainRedirect {
     get,
     path = "/api/domains",
     tag = "domains",
-    params(("project" = String, Query, description = "Identifiant du projet")),
+    params(
+        ("project" = String, Query, description = "Identifiant du projet"),
+        ("environment" = Option<String>, Query, description = "Nom de l'environnement (defaut : production)"),
+    ),
     responses(
-        (status = 200, description = "Domaines du projet", body = ProjectDomains),
+        (status = 200, description = "Domaines de l'environnement du projet", body = ProjectDomains),
         (status = 403, description = "Role insuffisant"),
-        (status = 404, description = "Projet introuvable"),
+        (status = 404, description = "Projet ou environnement introuvable"),
     )
 )]
 #[allow(dead_code)]
@@ -156,12 +160,15 @@ fn list_domains() {}
     post,
     path = "/api/domains",
     tag = "domains",
-    params(("project" = String, Query, description = "Identifiant du projet")),
+    params(
+        ("project" = String, Query, description = "Identifiant du projet"),
+        ("environment" = Option<String>, Query, description = "Nom de l'environnement (defaut : production)"),
+    ),
     request_body = NewDomain,
     responses(
         (status = 201, description = "Domaine ajoute (DNS a verifier)", body = Domain),
         (status = 403, description = "Role insuffisant (developer et plus)"),
-        (status = 404, description = "Projet ou service introuvable"),
+        (status = 404, description = "Projet, environnement ou service introuvable"),
         (status = 409, description = "Hote deja utilise, reserve au panneau ou par lequel la requete joint le panneau"),
         (status = 422, description = "Nom invalide (sslip.io et nip.io compris), ou port interne manquant"),
     )
@@ -222,10 +229,10 @@ fn delete_domain() {}
     tag = "domains",
     params(("id" = String, Path, description = "Identifiant du domaine")),
     responses(
-        (status = 200, description = "Resultat de la verification (A/AAAA vers l'IP du noeud) ; DNS correct : en ligne, certificat demande", body = Domain),
+        (status = 200, description = "Resultat de la verification (A/AAAA vers les IP du serveur de l'environnement) ; DNS correct : en ligne, certificat demande", body = Domain),
         (status = 403, description = "Role insuffisant (developer et plus)"),
         (status = 404, description = "Domaine introuvable"),
-        (status = 409, description = "Hote reserve au panneau, ou par lequel la requete joint le panneau (reserved_host)"),
+        (status = 409, description = "Hote reserve au panneau, ou par lequel la requete joint le panneau (reserved_host) ; IP publique du serveur distant inconnue (no_node_ip)"),
         (status = 422, description = "Port interne manquant, ou IP du noeud inconnue"),
     )
 )]

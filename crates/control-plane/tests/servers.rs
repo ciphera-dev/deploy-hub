@@ -1704,7 +1704,8 @@ async fn draining_server_is_not_picked() {
     let mut conn = state.db.acquire().await.unwrap();
     assert_eq!(default_server(&mut conn).await.unwrap(), Some(second));
     assert_eq!(local_server(&mut conn).await.unwrap(), Some(second));
-    // Un environnement deja deploye sur le serveur draine y reste.
+    // Un environnement place et deploye sur le serveur draine y reste
+    // (`server_of` : serveur de placement, v0.2 tranche 2).
     let (project, env) = (Uuid::new_v4(), Uuid::new_v4());
     sqlx::query(
         "INSERT INTO projects (id, name, source_kind, image_ref) \
@@ -1714,12 +1715,16 @@ async fn draining_server_is_not_picked() {
     .execute(&mut *conn)
     .await
     .unwrap();
-    sqlx::query("INSERT INTO environments (id, project_id, name) VALUES ($1, $2, 'production')")
-        .bind(env)
-        .bind(project)
-        .execute(&mut *conn)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO environments (id, project_id, name, server_id) \
+         VALUES ($1, $2, 'production', $3)",
+    )
+    .bind(env)
+    .bind(project)
+    .bind(first)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
     sqlx::query(
         "INSERT INTO deployments (id, project_id, environment_id, server_id, status, trigger, \
          image, created_at, started_at, finished_at) \

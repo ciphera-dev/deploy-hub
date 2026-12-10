@@ -1,7 +1,16 @@
 //! Domaines des projets : validation des noms, hotes uniques sur l'instance
-//! (et reserves au panneau), domaine genere `<projet>.<ip>.sslip.io`,
-//! verification DNS, domaine principal et redirection 308, table des routes
-//! du proxy de chaque noeud.
+//! (et reserves au panneau), domaine genere `<projet>.<ip>.sslip.io`
+//! (`<env>.<projet>.<ip>.sslip.io` hors production), verification DNS,
+//! domaine principal et redirection 308, table des routes du proxy de
+//! chaque noeud.
+//!
+//! Chaque domaine appartient a un environnement, et l'environnement a son
+//! serveur (`environments.server_id`) : seul le proxy de ce serveur sert ses
+//! domaines et en emet les certificats, et le DNS doit viser les IP
+//! publiques de ce serveur ([`target_ips`]). Pendant un deplacement,
+//! l'ancien serveur (`moving_from`) continue de servir jusqu'a la fin, le
+//! nouveau commence apres son premier deploiement reussi ([`route_table`]),
+//! et un DNS qui vise encore l'ancien n'est pas un verdict negatif.
 //!
 //! Un domaine n'est en ligne (route envoyee au proxy) qu'une fois son DNS
 //! verifie et, s'il sert un service, quand ce service a un port interne. Le
@@ -61,8 +70,11 @@ pub enum DomainError {
     Forbidden,
     /// Port interne du service manquant (422).
     PortRequired,
-    /// IP publique du noeud inconnue (422).
+    /// IP publique du noeud du plan de controle inconnue (422).
     NoNodeIp,
+    /// IP publique du serveur distant de l'environnement inconnue (409
+    /// `no_node_ip`, [`NO_SERVER_IP`]).
+    NoServerIp,
     /// Hote deja utilise sur l'instance (409).
     HostTaken,
     /// Hote du panneau (409).
@@ -80,6 +92,12 @@ impl From<sqlx::Error> for DomainError {
 }
 
 pub type Result<T> = std::result::Result<T, DomainError>;
+
+/// IP publique inconnue d'un serveur distant.
+pub const NO_SERVER_IP: &str = "IP publique du serveur inconnue : renseignez-la dans Serveurs";
+
+/// IP publique inconnue du noeud du plan de controle.
+pub const NO_NODE_IP: &str = "IP publique du nœud inconnue : définissez CIPHERA_PUBLIC_IP.";
 
 /// Message du port interne manquant.
 pub const PORT_REQUIRED: &str = "Port interne du service requis avant de mettre un domaine en ligne : indiquez le port sur lequel l'application écoute dans son conteneur.";
@@ -130,14 +148,23 @@ pub fn valid_healthcheck_path(p: &str) -> bool {
     p.starts_with('/') && p.len() <= 1024 && p.bytes().all(|b| b.is_ascii_graphic())
 }
 
-/// Domaine genere du projet : `<projet>.<ip>.sslip.io` (IPv6 : `:` -> `-`).
-pub fn generated_host(project: &str, ip: IpAddr) -> Option<String> {
+/// Domaine genere d'un environnement : `<projet>.<ip>.sslip.io` pour la
+/// production, `<env>.<projet>.<ip>.sslip.io` sinon (IPv6 : `:` -> `-`).
+/// Deux etiquettes avant l'IP hors production : jamais le domaine de
+/// production d'un autre projet.
+pub fn generated_host(project: &str, environment: &str, ip: IpAddr) -> Option<String> {
     let label = project.trim_end_matches('-');
     let ip = match ip {
         IpAddr::V4(v4) => v4.to_string(),
         IpAddr::V6(v6) => v6.to_string().replace(':', "-"),
     };
-    normalize_host(&format!("{label}.{ip}.{GENERATED_SUFFIX}")).ok()
+    let host = if environment == PRODUCTION {
+        format!("{label}.{ip}.{GENERATED_SUFFIX}")
+    } else {
+        let env = environment.trim_end_matches('-');
+        format!("{env}.{label}.{ip}.{GENERATED_SUFFIX}")
+    };
+    normalize_host(&host).ok()
 }
 
 /// Hote reserve au panneau (URL publique, RP WebAuthn, alias).
@@ -263,39 +290,58 @@ pub async fn get(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<Option<Found
     Ok(row.map(Found::from))
 }
 
-/// Domaines du projet (`None` : projet introuvable).
+/// Domaines de l'environnement `environment` du projet (`None` : projet
+/// introuvable, ou environnement d'un autre projet). `node_ip` et
+/// `node_ip6` : IP du serveur de l'environnement ([`target_ips`]).
 pub async fn list(
     conn: &mut PgConnection,
     cfg: &Config,
     project: Uuid,
+    environment: Uuid,
 ) -> sqlx::Result<Option<ProjectDomains>> {
-    let generated: Option<bool> =
-        sqlx::query_scalar("SELECT generated_domain FROM projects WHERE id = $1")
-            .bind(project)
-            .fetch_optional(&mut *conn)
-            .await?;
+    let generated: Option<bool> = sqlx::query_scalar(
+        "SELECT p.generated_domain FROM projects p \
+         JOIN environments e ON e.project_id = p.id WHERE p.id = $1 AND e.id = $2",
+    )
+    .bind(project)
+    .bind(environment)
+    .fetch_optional(&mut *conn)
+    .await?;
     let Some(generated_domain) = generated else {
         return Ok(None);
     };
     // Requete fixe : `select()` ne contient aucune donnee.
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "{} WHERE d.project_id = $1 ORDER BY d.generated DESC, d.created_at, d.host",
+        "{} WHERE d.project_id = $1 AND d.environment_id = $2 \
+         ORDER BY d.generated DESC, d.created_at, d.host",
         select()
     )))
     .bind(project)
+    .bind(environment)
     .fetch_all(&mut *conn)
     .await?;
+    let (v4, v6) = target_ips(conn, cfg, Some(environment)).await?;
     Ok(Some(ProjectDomains {
-        node_ip: cfg.public_ip.map(|ip| ip.to_string()),
-        // Seconde cible (AAAA) quand `node_ip` est une IPv4.
-        node_ip6: cfg
-            .public_ip
-            .filter(IpAddr::is_ipv4)
-            .and(cfg.public_ip6)
-            .map(|ip| ip.to_string()),
+        // Cible principale : l'IPv4, sinon l'IPv6 ; seconde cible (AAAA)
+        // quand `node_ip` est une IPv4.
+        node_ip: v4.or(v6).map(|ip| ip.to_string()),
+        node_ip6: v4.and(v6).map(|ip| ip.to_string()),
         generated_domain,
         domains: rows.into_iter().map(|r| Found::from(r).domain).collect(),
     }))
+}
+
+/// Environnement `name` du projet (`None` : inconnu).
+pub async fn environment_id(
+    conn: &mut PgConnection,
+    project: Uuid,
+    name: &str,
+) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query_scalar("SELECT id FROM environments WHERE project_id = $1 AND name = $2")
+        .bind(project)
+        .bind(name)
+        .fetch_optional(conn)
+        .await
 }
 
 /// Domaine principal de la production du projet (sinon le domaine genere
@@ -321,6 +367,16 @@ async fn production(conn: &mut PgConnection, project: Uuid) -> Result<Uuid> {
         .fetch_optional(conn)
         .await?
         .ok_or(DomainError::NotFound("Projet introuvable."))
+}
+
+/// Environnement `environment` du projet, verrouille comme [`production`].
+async fn environment_of(conn: &mut PgConnection, project: Uuid, environment: Uuid) -> Result<Uuid> {
+    sqlx::query_scalar("SELECT id FROM environments WHERE id = $1 AND project_id = $2 FOR UPDATE")
+        .bind(environment)
+        .bind(project)
+        .fetch_optional(conn)
+        .await?
+        .ok_or(DomainError::NotFound("Environnement introuvable."))
 }
 
 async fn lock_environment(conn: &mut PgConnection, environment: Uuid) -> sqlx::Result<()> {
@@ -487,15 +543,18 @@ async fn check_quota(conn: &mut PgConnection, project: Uuid, adding: i64) -> Res
     Ok(())
 }
 
-/// Ajoute un domaine (DNS a verifier). Le premier domaine servant un
-/// service devient principal ; `www` ajoute `www.<hote>` en redirection.
+/// Ajoute un domaine a l'environnement `environment` du projet (DNS a
+/// verifier). Le premier domaine servant un service de l'environnement
+/// devient principal ; `www` ajoute `www.<hote>` en redirection.
 /// `current_host` : nom par lequel la requete joint le panneau, refuse
 /// comme les hotes reserves.
+#[allow(clippy::too_many_arguments)]
 pub async fn create(
     conn: &mut PgConnection,
     cfg: &Config,
     current_host: Option<&str>,
     project: Uuid,
+    environment: Uuid,
     input: &NewDomain,
     actor: Uuid,
     may_edit_service: bool,
@@ -530,7 +589,7 @@ pub async fn create(
         return Err(DomainError::Reserved);
     }
     check_quota(conn, project, hosts.len() as i64).await?;
-    let environment = production(conn, project).await?;
+    let environment = environment_of(conn, project, environment).await?;
     let (service, current_port) = service(conn, environment, input.service_id.as_deref()).await?;
     if !input.redirect {
         if input.internal_port.is_none() && current_port.is_none() {
@@ -599,47 +658,52 @@ async fn panel_host(conn: &mut PgConnection, hosts: &[String]) -> sqlx::Result<b
         .await
 }
 
-/// Domaine genere du projet (si active et l'IP du noeud connue). Rien si
-/// l'hote est deja pris.
+/// Domaine genere de l'environnement (si le projet l'active et que le
+/// serveur de l'environnement a une IP publique, [`target_ips`]) : un seul
+/// par environnement. Rien si l'hote est deja pris.
 ///
-/// `immediate` : creation du projet, premiere emission tout de suite. Une
-/// recreation (reactivation, renommage) reporte la premiere tentative d'un
-/// jour : desactiver puis reactiver ne contourne pas la limite d'une
-/// tentative par jour face aux limites de debit de l'autorite.
+/// `immediate` : creation du projet ou de l'environnement, premiere
+/// emission tout de suite. Une recreation (reactivation, renommage) reporte
+/// la premiere tentative d'un jour : desactiver puis reactiver ne contourne
+/// pas la limite d'une tentative par jour face aux limites de debit de
+/// l'autorite.
 pub async fn ensure_generated(
     conn: &mut PgConnection,
     cfg: &Config,
-    project: Uuid,
+    environment: Uuid,
     immediate: bool,
 ) -> sqlx::Result<()> {
-    let Some(ip) = cfg.public_ip else {
-        return Ok(());
-    };
-    let row: Option<(String, bool, Uuid)> = sqlx::query_as(
-        "SELECT p.name, p.generated_domain, e.id FROM projects p \
-         JOIN environments e ON e.project_id = p.id AND e.name = $2 WHERE p.id = $1",
+    let row: Option<(Uuid, String, String, bool)> = sqlx::query_as(
+        "SELECT p.id, p.name, e.name, p.generated_domain FROM environments e          JOIN projects p ON p.id = e.project_id WHERE e.id = $1",
     )
-    .bind(project)
-    .bind(PRODUCTION)
+    .bind(environment)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((name, enabled, environment)) = row else {
+    let Some((project, name, env_name, enabled)) = row else {
         return Ok(());
     };
-    let Some(host) = generated_host(&name, ip) else {
+    if !enabled {
+        return Ok(());
+    }
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM domains WHERE environment_id = $1 AND generated)",
+    )
+    .bind(environment)
+    .fetch_one(&mut *conn)
+    .await?;
+    if exists {
+        return Ok(());
+    }
+    // IPv4 de preference (meme choix que la v0.1 avec CIPHERA_PUBLIC_IP).
+    let (v4, v6) = target_ips(conn, cfg, Some(environment)).await?;
+    let Some(ip) = v4.or(v6) else {
+        return Ok(());
+    };
+    let Some(host) = generated_host(&name, &env_name, ip) else {
         return Ok(());
     };
     if reserved(cfg, &host) {
         tracing::warn!(%project, "domaine genere reserve au panneau : non cree");
-        return Ok(());
-    }
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM domains WHERE project_id = $1 AND generated)",
-    )
-    .bind(project)
-    .fetch_one(&mut *conn)
-    .await?;
-    if !enabled || exists {
         return Ok(());
     }
     let service: Option<Uuid> = sqlx::query_scalar(
@@ -676,13 +740,23 @@ pub async fn ensure_generated(
                 acme::postpone(conn, id, acme::GENERATED_RETRY_SECS).await?;
             }
         }
-        None => tracing::warn!(%project, "domaine genere deja pris : non cree"),
+        None => tracing::warn!(%project, %environment, "domaine genere deja pris : non cree"),
     }
     Ok(())
 }
 
-/// Supprime le domaine genere du projet ; renvoie son hote, dont le
-/// certificat est a retirer du proxy une fois la transaction validee
+/// Environnements du projet.
+async fn environments_of(conn: &mut PgConnection, project: Uuid) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT id FROM environments WHERE project_id = $1 ORDER BY created_at, name",
+    )
+    .bind(project)
+    .fetch_all(conn)
+    .await
+}
+
+/// Supprime les domaines generes du projet ; renvoie leurs hotes, dont les
+/// certificats sont a retirer du proxy une fois la transaction validee
 /// ([`remove_certificates`]).
 async fn delete_generated(conn: &mut PgConnection, project: Uuid) -> sqlx::Result<Vec<String>> {
     sqlx::query_scalar("DELETE FROM domains WHERE project_id = $1 AND generated RETURNING host")
@@ -691,37 +765,58 @@ async fn delete_generated(conn: &mut PgConnection, project: Uuid) -> sqlx::Resul
         .await
 }
 
-/// Recree le domaine genere (projet renomme) ; renvoie les hotes supprimes,
-/// dont les certificats sont a retirer.
-pub async fn regenerate(
+/// Recree le domaine genere de l'environnement (serveur ou IP publique
+/// changes) ; renvoie les hotes supprimes, dont les certificats sont a
+/// retirer.
+pub async fn regenerate_environment(
     conn: &mut PgConnection,
     cfg: &Config,
-    project: Uuid,
+    environment: Uuid,
 ) -> sqlx::Result<Vec<String>> {
-    let mut removed = delete_generated(conn, project).await?;
-    ensure_generated(conn, cfg, project, false).await?;
-    // Meme hote recree (nom inchange a la casse pres) : son certificat reste
-    // sur le proxy, que la nouvelle ligne reprendra.
+    let mut removed: Vec<String> = sqlx::query_scalar(
+        "DELETE FROM domains WHERE environment_id = $1 AND generated RETURNING host",
+    )
+    .bind(environment)
+    .fetch_all(&mut *conn)
+    .await?;
+    ensure_generated(conn, cfg, environment, false).await?;
+    // Meme hote recree (nom et IP inchanges) : son certificat reste sur le
+    // proxy, que la nouvelle ligne reprendra.
     let kept: Vec<String> =
-        sqlx::query_scalar("SELECT host FROM domains WHERE project_id = $1 AND generated")
-            .bind(project)
+        sqlx::query_scalar("SELECT host FROM domains WHERE environment_id = $1 AND generated")
+            .bind(environment)
             .fetch_all(&mut *conn)
             .await?;
     removed.retain(|h| !kept.contains(h));
     Ok(removed)
 }
 
-/// Active ou desactive le domaine genere du projet ; renvoie les hotes
-/// supprimes, dont les certificats sont a retirer.
+/// Recree les domaines generes du projet (projet renomme) ; renvoie les
+/// hotes supprimes, dont les certificats sont a retirer.
+pub async fn regenerate(
+    conn: &mut PgConnection,
+    cfg: &Config,
+    project: Uuid,
+) -> sqlx::Result<Vec<String>> {
+    let mut removed = Vec::new();
+    for environment in environments_of(conn, project).await? {
+        removed.extend(regenerate_environment(conn, cfg, environment).await?);
+    }
+    Ok(removed)
+}
+
+/// Active ou desactive le domaine genere du projet (tous ses
+/// environnements) ; renvoie les hotes supprimes, dont les certificats sont
+/// a retirer.
 pub async fn set_generated(
     conn: &mut PgConnection,
     cfg: &Config,
     project: Uuid,
     enabled: bool,
 ) -> Result<Vec<String>> {
-    production(conn, project).await?;
-    if enabled && cfg.public_ip.is_none() {
-        return Err(DomainError::NoNodeIp);
+    let production = production(conn, project).await?;
+    if enabled && target_ips(conn, cfg, Some(production)).await? == (None, None) {
+        return Err(no_ip(conn, Some(production)).await?);
     }
     sqlx::query("UPDATE projects SET generated_domain = $2 WHERE id = $1")
         .bind(project)
@@ -729,7 +824,9 @@ pub async fn set_generated(
         .execute(&mut *conn)
         .await?;
     if enabled {
-        ensure_generated(conn, cfg, project, false).await?;
+        for environment in environments_of(conn, project).await? {
+            ensure_generated(conn, cfg, environment, false).await?;
+        }
         Ok(Vec::new())
     } else {
         Ok(delete_generated(conn, project).await?)
@@ -927,30 +1024,25 @@ struct RouteRow {
 }
 
 /// Table complete des routes du proxy du serveur `server` : domaines au DNS
-/// verifie des environnements deployes sur ce serveur (ou pas encore
-/// deployes). Un domaine servant un service exige son port interne ; une
-/// redirection exige un principal en ligne (DNS verifie). Tous les domaines sont en HTTPS (ACME) :
-/// le domaine genere reste servi en HTTP tant que son certificat manque. Le domaine du panneau, sur le serveur
-/// local seulement, mene a l'ecoute HTTP locale du panneau une fois son
-/// certificat actif (DNS verifie, ou deja confirme : une erreur DNS
-/// passagere ne coupe pas le panneau).
+/// verifie des environnements places sur ce serveur (deployes ou non). Un
+/// environnement en cours de deplacement reste servi par l'ancien serveur
+/// (`moving_from`) jusqu'a la fin du deplacement, et ne l'est par le nouveau
+/// qu'apres un premier deploiement reussi sur celui-ci. Un environnement
+/// encore sans serveur compte pour le serveur local (ou il sera place,
+/// `environments::placed_server`). Un domaine servant un service exige son
+/// port interne ; une redirection exige un principal en ligne (DNS
+/// verifie). Tous les domaines sont en HTTPS (ACME) : le domaine genere
+/// reste servi en HTTP tant que son certificat manque. Le domaine du
+/// panneau, sur le serveur local seulement, mene a l'ecoute HTTP locale du
+/// panneau une fois son certificat actif (DNS verifie, ou deja confirme :
+/// une erreur DNS passagere ne coupe pas le panneau).
 pub async fn route_table(
     conn: &mut PgConnection,
     cfg: &Config,
     server: Uuid,
 ) -> sqlx::Result<Vec<Route>> {
     let rows: Vec<RouteRow> = sqlx::query_as(
-        "SELECT d.host, d.path_prefix, d.redirect, d.service_id, s.internal_port, \
-           (SELECT p.host FROM domains p WHERE p.environment_id = d.environment_id \
-              AND p.is_primary AND p.id <> d.id \
-              AND p.dns_status = 'ok' AND NOT p.generated) AS primary_host \
-         FROM domains d \
-         LEFT JOIN services s ON s.id = d.service_id \
-         LEFT JOIN LATERAL (SELECT x.server_id FROM deployments x \
-              WHERE x.environment_id = d.environment_id \
-              ORDER BY x.created_at DESC LIMIT 1) last ON true \
-         WHERE NOT d.panel AND d.dns_status = 'ok' AND (last.server_id = $1 OR last.server_id IS NULL) \
-         ORDER BY d.host",
+        "SELECT d.host, d.path_prefix, d.redirect, d.service_id, s.internal_port,            (SELECT p.host FROM domains p WHERE p.environment_id = d.environment_id               AND p.is_primary AND p.id <> d.id               AND p.dns_status = 'ok' AND NOT p.generated) AS primary_host          FROM domains d          JOIN environments e ON e.id = d.environment_id          LEFT JOIN services s ON s.id = d.service_id          WHERE NOT d.panel AND d.dns_status = 'ok'            AND ((COALESCE(e.server_id, (SELECT l.id FROM servers l                    WHERE l.kind = 'local' AND l.revoked_at IS NULL                    ORDER BY l.created_at LIMIT 1)) = $1                  AND (e.moving_from IS NULL OR EXISTS (SELECT 1 FROM deployments x                    WHERE x.environment_id = e.id AND x.server_id = $1                    AND x.status = 'success')))                 OR e.moving_from = $1)          ORDER BY d.host",
     )
     .bind(server)
     .fetch_all(&mut *conn)
@@ -1061,19 +1153,121 @@ pub fn remove_certificates(state: &AppState, hosts: &[String]) {
     }
 }
 
-/// Serveur qui sert l'environnement (dernier deploiement), sinon le serveur
-/// local.
+/// Serveur de l'environnement : celui ou partent ses deploiements et ou
+/// son certificat est emis (`environments::placed_server` ; une ligne sans
+/// serveur recoit le serveur local).
 pub async fn server_of(conn: &mut PgConnection, environment: Uuid) -> sqlx::Result<Option<Uuid>> {
-    let last: Option<Option<Uuid>> = sqlx::query_scalar(
-        "SELECT server_id FROM deployments WHERE environment_id = $1 ORDER BY created_at DESC LIMIT 1",
-    )
-    .bind(environment)
-    .fetch_optional(&mut *conn)
-    .await?;
-    if let Some(Some(server)) = last {
-        return Ok(Some(server));
+    crate::domain::environments::placed_server(conn, environment).await
+}
+
+/// `server` s'il n'est pas revoque.
+pub async fn active_server(conn: &mut PgConnection, server: Uuid) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query_scalar("SELECT id FROM servers WHERE id = $1 AND revoked_at IS NULL")
+        .bind(server)
+        .fetch_optional(conn)
+        .await
+}
+
+/// IP que le DNS du domaine doit viser : celles du serveur de
+/// l'environnement ; serveur local et domaine du panneau (`None`) : celles
+/// du plan de controle (`cfg.node_ips()`, recopiees dans `servers` au
+/// demarrage). Serveur distant : `servers.public_ipv4` / `public_ipv6`.
+/// `(None, None)` : IP inconnue (ou environnement sans serveur).
+pub async fn target_ips(
+    conn: &mut PgConnection,
+    cfg: &Config,
+    environment: Option<Uuid>,
+) -> sqlx::Result<(Option<IpAddr>, Option<IpAddr>)> {
+    let Some(environment) = environment else {
+        return Ok(cfg.node_ips());
+    };
+    let Some(server) = server_of(conn, environment).await? else {
+        return Ok((None, None));
+    };
+    server_ips(conn, cfg, server).await
+}
+
+/// Refus d'une verification sans IP cible : IP du plan de controle
+/// inconnue (domaine du panneau, environnement sur le serveur local), ou IP
+/// d'un serveur distant a renseigner.
+pub async fn no_ip(
+    conn: &mut PgConnection,
+    environment: Option<Uuid>,
+) -> sqlx::Result<DomainError> {
+    let Some(environment) = environment else {
+        return Ok(DomainError::NoNodeIp);
+    };
+    let remote: bool = match server_of(conn, environment).await? {
+        Some(server) => sqlx::query_scalar("SELECT kind = 'remote' FROM servers WHERE id = $1")
+            .bind(server)
+            .fetch_optional(&mut *conn)
+            .await?
+            .unwrap_or(false),
+        None => false,
+    };
+    Ok(if remote {
+        DomainError::NoServerIp
+    } else {
+        DomainError::NoNodeIp
+    })
+}
+
+/// IP publiques du serveur (voir [`target_ips`]).
+async fn server_ips(
+    conn: &mut PgConnection,
+    cfg: &Config,
+    server: Uuid,
+) -> sqlx::Result<(Option<IpAddr>, Option<IpAddr>)> {
+    let local: Option<bool> =
+        sqlx::query_scalar("SELECT kind = 'local' FROM servers WHERE id = $1")
+            .bind(server)
+            .fetch_optional(&mut *conn)
+            .await?;
+    match local {
+        None => Ok((None, None)),
+        Some(true) => Ok(cfg.node_ips()),
+        Some(false) => {
+            let (v4, v6) = crate::agents::servers::public_ips(conn, server).await?;
+            Ok((v4.map(IpAddr::V4), v6.map(IpAddr::V6)))
+        }
     }
-    local_server(conn).await
+}
+
+/// Pendant un deplacement : IP de l'ancien serveur (verdict « en attente du
+/// deplacement ») ; `None` hors deplacement. Lues dans `servers` (le serveur
+/// local y a celles de la configuration, recopiees au demarrage).
+pub async fn moving_from_ips(
+    conn: &mut PgConnection,
+    environment: Uuid,
+) -> sqlx::Result<Option<(Option<IpAddr>, Option<IpAddr>)>> {
+    let from: Option<Option<Uuid>> =
+        sqlx::query_scalar("SELECT moving_from FROM environments WHERE id = $1")
+            .bind(environment)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some(Some(from)) = from else {
+        return Ok(None);
+    };
+    let (v4, v6) = crate::agents::servers::public_ips(conn, from).await?;
+    Ok(Some((v4.map(IpAddr::V4), v6.map(IpAddr::V6))))
+}
+
+/// Le DNS vise-t-il encore l'ancien serveur d'un deplacement en cours
+/// (`found` : adresses resolues) ? Ni verdict negatif ni echec : on attend
+/// que le DNS suive le deplacement.
+pub async fn points_to_old_server(
+    conn: &mut PgConnection,
+    environment: Option<Uuid>,
+    host: &str,
+    found: &[IpAddr],
+) -> sqlx::Result<bool> {
+    let Some(environment) = environment else {
+        return Ok(false);
+    };
+    Ok(match moving_from_ips(conn, environment).await? {
+        Some((None, None)) | None => false,
+        Some((v4, v6)) => dns::verdict(host, v4, v6, found).is_none(),
+    })
 }
 
 /// Serveur local (sinon le plus ancien serveur ni revoque ni en drainage) :
@@ -1139,12 +1333,16 @@ mod tests {
     #[test]
     fn generated_hosts_use_sslip_io() {
         assert_eq!(
-            generated_host("shop", "203.0.113.7".parse().unwrap()).as_deref(),
+            generated_host("shop", PRODUCTION, "203.0.113.7".parse().unwrap()).as_deref(),
             Some("shop.203.0.113.7.sslip.io")
         );
         assert_eq!(
-            generated_host("shop-", "2001:db8::1".parse().unwrap()).as_deref(),
+            generated_host("shop-", PRODUCTION, "2001:db8::1".parse().unwrap()).as_deref(),
             Some("shop.2001-db8--1.sslip.io")
+        );
+        assert_eq!(
+            generated_host("shop", "staging", "2001:db8::1".parse().unwrap()).as_deref(),
+            Some("staging.shop.2001-db8--1.sslip.io")
         );
     }
 

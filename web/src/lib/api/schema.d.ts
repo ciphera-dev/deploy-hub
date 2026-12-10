@@ -3786,12 +3786,13 @@ export interface components {
             /** @description Domaine genere active pour ce projet. */
             generated_domain: boolean;
             /**
-             * @description IP publique du noeud (cible des enregistrements A/AAAA) ; absente si
-             *     l'instance ne la connait pas (`CIPHERA_PUBLIC_IP`).
+             * @description IP publique du serveur de l'environnement (cible des enregistrements
+             *     A/AAAA) ; absente si elle est inconnue (`CIPHERA_PUBLIC_IP` pour le
+             *     serveur local, reglage du serveur pour un serveur distant).
              */
             node_ip?: string | null;
             /**
-             * @description IPv6 du noeud (cible AAAA, `CIPHERA_PUBLIC_IP6`) quand `node_ip` est
+             * @description IPv6 du serveur de l'environnement (cible AAAA) quand `node_ip` est
              *     une IPv4 ; absente sinon.
              */
             node_ip6?: string | null;
@@ -5969,6 +5970,8 @@ export interface operations {
             query: {
                 /** @description Identifiant du projet */
                 project: string;
+                /** @description Nom de l'environnement (defaut : production) */
+                environment?: string;
             };
             header?: never;
             path?: never;
@@ -5976,7 +5979,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Domaines du projet */
+            /** @description Domaines de l'environnement du projet */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -5992,7 +5995,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Projet introuvable */
+            /** @description Projet ou environnement introuvable */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -6006,6 +6009,8 @@ export interface operations {
             query: {
                 /** @description Identifiant du projet */
                 project: string;
+                /** @description Nom de l'environnement (defaut : production) */
+                environment?: string;
             };
             header?: never;
             path?: never;
@@ -6033,7 +6038,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Projet ou service introuvable */
+            /** @description Projet, environnement ou service introuvable */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -6349,7 +6354,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Resultat de la verification (A/AAAA vers l'IP du noeud) ; DNS correct : en ligne, certificat demande */
+            /** @description Resultat de la verification (A/AAAA vers les IP du serveur de l'environnement) ; DNS correct : en ligne, certificat demande */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -6372,7 +6377,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Hote reserve au panneau, ou par lequel la requete joint le panneau (reserved_host) */
+            /** @description Hote reserve au panneau, ou par lequel la requete joint le panneau (reserved_host) ; IP publique du serveur distant inconnue (no_node_ip) */
             409: {
                 headers: {
                     [name: string]: unknown;

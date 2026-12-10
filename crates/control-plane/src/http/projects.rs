@@ -421,8 +421,13 @@ async fn create(
         )
         .await?;
     }
-    // Domaine genere `<projet>.<ip>.sslip.io` (desactivable).
-    crate::domain::domains::ensure_generated(&mut tx, &state.cfg, id, true)
+    // Domaine genere `<projet>.<ip>.sslip.io` de la production, avec l'IP
+    // de son serveur (desactivable).
+    let production = crate::domain::domains::environment_id(&mut tx, id, store::PRODUCTION)
+        .await
+        .map_err(|e| internal("environnement de production", e))?
+        .ok_or_else(not_found)?;
+    crate::domain::domains::ensure_generated(&mut tx, &state.cfg, production, true)
         .await
         .map_err(|e| internal("domaine genere", e))?;
     let project = store::get(&mut tx, &state.agents, id)

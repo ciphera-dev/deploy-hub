@@ -42,6 +42,13 @@
 //! n'existe pas (service sans port interne), rien n'est demande au proxy et
 //! la tache attend [`NO_ROUTE_SECS`].
 //!
+//! Chaque domaine est servi et certifie par le serveur de son
+//! environnement (`super::server_of`), et son DNS est verifie contre les IP
+//! de ce serveur (`super::target_ips`). Pendant un deplacement, un DNS qui
+//! vise encore l'ancien serveur n'est pas un verdict negatif : la tache est
+//! replanifiee comme une panne passagere, et le certificat du nouveau
+//! serveur attend que le DNS le vise.
+//!
 //! Une panne passagere (aucun serveur, file de l'agent pleine) replanifie la
 //! tache une minute plus tard sans compter d'echec. Une chaine qui s'arrete
 //! malgre tout (tentatives epuisees) apparait comme erreur du certificat
@@ -342,21 +349,68 @@ pub async fn issue(state: &AppState, job: Job) -> Result<(), HandlerError> {
     // detient (verification apres une route retiree), sans appel a l'autorite.
     let checking = still_valid(t.expires_at, now);
 
-    // DNS reverifie avant tout appel au proxy (hors connexion a la base).
-    let (v4, v6) = state.cfg.node_ips();
+    // DNS reverifie avant tout appel au proxy (resolution hors connexion a
+    // la base), contre les IP du serveur de l'environnement.
+    let (v4, v6, no_ip) = {
+        let mut conn = state
+            .db
+            .acquire()
+            .await
+            .map_err(|e| db_error("connexion a la base", e))?;
+        let (v4, v6) = super::target_ips(&mut conn, &state.cfg, t.environment)
+            .await
+            .map_err(|e| db_error("serveur du domaine", e))?;
+        let no_ip = if v4.is_none() && v6.is_none() {
+            let refusal = super::no_ip(&mut conn, t.environment)
+                .await
+                .map_err(|e| db_error("serveur du domaine", e))?;
+            Some(match refusal {
+                super::DomainError::NoServerIp => super::NO_SERVER_IP,
+                _ => super::NO_NODE_IP,
+            })
+        } else {
+            None
+        };
+        (v4, v6, no_ip)
+    };
     let checked = if t.generated {
         // Joker public : resout vers le noeud par construction.
         Ok(None)
-    } else if v4.is_none() && v6.is_none() {
-        Ok(Some(
-            "IP publique du nœud inconnue : définissez CIPHERA_PUBLIC_IP.".to_string(),
-        ))
+    } else if let Some(why) = no_ip {
+        Ok(Some(why.to_string()))
     } else {
-        state
-            .dns
-            .resolve(&t.host)
-            .await
-            .map(|ips| dns::verdict(&t.host, v4, v6, &ips))
+        match state.dns.resolve(&t.host).await {
+            Ok(ips) => match dns::verdict(&t.host, v4, v6, &ips) {
+                None => Ok(None),
+                Some(why) => {
+                    // Deplacement en cours, DNS encore sur l'ancien serveur :
+                    // ni verdict negatif ni echec, on attend qu'il suive.
+                    let mut conn = state
+                        .db
+                        .acquire()
+                        .await
+                        .map_err(|e| db_error("connexion a la base", e))?;
+                    if super::points_to_old_server(&mut conn, t.environment, &t.host, &ips)
+                        .await
+                        .map_err(|e| db_error("deplacement de l'environnement", e))?
+                    {
+                        drop(conn);
+                        return later(
+                            state,
+                            &job,
+                            id,
+                            now,
+                            failures,
+                            &t.host,
+                            "DNS encore sur l'ancien serveur du deplacement",
+                        )
+                        .await;
+                    }
+                    Ok(Some(why))
+                }
+            },
+            Err(e) => Err(e),
+        }
     };
     match checked {
         Err(e) => {
@@ -385,7 +439,12 @@ pub async fn issue(state: &AppState, job: Job) -> Result<(), HandlerError> {
             .await
             .map_err(|e| db_error("connexion a la base", e))?;
         let server = match t.environment {
-            Some(environment) => super::server_of(&mut conn, environment).await,
+            // Serveur de l'environnement ; revoque : aucun serveur (rien ne
+            // part vers un noeud qui ne reviendra pas).
+            Some(environment) => match super::server_of(&mut conn, environment).await {
+                Ok(Some(server)) => super::active_server(&mut conn, server).await,
+                other => other,
+            },
             None => super::local_server(&mut conn).await,
         };
         match server.map_err(|e| db_error("serveur du domaine", e))? {
