@@ -22,9 +22,15 @@ export function dayLabel(date: string): string {
 export const PERIOD_LABEL: Record<OverviewPeriod, string> = { "7d": "7 derniers jours", "30d": "30 derniers jours" };
 
 /** Ligne « À traiter » : icône, couleur, description et écran cible. */
+/**
+ * Environnement d'un incident de projet : l'API les tire de `ProjectSummary.status`, qui est l'état de
+ * la production (`OverviewIssue` n'a pas de champ d'environnement).
+ */
+export const ISSUE_ENVIRONMENT = "production";
+
 export const ISSUE_VIEW: Record<OverviewIssue["kind"], { icon: IconName; color: string; label: string }> = {
-  project_failed: { icon: "CircleX", color: "#f87171", label: "Dernier déploiement en échec" },
-  project_down: { icon: "CircleX", color: "#f87171", label: "Service arrêté hors du panneau" },
+  project_failed: { icon: "CircleX", color: "#f87171", label: "Production · dernier déploiement en échec" },
+  project_down: { icon: "CircleX", color: "#f87171", label: "Production · service arrêté hors du panneau" },
   server_unreachable: { icon: "Unplug", color: "#e5b454", label: "Agent injoignable" },
 };
 

@@ -54,7 +54,7 @@ it("rendu à partir des fixtures de Pages2.jsx#OverviewV2 : en-tête, à traiter
   expect(within(hero).getByText("14")).toBeInTheDocument();
   const todo = within(hero).getByRole("region", { name: "À traiter" });
   expect(within(todo).getByText("billing-api")).toBeInTheDocument();
-  expect(within(todo).getByText("Dernier déploiement en échec")).toBeInTheDocument();
+  expect(within(todo).getByText("Production · dernier déploiement en échec")).toBeInTheDocument();
   expect(within(todo).getByText("Agent injoignable")).toBeInTheDocument();
 
   const kpis = screen.getByRole("region", { name: "Indicateurs" });
@@ -112,4 +112,14 @@ it("le lien « Serveurs » de la charge des serveurs ouvre la page Serveurs", as
   expect(go).not.toHaveAttribute("title");
   fireEvent.click(go);
   await waitFor(() => expect(router.state.location.pathname).toBe("/servers"));
+});
+
+it("m4 : un incident de projet dit son environnement et ouvre le projet sur celui-ci", async () => {
+  server.use(http.get("*/api/projects/:id", () => HttpResponse.json({ error: { code: "not_found", message: "Projet introuvable." } }, { status: 404 })));
+  const router = mount("/?env=staging");
+  const todo = await screen.findByRole("region", { name: "À traiter" }, { timeout: 5000 });
+  // Les incidents de projet viennent de l'état de la production (`ProjectSummary.status`).
+  fireEvent.click(within(todo).getByRole("button", { name: /billing-api.*Production/ }));
+  await waitFor(() => expect(router.state.location.pathname).toBe("/projects/00000000-0000-4000-8000-000000000002"));
+  expect(router.state.location.search).toEqual({});
 });

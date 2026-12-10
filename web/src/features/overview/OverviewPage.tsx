@@ -6,13 +6,14 @@ import { Badge, Button, Icon, type IconName } from "@/design-system";
 import { fetchMe, ME_QUERY_KEY, MFA_PENDING } from "@/features/auth/api";
 import type { Deployment } from "@/features/deployments/api";
 import { deploymentTitle, shortSha } from "@/features/deployments/format";
+import { envSearch } from "@/features/environments/useEnvironment";
 import { timeAgo } from "@/features/projects/format";
 
 import { gridCols } from "@/lib/responsive";
 
 import { fetchOverview, overviewQueryKey, type KpiSeries, type Overview, type OverviewPeriod } from "./api";
 import { AreaChart } from "./charts";
-import { dayLabel, firstName, formatCount, formatMs, greeting, ISSUE_VIEW, kpiChange, kpiTotal, longDate, PERIOD_LABEL } from "./format";
+import { dayLabel, firstName, formatCount, formatMs, greeting, ISSUE_ENVIRONMENT, ISSUE_VIEW, kpiChange, kpiTotal, longDate, PERIOD_LABEL } from "./format";
 import "./overview.css";
 
 // Pages2.jsx#OverviewV2 : en-tête (date, salutation, état, indicateurs,
@@ -102,7 +103,8 @@ export function OverviewView({ o, name, period, onPeriod, now }: { o: Overview; 
   const issues = o.issues;
   const goIssue = (kind: (typeof issues)[number]["kind"], id: string) => {
     if (kind === "server_unreachable") return;
-    void navigate({ to: "/projects/$projectId", params: { projectId: id } });
+    // Le lien porte l'environnement de l'incident (la production, voir ISSUE_ENVIRONMENT).
+    void navigate({ to: "/projects/$projectId", params: { projectId: id }, search: envSearch(ISSUE_ENVIRONMENT) });
   };
   return (
     <div className="r-page" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
