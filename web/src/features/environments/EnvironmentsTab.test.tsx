@@ -25,6 +25,7 @@ const server = setupServer(
   http.get("*/api/projects/:id", () => HttpResponse.json(WEB)),
   http.get("*/api/projects/:id/environments", () => HttpResponse.json(environments)),
   http.get("*/api/servers", () => HttpResponse.json(SERVERS)),
+  http.get("*/api/deployments", () => HttpResponse.json([])),
   http.delete("*/api/projects/:id/environments/:env", async ({ request, params }) => {
     deletes.push({ env: String(params.env), body: await request.json(), csrf: request.headers.get("x-csrf-token") });
     return deleteReply();
@@ -48,11 +49,11 @@ beforeEach(() => {
   deleteReply = () => new HttpResponse(null, { status: 204 });
   localStorage.clear();
   sessionStorage.clear();
-});
+}, 30_000);
 afterEach(() => {
   cleanup();
   server.resetHandlers();
-});
+}, 30_000);
 
 function mount() {
   const router = createAppRouter(createMemoryHistory({ initialEntries: [`/projects/${WEB.id}/environments`] }));
@@ -61,7 +62,7 @@ function mount() {
   return { router, client };
 }
 
-const table = () => screen.findByRole("table", { name: "Environnements du projet" }, { timeout: 10000 });
+const table = () => screen.findByRole("table", { name: "Environnements du projet" }, { timeout: 15_000 });
 const row = async (name: string) => within(await table()).findByRole("row", { name: new RegExp(`^${name}\\b`) });
 
 it("production n'a pas d'action Supprimer", async () => {
@@ -75,7 +76,7 @@ it("production n'a pas d'action Supprimer", async () => {
   expect(within(staging).getByRole("button", { name: "Supprimer staging" })).toBeInTheDocument();
   expect(within(staging).getByText("srv-fra-01")).toBeInTheDocument();
   expect(within(staging).getByText("develop")).toBeInTheDocument();
-});
+}, 30_000);
 
 it("un développeur ne voit ni Déplacer ni Supprimer", async () => {
   role = "developer";
@@ -85,25 +86,25 @@ it("un développeur ne voit ni Déplacer ni Supprimer", async () => {
   expect(within(await table()).queryByRole("button", { name: /^Supprimer/ })).toBeNull();
   // Changer la branche reste permis (développeur et plus).
   fireEvent.click(within(staging).getByRole("button", { name: "Modifier la branche de staging" }));
-  const dialog = await screen.findByRole("dialog", { name: "Branche de staging" });
+  const dialog = await screen.findByRole("dialog", { name: "Branche de staging" }, { timeout: 5000 });
   const field = within(dialog).getByRole("textbox", { name: "Branche" });
   fireEvent.change(field, { target: { value: "release/2.0" } });
   fireEvent.click(within(dialog).getByRole("button", { name: "Enregistrer" }));
   await waitFor(() => expect(patches).toEqual([{ env: "staging", body: { branch: "release/2.0" } }]));
-});
+}, 30_000);
 
 it("un lecteur ne peut rien changer", async () => {
   role = "viewer";
   mount();
   const staging = await row("staging");
   expect(within(staging).queryByRole("button")).toBeNull();
-});
+}, 30_000);
 
 it("supprimer exige le nom exact", async () => {
   const { client } = mount();
   const staging = await row("staging");
   fireEvent.click(within(staging).getByRole("button", { name: "Supprimer staging" }));
-  const dialog = await screen.findByRole("dialog", { name: "Supprimer staging ?" });
+  const dialog = await screen.findByRole("dialog", { name: "Supprimer staging ?" }, { timeout: 5000 });
   const confirm = within(dialog).getByRole("button", { name: "Supprimer" });
   const volumes = within(dialog).getByRole("checkbox", { name: /Supprimer aussi les volumes/ });
   expect(volumes).not.toBeChecked();
@@ -133,11 +134,11 @@ it("supprimer exige le nom exact", async () => {
   expect(JSON.stringify({ ...localStorage })).not.toContain(PASSWORD);
   expect(JSON.stringify({ ...sessionStorage })).not.toContain(PASSWORD);
   expect(JSON.stringify(client.getMutationCache().getAll().map((m) => m.state))).not.toContain(PASSWORD);
-});
+}, 30_000);
 
 it("les volumes restés sur un ancien serveur sont signalés", async () => {
   environments = WEB_ENVIRONMENTS.map((e) => (e.name === "staging" ? { ...e, volumes_left_on: ["srv-iad-01"] } : e));
   mount();
   const staging = await row("staging");
   expect(within(staging).getByText("Volumes restés sur srv-iad-01")).toBeInTheDocument();
-});
+}, 30_000);

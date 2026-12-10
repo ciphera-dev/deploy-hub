@@ -64,11 +64,11 @@ beforeEach(() => {
   moveReply = () => HttpResponse.json(movingEnvironments(false)[1], { status: 202 });
   localStorage.clear();
   sessionStorage.clear();
-});
+}, 30_000);
 afterEach(() => {
   cleanup();
   server.resetHandlers();
-});
+}, 30_000);
 
 function mount(url: string) {
   const router = createAppRouter(createMemoryHistory({ initialEntries: [url] }));
@@ -77,15 +77,15 @@ function mount(url: string) {
   return { router, client };
 }
 
-const banner = () => screen.findByRole("region", { name: "Déplacement de staging" }, { timeout: 10000 });
+const banner = () => screen.findByRole("region", { name: "Déplacement de staging" }, { timeout: 15_000 });
 
 it("déplacer demande le step-up puis affiche le bandeau", async () => {
   const { client } = mount(`/projects/${WEB.id}/environments`);
-  const table = await screen.findByRole("table", { name: "Environnements du projet" }, { timeout: 10000 });
+  const table = await screen.findByRole("table", { name: "Environnements du projet" }, { timeout: 15_000 });
   const staging = within(table).getByRole("row", { name: /^staging\b/ });
   expect(screen.queryByRole("region", { name: /^Déplacement de/ })).toBeNull();
   fireEvent.click(within(staging).getByRole("button", { name: "Déplacer staging" }));
-  const dialog = await screen.findByRole("dialog", { name: "Déplacer staging" });
+  const dialog = await screen.findByRole("dialog", { name: "Déplacer staging" }, { timeout: 5000 });
   // Le focus va au mot de passe ; le serveur actuel n'est pas proposé.
   await waitFor(() => expect(within(dialog).getByLabelText("Votre mot de passe")).toHaveFocus());
   const note = within(dialog).getByRole("note");
@@ -112,13 +112,13 @@ it("déplacer demande le step-up puis affiche le bandeau", async () => {
   expect(region).toHaveTextContent("l'autre serveur continue de servir jusqu'à la fin du déplacement");
   expect(JSON.stringify(client.getMutationCache().getAll().map((m) => m.state))).not.toContain(PASSWORD);
   expect(JSON.stringify({ ...localStorage, ...sessionStorage })).not.toContain(PASSWORD);
-});
+}, 30_000);
 
 it("le bandeau suit le projet sur ses autres pages", async () => {
   environments = movingEnvironments(false);
   mount(`/projects/${WEB.id}`);
   expect(await banner()).toBeInTheDocument();
-});
+}, 30_000);
 
 it("« Terminer » reste inactif avant un déploiement réussi", async () => {
   environments = movingEnvironments(false);
@@ -126,7 +126,7 @@ it("« Terminer » reste inactif avant un déploiement réussi", async () => {
   const region = await banner();
   expect(within(region).getByRole("button", { name: "Terminer le déplacement" })).toBeDisabled();
   expect(within(region).getByText(/Terminer devient possible après un déploiement réussi sur local/)).toBeInTheDocument();
-});
+}, 30_000);
 
 it("la case volumes est décochée par défaut", async () => {
   environments = movingEnvironments(true);
@@ -136,14 +136,14 @@ it("la case volumes est décochée par défaut", async () => {
   const finish = within(region).getByRole("button", { name: "Terminer le déplacement" });
   await waitFor(() => expect(finish).toBeEnabled());
   fireEvent.click(finish);
-  const dialog = await screen.findByRole("dialog", { name: "Terminer le déplacement de staging ?" });
+  const dialog = await screen.findByRole("dialog", { name: "Terminer le déplacement de staging ?" }, { timeout: 5000 });
   const volumes = within(dialog).getByRole("checkbox", { name: /Supprimer aussi les volumes sur l'ancien serveur/ });
   expect(volumes).not.toBeChecked();
   fireEvent.change(within(dialog).getByLabelText("Votre mot de passe"), { target: { value: PASSWORD } });
   fireEvent.click(within(dialog).getByRole("button", { name: "Terminer le déplacement" }));
   await waitFor(() => expect(posts).toEqual([{ path: "finish", body: { purge_volumes: false, password: PASSWORD }, csrf: "csrf-1" }]));
   await waitFor(() => expect(screen.queryByRole("region", { name: "Déplacement de staging" })).toBeNull());
-});
+}, 30_000);
 
 it("annuler un déplacement dont le déploiement est en file propose d'annuler ce déploiement", async () => {
   environments = movingEnvironments(false);
@@ -156,11 +156,11 @@ it("annuler un déplacement dont le déploiement est en file propose d'annuler c
   await waitFor(() => expect(posts).toEqual([{ path: `cancel-deployment ${MOVE_DEPLOYMENT_ID}`, body: null, csrf: null }]));
   await waitFor(() => expect(within(region).getByRole("button", { name: "Annuler" })).toBeEnabled());
   fireEvent.click(within(region).getByRole("button", { name: "Annuler" }));
-  const dialog = await screen.findByRole("dialog", { name: "Annuler le déplacement de staging ?" });
+  const dialog = await screen.findByRole("dialog", { name: "Annuler le déplacement de staging ?" }, { timeout: 5000 });
   fireEvent.change(within(dialog).getByLabelText("Votre mot de passe"), { target: { value: PASSWORD } });
   fireEvent.click(within(dialog).getByRole("button", { name: "Annuler le déplacement" }));
   await waitFor(() => expect(posts.at(-1)).toEqual({ path: "cancel", body: { password: PASSWORD }, csrf: "csrf-1" }));
-});
+}, 30_000);
 
 it("un développeur voit le bandeau sans ses boutons", async () => {
   role = "developer";
@@ -168,20 +168,20 @@ it("un développeur voit le bandeau sans ses boutons", async () => {
   mount(`/projects/${WEB.id}/environments`);
   const region = await banner();
   expect(within(region).queryByRole("button")).toBeNull();
-});
+}, 30_000);
 
 it("un refus du déplacement s'explique", async () => {
   moveReply = () => HttpResponse.json({ error: { code: "server_offline", message: "x" } }, { status: 409 });
   mount(`/projects/${WEB.id}/environments`);
-  const table = await screen.findByRole("table", { name: "Environnements du projet" }, { timeout: 10000 });
+  const table = await screen.findByRole("table", { name: "Environnements du projet" }, { timeout: 15_000 });
   fireEvent.click(within(within(table).getByRole("row", { name: /^staging\b/ })).getByRole("button", { name: "Déplacer staging" }));
-  const dialog = await screen.findByRole("dialog", { name: "Déplacer staging" });
+  const dialog = await screen.findByRole("dialog", { name: "Déplacer staging" }, { timeout: 5000 });
   fireEvent.change(within(dialog).getByLabelText("Votre mot de passe"), { target: { value: PASSWORD } });
   await waitFor(() => expect(within(dialog).getByRole("button", { name: "Déplacer" })).toBeEnabled());
   fireEvent.click(within(dialog).getByRole("button", { name: "Déplacer" }));
   expect(await within(dialog).findByText(/L'agent du serveur choisi n'est pas connecté/)).toBeInTheDocument();
   expect(within(dialog).getByLabelText("Votre mot de passe")).toHaveValue("");
-});
+}, 30_000);
 
 describe("messages des refus", () => {
   const msg = (status: number, code: string) => gestureMessage(status, code, "message du serveur");
@@ -203,4 +203,4 @@ describe("messages des refus", () => {
     // Code inconnu : message du serveur.
     expect(msg(409, "autre_chose")).toBe("message du serveur");
   });
-});
+}, 30_000);

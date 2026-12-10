@@ -1192,7 +1192,12 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /**
+         * Etat d'un deplacement en cours (viewer et plus) : dernier deploiement
+         *     sur le nouveau serveur et, pour chaque domaine, ou vise son DNS (ancien
+         *     ou nouveau serveur), resolu au moment de la requete.
+         */
+        get: operations["environment_move_status"];
         put?: never;
         /**
          * Demarre le deplacement de l'environnement vers un autre serveur
@@ -3601,6 +3606,34 @@ export interface components {
             csrf_token: string;
         };
         /**
+         * @description Dernier deploiement fait sur le nouveau serveur depuis le debut du
+         *     deplacement.
+         */
+        MoveDeployment: {
+            id: string;
+            /**
+             * Format: int64
+             * @description Numero lisible (`#42`).
+             */
+            number: number;
+            status: components["schemas"]["DeploymentStatus"];
+        };
+        /**
+         * @description Ou vise le DNS d'un domaine pendant un deplacement.
+         * @enum {string}
+         */
+        MoveDns: "new" | "old" | "elsewhere" | "unknown";
+        /** @description Domaine d'un environnement en cours de deplacement. */
+        MoveDomain: {
+            dns?: components["schemas"]["MoveDns"] | null;
+            /**
+             * @description Domaine genere : il garde l'IP de l'ancien serveur et sera recree
+             *     avec celle du nouveau a la fin du deplacement (pas de resolution).
+             */
+            generated: boolean;
+            host: string;
+        };
+        /**
          * @description Corps de `POST /api/projects/{id}/environments/{env}/move`
          *     (confirmation renforcee).
          */
@@ -3620,6 +3653,12 @@ export interface components {
              *     autre que le serveur actuel.
              */
             server_id: string;
+        };
+        /** @description Reponse de `GET /api/projects/{id}/environments/{env}/move`. */
+        MoveStatus: {
+            deployment?: components["schemas"]["MoveDeployment"] | null;
+            /** @description Domaines de l'environnement, generes d'abord puis par nom d'hote. */
+            domains: components["schemas"]["MoveDomain"][];
         };
         /** @description Deplacement en cours d'un environnement. */
         MoveView: {
@@ -8906,6 +8945,59 @@ export interface operations {
             };
             /** @description `invalid_branch` (ou projet image, sans branche) */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    environment_move_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant du projet */
+                id: string;
+                /** @description Nom de l'environnement */
+                env: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Etat du deplacement */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MoveStatus"];
+                };
+            };
+            /** @description Pas de session */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Role insuffisant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Projet ou environnement introuvable */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `not_moving` */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

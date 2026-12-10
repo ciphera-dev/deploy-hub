@@ -6,7 +6,7 @@ import { OVERVIEW } from "./fixtures/dashboard";
 import { DEPLOYMENTS, queuedDeployment } from "./fixtures/deployments";
 import { liveMetrics, LOCAL_ID, serverMetrics } from "./fixtures/monitoring";
 import { WEB_DOMAINS } from "./fixtures/domains";
-import { environmentServer, moveStatus, STAGING_DOMAINS, WEB_ENVIRONMENTS, webProjectWithEnvironments } from "./fixtures/environments";
+import { environmentServer, moveStatus, movingEnvironments, STAGING_DOMAINS, WEB_ENVIRONMENTS, webProjectWithEnvironments } from "./fixtures/environments";
 import { createdHook, DEPLOY_HOOKS, gitSettings } from "./fixtures/git";
 import { COMPOSE_FILES, composeServices, GITHUB_BRANCHES, GITHUB_REPOS, githubScenario, REFERENCE_ANALYSIS } from "./fixtures/github";
 import { emptyOverview, WEB_OVERVIEW, WEB_SERVICES } from "./fixtures/overview";
@@ -76,12 +76,13 @@ function startDemoOp(id: string, kind: ServerOperation["kind"], version?: string
 
 // Environnements de la demonstration : ceux de `ciphera-web` (production, staging, qa), la
 // production seule pour les autres projets ; « Nouvel environnement » en ajoute pour la session.
+// Scenario `ciphera.msw.environments` = `moving` : staging de ciphera-web en cours de deplacement.
 type EnvironmentView = (typeof WEB_ENVIRONMENTS)[number];
 const demoEnvironments = new Map<string, EnvironmentView[]>();
 function environmentsOf(projectId: string): EnvironmentView[] {
   if (!demoEnvironments.has(projectId)) {
     const found = PROJECT_SUMMARIES.find((p) => p.id === projectId);
-    demoEnvironments.set(projectId, projectId === PROJECT_SUMMARIES[0]!.id ? WEB_ENVIRONMENTS.map((e) => ({ ...e })) : [{ ...WEB_ENVIRONMENTS[0]!, id: projectId.replace(/.$/, "e"), status: found?.status ?? "none", domains: 1, last_deployment_at: null }]);
+    demoEnvironments.set(projectId, projectId === PROJECT_SUMMARIES[0]!.id ? (mswScenario("ciphera.msw.environments") === "moving" ? movingEnvironments(false) : WEB_ENVIRONMENTS).map((e) => ({ ...e })) : [{ ...WEB_ENVIRONMENTS[0]!, id: projectId.replace(/.$/, "e"), status: found?.status ?? "none", domains: 1, last_deployment_at: null }]);
   }
   return demoEnvironments.get(projectId)!;
 }

@@ -2664,7 +2664,10 @@ async fn move_status_is_readable_by_a_viewer_and_bounded() {
     use control_plane::http::environments::{MOVE_DNS_DEADLINE, MOVE_DNS_LIMIT};
     let mut p = placement_setup().await;
     let dns = std::sync::Arc::new(MoveDns::default());
-    dns.hanging.lock().unwrap().push("a-lent.example.com".into());
+    dns.hanging
+        .lock()
+        .unwrap()
+        .push("a-lent.example.com".into());
     add_domain(&p.state, p.staging, "a-lent.example.com").await;
     for i in 0..MOVE_DNS_LIMIT + 4 {
         let host = format!("d{i:03}.example.com");
@@ -2699,7 +2702,11 @@ async fn move_status_is_readable_by_a_viewer_and_bounded() {
     let new = custom.iter().filter(|d| d["dns"] == "new").count();
     assert_eq!(new, MOVE_DNS_LIMIT - 1);
     // Au-dela du plafond : non resolus, inconnus.
-    assert!(custom[MOVE_DNS_LIMIT..].iter().all(|d| d["dns"] == "unknown"));
+    assert!(
+        custom[MOVE_DNS_LIMIT..]
+            .iter()
+            .all(|d| d["dns"] == "unknown")
+    );
 
     // Controle d'acces objet : environnement d'un autre projet introuvable.
     let other = image_project(&p.state, &p.admin, "autre", p.a).await;

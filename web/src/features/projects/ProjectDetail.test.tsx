@@ -105,19 +105,20 @@ it("R63 : un projet en ligne redéployé puis en échec affiche l'indice sans re
   }
 });
 
-it("onglets : Aperçu, Services, Déploiements, Logs, Variables, Domaines et Git sont des liens", async () => {
+it("onglets : Aperçu, Services, Déploiements, Logs, Variables, Domaines, Git et Environnements sont des liens", async () => {
   mount(`/projects/${FAILED.id}`);
   await screen.findByRole("heading", { name: "billing-api" }, { timeout: 5000 });
   const nav = screen.getByRole("navigation", { name: "Onglets du projet" });
   const overview = within(nav).getByRole("link", { name: "Aperçu" });
   expect(overview).toHaveAttribute("aria-current", "page");
-  expect(within(nav).getAllByRole("link")).toHaveLength(7);
+  expect(within(nav).getAllByRole("link")).toHaveLength(8);
   expect(within(nav).getByRole("link", { name: "Services, 1" })).toHaveAttribute("href", `/projects/${FAILED.id}/services`);
   expect(within(nav).getByRole("link", { name: "Déploiements" })).toHaveAttribute("href", `/projects/${FAILED.id}/deployments`);
   expect(within(nav).getByRole("link", { name: "Logs" })).toHaveAttribute("href", `/projects/${FAILED.id}/logs`);
   expect(within(nav).getByRole("link", { name: "Variables" })).toHaveAttribute("href", `/projects/${FAILED.id}/variables`);
   expect(within(nav).getByRole("link", { name: "Domaines" })).toHaveAttribute("href", `/projects/${FAILED.id}/domains`);
   expect(within(nav).getByRole("link", { name: "Git" })).toHaveAttribute("href", `/projects/${FAILED.id}/git`);
+  expect(within(nav).getByRole("link", { name: "Environnements" })).toHaveAttribute("href", `/projects/${FAILED.id}/environments`);
   expect(nav.querySelector("[aria-disabled]")).toBeNull();
 });
 

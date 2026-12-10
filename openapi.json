@@ -4152,6 +4152,62 @@
       }
     },
     "/api/projects/{id}/environments/{env}/move": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Etat d'un deplacement en cours (viewer et plus) : dernier deploiement\nsur le nouveau serveur et, pour chaque domaine, ou vise son DNS (ancien\nou nouveau serveur), resolu au moment de la requete.",
+        "operationId": "environment_move_status",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "env",
+            "in": "path",
+            "description": "Nom de l'environnement",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Etat du deplacement",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MoveStatus"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Pas de session"
+          },
+          "403": {
+            "description": "Role insuffisant"
+          },
+          "404": {
+            "description": "Projet ou environnement introuvable"
+          },
+          "409": {
+            "description": "`not_moving`"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
       "post": {
         "tags": [
           "projects"
@@ -11189,6 +11245,66 @@
           }
         }
       },
+      "MoveDeployment": {
+        "type": "object",
+        "description": "Dernier deploiement fait sur le nouveau serveur depuis le debut du\ndeplacement.",
+        "required": [
+          "id",
+          "number",
+          "status"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "number": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Numero lisible (`#42`)."
+          },
+          "status": {
+            "$ref": "#/components/schemas/DeploymentStatus"
+          }
+        }
+      },
+      "MoveDns": {
+        "type": "string",
+        "description": "Ou vise le DNS d'un domaine pendant un deplacement.",
+        "enum": [
+          "new",
+          "old",
+          "elsewhere",
+          "unknown"
+        ]
+      },
+      "MoveDomain": {
+        "type": "object",
+        "description": "Domaine d'un environnement en cours de deplacement.",
+        "required": [
+          "host",
+          "generated"
+        ],
+        "properties": {
+          "dns": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MoveDns",
+                "description": "Cible du DNS au moment de la requete ; absente pour un domaine\ngenere."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "generated": {
+            "type": "boolean",
+            "description": "Domaine genere : il garde l'IP de l'ancien serveur et sera recree\navec celle du nouveau a la fin du deplacement (pas de resolution)."
+          },
+          "host": {
+            "type": "string"
+          }
+        }
+      },
       "MoveEnvironmentBody": {
         "type": "object",
         "description": "Corps de `POST /api/projects/{id}/environments/{env}/move`\n(confirmation renforcee).",
@@ -11218,6 +11334,33 @@
           }
         },
         "additionalProperties": false
+      },
+      "MoveStatus": {
+        "type": "object",
+        "description": "Reponse de `GET /api/projects/{id}/environments/{env}/move`.",
+        "required": [
+          "domains"
+        ],
+        "properties": {
+          "deployment": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MoveDeployment",
+                "description": "Absent si aucun deploiement n'a encore ete enregistre sur le\nnouveau serveur depuis le debut du deplacement."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "domains": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MoveDomain"
+            },
+            "description": "Domaines de l'environnement, generes d'abord puis par nom d'hote."
+          }
+        }
       },
       "MoveView": {
         "type": "object",

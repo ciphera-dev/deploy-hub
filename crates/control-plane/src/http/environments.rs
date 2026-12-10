@@ -2,7 +2,8 @@
 //! `GET|POST /api/projects/{id}/environments`,
 //! `PATCH|DELETE /api/projects/{id}/environments/{env}` (`{env}` : nom),
 //! `POST|DELETE /api/projects/{id}/environments/{env}/move`,
-//! `POST /api/projects/{id}/environments/{env}/move/finish`.
+//! `POST /api/projects/{id}/environments/{env}/move/finish`,
+//! `GET /api/projects/{id}/environments/{env}/move` (etat d'un deplacement).
 //!
 //! - Lecture : `Projects` lecture (viewer et plus). Tous les environnements
 //!   du projet sont rendus, meme sans serveur (base sans serveur local) :
@@ -39,9 +40,11 @@
 //! le projet du chemin (`environments::by_name`), une source de copie de
 //! meme ; l'instance n'a qu'une organisation.
 
+use api_types::deployments::DeploymentStatus;
 use api_types::environments::{
-    CancelMoveBody, EnvironmentCreated, EnvironmentServer, EnvironmentView, MoveEnvironmentBody,
-    MoveView, NewEnvironmentBody, RemoveEnvironmentBody, UpdateEnvironmentBody,
+    CancelMoveBody, EnvironmentCreated, EnvironmentServer, EnvironmentView, MoveDeployment,
+    MoveDns, MoveDomain, MoveEnvironmentBody, MoveStatus, MoveView, NewEnvironmentBody,
+    RemoveEnvironmentBody, UpdateEnvironmentBody,
 };
 use api_types::projects::ProjectStatus;
 use axum::extract::rejection::JsonRejection;
@@ -92,7 +95,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/projects/{id}/environments/{env}/move",
-            post(start_move).delete(cancel_move),
+            get(move_status).post(start_move).delete(cancel_move),
         )
         .route(
             "/api/projects/{id}/environments/{env}/move/finish",
@@ -818,4 +821,136 @@ async fn delete(
         .await
         .map_err(|e| gesture_error("suppression d'un environnement", e))?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+// --- Etat d'un deplacement (tache 12) ---------------------------------------
+
+#[derive(sqlx::FromRow)]
+struct MoveDeploymentRow {
+    id: Uuid,
+    number: i64,
+    status: String,
+}
+
+/// `GET /api/projects/{id}/environments/{env}/move` : dernier deploiement
+/// fait pour le nouveau serveur depuis le debut du deplacement, et cible DNS
+/// de chaque domaine (resolue maintenant, hors transaction, au plus
+/// [`MOVE_DNS_LIMIT`] noms en parallele et [`MOVE_DNS_DEADLINE`] en tout).
+/// Les journaux ne nomment ni domaine ni adresse.
+async fn move_status(
+    State(state): State<AppState>,
+    _auth: Require<res::Projects, lvl::Read>,
+    Path((id, name)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let project = parse_project(&id)?;
+    let environment = target(&state, project, &name).await?;
+    let (deployment, domains, new_ips, old_ips) = {
+        let mut conn = state
+            .db
+            .acquire()
+            .await
+            .map_err(|e| internal("connexion a la base", e))?;
+        let moving: Option<bool> =
+            sqlx::query_scalar("SELECT moving_from IS NOT NULL FROM environments WHERE id = $1")
+                .bind(environment)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(|e| internal("lecture de l'environnement", e))?;
+        match moving {
+            None => return Err(environment_not_found()),
+            Some(false) => return Err(gesture_error("etat d'un deplacement", EnvError::NotMoving)),
+            Some(true) => {}
+        }
+        // Un deploiement du deplacement n'a pas encore de serveur tant qu'il
+        // est en file : seuls ceux du nouveau serveur, ou sans serveur, comptent.
+        let deployment: Option<MoveDeploymentRow> = sqlx::query_as(
+            "SELECT d.id, d.number, d.status FROM deployments d \
+             JOIN environments e ON e.id = d.environment_id \
+             WHERE e.id = $1 AND d.created_at >= e.move_started_at \
+               AND (d.server_id IS NULL OR d.server_id = e.server_id) \
+             ORDER BY d.created_at DESC, d.number DESC LIMIT 1",
+        )
+        .bind(environment)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| internal("deploiement du deplacement", e))?;
+        let domains: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT host, generated FROM domains WHERE environment_id = $1 \
+             ORDER BY generated DESC, host",
+        )
+        .bind(environment)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| internal("domaines du deplacement", e))?;
+        let new_ips = domains::target_ips(&mut conn, &state.cfg, Some(environment))
+            .await
+            .map_err(|e| internal("serveur de l'environnement", e))?;
+        let old_ips = domains::moving_from_ips(&mut conn, environment)
+            .await
+            .map_err(|e| internal("ancien serveur", e))?
+            .unwrap_or((None, None));
+        (deployment, domains, new_ips, old_ips)
+    };
+
+    // Resolutions hors de toute connexion a la base, en parallele, bornees.
+    let resolved = resolve_bounded(&state, &domains).await;
+    let domains = domains
+        .into_iter()
+        .zip(resolved)
+        .map(|((host, generated), found)| MoveDomain {
+            dns: (!generated).then(|| match found {
+                Some(Ok(ips)) => domains::move_dns(new_ips, old_ips, &ips),
+                // Panne du resolveur, delai depasse ou nom au-dela du plafond.
+                _ => MoveDns::Unknown,
+            }),
+            host,
+            generated,
+        })
+        .collect();
+    let deployment = deployment.map(|d| MoveDeployment {
+        id: d.id.to_string(),
+        number: d.number,
+        status: DeploymentStatus::ALL
+            .into_iter()
+            .find(|s| s.as_str() == d.status)
+            .unwrap_or(DeploymentStatus::Failed),
+    });
+    Ok(Json(MoveStatus {
+        deployment,
+        domains,
+    })
+    .into_response())
+}
+
+/// Resout les domaines personnalises (au plus [`MOVE_DNS_LIMIT`]), en
+/// parallele, en [`MOVE_DNS_DEADLINE`] au total. `None` : non resolu (genere,
+/// au-dela du plafond, ou pas de reponse a temps).
+async fn resolve_bounded(
+    state: &AppState,
+    domains: &[(String, bool)],
+) -> Vec<Option<std::io::Result<Vec<std::net::IpAddr>>>> {
+    let mut out: Vec<Option<std::io::Result<Vec<std::net::IpAddr>>>> =
+        domains.iter().map(|_| None).collect();
+    let mut set = tokio::task::JoinSet::new();
+    for (i, (host, _)) in domains
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, generated))| !generated)
+        .take(MOVE_DNS_LIMIT)
+    {
+        let dns = state.dns.clone();
+        let host = host.clone();
+        set.spawn(async move { (i, dns.resolve(&host).await) });
+    }
+    let _ = tokio::time::timeout(MOVE_DNS_DEADLINE, async {
+        while let Some(joined) = set.join_next().await {
+            if let Ok((i, found)) = joined {
+                out[i] = Some(found);
+            }
+        }
+    })
+    .await;
+    // Noms restes sans reponse : abandonnes (taches annulees a la sortie).
+    set.abort_all();
+    out
 }

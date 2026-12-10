@@ -27,6 +27,7 @@ pub mod panel;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use api_types::domains::{CertStatus, DnsStatus, Domain, NewDomain, ProjectDomains, UpdateDomain};
+use api_types::environments::MoveDns;
 use proto::{ControlToAgent, Route, TlsMode};
 use shared::config::Config;
 use shared::ids::ServiceId;
@@ -1353,6 +1354,31 @@ pub fn move_pending(
         && found.iter().any(is_old)
 }
 
+/// Cible du DNS d'un domaine pendant un deplacement (bandeau du panneau) :
+/// `New` si chaque adresse est une IP du nouveau serveur (`target`), `Old`
+/// si la bascule n'est pas finie ([`move_pending`] : au moins une adresse de
+/// l'ancien, aucune etrangere), `Elsewhere` sinon (aucune adresse, ou une
+/// adresse ni a l'un ni a l'autre), `Unknown` si l'IP du nouveau serveur
+/// est inconnue.
+pub fn move_dns(
+    target: (Option<IpAddr>, Option<IpAddr>),
+    old: (Option<IpAddr>, Option<IpAddr>),
+    found: &[IpAddr],
+) -> MoveDns {
+    if target == (None, None) {
+        return MoveDns::Unknown;
+    }
+    let news = [target.0, target.1];
+    if !found.is_empty() && found.iter().all(|ip| news.contains(&Some(*ip))) {
+        return MoveDns::New;
+    }
+    if move_pending(target, old, found) {
+        MoveDns::Old
+    } else {
+        MoveDns::Elsewhere
+    }
+}
+
 /// Serveur local (sinon le plus ancien serveur ni revoque ni en drainage) :
 /// celui du panneau. Le serveur local ne se draine pas
 /// (`agents::servers::update`) : il reste toujours celui-ci.
@@ -1368,6 +1394,35 @@ pub async fn local_server(conn: &mut PgConnection) -> sqlx::Result<Option<Uuid>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn move_dns_tells_where_each_domain_points() {
+        let ip = |s: &str| -> IpAddr { s.parse().unwrap() };
+        let new = (Some(ip("203.0.113.20")), Some(ip("2001:db8::20")));
+        let old = (Some(ip("198.51.100.9")), None);
+        assert_eq!(move_dns(new, old, &[ip("203.0.113.20")]), MoveDns::New);
+        assert_eq!(
+            move_dns(new, old, &[ip("203.0.113.20"), ip("2001:db8::20")]),
+            MoveDns::New
+        );
+        assert_eq!(move_dns(new, old, &[ip("198.51.100.9")]), MoveDns::Old);
+        // Bascule en cours : encore (en partie) sur l'ancien.
+        assert_eq!(
+            move_dns(new, old, &[ip("198.51.100.9"), ip("203.0.113.20")]),
+            MoveDns::Old
+        );
+        // Une adresse etrangere, ou aucune : ni l'un ni l'autre.
+        assert_eq!(
+            move_dns(new, old, &[ip("198.51.100.9"), ip("192.0.2.1")]),
+            MoveDns::Elsewhere
+        );
+        assert_eq!(move_dns(new, old, &[]), MoveDns::Elsewhere);
+        // IP du nouveau serveur inconnue : rien a comparer.
+        assert_eq!(
+            move_dns((None, None), old, &[ip("198.51.100.9")]),
+            MoveDns::Unknown
+        );
+    }
 
     #[test]
     fn hosts_are_normalized_fqdns() {
