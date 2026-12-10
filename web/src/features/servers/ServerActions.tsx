@@ -8,7 +8,7 @@ import { useStepUp } from "@/features/settings/StepUpModal";
 
 import { ApiError } from "@/lib/api/errors";
 
-import { fetchServerEnvironments, fetchServerOp, hostedEnvironmentsMessage, isRunning, revokeServer, serverEnvironmentsQueryKey, serverOpsQueryKey, serverQueryKey, SERVERS_QUERY_KEY, setDraining, startServerOp, type Failure, type Server, type ServerOperation, type ServerOpKind, type StepUp } from "./api";
+import { fetchServerEnvironments, fetchServerOp, hostedEnvironmentsMessage, isRunning, revokeServer, serverEnvironmentsQueryKey, serverOpsQueryKey, serverQueryKey, SERVERS_QUERY_KEY, setDraining, startServerOp, type Failure, type Server, type ServerOperation, type ServerOpKind, type ServerRights, type StepUp } from "./api";
 import { OP_KIND_LABEL, opOutcome, REPORTED, validVersion } from "./format";
 
 // Actions de ServerManage.jsx (bouton « Redémarrer » et son menu, lien
@@ -22,8 +22,6 @@ import { OP_KIND_LABEL, opOutcome, REPORTED, validVersion } from "./format";
 // root ne vit que dans l'état de sa fenêtre et disparaît à sa fermeture ; tant
 // que le panneau le garde (10 minutes, demandeur seulement), il se relit depuis
 // l'historique tant qu'il n'a pas été affiché.
-
-export type Role = "owner" | "admin" | "other";
 
 /**
  * Confirmation par mot de passe (et code du second facteur) d'une action sensible. Le champ du mot
@@ -126,14 +124,14 @@ function ActionButton({ icon, label, hint, disabled, danger, onClick }: { icon: 
 
 export function ServerActions({
   server: s,
-  role,
+  rights,
   ops,
   onStarted,
   onRootPassword,
   announce,
 }: {
   server: Server;
-  role: Role;
+  rights: ServerRights;
   ops: ServerOperation[] | undefined;
   onStarted: (opId: string) => void;
   /** Réinitialisation acceptée : la page ouvre la fenêtre du mot de passe root. */
@@ -146,7 +144,6 @@ export function ServerActions({
   const [version, setVersion] = useState("");
   const [draining, setDrainingBusy] = useState(false);
   const running = ops?.find(isRunning);
-  const admin = role === "owner" || role === "admin";
 
   const refresh = () => {
     void client.invalidateQueries({ queryKey: serverOpsQueryKey(s.id) });
@@ -156,7 +153,7 @@ export function ServerActions({
   let note: ReactNode = null;
   if (s.kind === "local") note = "Le serveur local fait tourner le panneau : redémarrage, mises à jour, mot de passe root, drainage et révocation ne se font pas depuis le panneau pour lui.";
   else if (s.status === "revoked") note = "Ce serveur est révoqué : aucune action n'est possible.";
-  else if (!admin) note = "Votre rôle permet de consulter ce serveur, pas d'agir dessus.";
+  else if (!rights.administer) note = "Votre rôle permet de consulter ce serveur, pas d'agir dessus.";
 
   const close = () => {
     setDialog(null);
@@ -214,7 +211,7 @@ export function ServerActions({
             disabled={draining}
             onClick={() => void toggleDrain()}
           />
-          {role === "owner" && (
+          {rights.owner && (
             <>
               <ActionButton icon="KeyRound" label={OP_TEXT.reset_root_password.label} hint={OP_TEXT.reset_root_password.hint} disabled={rootBlocked} onClick={() => setDialog({ kind: "reset_root_password" })} />
               <ActionButton icon="Ban" label="Révoquer le serveur" hint="Coupe définitivement son lien avec le panneau." danger onClick={() => setDialog({ kind: "revoke" })} />

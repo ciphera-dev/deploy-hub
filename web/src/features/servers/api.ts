@@ -235,12 +235,20 @@ export function setDraining(id: string, draining: boolean): Promise<Result<Serve
 export const IP_NOT_PUBLIC =
   "Cette adresse n'est pas une adresse publique. Une IP publique est l'adresse que vos enregistrements DNS visent : une adresse privée (10.x, 172.16–31.x, 192.168.x), partagée par l'opérateur (CGNAT, 100.64.x), de boucle locale ou de lien local n'est pas joignable depuis Internet.";
 /**
- * Droit « Servers » au niveau administrateur, tel que l'accorde la matrice de l'API
- * (`crates/control-plane/src/authz/matrix.rs`, colonne srv : propriétaire, administrateur, ops).
+ * Droits du compte sur les serveurs, recopiés de l'API (seule fonction de droits du panneau pour
+ * les serveurs ; jamais plus large que l'API) :
+ * - `administer` : droit « Servers » administrateur (`crates/control-plane/src/authz/matrix.rs`,
+ *   colonne srv : propriétaire, administrateur, ops) : drainage et IP publiques (`PATCH
+ *   /api/servers/{id}`), redémarrage, mises à jour et renouvellement du certificat (`POST
+ *   /api/servers/{id}/ops`), ajout et suppression des clés SSH de l'instance (`/api/ssh-keys`) ;
+ * - `owner` : propriétaire seulement (`owner_only` ou contrôle du rôle dans la route) : ajout d'un
+ *   serveur (jetons de jonction), révocation, mot de passe root, dépôt des clés SSH sur un serveur.
  * Affichage seulement : le serveur refait le contrôle et fait foi.
  */
-export function canAdministerServers(role: string | null | undefined): boolean {
-  return role === "owner" || role === "admin" || role === "ops";
+export type ServerRights = { administer: boolean; owner: boolean };
+
+export function serverRights(role: string | null | undefined): ServerRights {
+  return { administer: role === "owner" || role === "admin" || role === "ops", owner: role === "owner" };
 }
 
 export const LOCAL_SERVER_IPS = "Le serveur local prend ses IP publiques dans la configuration du panneau : elles ne se changent pas ici.";

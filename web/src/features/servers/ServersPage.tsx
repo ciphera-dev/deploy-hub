@@ -6,8 +6,7 @@ import { Button, Icon, Tabs } from "@/design-system";
 import { fetchMe, ME_QUERY_KEY, MFA_PENDING } from "@/features/auth/api";
 
 import { AddServerModal } from "./AddServerModal";
-import { useServers, useSshKeys } from "./api";
-import type { Role } from "./ServerActions";
+import { serverRights, useServers, useSshKeys, type ServerRights } from "./api";
 import { ServerRow } from "./ServerRow";
 import { SshKeysTab } from "./SshKeysTab";
 import "./servers.css";
@@ -18,11 +17,10 @@ import "./servers.css";
 // serveur). Onglet « Clés SSH » : clés de l'instance (SshKeysTab), choisi par
 // `?tab=keys`.
 
-/** Rôle du compte chargé par le shell, sans nouvelle requête. */
-function useRole(): Role {
+/** Droits du compte chargé par le shell, sans nouvelle requête. */
+function useRights(): ServerRights {
   const me = useQuery({ queryKey: ME_QUERY_KEY, queryFn: fetchMe, retryOnMount: false, refetchOnMount: false });
-  const role = me.data && me.data !== MFA_PENDING ? me.data.role : undefined;
-  return role === "owner" || role === "admin" ? role : "other";
+  return serverRights(me.data && me.data !== MFA_PENDING ? me.data.role : undefined);
 }
 
 /** Nombre de clés : lu à l'ouverture de l'onglet (aucune requête avant), gardé ensuite. */
@@ -32,8 +30,7 @@ function useKeysCount(open: boolean): number | undefined {
 
 export function ServersPage() {
   const query = useServers();
-  const role = useRole();
-  const owner = role === "owner";
+  const rights = useRights();
   const { tab } = useSearch({ from: "/_app/servers/" });
   const navigate = useNavigate({ from: "/servers/" });
   const [adding, setAdding] = useState(false);
@@ -53,7 +50,7 @@ export function ServersPage() {
           onChange={(v) => void navigate({ search: v === "keys" ? { tab: "keys" } : {} })}
           label="Sections des serveurs"
         />
-        {owner && !keysTab && (
+        {rights.owner && !keysTab && (
           <Button variant="inverse" icon="Plus" onClick={() => setAdding(true)}>
             Ajouter un serveur
           </Button>
@@ -61,7 +58,7 @@ export function ServersPage() {
       </div>
 
       {keysTab ? (
-        <SshKeysTab role={role} />
+        <SshKeysTab rights={rights} />
       ) : !list ? (
         query.isError ? (
           <div role="alert" className="srv-card srv-empty">

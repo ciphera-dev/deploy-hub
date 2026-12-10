@@ -4,15 +4,16 @@ import { useState, type ReactNode } from "react";
 
 import { Badge, Button, Icon, IconButton } from "@/design-system";
 
-import { assignSshKeys, deleteSshKey, isRunning, serverOpsQueryKey, serverQueryKey, SERVERS_QUERY_KEY, SSH_KEYS_QUERY_KEY, useServers, useSshKeys, type Server, type ServerOperation, type SshKey } from "./api";
+import { assignSshKeys, deleteSshKey, isRunning, serverOpsQueryKey, serverQueryKey, SERVERS_QUERY_KEY, SSH_KEYS_QUERY_KEY, useServers, useSshKeys, type Server, type ServerOperation, type ServerRights, type SshKey } from "./api";
 import { KeyModal } from "./KeyModal";
-import { StepUpDialog, type Role } from "./ServerActions";
+import { StepUpDialog } from "./ServerActions";
 import { dateTime, depositLabel, desyncedStatus, REPORTED } from "./format";
 
 // Clés SSH (ServerManage.jsx#SshView) branchées sur /api/ssh-keys et
 // PUT /api/servers/{id}/ssh-keys. Deux vues :
 // - SshKeysTab (onglet de la page Serveurs) : les clés de l'instance, ajout
-//   (admin) et suppression (admin + mot de passe) ; après une suppression, les
+//   (droit « Servers » administrateur : propriétaire, administrateur, ops) et
+//   suppression (même droit + mot de passe) ; après une suppression, les
 //   serveurs qui portaient la clé sont listés : elle reste dans leur
 //   authorized_keys tant que la liste n'y est pas redéposée ;
 // - ServerSshKeys (page d'un serveur) : statut du dernier dépôt, indicateur
@@ -36,11 +37,11 @@ function KeyIdentity({ k }: { k: SshKey }) {
   );
 }
 
-export function SshKeysTab({ role }: { role: Role }) {
+export function SshKeysTab({ rights }: { rights: ServerRights }) {
   const keys = useSshKeys();
   const servers = useServers();
   const client = useQueryClient();
-  const admin = role === "owner" || role === "admin";
+  const admin = rights.administer;
   const [adding, setAdding] = useState(false);
   const [removing, setRemoving] = useState<SshKey | null>(null);
   const [resync, setResync] = useState<{ name: string; ids: string[] } | null>(null);
@@ -152,12 +153,12 @@ export function SshKeysTab({ role }: { role: Role }) {
 }
 
 /** Clés du serveur : dernier dépôt, désynchronisation, choix et dépôt (propriétaire). */
-export function ServerSshKeys({ server: s, role, ops, onStarted }: { server: Server; role: Role; ops: ServerOperation[] | undefined; onStarted: (opId: string) => void }) {
+export function ServerSshKeys({ server: s, rights, ops, onStarted }: { server: Server; rights: ServerRights; ops: ServerOperation[] | undefined; onStarted: (opId: string) => void }) {
   const keys = useSshKeys();
   const client = useQueryClient();
   const [picked, setPicked] = useState<Set<string> | null>(null);
   const [confirming, setConfirming] = useState(false);
-  const owner = role === "owner";
+  const owner = rights.owner;
   const list = keys.data ?? [];
   const current = new Set(list.filter((k) => k.server_ids.includes(s.id)).map((k) => k.id));
   const selected = picked ?? current;

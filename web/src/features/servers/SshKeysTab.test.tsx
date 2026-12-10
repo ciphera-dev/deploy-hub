@@ -232,6 +232,31 @@ it("admin : clés du serveur en lecture seule", async () => {
   expect(keys).toHaveTextContent(/Seul le propriétaire/);
 });
 
+it("ops : ajoute et supprime les clés de l'instance (Servers administrateur), ne les dépose pas", async () => {
+  me = { ...owner, role: "ops" };
+  mount("/servers?tab=keys");
+  expect(await screen.findByRole("button", { name: "Ajouter une clé" })).toBeInTheDocument();
+  expect(await screen.findByRole("button", { name: `Supprimer la clé ${SSH_KEYS[0]!.name}` })).toBeInTheDocument();
+  // Pas d'ajout de serveur (propriétaire seulement).
+  expect(screen.queryByRole("button", { name: "Ajouter un serveur" })).toBeNull();
+});
+
+it("ops : clés du serveur en lecture seule (dépôt réservé au propriétaire)", async () => {
+  me = { ...owner, role: "ops" };
+  mount(`/servers/${NODE_ID}`);
+  const keys = await screen.findByRole("region", { name: "Clés SSH du serveur" });
+  expect(await within(keys).findByRole("checkbox", { name: "Portable de Lina" })).toBeDisabled();
+  expect(keys).toHaveTextContent(/Seul le propriétaire/);
+});
+
+it.each(["developer", "viewer"])("%s : clés de l'instance en lecture seule", async (role) => {
+  me = { ...owner, role };
+  mount("/servers?tab=keys");
+  expect(await screen.findByText(SSH_KEYS[0]!.name)).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Ajouter une clé" })).toBeNull();
+  expect(screen.queryByRole("button", { name: `Supprimer la clé ${SSH_KEYS[0]!.name}` })).toBeNull();
+});
+
 it("la liste signale les serveurs désynchronisés", async () => {
   mount();
   expect(await within(await screen.findByTestId(`server-${DRAINING_ID}`)).findByText(/clés SSH désynchronisées/)).toBeInTheDocument();

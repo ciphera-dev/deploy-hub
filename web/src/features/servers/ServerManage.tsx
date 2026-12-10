@@ -12,9 +12,9 @@ import { diskPercent, formatBytes, formatPercent, pointLabel, SERIES_COLOR } fro
 import { MultiChart } from "@/features/monitoring/MultiChart";
 import { ApiError } from "@/lib/api/errors";
 
-import { canAdministerServers, isRunning, LOCAL_SERVER_IPS, serverQueryKey, SERVERS_QUERY_KEY, setPublicIps, useServer, useServerEnvironments, useServerOps, type Server, type ServerOperation, type ServerStatus } from "./api";
+import { isRunning, serverRights, LOCAL_SERVER_IPS, serverQueryKey, SERVERS_QUERY_KEY, setPublicIps, useServer, useServerEnvironments, useServerOps, type Server, type ServerOperation, type ServerRights, type ServerStatus } from "./api";
 import { dateTime, displayAddress, NONE, OP_KIND_LABEL, opOutcome, REPORTED, STATUS_LABEL } from "./format";
-import { ROOT_PASSWORD_WINDOW_MS, RootPasswordModal, ServerActions, type Role } from "./ServerActions";
+import { ROOT_PASSWORD_WINDOW_MS, RootPasswordModal, ServerActions } from "./ServerActions";
 import { ServerSshKeys } from "./SshKeysTab";
 import "./servers.css";
 
@@ -37,12 +37,11 @@ const STATUS_ICON: Record<ServerStatus, [IconName, string]> = {
   revoked: ["Ban", "var(--text-muted)"],
 };
 
-/** Rôle (affichage seulement) et identifiant du compte connecté. */
-function useAccount(): { role: Role; id: string | null; serversAdmin: boolean } {
+/** Droits (affichage seulement) et identifiant du compte connecté. */
+function useAccount(): { rights: ServerRights; id: string | null } {
   const me = useQuery({ queryKey: ME_QUERY_KEY, queryFn: fetchMe, retryOnMount: false, refetchOnMount: false });
   const account = me.data && me.data !== MFA_PENDING ? me.data : null;
-  const role = account?.role;
-  return { role: role === "owner" || role === "admin" ? role : "other", id: account?.id ?? null, serversAdmin: canAdministerServers(role) };
+  return { rights: serverRights(account?.role), id: account?.id ?? null };
 }
 
 /**
@@ -262,7 +261,7 @@ export function ServerManage({ serverId }: { serverId: string }) {
   const query = useServer(serverId);
   const ops = useServerOps(serverId);
   const account = useAccount();
-  const role = account.role;
+  const rights = account.rights;
   const [watched, setWatched] = useState<string | null>(null);
   const [message, setMessage] = useState("");
   // Fenêtre du mot de passe root (après la demande ou depuis l'historique) et actions déjà lues.
@@ -345,7 +344,7 @@ export function ServerManage({ serverId }: { serverId: string }) {
       </p>
 
       <div className="srv-grid">
-        <ServerActions server={s} role={role} ops={ops.data} onStarted={started} onRootPassword={(opId) => setRootView({ opId })} announce={setMessage} />
+        <ServerActions server={s} rights={rights} ops={ops.data} onStarted={started} onRootPassword={(opId) => setRootView({ opId })} announce={setMessage} />
         <Metrics server={s} />
       </div>
 
@@ -380,12 +379,12 @@ export function ServerManage({ serverId }: { serverId: string }) {
           </dl>
           <p className="srv-sub">Les valeurs « déclaré par l'agent » viennent de l'agent du serveur : le panneau ne les vérifie pas.</p>
         </section>
-        <ServerSshKeys server={s} role={role} ops={ops.data} onStarted={started} />
+        <ServerSshKeys server={s} rights={rights} ops={ops.data} onStarted={started} />
       </div>
 
       <div className="srv-grid">
         <HostedEnvironments server={s} />
-        <PublicIps key={s.id} server={s} admin={account.serversAdmin} />
+        <PublicIps key={s.id} server={s} admin={rights.administer} />
       </div>
 
       <section aria-label="Historique des actions" className="srv-card srv-section">
@@ -400,7 +399,7 @@ export function ServerManage({ serverId }: { serverId: string }) {
               <OpItem
                 key={op.id}
                 op={op}
-                onShowPassword={role === "owner" && !seen.has(op.id) && rootPasswordReadable(op, account.id, now) ? () => setRootView({ opId: op.id, since: op.finished_at ? Date.parse(op.finished_at) : undefined }) : undefined}
+                onShowPassword={rights.owner && !seen.has(op.id) && rootPasswordReadable(op, account.id, now) ? () => setRootView({ opId: op.id, since: op.finished_at ? Date.parse(op.finished_at) : undefined }) : undefined}
               />
             ))}
           </ul>

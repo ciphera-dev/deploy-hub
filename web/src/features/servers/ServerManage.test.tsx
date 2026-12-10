@@ -245,6 +245,25 @@ it("révoquer est réservé au propriétaire", async () => {
   expect(within(panel).queryByRole("button", { name: /mot de passe root/ })).toBeNull();
 });
 
+it("ops : actions serveur et drainage comme l'API (Servers administrateur), sans révocation ni mot de passe root", async () => {
+  me = { ...owner, role: "ops" };
+  mount();
+  const panel = await actions();
+  expect(await within(panel).findByRole("button", { name: /^Redémarrer/ })).toBeInTheDocument();
+  expect(within(panel).getByRole("button", { name: /^Mettre en drainage/ })).toBeInTheDocument();
+  expect(within(panel).queryByText("Votre rôle permet de consulter ce serveur, pas d'agir dessus.")).toBeNull();
+  expect(within(panel).queryByRole("button", { name: /Révoquer/ })).toBeNull();
+  expect(within(panel).queryByRole("button", { name: /mot de passe root/ })).toBeNull();
+});
+
+it.each(["developer", "viewer"])("%s : consultation seule des actions serveur", async (role) => {
+  me = { ...owner, role };
+  mount();
+  const panel = await actions();
+  expect(await within(panel).findByText("Votre rôle permet de consulter ce serveur, pas d'agir dessus.")).toBeInTheDocument();
+  expect(within(panel).queryByRole("button", { name: /^Redémarrer/ })).toBeNull();
+});
+
 it("révoquer : bouton du propriétaire, confirmé par mot de passe", async () => {
   let revoked: unknown = null;
   server.use(
