@@ -197,6 +197,23 @@ it("explique le lien fermé", async () => {
   expect(within(dialog).queryByText(/curl/)).toBeNull();
 });
 
+it("clé de signature des ordres illisible (409 ops_signer_unavailable) : dit quoi faire, sans compter un échec du mot de passe", async () => {
+  createReply = () => HttpResponse.json({ error: { code: "ops_signer_unavailable", message: "La clé de signature des actions du panneau est indisponible (voir le journal du service) : aucune action n'est envoyée aux serveurs." } }, { status: 409 });
+  mount();
+  const dialog = await addServer();
+  const alert = await within(dialog).findByRole("alert");
+  expect(alert).toHaveTextContent("/etc/ciphera/tls/ops-sign.key");
+  expect(alert).toHaveTextContent("chmod 600");
+  expect(alert).toHaveTextContent("journalctl -u ciphera");
+  expect(alert).toHaveTextContent("redémarrez");
+  expect(alert).toHaveTextContent("docs/operations/serveurs.md");
+  expect(alert).toHaveTextContent("Clé de signature des ordres");
+  // Le mot de passe n'était pas en cause : plus de champ, aucune commande.
+  expect(within(dialog).queryByLabelText("Votre mot de passe")).toBeNull();
+  expect(within(dialog).queryByText(/curl/)).toBeNull();
+  expect(created).toHaveLength(1);
+});
+
 it.each([
   ["500", () => HttpResponse.json({ error: { code: "internal", message: "Erreur interne." } }, { status: 500 })],
   ["réseau", () => HttpResponse.error()],

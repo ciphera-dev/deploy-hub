@@ -31,12 +31,21 @@ const LINK_REFUSALS = new Set(["link_not_reachable", "public_ip_unknown", "publi
 
 export const OPERATIONS_DOC = "docs/operations/serveurs.md";
 
-type Step = { kind: "name" } | { kind: "confirm" } | { kind: "link"; message: string } | { kind: "command"; token: CreatedJoinToken } | { kind: "ready"; serverId?: string } | { kind: "expired" };
+/**
+ * 409 `ops_signer_unavailable` (vérifié avant le mot de passe) : la clé de signature des ordres du
+ * panneau est illisible. Rien à corriger dans la fenêtre : la marche à suivre est celle de
+ * `docs/operations/serveurs.md` § 7.
+ */
+export const OPS_SIGNER_STEPS =
+  "La clé de signature des ordres de ce panneau est illisible : un serveur ajouté maintenant ne pourrait recevoir aucune action. Sur le plan de contrôle, consultez le journal du service (journalctl -u ciphera), rendez le fichier /etc/ciphera/tls/ops-sign.key au compte ciphera en mode 600 (chown ciphera /etc/ciphera/tls/ops-sign.key && chmod 600 /etc/ciphera/tls/ops-sign.key), puis redémarrez le service.";
+
+type Step = { kind: "name" } | { kind: "confirm" } | { kind: "link"; message: string } | { kind: "signer" } | { kind: "command"; token: CreatedJoinToken } | { kind: "ready"; serverId?: string } | { kind: "expired" };
 
 const DESCRIPTION: Record<Step["kind"], string> = {
   name: "L'agent Ciphera s'installe sur la machine à ajouter et rejoint ce panneau par un lien chiffré (QUIC, mTLS).",
   confirm: "Confirmez votre identité pour créer la commande d'installation. Elle n'est affichée qu'une fois.",
   link: "Aucun serveur distant ne pourrait joindre ce panneau pour le moment.",
+  signer: "Le panneau ne peut pas signer les actions des serveurs : aucun serveur ne peut être ajouté pour le moment.",
   command: "Lancez cette commande en root sur la machine à ajouter, puis collez la chaîne de jonction quand elle est demandée. La chaîne contient un jeton à usage unique : ne la partagez pas. Le nom reste réservé jusqu'à l'expiration du jeton.",
   ready: "Le serveur a rejoint l'instance.",
   expired: "Le jeton n'a pas été utilisé à temps.",
@@ -120,6 +129,11 @@ export function AddServerModal({ onClose }: { onClose: () => void }) {
       setStep({ kind: "link", message: result.message });
       return null;
     }
+    // Refus d'avant le mot de passe : aucun essai consommé, rien à ressaisir.
+    if (result.code === "ops_signer_unavailable") {
+      setStep({ kind: "signer" });
+      return null;
+    }
     // Nom pris : retour à la première étape. Un 422 (code trop long, corps refusé) reste ici.
     if (result.code === "name_taken") {
       setNameError(result.message);
@@ -175,6 +189,24 @@ export function AddServerModal({ onClose }: { onClose: () => void }) {
       footer = (
         <Button data-autofocus onClick={onClose}>
           Annuler
+        </Button>
+      );
+      break;
+    case "signer":
+      body = (
+        <div role="alert" className="srv-alert">
+          <Icon name="KeyRound" size={16} color="var(--srv-warn)" />
+          <div className="srv-stack">
+            <span>{OPS_SIGNER_STEPS}</span>
+            <span>
+              Marche à suivre détaillée : <span className="srv-mono">{OPERATIONS_DOC}</span> (« Clé de signature des ordres »).
+            </span>
+          </div>
+        </div>
+      );
+      footer = (
+        <Button data-autofocus onClick={onClose}>
+          Fermer
         </Button>
       );
       break;
