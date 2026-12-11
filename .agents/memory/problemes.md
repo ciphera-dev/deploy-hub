@@ -429,4 +429,4 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - **Suivi mineur de P02 :** `updated_at` des variables copiées vient de `now()` côté base et non de l'horloge de l'application.
 
 ## 2026-12-10 — Suivis de v0.2 T2 P12, non bloquants
-- `GET /api/projects/{id}/environments/{env}/move` : aucune limite de débit, alors qu'un viewer peut l'appeler et qu'elle lance jusqu'à 20 résolutions DNS (6 s au plus) ; les résolutions abandonnées continuent dans `getaddrinfo`. Prévu en tâche 13 : cache par environnement ou plafond global.
+- `GET /api/projects/{id}/environments/{env}/move` : aucune limite de débit, alors qu'un viewer peut l'appeler et qu'elle lance jusqu'à 20 résolutions DNS (6 s au plus) ; les résolutions abandonnées continuent dans `getaddrinfo`. Prévu en tâche 13 : cache par environnement ou plafond global. **Résolu par P13a (2026-12-11) : cache de 10 s et plafond de 64 résolutions, permis rendu au retour réel.**
