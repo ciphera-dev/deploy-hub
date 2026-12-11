@@ -4,7 +4,7 @@
 - Périmètre : `19ceeb5^..ab8b152` sur `main` (P01 à P13a, 63 commits, 172 fichiers), plus P13b (panneau) ; zoom sur `32b5115^..ab8b152` (P08 à P13a).
 - Méthode : skills du kit du projet (`.claude/skills/`), en mode conseil, sans lancer leurs scripts ni aucune commande réseau : `threat-modeling` (STRIDE, § 3.7 et § 6 du modèle de menaces), `api-security` (OWASP API Top 10 sur les nouvelles routes), `secure-code-review` (ASVS 4.0.3, CWE Top 25), `sharp-edges` (réglages et défauts dangereux), `differential-review` (diff de la tranche, stratégie « chirurgicale » pour plus de 200 fichiers : chemins d'autorisation, de secrets, d'appels réseau et de suppression), `secrets-management` (secrets dans le code, les journaux, l'audit et les réponses).
 - Base : chaque PR de la tranche a déjà été relue (1 à 3 tours, mutations comprises : `.superpowers/sdd/v0.2-t2/review-P*.md`). Cette revue cherche ce qu'une revue par tâche ne voit pas : les effets croisés entre tâches et les défauts par défaut.
-- Résultat : **aucun constat critique ni important**. Six constats faibles ou informatifs, inscrits au modèle de menaces (R22 à R29) ; aucun ne demande une correction petite et sûre dans cette tâche (voir « Décisions à prendre »).
+- Résultat : **aucun constat critique ni important**. Six constats faibles ou informatifs, inscrits au modèle de menaces (R22 à R29). Aucun n'avait de correction petite et sûre sans décision au premier tour ; après les décisions du tour 2 (voir « Décisions »), F2 est corrigé (step-up sur le changement d'IP publique) et F1 réduit par un avertissement.
 
 ## Ce qui a été vérifié
 
