@@ -1650,3 +1650,9 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 - **Décision :** elle est découpée en trois parties : P13a (suivis serveur et installeur, dont `deploy_hooks.environment_id`), P13b (suivis du panneau), puis P13c (ADR 0005, `environnements.md`, modèle de menaces, revue de sécurité de la tranche, suite complète). P13a et P13b avancent en parallèle (une seule compilation cargo à la fois), P13c en dernier.
 - **Choix tranchés pour P13a :** le domaine généré recréé à la fin d'un déplacement (geste confirmé par step-up) demande son certificat tout de suite (`immediate = true`). Précision après revue P13a : un changement d'IP (PATCH sans step-up) ne le fait pas, et ne recrée rien si l'hôte ne change pas, pour ne pas épuiser les limites ACME par répétition ; le panneau suit toujours les droits de l'API (`matrix.rs`), jamais l'inverse.
 - **Pourquoi :** une seule tâche aurait mêlé code, interface et documentation, avec un risque élevé de coupure en cours de route ; trois PR plus petites se relisent mieux.
+
+## 2026-12-11 — Tranche 2 P13c : suites de la revue de sécurité
+- **F2 :** changer les IP publiques d'un serveur exige désormais une re-saisie du mot de passe (step-up), comme les autres gestes sensibles : sans cela, ops pouvait rediriger le domaine généré des projets d'un serveur sans confirmation.
+- **F1 :** une variable globale s'applique par nom d'environnement ; la fenêtre « Nouvel environnement » avertit quand des globales ciblent le nom saisi (noms et compteurs seulement, jamais de valeurs). Le comportement reste documenté (R24).
+- **R22 :** la politique root reste ouverte par défaut (décision de l'utilisateur du 2026-12-08), documentée dans le modèle de menaces.
+- **Pourquoi :** constats faibles de la revue de sécurité de la tranche, corrigés tant que le contexte est frais (carte blanche de l'utilisateur).
