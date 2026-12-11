@@ -5,8 +5,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$(git rev-parse --show-toplevel)/.agents/hooks/memory_hook.py\" --agent codex",
-            "commandWindows": "python .agents/hooks/memory_hook.py --agent codex",
+            "command": "python3 -I \"$(git rev-parse --show-toplevel)/.agents/hooks/memory_hook.py\" --agent codex",
+            "commandWindows": "python -I .agents/hooks/memory_hook.py --agent codex",
             "timeout": 30
           }
         ]
@@ -18,8 +18,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$(git rev-parse --show-toplevel)/.agents/hooks/memory_hook.py\" --agent codex",
-            "commandWindows": "python .agents/hooks/memory_hook.py --agent codex",
+            "command": "python3 -I \"$(git rev-parse --show-toplevel)/.agents/hooks/memory_hook.py\" --agent codex",
+            "commandWindows": "python -I .agents/hooks/memory_hook.py --agent codex",
             "timeout": 10
           }
         ]
@@ -30,8 +30,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$(git rev-parse --show-toplevel)/.agents/hooks/memory_hook.py\" --agent codex",
-            "commandWindows": "python .agents/hooks/memory_hook.py --agent codex",
+            "command": "python3 -I \"$(git rev-parse --show-toplevel)/.agents/hooks/memory_hook.py\" --agent codex",
+            "commandWindows": "python -I .agents/hooks/memory_hook.py --agent codex",
             "timeout": 30
           }
         ]
@@ -42,8 +42,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$(git rev-parse --show-toplevel)/.agents/hooks/memory_hook.py\" --agent codex",
-            "commandWindows": "python .agents/hooks/memory_hook.py --agent codex",
+            "command": "python3 -I \"$(git rev-parse --show-toplevel)/.agents/hooks/memory_hook.py\" --agent codex",
+            "commandWindows": "python -I .agents/hooks/memory_hook.py --agent codex",
             "timeout": 30
           }
         ]
@@ -54,8 +54,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$(git rev-parse --show-toplevel)/.agents/hooks/memory_hook.py\" --agent codex",
-            "commandWindows": "python .agents/hooks/memory_hook.py --agent codex",
+            "command": "python3 -I \"$(git rev-parse --show-toplevel)/.agents/hooks/memory_hook.py\" --agent codex",
+            "commandWindows": "python -I .agents/hooks/memory_hook.py --agent codex",
             "timeout": 30
           }
         ]

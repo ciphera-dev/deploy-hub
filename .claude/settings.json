@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python \"$CLAUDE_PROJECT_DIR/.agents/hooks/memory_hook.py\" --agent claude",
+            "command": "python -I \"$CLAUDE_PROJECT_DIR/.agents/hooks/memory_hook.py\" --agent claude",
             "timeout": 30
           }
         ]
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python \"$CLAUDE_PROJECT_DIR/.agents/hooks/memory_hook.py\" --agent claude",
+            "command": "python -I \"$CLAUDE_PROJECT_DIR/.agents/hooks/memory_hook.py\" --agent claude",
             "timeout": 10
           }
         ]
@@ -29,7 +29,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python \"$CLAUDE_PROJECT_DIR/.agents/hooks/memory_hook.py\" --agent claude",
+            "command": "python -I \"$CLAUDE_PROJECT_DIR/.agents/hooks/memory_hook.py\" --agent claude",
             "timeout": 10
           }
         ]
@@ -40,7 +40,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python \"$CLAUDE_PROJECT_DIR/.agents/hooks/memory_hook.py\" --agent claude",
+            "command": "python -I \"$CLAUDE_PROJECT_DIR/.agents/hooks/memory_hook.py\" --agent claude",
             "timeout": 30
           }
         ]
@@ -51,7 +51,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python \"$CLAUDE_PROJECT_DIR/.agents/hooks/memory_hook.py\" --agent claude",
+            "command": "python -I \"$CLAUDE_PROJECT_DIR/.agents/hooks/memory_hook.py\" --agent claude",
             "timeout": 30
           }
         ]
@@ -62,7 +62,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python \"$CLAUDE_PROJECT_DIR/.agents/hooks/memory_hook.py\" --agent claude",
+            "command": "python -I \"$CLAUDE_PROJECT_DIR/.agents/hooks/memory_hook.py\" --agent claude",
             "timeout": 30
           }
         ]
@@ -73,7 +73,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python \"$CLAUDE_PROJECT_DIR/.agents/hooks/memory_hook.py\" --agent claude",
+            "command": "python -I \"$CLAUDE_PROJECT_DIR/.agents/hooks/memory_hook.py\" --agent claude",
             "timeout": 30
           }
         ]

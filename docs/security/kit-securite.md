@@ -1,6 +1,6 @@
 # Kit de sécurité et configuration des agents — 2026-12-11
 
-12 ✅ · 24 ⚠️ · 0 ❌ — skills du kit : 9
+24 ✅ · 7 ⚠️ · 0 ❌ — skills du kit : 9
 
 Contrôles : empreintes des skills du kit, consignes cachées et caractères invisibles dans `.claude/`, `.agents/skills/`, `.codex/`, la mémoire `.agents/memory/` et les fichiers d'instructions, commandes exécutées au chargement d'une skill, empreinte du hook mémoire (`.agents/hooks.lock.json`), hooks et permissions des réglages.
 
@@ -13,23 +13,6 @@ Contrôles : empreintes des skills du kit, consignes cachées et caractères inv
 | ⚠️ | memoire | `.agents/memory/decisions.md:609` : « désormais DELETE » — ressemble à une consigne adressée aux agents : retirée à l'injection par le hook, à relire |
 | ⚠️ | memoire | `.agents/memory/decisions.md:1042` : « désormais toujours » — ressemble à une consigne adressée aux agents : retirée à l'injection par le hook, à relire |
 | ⚠️ | memoire | `.agents/memory/decisions.md:1560` : « - Décision : l'orchestrateur enchaîne sans demander » — ressemble à une consigne adressée aux agents : retirée à l'injection par le hook, à relire |
-| ⚠️ | hooks | `.claude/settings.json` : hook SessionStart « python "$CLAUDE_PROJECT_DIR/.agents/hooks/memory_hook.py" --agent claude » — ancienne commande (sans `-I`, le dossier du hook passe en tête des imports Python) : relancer `kosmos init .` pour la remplacer |
-| ⚠️ | hooks | `.claude/settings.json` : hook PreToolUse « python "$CLAUDE_PROJECT_DIR/.agents/hooks/memory_hook.py" --agent claude » — ancienne commande (sans `-I`, le dossier du hook passe en tête des imports Python) : relancer `kosmos init .` pour la remplacer |
-| ⚠️ | hooks | `.claude/settings.json` : hook PostToolUse « python "$CLAUDE_PROJECT_DIR/.agents/hooks/memory_hook.py" --agent claude » — ancienne commande (sans `-I`, le dossier du hook passe en tête des imports Python) : relancer `kosmos init .` pour la remplacer |
-| ⚠️ | hooks | `.claude/settings.json` : hook Stop « python "$CLAUDE_PROJECT_DIR/.agents/hooks/memory_hook.py" --agent claude » — ancienne commande (sans `-I`, le dossier du hook passe en tête des imports Python) : relancer `kosmos init .` pour la remplacer |
-| ⚠️ | hooks | `.claude/settings.json` : hook SubagentStop « python "$CLAUDE_PROJECT_DIR/.agents/hooks/memory_hook.py" --agent claude » — ancienne commande (sans `-I`, le dossier du hook passe en tête des imports Python) : relancer `kosmos init .` pour la remplacer |
-| ⚠️ | hooks | `.claude/settings.json` : hook PreCompact « python "$CLAUDE_PROJECT_DIR/.agents/hooks/memory_hook.py" --agent claude » — ancienne commande (sans `-I`, le dossier du hook passe en tête des imports Python) : relancer `kosmos init .` pour la remplacer |
-| ⚠️ | hooks | `.claude/settings.json` : hook SessionEnd « python "$CLAUDE_PROJECT_DIR/.agents/hooks/memory_hook.py" --agent claude » — ancienne commande (sans `-I`, le dossier du hook passe en tête des imports Python) : relancer `kosmos init .` pour la remplacer |
-| ⚠️ | hooks | `.codex/hooks.json` : hook SessionStart « python3 "$(git rev-parse --show-toplevel)/.agents/hooks/memory_hook.py" --agent codex » — ancienne commande (sans `-I`, le dossier du hook passe en tête des imports Python) : relancer `kosmos init .` pour la remplacer |
-| ⚠️ | hooks | `.codex/hooks.json` : hook SessionStart (Windows) « python .agents/hooks/memory_hook.py --agent codex » — ancienne commande (sans `-I`) : relancer `kosmos init .` |
-| ⚠️ | hooks | `.codex/hooks.json` : hook PostToolUse « python3 "$(git rev-parse --show-toplevel)/.agents/hooks/memory_hook.py" --agent codex » — ancienne commande (sans `-I`, le dossier du hook passe en tête des imports Python) : relancer `kosmos init .` pour la remplacer |
-| ⚠️ | hooks | `.codex/hooks.json` : hook PostToolUse (Windows) « python .agents/hooks/memory_hook.py --agent codex » — ancienne commande (sans `-I`) : relancer `kosmos init .` |
-| ⚠️ | hooks | `.codex/hooks.json` : hook Stop « python3 "$(git rev-parse --show-toplevel)/.agents/hooks/memory_hook.py" --agent codex » — ancienne commande (sans `-I`, le dossier du hook passe en tête des imports Python) : relancer `kosmos init .` pour la remplacer |
-| ⚠️ | hooks | `.codex/hooks.json` : hook Stop (Windows) « python .agents/hooks/memory_hook.py --agent codex » — ancienne commande (sans `-I`) : relancer `kosmos init .` |
-| ⚠️ | hooks | `.codex/hooks.json` : hook PreCompact « python3 "$(git rev-parse --show-toplevel)/.agents/hooks/memory_hook.py" --agent codex » — ancienne commande (sans `-I`, le dossier du hook passe en tête des imports Python) : relancer `kosmos init .` pour la remplacer |
-| ⚠️ | hooks | `.codex/hooks.json` : hook PreCompact (Windows) « python .agents/hooks/memory_hook.py --agent codex » — ancienne commande (sans `-I`) : relancer `kosmos init .` |
-| ⚠️ | hooks | `.codex/hooks.json` : hook SessionEnd « python3 "$(git rev-parse --show-toplevel)/.agents/hooks/memory_hook.py" --agent codex » — ancienne commande (sans `-I`, le dossier du hook passe en tête des imports Python) : relancer `kosmos init .` pour la remplacer |
-| ⚠️ | hooks | `.codex/hooks.json` : hook SessionEnd (Windows) « python .agents/hooks/memory_hook.py --agent codex » — ancienne commande (sans `-I`) : relancer `kosmos init .` |
 | ✅ | kit | `api-security` : intacte (UnitOneAI/SecuritySkills@70bc259bb01a) |
 | ✅ | kit | `dependency-scanning` : intacte (UnitOneAI/SecuritySkills@70bc259bb01a) |
 | ✅ | kit | `differential-review` : intacte (trailofbits/skills@196a9073ab10) |
@@ -42,3 +25,15 @@ Contrôles : empreintes des skills du kit, consignes cachées et caractères inv
 | ✅ | hook | `.agents/hooks/delegation.py` : identique au modèle de Kosmos 3.2.2 (verrou conforme) |
 | ✅ | hook | `.agents/hooks/memory_hook.py` : identique au modèle de Kosmos 3.2.2 (verrou conforme) |
 | ✅ | hook | `.agents/hooks/patterns.py` : identique au modèle de Kosmos 3.2.2 (verrou conforme) |
+| ✅ | hooks | `.claude/settings.json` : hook SessionStart « python -I "$CLAUDE_PROJECT_DIR/.agents/hooks/memory_hook.py" --agent claude » |
+| ✅ | hooks | `.claude/settings.json` : hook PreToolUse « python -I "$CLAUDE_PROJECT_DIR/.agents/hooks/memory_hook.py" --agent claude » |
+| ✅ | hooks | `.claude/settings.json` : hook PostToolUse « python -I "$CLAUDE_PROJECT_DIR/.agents/hooks/memory_hook.py" --agent claude » |
+| ✅ | hooks | `.claude/settings.json` : hook Stop « python -I "$CLAUDE_PROJECT_DIR/.agents/hooks/memory_hook.py" --agent claude » |
+| ✅ | hooks | `.claude/settings.json` : hook SubagentStop « python -I "$CLAUDE_PROJECT_DIR/.agents/hooks/memory_hook.py" --agent claude » |
+| ✅ | hooks | `.claude/settings.json` : hook PreCompact « python -I "$CLAUDE_PROJECT_DIR/.agents/hooks/memory_hook.py" --agent claude » |
+| ✅ | hooks | `.claude/settings.json` : hook SessionEnd « python -I "$CLAUDE_PROJECT_DIR/.agents/hooks/memory_hook.py" --agent claude » |
+| ✅ | hooks | `.codex/hooks.json` : hook SessionStart « python3 -I "$(git rev-parse --show-toplevel)/.agents/hooks/memory_hook.py" --agent codex » |
+| ✅ | hooks | `.codex/hooks.json` : hook PostToolUse « python3 -I "$(git rev-parse --show-toplevel)/.agents/hooks/memory_hook.py" --agent codex » |
+| ✅ | hooks | `.codex/hooks.json` : hook Stop « python3 -I "$(git rev-parse --show-toplevel)/.agents/hooks/memory_hook.py" --agent codex » |
+| ✅ | hooks | `.codex/hooks.json` : hook PreCompact « python3 -I "$(git rev-parse --show-toplevel)/.agents/hooks/memory_hook.py" --agent codex » |
+| ✅ | hooks | `.codex/hooks.json` : hook SessionEnd « python3 -I "$(git rev-parse --show-toplevel)/.agents/hooks/memory_hook.py" --agent codex » |
