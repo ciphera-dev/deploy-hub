@@ -108,6 +108,10 @@ mod tests {
             .output()
             .expect("id -u");
         let uid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        assert_eq!(super::running_as_root(), uid == "0", "uid effectif {uid}");
+        assert_eq!(
+            super::running_as_root(),
+            uid == "0",
+            "uid effectif different de id -u"
+        );
     }
 }
