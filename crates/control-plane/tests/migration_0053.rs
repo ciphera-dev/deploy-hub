@@ -158,3 +158,32 @@ async fn a_hook_never_targets_another_project_and_goes_with_its_environment() {
         .unwrap();
     assert_eq!(left, 0);
 }
+
+/// Projet sans production au moment de la migration (cas defensif) : le
+/// hook reste sans environnement et vise la production par defaut
+/// (`COALESCE` de `hooks::lookup`).
+#[tokio::test]
+async fn hook_of_a_project_without_production_defaults_to_production() {
+    let project = Uuid::new_v4();
+    let hook = Uuid::new_v4();
+    let (db, _pg) = migrate_around(|db| async move {
+        add_project(&db, project, "web", true).await;
+        add_env(&db, Uuid::new_v4(), project, "staging").await;
+        add_hook(&db, hook, project).await;
+    })
+    .await;
+    let target: Option<Uuid> =
+        sqlx::query_scalar("SELECT environment_id FROM deploy_hooks WHERE id = $1")
+            .bind(hook)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(target, None);
+    let mut conn = db.acquire().await.unwrap();
+    let found = control_plane::domain::projects::hooks::lookup(&mut conn, hook)
+        .await
+        .unwrap()
+        .expect("hook trouve");
+    assert_eq!(found.project, project);
+    assert_eq!(found.environment, "production");
+}

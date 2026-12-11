@@ -1538,3 +1538,79 @@ async fn hook_for_an_unknown_environment_is_refused() {
         "mot de passe jamais verifie"
     );
 }
+
+/// Supprimer un environnement supprime ses deploy hooks : l'audit
+/// `environment.delete` les nomme (identifiant et nom, jamais le secret) et
+/// leur URL repond 404 (revue P13a, I4). Les hooks des autres environnements
+/// restent.
+#[tokio::test]
+async fn deleting_an_environment_deletes_and_audits_its_hooks() {
+    let (state, _pg) = common::state().await;
+    let (project, _production) = git_project(&state, "web").await;
+    staging(&state, project).await;
+    let admin = login(&state, "admin").await;
+    let r = send(
+        &state,
+        &admin,
+        "POST",
+        &format!("/api/projects/{project}/deploy-hooks"),
+        Some(json!({ "name": "CI staging", "password": PASSWORD, "environment": "staging" })),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+    let created = r.json();
+    let hook_id = created["hook"]["id"].as_str().unwrap().to_owned();
+    let token = created["token"].as_str().unwrap().to_owned();
+    let path = format!("{}?token={token}", created["url_path"].as_str().unwrap());
+    let kept = create_hook(&state, project).await;
+
+    let r = send(
+        &state,
+        &admin,
+        "DELETE",
+        &format!("/api/projects/{project}/environments/staging"),
+        Some(json!({ "password": PASSWORD, "purge_volumes": false })),
+    )
+    .await;
+    assert_eq!(r.status, 204, "{}", r.raw);
+
+    let r = send(
+        &state,
+        &admin,
+        "GET",
+        &format!("/api/projects/{project}/deploy-hooks"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let ids: Vec<Value> = r
+        .json()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["id"].clone())
+        .collect();
+    assert_eq!(
+        ids,
+        [kept["hook"]["id"].clone()],
+        "hook de production garde"
+    );
+
+    let audit: Value =
+        sqlx::query_scalar("SELECT detail FROM audit_events WHERE action = 'environment.delete'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        audit["deploy_hooks"],
+        json!([{ "id": hook_id, "name": "CI staging" }]),
+        "{audit}"
+    );
+    assert!(
+        !audit.to_string().contains(&token),
+        "secret absent de l'audit"
+    );
+
+    let r = trigger(&state, &path, "198.51.100.32:4000").await;
+    assert_eq!(r.status, 404, "{}", r.raw);
+}

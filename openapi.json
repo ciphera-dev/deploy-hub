@@ -4006,7 +4006,7 @@
         "tags": [
           "projects"
         ],
-        "summary": "Supprime un environnement autre que production (administrateur et\nproprietaire, confirmation renforcee) : retire de chaque serveur ou il a\ntourne (volumes seulement avec `purge_volumes`), domaines, services,\nvariables et deploiements supprimes. Audit `environment.delete`.",
+        "summary": "Supprime un environnement autre que production (administrateur et\nproprietaire, confirmation renforcee) : retire de chaque serveur ou il a\ntourne (volumes seulement avec `purge_volumes`), domaines, services,\nvariables, deploiements et deploy hooks supprimes. Audit `environment.delete`\n(identifiants et noms des deploy hooks supprimes, jamais leur secret).",
         "operationId": "delete_environment",
         "parameters": [
           {

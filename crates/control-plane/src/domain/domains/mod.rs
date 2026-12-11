@@ -676,33 +676,18 @@ async fn panel_host(conn: &mut PgConnection, hosts: &[String]) -> sqlx::Result<b
 /// pris.
 ///
 /// `immediate` : creation du projet ou de l'environnement, ou geste
-/// d'administrateur confirme (fin de deplacement, IP publique changee :
+/// d'administrateur confirme par step-up (fin de deplacement :
 /// [`regenerate_environment`]), premiere emission tout de suite. Une
-/// recreation a la portee de tout developpeur (reactivation, renommage du
-/// projet) reporte la premiere tentative d'un jour : desactiver puis
-/// reactiver ne contourne pas la limite d'une tentative par jour face aux
-/// limites de debit de l'autorite.
+/// recreation sans confirmation (reactivation, renommage du projet, IP
+/// publique changee) reporte la premiere tentative d'un jour : la repeter
+/// ne contourne pas la limite d'une tentative par jour face aux limites de
+/// debit de l'autorite.
 pub async fn ensure_generated(
     conn: &mut PgConnection,
     cfg: &Config,
     environment: Uuid,
     immediate: bool,
 ) -> sqlx::Result<()> {
-    let row: Option<(Uuid, String, String, bool)> = sqlx::query_as(
-        "SELECT p.id, p.name, e.name, e.generated_domain \
-         FROM environments e \
-         JOIN projects p ON p.id = e.project_id \
-         WHERE e.id = $1",
-    )
-    .bind(environment)
-    .fetch_optional(&mut *conn)
-    .await?;
-    let Some((project, name, env_name, enabled)) = row else {
-        return Ok(());
-    };
-    if !enabled {
-        return Ok(());
-    }
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM domains WHERE environment_id = $1 AND generated)",
     )
@@ -712,21 +697,9 @@ pub async fn ensure_generated(
     if exists {
         return Ok(());
     }
-    // IPv4 de preference (meme choix que la v0.1 avec CIPHERA_PUBLIC_IP).
-    let (v4, v6) = target_ips(conn, cfg, Some(environment)).await?;
-    let Some(ip) = v4.or(v6) else {
+    let Some((project, host)) = planned_generated(conn, cfg, environment).await? else {
         return Ok(());
     };
-    let Some(host) = generated_host(&name, &env_name, ip) else {
-        // Nom trop long (253 caracteres au plus) : jamais en silence.
-        tracing::warn!(%project, %environment, %ip,
-            "domaine genere impossible (nom invalide ou trop long) : non cree");
-        return Ok(());
-    };
-    if reserved(cfg, &host) {
-        tracing::warn!(%project, "domaine genere reserve au panneau : non cree");
-        return Ok(());
-    }
     let service: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM services WHERE environment_id = $1 ORDER BY created_at, name LIMIT 1",
     )
@@ -766,6 +739,47 @@ pub async fn ensure_generated(
     Ok(())
 }
 
+/// Projet et hote du domaine genere que l'environnement doit avoir
+/// maintenant ; `None` s'il n'en a pas (desactive, pas d'IP publique, nom
+/// invalide ou reserve au panneau).
+async fn planned_generated(
+    conn: &mut PgConnection,
+    cfg: &Config,
+    environment: Uuid,
+) -> sqlx::Result<Option<(Uuid, String)>> {
+    let row: Option<(Uuid, String, String, bool)> = sqlx::query_as(
+        "SELECT p.id, p.name, e.name, e.generated_domain \
+         FROM environments e \
+         JOIN projects p ON p.id = e.project_id \
+         WHERE e.id = $1",
+    )
+    .bind(environment)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((project, name, env_name, enabled)) = row else {
+        return Ok(None);
+    };
+    if !enabled {
+        return Ok(None);
+    }
+    // IPv4 de preference (meme choix que la v0.1 avec CIPHERA_PUBLIC_IP).
+    let (v4, v6) = target_ips(conn, cfg, Some(environment)).await?;
+    let Some(ip) = v4.or(v6) else {
+        return Ok(None);
+    };
+    let Some(host) = generated_host(&name, &env_name, ip) else {
+        // Nom trop long (253 caracteres au plus) : jamais en silence.
+        tracing::warn!(%project, %environment, %ip,
+            "domaine genere impossible (nom invalide ou trop long) : non cree");
+        return Ok(None);
+    };
+    if reserved(cfg, &host) {
+        tracing::warn!(%project, "domaine genere reserve au panneau : non cree");
+        return Ok(None);
+    }
+    Ok(Some((project, host)))
+}
+
 /// Environnements du projet.
 async fn environments_of(conn: &mut PgConnection, project: Uuid) -> sqlx::Result<Vec<Uuid>> {
     sqlx::query_scalar(
@@ -788,14 +802,28 @@ async fn delete_generated(conn: &mut PgConnection, environment: Uuid) -> sqlx::R
 
 /// Recree le domaine genere de l'environnement (serveur ou IP publique
 /// changes, projet renomme) ; renvoie les hotes supprimes, dont les
-/// certificats sont a retirer. `immediate` : voir [`ensure_generated`]
-/// (vrai pour un geste d'administrateur confirme, decision P13a).
+/// certificats sont a retirer. Hote inchange (seule l'IPv6 d'un serveur
+/// double pile changee, par exemple) : rien n'est touche, la ligne garde son
+/// certificat et son echeance, aucune nouvelle emission. `immediate` : voir
+/// [`ensure_generated`] (vrai seulement pour la fin d'un deplacement,
+/// confirmee par step-up).
 pub async fn regenerate_environment(
     conn: &mut PgConnection,
     cfg: &Config,
     environment: Uuid,
     immediate: bool,
 ) -> sqlx::Result<Vec<String>> {
+    let current: Vec<String> =
+        sqlx::query_scalar("SELECT host FROM domains WHERE environment_id = $1 AND generated")
+            .bind(environment)
+            .fetch_all(&mut *conn)
+            .await?;
+    if let [host] = current.as_slice() {
+        let planned = planned_generated(conn, cfg, environment).await?;
+        if planned.is_some_and(|(_, h)| &h == host) {
+            return Ok(Vec::new());
+        }
+    }
     let mut removed: Vec<String> = sqlx::query_scalar(
         "DELETE FROM domains WHERE environment_id = $1 AND generated RETURNING host",
     )

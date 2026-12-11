@@ -333,7 +333,8 @@ pub fn cancel_environment_move() {}
 /// Supprime un environnement autre que production (administrateur et
 /// proprietaire, confirmation renforcee) : retire de chaque serveur ou il a
 /// tourne (volumes seulement avec `purge_volumes`), domaines, services,
-/// variables et deploiements supprimes. Audit `environment.delete`.
+/// variables, deploiements et deploy hooks supprimes. Audit `environment.delete`
+/// (identifiants et noms des deploy hooks supprimes, jamais leur secret).
 #[utoipa::path(
     delete,
     path = "/api/projects/{id}/environments/{env}",

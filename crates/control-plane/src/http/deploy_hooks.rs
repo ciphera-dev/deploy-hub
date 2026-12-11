@@ -184,6 +184,7 @@ async fn create(
             id,
             input.environment.as_deref(),
             input.expires_at.as_deref(),
+            false,
         )
         .await?;
     }
@@ -212,6 +213,7 @@ async fn create(
         id,
         input.environment.as_deref(),
         input.expires_at.as_deref(),
+        true,
     )
     .await?;
     let token = hooks::generate().map_err(|e| internal("generateur aleatoire", e))?;
@@ -272,15 +274,20 @@ async fn create_checks(
     project: Uuid,
     environment: Option<&str>,
     expires_at: Option<&str>,
+    in_transaction: bool,
 ) -> Result<Uuid, ApiError> {
     project_exists(&mut *conn, project).await?;
     let environment = super::environments::requested(&mut *conn, project, environment).await?;
-    // Environnement garde jusqu'a l'insertion (sa suppression attend).
-    sqlx::query("SELECT 1 FROM environments WHERE id = $1 FOR KEY SHARE")
-        .bind(environment)
-        .execute(&mut *conn)
-        .await
-        .map_err(|e| internal("verrou de l'environnement", e))?;
+    // Dans la transaction seulement (hors transaction, le verrou serait
+    // rendu aussitot) : environnement garde jusqu'a l'insertion, sa
+    // suppression attend.
+    if in_transaction {
+        sqlx::query("SELECT 1 FROM environments WHERE id = $1 FOR KEY SHARE")
+            .bind(environment)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| internal("verrou de l'environnement", e))?;
+    }
     if let Some(at) = expires_at {
         check_expiry(&mut *conn, at).await?;
     }
