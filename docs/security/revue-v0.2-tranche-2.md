@@ -25,20 +25,20 @@
 
 | # | Gravité | Constat | Suite |
 |---|---|---|---|
-| F1 | Faible | **Globales par nom d'environnement** : `variables::global_rows` applique une globale aux environnements dont le nom est dans sa portée. Un développeur (`Projects:Write`) qui crée un environnement de ce nom lui fait recevoir ces globales, secrets compris, sans `Variables:Admin`, sur le serveur de son choix. Pas d'élévation stricte (il déploie déjà du code dans les environnements existants de la même portée), mais D3 ne couvre pas ce chemin. | Documenté (`environnements.md` § 1), R24. À décider : avertir dans « Nouvel environnement » des globales reçues, ou exiger `Variables:Admin` quand une globale secrète s'applique. |
-| F2 | Faible | **IP publiques changées par ops sans step-up** : `PATCH /api/servers/{id}` (`Servers:Admin`, ops compris, lecture seule sur les projets) recrée le domaine généré des environnements du serveur avec la nouvelle IP et change la cible affichée pour leurs DNS. Une session ops volée peut diriger le domaine généré vers une adresse publique quelconque. Audité `server.public_ip`, adresses non publiques refusées, certificat reporté d'un jour. | R25. À décider : step-up sur ce changement (changement de contrat d'API, hors d'une tâche de documentation). |
+| F1 | Faible | **Globales par nom d'environnement** : `variables::global_rows` applique une globale aux environnements dont le nom est dans sa portée. Un développeur (`Projects:Write`) qui crée un environnement de ce nom lui fait recevoir ces globales, secrets compris, sans `Variables:Admin`, sur le serveur de son choix. Pas d'élévation stricte (il déploie déjà du code dans les environnements existants de la même portée), mais D3 ne couvre pas ce chemin. | Règle gardée, documentée (`environnements.md` § 1), R24. **Fait au tour 2** : « Nouvel environnement » annonce le nombre de globales qui ciblent le nom saisi, dont les secrets (`GET /api/projects/{id}/variables/globals?env=`, `Variables:Read`, compteurs seulement). |
+| F2 | Faible | **IP publiques changées par ops sans step-up** : `PATCH /api/servers/{id}` (`Servers:Admin`, ops compris, lecture seule sur les projets) recrée le domaine généré des environnements du serveur avec la nouvelle IP et change la cible affichée pour leurs DNS. Une session ops volée peut diriger le domaine généré vers une adresse publique quelconque. Audité `server.public_ip`, adresses non publiques refusées, certificat reporté d'un jour. | R25. **Corrigé au tour 2** : step-up (mot de passe, plus le code du second facteur) sur le changement d'IP publique, refus de fond avant le mot de passe, échec audité `server.public_ip.failure` ; panneau par `useStepUp`. |
 | F3 | Faible | **Accusé de retrait non prouvé** : `EnvironmentRemoved` vient du compte de l'agent ; un nœud compromis peut accuser une purge non faite, et le panneau marque les volumes comme purgés. | R29 (même famille que R18). |
 | F4 | Faible | **Données restées sur un ancien serveur** : fin de déplacement sans purge (défaut), annulation, agent v6/v7, serveur révoqué (retraits abandonnés). Signalé dans le panneau. | R23, documenté. |
 | F5 | Info | **Résolutions DNS de `GET …/move`** : un viewer fait résoudre des noms choisis par les développeurs ; arrêt du service retardé par un `getaddrinfo` en cours ; panne gardée 10 s. | R26 ; revue P13a tour 2, n2 et n3. |
 | F6 | Info | **`--join <chaîne>` encore accepté** (avertissement) : expose la chaîne dans l'argv et le journal de `sudo` pour qui l'utilise. | R15 ; à retirer dans une version majeure. |
 
-Aucun constat de la revue n'a été corrigé dans le code : aucun n'avait de correction à la fois petite, sûre et sans décision (F1 et F2 changent un comportement ou un contrat d'API). Les suivis simples de la tranche faits en P13c sont listés dans le rapport de tâche.
+Au premier tour, aucun constat n'a été corrigé dans le code : F1 et F2 changeaient un comportement ou un contrat d'API et demandaient une décision. Décisions prises au tour 2 (ci-dessous) : F2 corrigé, F1 réduit par un avertissement. Les suivis simples de la tranche faits en P13c sont listés dans le rapport de tâche.
 
-## Décisions à prendre
+## Décisions (tour 2 de P13c)
 
-- F1 : garder la règle « globales par nom » telle quelle (documentée), ou ajouter une garde à la création.
-- F2 : step-up (mot de passe + second facteur) sur le changement d'IP publique d'un serveur.
-- R22 : garder la politique root ouverte par défaut (décision de l'utilisateur du 2026-12-08) ou proposer `--no-root-access-ops` par défaut dans la commande du panneau.
+- F1 : règle « globales par nom » gardée ; avertissement dans « Nouvel environnement » (compteurs, jamais de clé ni de valeur).
+- F2 : step-up (mot de passe + second facteur) sur le changement d'IP publique d'un serveur : fait.
+- R22 : la politique root reste ouverte par défaut (décision de l'utilisateur du 2026-12-08, maintenue) ; `--no-root-access-ops` reste une option.
 
 ## Non vérifié
 

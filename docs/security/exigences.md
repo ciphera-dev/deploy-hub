@@ -107,8 +107,8 @@ Revue de sécurité de la tranche (P13c, 2026-12-11) ; décision : `docs/adr/000
 - [x] **Résolution DNS bornée** (`GET …/move`) : 20 noms et 6 s par requête, cache de 10 s, plafond global de 64, permis rendu au retour réel de l'appel système, journaux sans nom ni adresse (ASVS V11.1.4 ; CWE-400, CWE-770).
 - [x] **IP publiques des serveurs** : adresses non publiques refusées (privées, CGNAT, réservées, 6to4, Teredo, bancs d'essai, ORCHID), changement audité avec les anciennes valeurs (CWE-20).
 - [x] **Fichier de jonction** (`--join-file`) : fichier de root 0600 au plus, 4 Kio au plus, pas un lien, dossiers réels du chemin à root seul, lecture seule, contrôles sur le descripteur, effacé seulement s'il garde son inode, jamais effacé s'il est refusé (ASVS V12.3 ; CWE-59, CWE-367).
-- [ ] **Step-up sur le changement d'IP publique d'un serveur** : non fait ; ops peut changer sans confirmation l'IP du domaine généré des projets du serveur (R25).
-- [ ] **Globales par nom d'environnement** : un environnement nouvellement créé reçoit les globales de sa portée, secrets compris, sans `Variables:Admin` (R24) : documenté, pas de garde.
+- [x] **Step-up sur le changement d'IP publique d'un serveur** : mot de passe (+ second facteur), refus de fond avant le mot de passe sans consommer d'essai, échec audité `server.public_ip.failure` (R25).
+- [ ] **Globales par nom d'environnement** : un environnement nouvellement créé reçoit les globales de sa portée, secrets compris, sans `Variables:Admin` (R24) : règle gardée ; « Nouvel environnement » l'annonce (compteurs seulement, jamais de clé ni de valeur), pas de garde.
 - [ ] **Politique root fermée par défaut** : non faite (choix de l'utilisateur, tout permis par défaut) ; `--no-root-access-ops` à l'installation (R22).
 
 ### Secrets et données

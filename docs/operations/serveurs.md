@@ -151,7 +151,8 @@ Page Serveurs › un serveur. Les informations système (nom d'hôte, OS, noyau,
 
 | Action | Qui | Confirmation |
 |---|---|---|
-| Renommer, mettre en drainage, modifier les IP publiques | owner, admin, ops | — (changement d'IP audité `server.public_ip`) |
+| Renommer, mettre en drainage | owner, admin, ops | — |
+| Modifier les IP publiques | owner, admin, ops | mot de passe (+ second facteur) ; changement audité `server.public_ip` |
 | Redémarrer, mettre à jour le système, mettre à jour l'agent, renouveler le certificat | owner, admin, ops | mot de passe (+ second facteur) |
 | Déposer les clés SSH, réinitialiser le mot de passe root, révoquer | propriétaire seulement | mot de passe (+ second facteur) |
 
@@ -166,7 +167,7 @@ Les issues sont **rapportées par le serveur** : elles viennent de l'agent du n�
 Chaque serveur porte une IPv4 et une IPv6 publiques (facultatives) : ce sont les adresses que **le DNS des domaines de ses environnements** doit viser, et celle de son domaine généré (`<env>.<projet>.<ip>.sslip.io`, IPv4 de préférence, sinon IPv6 à tirets).
 
 - **Serveur local** : recopiées de `CIPHERA_PUBLIC_IP` et `CIPHERA_PUBLIC_IP6` à chaque démarrage ; elles ne se modifient pas dans le panneau (`409 local_server`).
-- **Nœud distant** : proposées à l'enrôlement d'après l'adresse vue sur le lien, si elle est publique. **Derrière un NAT**, l'adresse vue est souvent celle du routeur, ou une adresse privée (aucune IP retenue) : la corriger sur la page du serveur, section IP publiques. Une adresse privée, de boucle locale, lien-local, CGNAT, multicast ou réservée est refusée (`422 ip_not_public`) ; les plages de documentation restent admises.
+- **Nœud distant** : proposées à l'enrôlement d'après l'adresse vue sur le lien, si elle est publique. **Derrière un NAT**, l'adresse vue est souvent celle du routeur, ou une adresse privée (aucune IP retenue) : la corriger sur la page du serveur, section IP publiques (confirmation par mot de passe, plus le code du second facteur : `422 password_required` sans mot de passe ; un mot de passe faux est compté et audité `server.public_ip.failure`). Une adresse privée, de boucle locale, lien-local, CGNAT, multicast ou réservée est refusée (`422 ip_not_public`) ; les plages de documentation restent admises.
 - **Effet d'un changement** : le domaine généré des environnements placés sur ce serveur est recréé avec la nouvelle IP (première demande de certificat reportée d'un jour, voir [environnements.md](environnements.md) § 7), les routes sont renvoyées et l'ancien certificat retiré. Si l'hôte du domaine généré ne change pas, rien n'est recréé. Un environnement en cours de déplacement garde son domaine jusqu'à la fin du déplacement. Les DNS des domaines personnalisés sont à modifier à la main.
 - La page du serveur liste aussi les **environnements hébergés** (`GET /api/servers/{id}/environments`), y compris ceux qui le quittent pendant un déplacement.
 
