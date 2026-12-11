@@ -406,20 +406,23 @@ jf="$work/jf-big"
 join_file_refused "$work/jf-big.log" 'depasse 4096 octets' "$jf" "plus de 4 Kio"
 # Dossiers que d'autres comptes que root peuvent modifier : un tiers pourrait
 # y remplacer le fichier (lien, FIFO) entre les controles et l'ouverture.
+# Fichiers nommes `chaine`, jamais `join` : refuses, ils restent sur le disque
+# et ne doivent pas ressembler aux fichiers de chaine que l'installeur
+# laisserait (host_not_installed_after_join_failure cherche */tmp.*/join).
 mkdir -m 0777 "$work/jf-open"
 chmod 0777 "$work/jf-open"
-jf="$work/jf-open/join"
+jf="$work/jf-open/chaine"
 (umask 077 && printf '%s\n' "$bogus" >"$jf")
 join_file_refused "$work/jf-open.log" "modifiable par d'autres comptes que root" "$jf" "dossier modifiable par tous"
 mkdir -m 0755 "$work/jf-alien"
 chown nobody "$work/jf-alien"
-jf="$work/jf-alien/join"
+jf="$work/jf-alien/chaine"
 (umask 077 && printf '%s\n' "$bogus" >"$jf")
 join_file_refused "$work/jf-alien.log" "n'appartient pas a root" "$jf" "dossier d'un autre compte"
 # Dossier a sticky bit (comme /tmp) : admis seulement pour un fichier de root.
 mkdir -m 1777 "$work/jf-sticky"
 chmod 1777 "$work/jf-sticky"
-jf="$work/jf-sticky/join"
+jf="$work/jf-sticky/chaine"
 (umask 077 && printf '%s\n' "$bogus" >"$jf")
 chown nobody "$jf"
 join_file_refused "$work/jf-sticky.log" 'doit appartenir a root' "$jf" "dossier sticky, fichier d'un autre compte"
