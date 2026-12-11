@@ -3034,7 +3034,8 @@ async fn move_status_resolutions_are_capped_globally() {
         add_domain(&p.state, p.staging, host).await;
     }
     p.state.dns = dns.clone();
-    p.state.move_dns = std::sync::Arc::new(MoveDnsLimits::new(2));
+    let limits = std::sync::Arc::new(MoveDnsLimits::new(2));
+    p.state.move_dns = limits.clone();
     let qa = image_environment(&p.state, &p.admin, &p.project, "qa", p.a).await;
     add_domain(&p.state, qa, "d.example.com").await;
     let r = p.start_move(p.b).await;
@@ -3080,14 +3081,12 @@ async fn move_status_resolutions_are_capped_globally() {
     assert!(started.elapsed() > MOVE_DNS_DEADLINE);
     assert_eq!(dns.returned(), 0, "resolutions lentes toujours en cours");
 
-    // Retour reel des resolutions : les places se liberent.
+    assert_eq!(limits.available(), 0, "les deux places restent prises");
+
+    // Retour reel des resolutions : les places se liberent (attente de
+    // l'etat, pas d'un delai : la place est rendue juste apres le retour).
     dns.release();
-    for _ in 0..50 {
-        if dns.returned() == 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    wait_free(&limits, 2).await;
     assert_eq!(dns.returned(), 2);
     let r = send(
         &p.state,
@@ -3103,9 +3102,26 @@ async fn move_status_resolutions_are_capped_globally() {
         3,
         "place rendue : l'autre environnement resout"
     );
-    // Resultat incomplet de staging non garde : la lecture suivante retente
-    // (deux de ses trois noms : deux places).
+    // Resultat incomplet de staging non garde : la lecture suivante retente.
+    // Deux places au depart de la lecture : au moins deux noms resolus ; un
+    // troisieme si une resolution, qui repond vite, a deja rendu sa place
+    // quand la boucle le demande (le plafond borne les resolutions en
+    // cours, pas les noms d'une lecture).
+    wait_free(&limits, 2).await;
     let r = send(&p.state, &p.admin, "GET", &p.path("/move"), None).await;
     assert_eq!(r.status, 200, "{}", r.raw);
-    assert_eq!(dns.calls(), 5);
+    let calls = dns.calls();
+    assert!((5..=6).contains(&calls), "staging retente : {calls}");
+    wait_free(&limits, 2).await;
+}
+
+/// Attend que `n` places soient libres (au plus 5 s).
+async fn wait_free(limits: &control_plane::http::environments::MoveDnsLimits, n: usize) {
+    for _ in 0..250 {
+        if limits.available() == n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("places libres : {} au lieu de {n}", limits.available());
 }

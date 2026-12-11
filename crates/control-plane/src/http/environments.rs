@@ -131,6 +131,13 @@ impl MoveDnsLimits {
         }
     }
 
+    /// Places libres maintenant. Le plafond borne les resolutions en cours,
+    /// pas le nombre de noms d'une lecture : une resolution qui repond vite
+    /// rend sa place avant que la suivante ne la demande.
+    pub fn available(&self) -> usize {
+        self.permits.available_permits()
+    }
+
     fn cache(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<Uuid, CachedDns>> {
         // Un panic pendant une ecriture du cache ne laisse rien d'incoherent.
         self.cache
