@@ -2118,7 +2118,7 @@ async fn changing_public_ip_regenerates_generated_domains() {
         &p.admin,
         "PATCH",
         &format!("/api/servers/{}", p.a),
-        Some(json!({ "public_ipv4": "203.0.113.50" })),
+        Some(json!({ "public_ipv4": "203.0.113.50", "password": PASSWORD.as_str() })),
     )
     .await;
     assert_eq!(r.status, 200, "{}", r.raw);
@@ -2799,10 +2799,10 @@ async fn generated_id(state: &AppState, environment: Uuid) -> Uuid {
         .unwrap()
 }
 
-/// IP changee par le PATCH des serveurs (sans step-up) : domaine genere
-/// recree, premiere emission reportee ; deux PATCH successifs ne lancent
-/// aucune commande ACME immediate. Seule la fin d'un deplacement (step-up)
-/// demande le certificat tout de suite (revue P13a, I2).
+/// IP changee par le PATCH des serveurs : domaine genere recree, premiere
+/// emission reportee ; deux PATCH successifs ne lancent aucune commande ACME
+/// immediate. Seule la fin d'un deplacement demande le certificat tout de
+/// suite (revue P13a, I2).
 #[tokio::test]
 async fn only_a_confirmed_move_issues_the_generated_certificate_at_once() {
     let mut p = placement_setup().await;
@@ -2813,7 +2813,7 @@ async fn only_a_confirmed_move_issues_the_generated_certificate_at_once() {
             &p.admin,
             "PATCH",
             &format!("/api/servers/{}", p.a),
-            Some(json!({ "public_ipv4": ip })),
+            Some(json!({ "public_ipv4": ip, "password": PASSWORD.as_str() })),
         )
         .await;
         assert_eq!(r.status, 200, "{}", r.raw);
@@ -2858,7 +2858,7 @@ async fn ipv6_only_change_keeps_the_generated_domain() {
         &p.admin,
         "PATCH",
         &format!("/api/servers/{}", p.a),
-        Some(json!({ "public_ipv6": "2001:db8::5" })),
+        Some(json!({ "public_ipv6": "2001:db8::5", "password": PASSWORD.as_str() })),
     )
     .await;
     assert_eq!(r.status, 200, "{}", r.raw);

@@ -338,10 +338,57 @@ it("une IP privée est refusée avec l'explication", async () => {
   const v4 = within(section).getByRole("textbox", { name: "IPv4 publique" });
   expect(v4).toHaveValue("203.0.113.24");
   fireEvent.change(v4, { target: { value: "10.0.0.5" } });
+  fireEvent.change(within(section).getByLabelText("Votre mot de passe"), { target: { value: PASSWORD } });
   fireEvent.click(within(section).getByRole("button", { name: "Enregistrer les IP" }));
   expect(await within(section).findByRole("alert")).toHaveTextContent("n'est pas une adresse publique");
   expect(within(section).getByRole("alert")).toHaveTextContent("adresse privée (10.x, 172.16–31.x, 192.168.x)");
-  expect(patched).toEqual({ public_ipv4: "10.0.0.5", public_ipv6: "2001:db8::24" });
+  expect(patched).toEqual({ public_ipv4: "10.0.0.5", public_ipv6: "2001:db8::24", password: PASSWORD });
+});
+
+it("IP publiques : sans mot de passe, rien n'est envoyé", async () => {
+  let calls = 0;
+  server.use(
+    http.patch("*/api/servers/:id", () => {
+      calls += 1;
+      return HttpResponse.json({ error: { code: "password_required", message: "Mot de passe requis pour changer une IP publique." } }, { status: 422 });
+    }),
+  );
+  mount(NODE_ID);
+  const section = await screen.findByRole("region", { name: "Adresses IP publiques" });
+  fireEvent.change(within(section).getByRole("textbox", { name: "IPv4 publique" }), { target: { value: "203.0.113.25" } });
+  const save = within(section).getByRole("button", { name: "Enregistrer les IP" });
+  expect(save).toBeDisabled();
+  fireEvent.submit(save.closest("form")!);
+  await new Promise((r) => setTimeout(r, 20));
+  expect(calls).toBe(0);
+});
+
+it("IP publiques : un mauvais mot de passe est refusé et vidé, le bon est accepté", async () => {
+  const bodies: Record<string, unknown>[] = [];
+  server.use(
+    http.patch("*/api/servers/:id", async ({ request }) => {
+      const body = (await request.json()) as Record<string, unknown>;
+      bodies.push(body);
+      if (body.password !== PASSWORD) return HttpResponse.json({ error: { code: "invalid_credentials", message: "Mot de passe incorrect." } }, { status: 401 });
+      return HttpResponse.json({ ...SERVERS.find((x) => x.id === NODE_ID)!, public_ipv4: body.public_ipv4, public_ipv6: body.public_ipv6 });
+    }),
+  );
+  mount(NODE_ID);
+  const section = await screen.findByRole("region", { name: "Adresses IP publiques" });
+  fireEvent.change(within(section).getByRole("textbox", { name: "IPv4 publique" }), { target: { value: "203.0.113.25" } });
+  fireEvent.change(within(section).getByLabelText("Votre mot de passe"), { target: { value: "mauvais" } });
+  fireEvent.click(within(section).getByRole("button", { name: "Enregistrer les IP" }));
+  expect(await within(section).findByRole("alert")).toHaveTextContent("Mot de passe incorrect.");
+  expect(within(section).getByLabelText("Votre mot de passe")).toHaveValue("");
+  expect(within(section).getByRole("textbox", { name: "IPv4 publique" })).toHaveValue("203.0.113.25");
+  expect(bodies[0]).toMatchObject({ public_ipv4: "203.0.113.25", password: "mauvais" });
+
+  fireEvent.change(within(section).getByLabelText("Votre mot de passe"), { target: { value: PASSWORD } });
+  fireEvent.click(within(section).getByRole("button", { name: "Enregistrer les IP" }));
+  expect(await within(section).findByText(/IP publiques enregistrées/)).toBeInTheDocument();
+  expect(bodies[1]).toMatchObject({ public_ipv4: "203.0.113.25", password: PASSWORD });
+  // Formulaire remonté : le mot de passe ne reste pas affiché.
+  expect(within(section).getByLabelText("Votre mot de passe")).toHaveValue("");
 });
 
 it("IP publiques : lecture seule hors administrateur et pour le serveur local", async () => {

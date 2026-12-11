@@ -2089,6 +2089,122 @@ async fn revoked_list_is_newest_first_and_flags_truncation() {
 
 // --- IP publiques et environnements heberges (v0.2, tranche 2) -------------
 
+/// Changer une IP publique demande la confirmation renforcee (F2 de la revue
+/// de la tranche 2) : sans mot de passe 422, mauvais mot de passe 401 compte
+/// et audite sans rien changer, refus de fond (adresse, serveur local ou
+/// inconnu) avant le mot de passe sans consommer d'essai ; le nom et le
+/// drainage seuls restent sans confirmation.
+#[tokio::test]
+async fn public_ip_change_requires_step_up() {
+    let inst = instance().await;
+    let state = &inst.state;
+    let id = insert_server(state, "noeud-1").await;
+    let local = insert_local(state).await;
+    let path = format!("{SERVERS}/{id}");
+    let admin = login(state, "admin").await;
+    let failures = "SELECT count(*) FROM audit_events WHERE action = 'server.public_ip.failure'";
+    let attempts = "SELECT count(*) FROM mfa_attempts WHERE NOT succeeded";
+    let attempts_before = count(state, attempts).await;
+
+    // Sans preuve : refuse, rien de change.
+    let r = send(
+        state,
+        &admin,
+        "PATCH",
+        &path,
+        Some(json!({ "public_ipv4": "203.0.113.9" })),
+    )
+    .await;
+    assert_eq!(r.status, 422, "{}", r.raw);
+    assert_eq!(r.code(), "password_required");
+    let unset: Option<String> = server_column(state, id, "host(public_ipv4)").await;
+    assert_eq!(unset, None);
+
+    // Refus de fond avant le mot de passe : aucun essai consomme.
+    for (target, body, status, code) in [
+        (
+            path.clone(),
+            json!({ "public_ipv4": "10.0.0.1", "password": "mauvais mot de passe" }),
+            422,
+            "ip_not_public",
+        ),
+        (
+            format!("{SERVERS}/{local}"),
+            json!({ "public_ipv4": "203.0.113.9", "password": "mauvais mot de passe" }),
+            409,
+            "local_server",
+        ),
+        (
+            format!("{SERVERS}/{}", Uuid::new_v4()),
+            json!({ "public_ipv4": "203.0.113.9", "password": "mauvais mot de passe" }),
+            404,
+            "not_found",
+        ),
+    ] {
+        let r = send(state, &admin, "PATCH", &target, Some(body.clone())).await;
+        assert_eq!(r.status, status, "{body} : {}", r.raw);
+        assert_eq!(r.code(), code, "{body}");
+    }
+    assert_eq!(count(state, failures).await, 0);
+    assert_eq!(count(state, attempts).await, attempts_before);
+
+    // Mauvais mot de passe : 401, essai compte et echec audite.
+    let r = send(
+        state,
+        &admin,
+        "PATCH",
+        &path,
+        Some(json!({ "public_ipv4": "203.0.113.9", "password": "mauvais mot de passe" })),
+    )
+    .await;
+    assert_eq!(r.status, 401, "{}", r.raw);
+    assert_eq!(r.code(), "invalid_credentials");
+    assert_eq!(count(state, failures).await, 1);
+    assert_eq!(count(state, attempts).await, attempts_before + 1);
+    let unset: Option<String> = server_column(state, id, "host(public_ipv4)").await;
+    assert_eq!(unset, None);
+    assert_eq!(
+        count(
+            state,
+            "SELECT count(*) FROM audit_events WHERE action = 'server.public_ip'"
+        )
+        .await,
+        0
+    );
+
+    // Avec la preuve : accepte et audite.
+    let r = send(
+        state,
+        &admin,
+        "PATCH",
+        &path,
+        Some(json!({ "public_ipv4": "203.0.113.9", "password": PASSWORD.as_str() })),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(r.json()["public_ipv4"], "203.0.113.9");
+    assert_eq!(
+        count(
+            state,
+            "SELECT count(*) FROM audit_events WHERE action = 'server.public_ip'"
+        )
+        .await,
+        1
+    );
+
+    // Nom et drainage seuls : sans mot de passe.
+    let r = send(
+        state,
+        &admin,
+        "PATCH",
+        &path,
+        Some(json!({ "name": "noeud-2", "draining": true })),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(r.json()["name"], "noeud-2");
+}
+
 /// IP publiques d'un serveur distant : `Servers` administration, adresses
 /// publiques seulement (precision P02 : 6to4 et Teredo refusees, plages de
 /// documentation admises), effacables par `null` ; le serveur local refuse
@@ -2145,7 +2261,11 @@ async fn public_ip_must_be_public() {
         &admin,
         "PATCH",
         &path,
-        Some(json!({ "public_ipv4": "203.0.113.9", "public_ipv6": "2a01:4f8::9" })),
+        Some(json!({
+            "public_ipv4": "203.0.113.9",
+            "public_ipv6": "2a01:4f8::9",
+            "password": PASSWORD.as_str(),
+        })),
     )
     .await;
     assert_eq!(r.status, 200, "{}", r.raw);
@@ -2166,7 +2286,7 @@ async fn public_ip_must_be_public() {
         &admin,
         "PATCH",
         &path,
-        Some(json!({ "public_ipv6": null })),
+        Some(json!({ "public_ipv6": null, "password": PASSWORD.as_str() })),
     )
     .await;
     assert_eq!(r.status, 200, "{}", r.raw);

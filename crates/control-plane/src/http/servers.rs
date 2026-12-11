@@ -353,6 +353,7 @@ async fn detail(
 async fn update(
     State(state): State<AppState>,
     auth: Require<res::Servers, lvl::Admin>,
+    ClientIp(ip): ClientIp,
     Path(id): Path<String>,
     body: Result<Json<UpdateServer>, JsonRejection>,
 ) -> Result<Response, ApiError> {
@@ -400,6 +401,56 @@ async fn update(
         .map_err(|e: NameError| ApiError::new(422, "validation_failed", e.explanation()))?;
     let id = parse_id(&id)?;
     let ips_changed = input.public_ipv4.is_some() || input.public_ipv6.is_some();
+    if ips_changed {
+        // Changer une IP publique redirige le domaine genere des
+        // environnements du serveur et la cible de leurs DNS : confirmation
+        // renforcee. Controles d'abord (aucun essai consomme), refaits sous
+        // verrou par `servers::update`.
+        let found: Option<(bool, bool)> = sqlx::query_as(
+            "SELECT kind = 'local', revoked_at IS NOT NULL FROM servers WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| internal("lecture du serveur", e))?;
+        match found {
+            None => return Err(server_not_found()),
+            Some((true, _)) => return Err(local_server_ips()),
+            Some((_, true)) => return Err(manage_error(ManageError::Revoked)),
+            Some(_) => {}
+        }
+        let Some(password) = input.password else {
+            return Err(ApiError::new(
+                422,
+                "password_required",
+                "Mot de passe requis pour changer une IP publique.",
+            ));
+        };
+        let proof = match step_up::verify(
+            &state,
+            &auth.user,
+            ip,
+            password,
+            input.code,
+            "server.public_ip.failure",
+        )
+        .await?
+        {
+            StepUp::Verified(proof) => proof,
+            StepUp::Limited(response) => return Ok(response),
+        };
+        // Code consomme et tentatives validees dans leur transaction : un
+        // code rejoue est refuse ici, sans rien changer.
+        let mut tx = state
+            .db
+            .begin()
+            .await
+            .map_err(|e| internal("transaction de confirmation", e))?;
+        proof.commit(&mut tx).await?;
+        tx.commit()
+            .await
+            .map_err(|e| internal("transaction de confirmation", e))?;
+    }
     let changes = Changes {
         name,
         draining: input.draining,
@@ -410,13 +461,7 @@ async fn update(
         servers::update(&state.db, &state.cfg, ServerId(id), auth.user.id, &changes)
             .await
             .map_err(|e| match e {
-                ManageError::LocalServer if ips_changed => ApiError::new(
-                    409,
-                    "local_server",
-                    "Les IP publiques du serveur local viennent de sa configuration \
-                 (CIPHERA_PUBLIC_IP, CIPHERA_PUBLIC_IP6), et il ne se renomme ni ne se met en \
-                 drainage.",
-                ),
+                ManageError::LocalServer if ips_changed => local_server_ips(),
                 e => manage_error(e),
             })?;
     if ips_changed {
@@ -424,6 +469,15 @@ async fn update(
         domains::remove_certificates(&state, &removed_hosts);
     }
     Ok(Json(one(&state, id).await?).into_response())
+}
+
+fn local_server_ips() -> ApiError {
+    ApiError::new(
+        409,
+        "local_server",
+        "Les IP publiques du serveur local viennent de sa configuration (CIPHERA_PUBLIC_IP, \
+         CIPHERA_PUBLIC_IP6), et il ne se renomme ni ne se met en drainage.",
+    )
 }
 
 /// `DELETE /api/servers/{id}` : revocation.

@@ -5258,6 +5258,61 @@
         ]
       }
     },
+    "/api/projects/{id}/variables/globals": {
+      "get": {
+        "tags": [
+          "variables"
+        ],
+        "summary": "Nombre de variables globales qui s'appliqueraient a l'environnement nomme\ndu projet, existant ou non (ops et plus) : compteurs seulement, ni cle ni\nvaleur. Le panneau previent a la creation d'un environnement.",
+        "operationId": "project_global_variables_reach",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "env",
+            "in": "query",
+            "description": "Nom d'environnement, existant ou non (`production` par defaut)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Compteurs des globales qui ciblent ce nom",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GlobalVariablesReach"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role insuffisant"
+          },
+          "404": {
+            "description": "Projet introuvable"
+          },
+          "422": {
+            "description": "Nom d'environnement invalide"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/api/projects/{id}/variables/status": {
       "get": {
         "tags": [
@@ -5701,6 +5756,9 @@
               }
             }
           },
+          "401": {
+            "description": "Changement d'IP publique : `invalid_credentials`, `second_factor_required` ou `invalid_code` (echec audite `server.public_ip.failure`)"
+          },
           "403": {
             "description": "Role insuffisant, ou jeton CSRF absent ou invalide"
           },
@@ -5708,10 +5766,13 @@
             "description": "Serveur introuvable"
           },
           "409": {
-            "description": "`local_server` (le serveur local ne se renomme ni ne se draine, et prend ses IP dans sa configuration), `server_revoked`, `name_taken`"
+            "description": "`local_server` (le serveur local ne se renomme ni ne se draine, et prend ses IP dans sa configuration), `server_revoked`, `name_taken`, `second_factor_unavailable` ; controles faits avant le mot de passe"
           },
           "422": {
-            "description": "`ip_not_public` (adresse privee, partagee, reservee, de transition 6to4 ou Teredo…), corps invalide ou vide, adresse illisible ou de la mauvaise famille, nom invalide ou reserve"
+            "description": "`ip_not_public` (adresse privee, partagee, reservee, de transition 6to4 ou Teredo…), `password_required` (changement d'IP publique sans mot de passe), corps invalide ou vide, adresse illisible ou de la mauvaise famille, nom invalide ou reserve"
+          },
+          "429": {
+            "description": "Trop de tentatives de mot de passe"
           }
         },
         "security": [
@@ -10780,6 +10841,30 @@
           }
         }
       },
+      "GlobalVariablesReach": {
+        "type": "object",
+        "description": "Variables globales qui s'appliqueraient a un environnement du projet,\ndesigne par son nom (existant ou non, pour prevenir a sa creation) :\ncompteurs seulement, jamais de cle ni de valeur.",
+        "required": [
+          "environment",
+          "variables",
+          "secrets"
+        ],
+        "properties": {
+          "environment": {
+            "type": "string"
+          },
+          "secrets": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Dont secrets."
+          },
+          "variables": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Globales distinctes (une par cle, comme a l'injection)."
+          }
+        }
+      },
       "HealthResponse": {
         "type": "object",
         "description": "Reponse de `GET /api/health`.",
@@ -14486,8 +14571,17 @@
       },
       "UpdateServer": {
         "type": "object",
-        "description": "Corps de `PATCH /api/servers/{id}` : au moins un champ.",
+        "description": "Corps de `PATCH /api/servers/{id}` : au moins un champ. Changer une IP\npublique demande la confirmation renforcee (`password`, plus `code` si le\ncompte a un second facteur) ; le nom et le drainage non.",
         "properties": {
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "password",
+            "description": "Code du second facteur : exige avec `password` si le compte en a un.",
+            "maxLength": 64
+          },
           "draining": {
             "type": [
               "boolean",
@@ -14501,6 +14595,15 @@
               "null"
             ],
             "description": "Nouveau nom : memes regles que pour un jeton de jonction (1 a 64\ncaracteres parmi lettres ASCII, chiffres, `-`, `_` et `.` ; `local`\nreserve ; unique, sans tenir compte de la casse, parmi les serveurs\ndistants non revoques et les jetons en attente)."
+          },
+          "password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "password",
+            "description": "Mot de passe du compte : exige quand `public_ipv4` ou `public_ipv6`\nest present (le changement redirige le domaine genere des\nenvironnements du serveur et la cible de leurs DNS).",
+            "maxLength": 1024
           },
           "public_ipv4": {
             "type": [

@@ -139,11 +139,13 @@ export const handlers: AnyHandler[] = [
   http.patch("*/api/servers/:id", async ({ params, request }) => {
     const found = demoServers.find((s) => s.id === params.id);
     if (!found) return HttpResponse.json(SERVER_NOT_FOUND, { status: 404 });
-    const body = (await request.json()) as { draining?: boolean; public_ipv4?: string | null; public_ipv6?: string | null };
+    const body = (await request.json()) as { draining?: boolean; public_ipv4?: string | null; public_ipv6?: string | null; password?: string };
     if ("public_ipv4" in body || "public_ipv6" in body) {
       if (found.kind === "local") return HttpResponse.json({ error: { code: "local_server", message: "Le serveur local prend ses IP dans la configuration." } }, { status: 409 });
       // Démonstration : adresses privées, partagées, de boucle ou de lien local refusées.
       if (body.public_ipv4 && /^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(body.public_ipv4)) return HttpResponse.json({ error: { code: "ip_not_public", message: "Adresse non publique." } }, { status: 422 });
+      // Confirmation renforcée, contrôlée après les refus de fond comme l'API.
+      if (!body.password) return HttpResponse.json({ error: { code: "password_required", message: "Mot de passe requis pour changer une IP publique." } }, { status: 422 });
       Object.assign(found, { public_ipv4: body.public_ipv4 ?? null, public_ipv6: body.public_ipv6 ?? null });
     }
     const { draining } = body;
@@ -226,6 +228,11 @@ export const handlers: AnyHandler[] = [
   http.patch("*/api/domains/:id", ({ params }) => HttpResponse.json(WEB_DOMAINS.domains.find((d) => d.id === params.id) ?? WEB_DOMAINS.domains[0])),
   http.delete("*/api/domains/:id", () => new HttpResponse(null, { status: 204 })),
   http.get("*/api/projects/:id/variables/status", () => HttpResponse.json({ pending_apply: true })),
+  // Démonstration : deux globales (dont un secret) ciblent « staging ».
+  http.get("*/api/projects/:id/variables/globals", ({ request }) => {
+    const env = new URL(request.url).searchParams.get("env") ?? "production";
+    return HttpResponse.json(env === "staging" ? { environment: env, variables: 2, secrets: 1 } : { environment: env, variables: 0, secrets: 0 });
+  }),
   http.get("*/api/projects/:id/variables", () => HttpResponse.json(PROJECT_VARIABLES)),
   http.put("*/api/projects/:id/variables", () => HttpResponse.json(PROJECT_VARIABLES)),
   http.put("*/api/projects/:id/variables/bulk", () => HttpResponse.json(PROJECT_VARIABLES)),

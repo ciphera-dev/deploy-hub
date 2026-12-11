@@ -138,8 +138,10 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
-/// Corps de `PATCH /api/servers/{id}` : au moins un champ.
-#[derive(Debug, Deserialize, ToSchema)]
+/// Corps de `PATCH /api/servers/{id}` : au moins un champ. Changer une IP
+/// publique demande la confirmation renforcee (`password`, plus `code` si le
+/// compte a un second facteur) ; le nom et le drainage non.
+#[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateServer {
     /// Nouveau nom : memes regles que pour un jeton de jonction (1 a 64
@@ -164,6 +166,29 @@ pub struct UpdateServer {
     #[serde(default, deserialize_with = "present")]
     #[schema(value_type = Option<String>, format = Ipv6)]
     pub public_ipv6: Option<Option<Ipv6Addr>>,
+    /// Mot de passe du compte : exige quand `public_ipv4` ou `public_ipv6`
+    /// est present (le changement redirige le domaine genere des
+    /// environnements du serveur et la cible de leurs DNS).
+    #[serde(default)]
+    #[schema(value_type = Option<String>, format = Password, max_length = 1024)]
+    pub password: Option<Zeroizing<String>>,
+    /// Code du second facteur : exige avec `password` si le compte en a un.
+    #[serde(default)]
+    #[schema(value_type = Option<String>, format = Password, max_length = 64)]
+    pub code: Option<Zeroizing<String>>,
+}
+
+impl fmt::Debug for UpdateServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpdateServer")
+            .field("name", &self.name)
+            .field("draining", &self.draining)
+            .field("public_ipv4", &self.public_ipv4)
+            .field("public_ipv6", &self.public_ipv6)
+            .field("password", &self.password.as_ref().map(|_| "<masque>"))
+            .field("code", &self.code.as_ref().map(|_| "<masque>"))
+            .finish()
+    }
 }
 
 /// Corps de `DELETE /api/servers/{id}` (confirmation renforcee).
@@ -238,10 +263,12 @@ pub fn get_server() {}
     ),
     responses(
         (status = 200, description = "Serveur modifie", body = Server),
+        (status = 401, description = "Changement d'IP publique : `invalid_credentials`, `second_factor_required` ou `invalid_code` (echec audite `server.public_ip.failure`)"),
         (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
         (status = 404, description = "Serveur introuvable"),
-        (status = 409, description = "`local_server` (le serveur local ne se renomme ni ne se draine, et prend ses IP dans sa configuration), `server_revoked`, `name_taken`"),
-        (status = 422, description = "`ip_not_public` (adresse privee, partagee, reservee, de transition 6to4 ou Teredo…), corps invalide ou vide, adresse illisible ou de la mauvaise famille, nom invalide ou reserve"),
+        (status = 409, description = "`local_server` (le serveur local ne se renomme ni ne se draine, et prend ses IP dans sa configuration), `server_revoked`, `name_taken`, `second_factor_unavailable` ; controles faits avant le mot de passe"),
+        (status = 422, description = "`ip_not_public` (adresse privee, partagee, reservee, de transition 6to4 ou Teredo…), `password_required` (changement d'IP publique sans mot de passe), corps invalide ou vide, adresse illisible ou de la mauvaise famille, nom invalide ou reserve"),
+        (status = 429, description = "Trop de tentatives de mot de passe"),
     )
 )]
 #[allow(dead_code)]

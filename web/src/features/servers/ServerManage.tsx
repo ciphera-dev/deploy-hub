@@ -10,6 +10,7 @@ import { envSearch } from "@/features/environments/useEnvironment";
 import { fetchMetrics, metricsQueryKey, REFRESH_MS } from "@/features/monitoring/api";
 import { diskPercent, formatBytes, formatPercent, pointLabel, SERIES_COLOR } from "@/features/monitoring/format";
 import { MultiChart } from "@/features/monitoring/MultiChart";
+import { useStepUp } from "@/features/settings/StepUpModal";
 import { ApiError } from "@/lib/api/errors";
 
 import { isRunning, serverRights, LOCAL_SERVER_IPS, serverQueryKey, SERVERS_QUERY_KEY, setPublicIps, useServer, useServerEnvironments, useServerOps, type Server, type ServerOperation, type ServerRights, type ServerStatus } from "./api";
@@ -161,43 +162,30 @@ function HostedEnvironments({ server }: { server: Server }) {
 /**
  * IP publiques : celles que visent les enregistrements DNS des domaines de ses environnements.
  * Modifiables avec le droit « Servers » administrateur (propriétaire, administrateur, ops) pour un serveur distant ; le serveur local les prend dans la
- * configuration du panneau. Le panneau refait chaque contrôle (adresse publique, rôle).
+ * configuration du panneau. Un changement demande la confirmation renforcée (mot de passe, plus le
+ * code du second facteur) : il redirige le domaine généré de ses environnements. Le panneau refait
+ * chaque contrôle (adresse publique, rôle, mot de passe).
  */
 function PublicIps({ server: s, admin }: { server: Server; admin: boolean }) {
-  const client = useQueryClient();
-  const [v4, setV4] = useState(s.public_ipv4 ?? "");
-  const [v6, setV6] = useState(s.public_ipv6 ?? "");
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState("");
   const [saved, setSaved] = useState("");
+  // Formulaire remonté après un succès : le mot de passe ne reste pas dans l'état.
+  const [round, setRound] = useState(0);
   const editable = admin && s.kind === "remote" && s.status !== "revoked";
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    if (busy) return;
-    setBusy(true);
-    setErr("");
-    setSaved("");
-    const result = await setPublicIps(s.id, { public_ipv4: v4.trim() || null, public_ipv6: v6.trim() || null });
-    setBusy(false);
-    if (!result.ok) return setErr(result.message);
-    client.setQueryData(serverQueryKey(s.id), result.data);
-    void client.invalidateQueries({ queryKey: SERVERS_QUERY_KEY, exact: true });
-    setSaved("IP publiques enregistrées. Le domaine généré de ses environnements est recréé avec elles.");
-  };
   return (
     <section aria-label="Adresses IP publiques" className="srv-card srv-section">
       <h2 className="srv-h2">Adresses IP publiques</h2>
       <p className="srv-sub">Les enregistrements DNS des domaines de ses environnements doivent viser ces adresses.</p>
       {editable ? (
-        <form className="srv-form" onSubmit={(e) => void submit(e)}>
-          <TextField label="IPv4 publique" mono autoComplete="off" placeholder="203.0.113.7" value={v4} onChange={(v) => { setV4(v); setErr(""); }} />
-          <TextField label="IPv6 publique" mono autoComplete="off" placeholder="2001:db8::7" value={v6} onChange={(v) => { setV6(v); setErr(""); }} hint="Laissez un champ vide pour effacer l'adresse." />
-          {err && <FormError>{err}</FormError>}
-          <p role="status" className="srv-sub">{saved}</p>
-          <Button type="submit" icon={busy ? "Loader" : "Check"} disabled={busy} style={{ alignSelf: "flex-start" }}>
-            Enregistrer les IP
-          </Button>
-        </form>
+        <PublicIpsForm
+          key={round}
+          server={s}
+          saved={saved}
+          onEdit={() => setSaved("")}
+          onSaved={() => {
+            setSaved("IP publiques enregistrées. Le domaine généré de ses environnements est recréé avec elles.");
+            setRound((n) => n + 1);
+          }}
+        />
       ) : (
         <>
           <dl className="srv-dl">
@@ -212,6 +200,52 @@ function PublicIps({ server: s, admin }: { server: Server; admin: boolean }) {
         </>
       )}
     </section>
+  );
+}
+
+/**
+ * Appel direct (`setPublicIps`), sans `useMutation` : le mot de passe ne reste dans aucun cache de
+ * react-query. Champs du mot de passe vidés après un refus.
+ */
+function PublicIpsForm({ server: s, saved, onEdit, onSaved }: { server: Server; saved: string; onEdit: () => void; onSaved: () => void }) {
+  const client = useQueryClient();
+  const stepUp = useStepUp();
+  const [v4, setV4] = useState(s.public_ipv4 ?? "");
+  const [v6, setV6] = useState(s.public_ipv6 ?? "");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const edit = () => {
+    setErr("");
+    onEdit();
+  };
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (busy || !stepUp.ready) return;
+    setBusy(true);
+    edit();
+    const result = await setPublicIps(s.id, { public_ipv4: v4.trim() || null, public_ipv6: v6.trim() || null }, stepUp.value());
+    setBusy(false);
+    if (!result.ok) {
+      setErr(result.message);
+      stepUp.refused(result);
+      return;
+    }
+    client.setQueryData(serverQueryKey(s.id), result.data);
+    void client.invalidateQueries({ queryKey: SERVERS_QUERY_KEY, exact: true });
+    onSaved();
+  };
+  return (
+    <form className="srv-form" onSubmit={(e) => void submit(e)}>
+      <TextField label="IPv4 publique" mono autoComplete="off" placeholder="203.0.113.7" value={v4} onChange={(v) => { setV4(v); edit(); }} />
+      <TextField label="IPv6 publique" mono autoComplete="off" placeholder="2001:db8::7" value={v6} onChange={(v) => { setV6(v); edit(); }} hint="Laissez un champ vide pour effacer l'adresse." />
+      <p className="srv-sub">Le changement redirige le domaine généré de ses environnements : confirmez avec votre mot de passe.</p>
+      {stepUp.fields(edit)}
+      {err && <FormError>{err}</FormError>}
+      <p role="status" className="srv-sub">{saved}</p>
+      <Button type="submit" icon={busy ? "Loader" : "Check"} disabled={busy || !stepUp.ready} style={{ alignSelf: "flex-start" }}>
+        Enregistrer les IP
+      </Button>
+    </form>
   );
 }
 

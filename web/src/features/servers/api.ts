@@ -254,15 +254,16 @@ export function serverRights(role: string | null | undefined): ServerRights {
 export const LOCAL_SERVER_IPS = "Le serveur local prend ses IP publiques dans la configuration du panneau : elles ne se changent pas ici.";
 
 /**
- * PATCH /api/servers/{id} `{ public_ipv4, public_ipv6 }` (administrateur, serveur distant) :
- * `null` efface une adresse. Un changement recrée le domaine généré de ses environnements.
+ * PATCH /api/servers/{id} `{ public_ipv4, public_ipv6 }` (administrateur, serveur distant,
+ * confirmation renforcée) : `null` efface une adresse. Un changement recrée le domaine généré de
+ * ses environnements. Appel direct, sans `useMutation` : le mot de passe ne reste dans aucun cache.
  */
-export async function setPublicIps(id: string, ips: { public_ipv4: string | null; public_ipv6: string | null }): Promise<Result<Server>> {
-  const result = await settle(() => api.PATCH("/api/servers/{id}", { params: { path: { id } }, body: ips }));
+export async function setPublicIps(id: string, ips: { public_ipv4: string | null; public_ipv6: string | null }, stepUp: StepUp): Promise<Result<Server>> {
+  const result = await settle(() => api.PATCH("/api/servers/{id}", { params: { path: { id } }, body: { ...ips, ...confirmation(stepUp) } }));
   if (result.ok) return result;
   if (result.code === "ip_not_public") return { ...result, message: IP_NOT_PUBLIC };
   if (result.code === "local_server") return { ...result, message: LOCAL_SERVER_IPS };
-  if (result.status === 422) return { ...result, message: `${result.message} Saisissez une adresse IPv4 (203.0.113.7) ou IPv6 (2001:db8::7), ou laissez le champ vide.` };
+  if (result.status === 422 && result.code !== "password_required") return { ...result, message: `${result.message} Saisissez une adresse IPv4 (203.0.113.7) ou IPv6 (2001:db8::7), ou laissez le champ vide.` };
   return result;
 }
 

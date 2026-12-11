@@ -1440,6 +1440,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{id}/variables/globals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Nombre de variables globales qui s'appliqueraient a l'environnement nomme
+         *     du projet, existant ou non (ops et plus) : compteurs seulement, ni cle ni
+         *     valeur. Le panneau previent a la creation d'un environnement.
+         */
+        get: operations["project_global_variables_reach"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{id}/variables/status": {
         parameters: {
             query?: never;
@@ -3385,6 +3406,24 @@ export interface components {
              */
             warnings?: string[];
         };
+        /**
+         * @description Variables globales qui s'appliqueraient a un environnement du projet,
+         *     designe par son nom (existant ou non, pour prevenir a sa creation) :
+         *     compteurs seulement, jamais de cle ni de valeur.
+         */
+        GlobalVariablesReach: {
+            environment: string;
+            /**
+             * Format: int64
+             * @description Dont secrets.
+             */
+            secrets: number;
+            /**
+             * Format: int64
+             * @description Globales distinctes (une par cle, comme a l'injection).
+             */
+            variables: number;
+        };
         /** @description Reponse de `GET /api/health`. */
         HealthResponse: {
             /**
@@ -5076,8 +5115,17 @@ export interface components {
             /** @description Version demandee. */
             version: string;
         };
-        /** @description Corps de `PATCH /api/servers/{id}` : au moins un champ. */
+        /**
+         * @description Corps de `PATCH /api/servers/{id}` : au moins un champ. Changer une IP
+         *     publique demande la confirmation renforcee (`password`, plus `code` si le
+         *     compte a un second facteur) ; le nom et le drainage non.
+         */
         UpdateServer: {
+            /**
+             * Format: password
+             * @description Code du second facteur : exige avec `password` si le compte en a un.
+             */
+            code?: string | null;
             /**
              * @description `true` : en drainage (plus choisi pour les nouveaux deploiements) ;
              *     `false` : de nouveau disponible.
@@ -5090,6 +5138,13 @@ export interface components {
              *     distants non revoques et les jetons en attente).
              */
             name?: string | null;
+            /**
+             * Format: password
+             * @description Mot de passe du compte : exige quand `public_ipv4` ou `public_ipv6`
+             *     est present (le changement redirige le domaine genere des
+             *     environnements du serveur et la cible de leurs DNS).
+             */
+            password?: string | null;
             /**
              * Format: ipv4
              * @description IPv4 publique du serveur distant : adresse d'hote unicast globale
@@ -9845,6 +9900,53 @@ export interface operations {
             };
         };
     };
+    project_global_variables_reach: {
+        parameters: {
+            query?: {
+                /** @description Nom d'environnement, existant ou non (`production` par defaut) */
+                env?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Identifiant du projet */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Compteurs des globales qui ciblent ce nom */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GlobalVariablesReach"];
+                };
+            };
+            /** @description Role insuffisant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Projet introuvable */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Nom d'environnement invalide */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     project_variables_status: {
         parameters: {
             query?: {
@@ -10201,6 +10303,13 @@ export interface operations {
                     "application/json": components["schemas"]["Server"];
                 };
             };
+            /** @description Changement d'IP publique : `invalid_credentials`, `second_factor_required` ou `invalid_code` (echec audite `server.public_ip.failure`) */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Role insuffisant, ou jeton CSRF absent ou invalide */
             403: {
                 headers: {
@@ -10215,15 +10324,22 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description `local_server` (le serveur local ne se renomme ni ne se draine, et prend ses IP dans sa configuration), `server_revoked`, `name_taken` */
+            /** @description `local_server` (le serveur local ne se renomme ni ne se draine, et prend ses IP dans sa configuration), `server_revoked`, `name_taken`, `second_factor_unavailable` ; controles faits avant le mot de passe */
             409: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
             };
-            /** @description `ip_not_public` (adresse privee, partagee, reservee, de transition 6to4 ou Teredo…), corps invalide ou vide, adresse illisible ou de la mauvaise famille, nom invalide ou reserve */
+            /** @description `ip_not_public` (adresse privee, partagee, reservee, de transition 6to4 ou Teredo…), `password_required` (changement d'IP publique sans mot de passe), corps invalide ou vide, adresse illisible ou de la mauvaise famille, nom invalide ou reserve */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Trop de tentatives de mot de passe */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };
