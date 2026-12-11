@@ -8,7 +8,10 @@ import { AppProviders, createAppQueryClient } from "@/app/providers";
 import { createAppRouter } from "@/app/router";
 import { setCsrfToken } from "@/lib/api/csrf";
 import { WEB_ENVIRONMENTS, webProjectWithEnvironments } from "@/mocks/fixtures/environments";
+import { DEPLOY_HOOKS } from "@/mocks/fixtures/git";
 import { SERVERS } from "@/mocks/fixtures/servers";
+
+import { hooksNotice } from "./DeleteEnvironmentModal";
 
 const WEB = webProjectWithEnvironments();
 // Mot de passe factice, assemblé à l'exécution.
@@ -26,6 +29,10 @@ const server = setupServer(
   http.get("*/api/projects/:id/environments", () => HttpResponse.json(environments)),
   http.get("*/api/servers", () => HttpResponse.json(SERVERS)),
   http.get("*/api/deployments", () => HttpResponse.json([])),
+  // Deux hooks visent staging, un la production.
+  http.get("*/api/projects/:id/deploy-hooks", () =>
+    HttpResponse.json([...DEPLOY_HOOKS, { ...DEPLOY_HOOKS[0]!, id: "00000000-0000-4000-8000-0000000000a8", environment: "staging" }, { ...DEPLOY_HOOKS[0]!, id: "00000000-0000-4000-8000-0000000000a9", environment: "staging" }]),
+  ),
   http.delete("*/api/projects/:id/environments/:env", async ({ request, params }) => {
     deletes.push({ env: String(params.env), body: await request.json(), csrf: request.headers.get("x-csrf-token") });
     return deleteReply();
@@ -108,6 +115,8 @@ it("supprimer exige le nom exact", async () => {
   const confirm = within(dialog).getByRole("button", { name: "Supprimer" });
   const volumes = within(dialog).getByRole("checkbox", { name: /Supprimer aussi les volumes/ });
   expect(volumes).not.toBeChecked();
+  // Deploy hooks de l'environnement annoncés (revue P13a, I4).
+  expect(await within(dialog).findByText(/2 deploy hooks seront supprimés/)).toBeInTheDocument();
   fireEvent.change(within(dialog).getByLabelText("Votre mot de passe"), { target: { value: PASSWORD } });
   const name = within(dialog).getByRole("textbox", { name: "Nom de l'environnement" });
   fireEvent.change(name, { target: { value: "Staging" } });
@@ -158,3 +167,10 @@ it("les volumes restés sur un ancien serveur sont signalés", async () => {
   const staging = await row("staging");
   expect(within(staging).getByText("Volumes restés sur srv-iad-01")).toBeInTheDocument();
 }, 30_000);
+
+it("phrase des deploy hooks supprimés : nombre, ou générique si la liste est illisible", () => {
+  expect(hooksNotice(undefined)).toBe(" Ses deploy hooks éventuels sont supprimés aussi.");
+  expect(hooksNotice(0)).toBe("");
+  expect(hooksNotice(1)).toBe(" 1 deploy hook sera supprimé.");
+  expect(hooksNotice(3)).toBe(" 3 deploy hooks seront supprimés.");
+});
