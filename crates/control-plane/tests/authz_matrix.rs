@@ -250,6 +250,11 @@ const MATRIX: &[(&str, &str, Guard)] = &[
         R(Variables, Rd),
     ),
     (
+        "GET",
+        "/api/projects/{id}/variables/globals",
+        R(Variables, Rd),
+    ),
+    (
         "DELETE",
         "/api/projects/{id}/variables/{key}",
         R(Variables, W),

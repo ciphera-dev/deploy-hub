@@ -15,6 +15,18 @@ pub struct VariablesStatus {
     pub pending_apply: bool,
 }
 
+/// Variables globales qui s'appliqueraient a un environnement du projet,
+/// designe par son nom (existant ou non, pour prevenir a sa creation) :
+/// compteurs seulement, jamais de cle ni de valeur.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
+pub struct GlobalVariablesReach {
+    pub environment: String,
+    /// Globales distinctes (une par cle, comme a l'injection).
+    pub variables: i64,
+    /// Dont secrets.
+    pub secrets: i64,
+}
+
 /// Variable d'un environnement du projet, ou globale heritee.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
 pub struct ProjectVariable {
@@ -210,6 +222,27 @@ pub fn list_project_variables() {}
 )]
 #[allow(dead_code)]
 pub fn project_variables_status() {}
+
+/// Nombre de variables globales qui s'appliqueraient a l'environnement nomme
+/// du projet, existant ou non (ops et plus) : compteurs seulement, ni cle ni
+/// valeur. Le panneau previent a la creation d'un environnement.
+#[utoipa::path(
+    get,
+    path = "/api/projects/{id}/variables/globals",
+    tag = "variables",
+    params(
+        ("id" = String, Path, description = "Identifiant du projet"),
+        ("env" = Option<String>, Query, description = "Nom d'environnement, existant ou non (`production` par defaut)"),
+    ),
+    responses(
+        (status = 200, description = "Compteurs des globales qui ciblent ce nom", body = GlobalVariablesReach),
+        (status = 403, description = "Role insuffisant"),
+        (status = 404, description = "Projet introuvable"),
+        (status = 422, description = "Nom d'environnement invalide"),
+    )
+)]
+#[allow(dead_code)]
+pub fn project_global_variables_reach() {}
 
 /// Cree ou remplace une variable de l'environnement (developer et plus).
 #[utoipa::path(

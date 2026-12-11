@@ -1823,6 +1823,72 @@ async fn project_view_shows_inherited_globals() {
     assert_eq!(row(&rows, "REGION")["inherited"], true);
 }
 
+/// Globales qui s'appliqueraient a un nom d'environnement pas encore cree
+/// (F1 de la revue de la tranche 2) : compteurs seulement, jamais de cle ni
+/// de valeur ; lecture des variables (ops et plus), pas le lecteur.
+#[tokio::test]
+async fn globals_reach_counts_without_keys_or_values() {
+    let (state, _pg) = common::state().await;
+    let admin = login(&state, "admin").await;
+    let (a, b) = (
+        image_project(&state, "alpha").await,
+        image_project(&state, "bravo").await,
+    );
+    create_global(
+        &state,
+        &admin,
+        json!({ "key": "REGION", "value": "eu-west", "secret": false,
+                "environments": ["staging"], "all_projects": true, "projects": [] }),
+    )
+    .await;
+    create_global(
+        &state,
+        &admin,
+        json!({ "key": "TOKEN", "value": SECRET, "secret": true,
+                "environments": ["staging", "production"], "all_projects": false,
+                "projects": [a.to_string()] }),
+    )
+    .await;
+    create_global(
+        &state,
+        &admin,
+        json!({ "key": "OTHER", "value": "x", "secret": false,
+                "environments": ["preview"], "all_projects": true, "projects": [] }),
+    )
+    .await;
+    let path = |p: Uuid, env: &str| format!("/api/projects/{p}/variables/globals?env={env}");
+    for role in ["developer", "ops", "admin"] {
+        let s = login(&state, role).await;
+        let r = send(&state, &s, "GET", &path(a, "staging"), None).await;
+        assert_eq!(r.status, 200, "{role}: {}", r.raw);
+        assert_eq!(
+            r.json(),
+            json!({ "environment": "staging", "variables": 2, "secrets": 1 }),
+            "{role}"
+        );
+        for leak in ["REGION", "TOKEN", "eu-west", SECRET] {
+            assert!(!r.raw.contains(leak), "{role}: {}", r.raw);
+        }
+    }
+    // Hors de la portee du secret ; nom que rien ne cible.
+    let dev = login(&state, "developer").await;
+    let r = send(&state, &dev, "GET", &path(b, "staging"), None).await;
+    assert_eq!(
+        r.json(),
+        json!({ "environment": "staging", "variables": 1, "secrets": 0 })
+    );
+    let r = send(&state, &dev, "GET", &path(a, "qa"), None).await;
+    assert_eq!(r.json()["variables"], 0);
+    // Lecteur : 403 ; projet inconnu : 404 ; nom invalide : 422.
+    let viewer = login(&state, "viewer").await;
+    let r = send(&state, &viewer, "GET", &path(a, "staging"), None).await;
+    assert_eq!(r.status, 403, "{}", r.raw);
+    let r = send(&state, &dev, "GET", &path(Uuid::new_v4(), "staging"), None).await;
+    assert_eq!(r.status, 404, "{}", r.raw);
+    let r = send(&state, &dev, "GET", &path(a, "Pas%20valide"), None).await;
+    assert_eq!(r.status, 422, "{}", r.raw);
+}
+
 // --- arguments de build secrets (Compose C6) --------------------------------
 
 const BUILD_SECRET: &str = "xxxxxxxx-build-secret-42";

@@ -79,6 +79,35 @@ export async function createEnvironment(projectId: string, body: NewEnvironmentB
   throw refusal(result.response.status, result.error);
 }
 
+export type GlobalVariablesReach = components["schemas"]["GlobalVariablesReach"];
+
+export const globalsReachQueryKey = (projectId: string, env: string) => ["projects", projectId, "variables", "globals", env] as const;
+
+/**
+ * GET /api/projects/{id}/variables/globals?env= (lecture des variables) : nombre de variables
+ * globales qui s'appliqueraient à ce nom d'environnement, existant ou non. Compteurs seulement,
+ * ni clé ni valeur. Désactivée tant que le nom n'est pas valide ; une erreur (rôle sans lecture des
+ * variables…) n'affiche rien.
+ */
+export function useGlobalsReach(projectId: string, env: string, enabled: boolean): UseQueryResult<GlobalVariablesReach> {
+  return useQuery({
+    queryKey: globalsReachQueryKey(projectId, env),
+    queryFn: async ({ signal }) => unwrap(await api.GET("/api/projects/{id}/variables/globals", { params: { path: { id: projectId }, query: { env } }, signal })),
+    enabled,
+    retry: false,
+    staleTime: 30_000,
+  });
+}
+
+/** Avertissement de la création : globales qui ciblent déjà ce nom (`null` : aucune). */
+export function globalsReachMessage(reach: GlobalVariablesReach | undefined): string | null {
+  if (!reach || reach.variables <= 0) return null;
+  const n = reach.variables;
+  const head = n === 1 ? `1 variable globale s'applique à l'environnement « ${reach.environment} »` : `${n} variables globales s'appliquent à l'environnement « ${reach.environment} »`;
+  const secrets = reach.secrets === 1 ? ", dont 1 secret" : reach.secrets > 1 ? `, dont ${reach.secrets} secrets` : "";
+  return `${head}${secrets}. Elles seront injectées dès son premier déploiement.`;
+}
+
 /**
  * Création d'un environnement. Le corps ne porte aucun secret (seulement la case
  * « copier les secrets ») ; la réponse ne nomme que les clés à fournir.

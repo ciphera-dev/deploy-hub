@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useId, useState, type CSSProperties } from "react";
+import { useEffect, useId, useState, type CSSProperties } from "react";
 
 import { Button, Icon, Modal, Select, Switch, TextField } from "@/design-system";
 import { fetchGithubBranches, githubBranchesQueryKey } from "@/features/connectors/api";
@@ -8,7 +8,7 @@ import type { Project } from "@/features/projects/api";
 import { useCanDeleteProject } from "@/features/projects/DeleteProjectModal";
 import { ScanField, type ScanStatus } from "@/features/projects/ScanField";
 
-import { ENV_NAME_RE, EnvironmentRefusal, PRODUCTION, useCreateEnvironment, type EnvironmentCreated, type EnvironmentView } from "./api";
+import { ENV_NAME_RE, EnvironmentRefusal, globalsReachMessage, PRODUCTION, useCreateEnvironment, useGlobalsReach, type EnvironmentCreated, type EnvironmentView } from "./api";
 import { defaultServer, ServerField, serverUnavailable, useServerChoices } from "./ServerField";
 import { envSearch } from "./useEnvironment";
 import "./environments.css";
@@ -20,6 +20,8 @@ import "./environments.css";
 // « Copier aussi les secrets » n'existe que pour l'administrateur et le
 // proprietaire (Variables:Admin). Apres la creation : cles des secrets a
 // fournir (jamais de valeur) et lien vers les variables de l'environnement.
+// Les variables globales ciblent un environnement par son nom : si des globales
+// visent deja le nom saisi, la fenetre le dit (compteurs seulement, R24).
 // Aucun champ de cette fenetre n'est garde dans le stockage du navigateur.
 
 const lbl: CSSProperties = { font: "400 12px/1 var(--font-sans)", color: "var(--text-muted)" };
@@ -62,6 +64,15 @@ export function NewEnvironmentModal({ project, environments, onClose, onOpen }: 
 
   const names = [...new Set([...project.environments.map((e) => e.name), ...environments.map((e) => e.name)])];
   const problem = nameProblem(name.trim(), names);
+
+  // Globales qui ciblent déjà ce nom : lues après une courte pause de saisie.
+  const [typed, setTyped] = useState("");
+  useEffect(() => {
+    const t = setTimeout(() => setTyped(name.trim()), 300);
+    return () => clearTimeout(t);
+  }, [name]);
+  const reach = useGlobalsReach(project.id, typed, !!typed && nameProblem(typed, names) === null);
+  const reachMessage = typed === name.trim() ? globalsReachMessage(reach.data) : null;
 
   // Branche : projet Git seulement (unique dans le projet, D4).
   const git = project.source.type === "git" ? project.source : null;
@@ -163,6 +174,11 @@ export function NewEnvironmentModal({ project, environments, onClose, onOpen }: 
         }}
       >
         <TextField label="Nom" mono value={name} onChange={setName} placeholder="staging" hint={problem ?? NAME_HINT} autoComplete="off" />
+        {reachMessage && (
+          <div role="note" style={box}>
+            {reachMessage}
+          </div>
+        )}
         {git && (
           <ScanField
             label="Branche"

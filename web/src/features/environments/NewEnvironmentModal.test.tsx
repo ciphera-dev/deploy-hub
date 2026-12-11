@@ -14,6 +14,7 @@ import { DRAINING_ID, LOCAL_SERVER_ID, OFFLINE_ID, SERVERS } from "@/mocks/fixtu
 const WEB = webProjectWithEnvironments();
 let role = "owner";
 let posts: { body: unknown; csrf: string | null }[] = [];
+let reachAsked: string[] = [];
 
 const CREATED = {
   environment: { ...WEB_ENVIRONMENTS[1]!, id: "00000000-0000-4000-8000-0000000000e9", name: "preview", branch: "feature/x", status: "none", domains: 1, last_deployment_at: null },
@@ -29,6 +30,11 @@ const server = setupServer(
   http.get("*/api/deployments", () => HttpResponse.json([])),
   http.get("*/api/servers", () => HttpResponse.json(SERVERS)),
   http.get("*/api/git/providers/github/branches", () => HttpResponse.json({ branches: ["main", "develop", "release/1.2", "feature/x"], default_branch: "main", truncated: false })),
+  http.get("*/api/projects/:id/variables/globals", ({ request }) => {
+    const env = new URL(request.url).searchParams.get("env") ?? "production";
+    reachAsked.push(env);
+    return HttpResponse.json(env === "preview" ? { environment: env, variables: 3, secrets: 2 } : { environment: env, variables: 0, secrets: 0 });
+  }),
   http.post("*/api/projects/:id/environments", async ({ request }) => {
     posts.push({ body: await request.json(), csrf: request.headers.get("x-csrf-token") });
     return HttpResponse.json(CREATED, { status: 201 });
@@ -41,6 +47,7 @@ beforeEach(() => {
   setCsrfToken("csrf-1");
   role = "owner";
   posts = [];
+  reachAsked = [];
 });
 afterEach(() => server.resetHandlers());
 
@@ -131,4 +138,18 @@ it("affiche les secrets à fournir après création", async () => {
   expect(within(done).getByText("DATABASE_URL")).toBeInTheDocument();
   expect(within(done).getByText("STRIPE_KEY")).toBeInTheDocument();
   expect(within(done).getByRole("link", { name: /Renseigner les secrets/ })).toHaveAttribute("href", `/projects/${WEB.id}/variables?env=preview`);
+});
+
+it("prévient quand des variables globales ciblent déjà le nom saisi", async () => {
+  const dialog = await openModal();
+  fireEvent.change(nameField(dialog), { target: { value: "preview" } });
+  const note = await within(dialog).findByRole("note", {}, { timeout: 3000 });
+  expect(note).toHaveTextContent("3 variables globales s'appliquent à l'environnement « preview », dont 2 secrets.");
+  // Un nom que rien ne cible : plus d'avertissement ; un nom invalide n'est pas demandé.
+  fireEvent.change(nameField(dialog), { target: { value: "demo" } });
+  await waitFor(() => expect(reachAsked).toContain("demo"));
+  await waitFor(() => expect(within(dialog).queryByText(/variables globales/)).toBeNull());
+  fireEvent.change(nameField(dialog), { target: { value: "Pré-prod" } });
+  await new Promise((r) => setTimeout(r, 400));
+  expect(reachAsked).not.toContain("Pré-prod");
 });

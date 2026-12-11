@@ -526,6 +526,30 @@ async fn own_rows(conn: &mut PgConnection, environment: Uuid) -> sqlx::Result<Ve
     .await
 }
 
+/// Globales qui s'appliqueraient a l'environnement `environment_name` du
+/// projet, existant ou non : (nombre, dont secrets), une par cle avec la
+/// meme priorite que `global_rows`. Ni cle ni valeur ne sortent.
+pub async fn global_reach(
+    conn: &mut PgConnection,
+    project: Uuid,
+    environment_name: &str,
+) -> sqlx::Result<(i64, i64)> {
+    sqlx::query_as(
+        "SELECT count(*), count(*) FILTER (WHERE w.secret) FROM ( \
+            SELECT DISTINCT ON (g.key) g.secret \
+            FROM global_variables g \
+            WHERE $2 = ANY (g.environments) \
+              AND (g.all_projects OR EXISTS (SELECT 1 FROM global_variable_projects p \
+                   WHERE p.variable_id = g.id AND p.project_id = $1)) \
+            ORDER BY g.key, cardinality(g.environments), g.all_projects, g.updated_at DESC, g.id \
+         ) w",
+    )
+    .bind(project)
+    .bind(environment_name)
+    .fetch_one(conn)
+    .await
+}
+
 /// Globales qui s'appliquent a (projet, environnement), une par cle, dans
 /// l'ordre de priorite.
 async fn global_rows(

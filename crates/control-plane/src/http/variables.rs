@@ -17,8 +17,8 @@
 //! trop court pour etre masque (`warnings: ["too_short_to_redact"]`).
 
 use api_types::variables::{
-    BulkProjectVariables, GlobalVariable, NewGlobalVariable, PutProjectVariable,
-    UpdateGlobalVariable, VariablesStatus,
+    BulkProjectVariables, GlobalVariable, GlobalVariablesReach, NewGlobalVariable,
+    PutProjectVariable, UpdateGlobalVariable, VariablesStatus,
 };
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -51,6 +51,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/projects/{id}/variables/bulk", put(bulk_project))
         .route("/api/projects/{id}/variables/status", get(status_project))
+        .route("/api/projects/{id}/variables/globals", get(globals_reach))
         .route("/api/projects/{id}/variables/{key}", delete(delete_project))
         .route("/api/projects/{id}/build-args", get(list_build_args))
         .route(
@@ -223,6 +224,43 @@ async fn status_project(
         .map_err(db("etat des variables"))?;
     Ok(no_store(
         Json(VariablesStatus { pending_apply }).into_response(),
+    ))
+}
+
+/// `GET /api/projects/{id}/variables/globals?env=` : nombre de globales
+/// (dont secrets) qui s'appliqueraient a ce nom d'environnement, existant ou
+/// non. Compteurs seulement.
+async fn globals_reach(
+    State(state): State<AppState>,
+    _auth: Require<res::Variables, lvl::Read>,
+    Path(id): Path<String>,
+    query: Result<Query<EnvQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let env = env_name(query)?;
+    let project = Uuid::parse_str(&id).map_err(|_| project_not_found())?;
+    let mut conn = state
+        .db
+        .acquire()
+        .await
+        .map_err(db("connexion a la base"))?;
+    let exists: Option<bool> = sqlx::query_scalar("SELECT true FROM projects WHERE id = $1")
+        .bind(project)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db("lecture du projet"))?;
+    if exists.is_none() {
+        return Err(project_not_found());
+    }
+    let (variables, secrets) = vars::global_reach(&mut conn, project, &env)
+        .await
+        .map_err(db("variables globales"))?;
+    Ok(no_store(
+        Json(GlobalVariablesReach {
+            environment: env,
+            variables,
+            secrets,
+        })
+        .into_response(),
     ))
 }
 
