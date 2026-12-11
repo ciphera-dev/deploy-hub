@@ -1,5 +1,5 @@
 import { createMemoryHistory } from "@tanstack/react-router";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 
 import { fatalError } from "@/app/errors/fatal-error-store";
 import { createAppQueryClient } from "@/app/providers";
@@ -25,8 +25,8 @@ it("mise a jour lancee dans un autre onglet : l'attente demarre ici aussi", asyn
   const stop = listenOtherTabs();
   const other = new BroadcastChannel("ciphera-update");
   other.postMessage({ from: "v0.1.0", to: "v0.2.0", notice: "En cours." });
-  await new Promise((r) => setTimeout(r, 50));
-  expect(runningUpdate.get()).toEqual({ from: "v0.1.0", to: "v0.2.0", notice: "En cours." });
+  // Attente du message (et non un délai fixe, sensible à la charge de la machine).
+  await vi.waitFor(() => expect(runningUpdate.get()).toEqual({ from: "v0.1.0", to: "v0.2.0", notice: "En cours." }));
   other.close();
   stop();
 });

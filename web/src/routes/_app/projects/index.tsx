@@ -3,7 +3,7 @@ import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { envSearch, validateEnvFilter } from "@/features/environments/useEnvironment";
 import { ProjectsList } from "@/features/projects/ProjectsList";
 
-// `?env=` : filtre d'environnement de la liste, gardé au rechargement et au retour arrière.
+// `?env=` : filtre d'environnement de la liste, gardé au rechargement.
 export const Route = createFileRoute("/_app/projects/")({
   staticData: { title: "Projets" },
   validateSearch: validateEnvFilter,
@@ -16,7 +16,8 @@ function ProjectsPage() {
   return (
     <ProjectsList
       envFilter={env}
-      onEnvFilter={(next) => void navigate({ to: "/projects", search: next ? { env: next } : {} })}
+      // Remplace l'entrée d'historique : le retour arrière quitte la liste au lieu de parcourir les onglets.
+      onEnvFilter={(next) => void navigate({ to: "/projects", search: next ? { env: next } : {}, replace: true })}
       open={(projectId, target) => void navigate({ to: "/projects/$projectId", params: { projectId }, search: target ? envSearch(target) : {} })}
       openDeployment={(deploymentId) => void navigate({ to: "/deployments/$deploymentId", params: { deploymentId } })}
     />

@@ -114,7 +114,11 @@ it("le lien « Serveurs » de la charge des serveurs ouvre la page Serveurs", as
   await waitFor(() => expect(router.state.location.pathname).toBe("/servers"));
 });
 
-it("m4 : un incident de projet dit son environnement et ouvre le projet sur celui-ci", async () => {
+// m4 (revue P11) : l'API ne donne pas l'environnement d'un incident, toujours celui de la production
+// (`ProjectSummary.status`). Le lien ouvre donc le projet sans `env` (production par défaut), même
+// depuis une URL qui en porte un ; un incident hors production ne pourra être testé que lorsque
+// `OverviewIssue` aura un environnement (revue P13b, m2).
+it("m4 : un incident de projet porte le libellé Production et ouvre le projet sans `env`", async () => {
   server.use(http.get("*/api/projects/:id", () => HttpResponse.json({ error: { code: "not_found", message: "Projet introuvable." } }, { status: 404 })));
   const router = mount("/?env=staging");
   const todo = await screen.findByRole("region", { name: "À traiter" }, { timeout: 5000 });

@@ -264,3 +264,22 @@ it("« Redéployer » d'une ligne vise l'environnement de la ligne, et seul celu
   expect(posts).toHaveLength(1);
   expect(lastEnv()).toBe("production");
 });
+
+// m1 (revue P13b) : une ligne dont l'environnement est vide vise la production (`||`, pas `??`) ;
+// un déploiement en cours d'un autre environnement du projet ne bloque donc pas.
+it("« Redéployer » d'une ligne sans environnement (chaîne vide) vise la production", async () => {
+  deployments = stagingRunning().map((d) => (d.number === 4818 ? { ...d, environment: "" } : d));
+  server.use(
+    http.post("*/api/projects/:id/redeploy", async ({ request, params }) => {
+      posts.push({ path: new URL(request.url).pathname, csrf: request.headers.get("x-csrf-token"), body: null, env: new URL(request.url).searchParams.get("env") });
+      return HttpResponse.json(queuedDeployment(String(params.id)), { status: 201 });
+    }),
+  );
+  mount("/deployments");
+  await loaded();
+  fireEvent.keyDown(within(rowOf(4818)).getByRole("button", { name: "Actions de #4818" }), { key: "Enter" });
+  fireEvent.click(await screen.findByRole("menuitem", { name: /Redéployer/ }));
+  expect(await screen.findByText("Déploiement #4900 lancé")).toBeInTheDocument();
+  expect(posts).toHaveLength(1);
+  expect(lastEnv()).toBe("production");
+});

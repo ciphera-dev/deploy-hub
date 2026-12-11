@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState, type CSSProperties } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 
 import cloudflareMark from "@/assets/images/cloudflare/cloudflare-mark.png";
 import githubMark from "@/assets/images/connectors/github-mark.png";
@@ -74,6 +74,12 @@ export function ProjectsList({ open, openDeployment, envFilter, onEnvFilter }: {
   const env = byEnv && envFilter && envNames.includes(envFilter) ? envFilter : null;
   const envsOf = (p: ProjectSummary) => (p.environments.length ? p.environments : [p.environment]);
   const all = env ? every.filter((p) => envsOf(p).includes(env)) : every;
+  // Nom d'environnement inconnu (supprimé depuis, lien ancien) : retiré de l'URL une fois la liste
+  // chargée, au lieu d'afficher « Tous » sous un filtre qui ne s'applique pas.
+  const staleFilter = projects.isSuccess && !!envFilter && env === null;
+  useEffect(() => {
+    if (staleFilter) onEnvFilter(undefined);
+  }, [staleFilter, onEnvFilter]);
   const inTab = (f: Filter) => (p: ProjectSummary) => f === "all" || CATEGORY_OF[p.status] === f;
   const key = (p: ProjectSummary) => (sort[0] === "status" ? p.status : p[sort[0]]);
   const rows = all.filter(inTab(tab)).sort((x, y) => (key(x) > key(y) ? 1 : -1) * sort[1]);

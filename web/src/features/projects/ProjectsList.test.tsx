@@ -257,3 +257,23 @@ it("un filtre d'environnement invalide dans l'URL est ignoré", async () => {
   expect(within(tabs).getByRole("tab", { name: "Tous, 12" })).toHaveAttribute("aria-selected", "true");
   expect(shown()).toHaveLength(12);
 });
+
+// m4 (revue P13b) : les onglets remplacent l'entrée d'historique, et un nom inconnu quitte l'URL.
+it("les onglets d'environnement remplacent l'entrée d'historique au lieu d'en empiler", async () => {
+  const router = mountApp("/projects?env=staging");
+  const tabs = await envTabs();
+  const before = router.history.length;
+  fireEvent.click(within(tabs).getByRole("tab", { name: /^Qa/ }));
+  await waitFor(() => expect(router.state.location.search).toEqual({ env: "qa" }));
+  fireEvent.click(within(tabs).getByRole("tab", { name: /^Tous/ }));
+  await waitFor(() => expect(router.state.location.search).toEqual({}));
+  expect(router.history.length).toBe(before);
+});
+
+it("un environnement inconnu de la liste (supprimé depuis) est retiré de l'URL une fois la liste chargée", async () => {
+  const router = mountApp("/projects?env=ancien");
+  const tabs = await envTabs();
+  expect(within(tabs).getByRole("tab", { name: "Tous, 12" })).toHaveAttribute("aria-selected", "true");
+  await waitFor(() => expect(router.state.location.search).toEqual({}));
+  expect(router.state.location.pathname).toBe("/projects");
+});
