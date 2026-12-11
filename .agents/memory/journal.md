@@ -821,3 +821,11 @@ Chaque entrée indique l'agent qui l'a écrite.
   - **Déploiements :** Redéployer et Relancer visent l'environnement de la ligne ; la garde « déjà en cours » ne compte que cet environnement.
   - **Divers :** `ops_signer_unavailable` expliqué dans `AddServerModal` ; filtre d'environnement de la liste dans l'URL ; mock MSW avec rôle de session.
   - **Suivis (P13c) :** test du correctif « chaîne vide » (`useDeploymentActions.ts:84`), test de navigation des incidents, `replace: true` sur les onglets de la liste, mock des serveurs sans rôle, 9 fichiers de tests à délais fixes.
+
+- 2026-12-11 (claude) — Tranche 2 : P13a intégrée (PR #34, CI 27/27, revue en 2 tours, puis 2 corrections de tests). La PR #33 a été fermée par erreur : la fusion a échoué (main avait avancé) et le nettoyage enchaîné a supprimé la branche ; branche restaurée depuis son commit, rebasée, nouvelle PR.
+  - **Deploy hooks par environnement :** migration 0053 (`deploy_hooks.environment_id`, production pour les hooks existants) ; environnement fixé à la création, jamais par l'URL ni le corps ; supprimés explicitement (et nommés dans l'audit `environment.delete`) avec leur environnement.
+  - **Domaine généré par environnement :** PATCH avec `?environment=` ; jamais recréé si l'hôte ne change pas ; certificat immédiat seulement en fin de déplacement (step-up).
+  - **`GET .../move` :** cache de 10 s (résultats complets seulement) et plafond global de 64 résolutions ; le permis est rendu au vrai retour de `getaddrinfo` (`spawn_blocking`).
+  - **Installeur :** `--join-file` n'ouvre plus qu'en lecture (`exec 8<`, aucune création), chaque dossier du chemin doit être à root seul (sticky admis avec un fichier de root) ; root détecté par `geteuid` ; chemin du drop-in du nœud factorisé.
+  - **Revue :** I1 (régression P10 : `exec 8<>` créait un fichier de root), I2 (ACME immédiat répétable), I3 (plafond DNS), I4 (hooks supprimés sans trace) corrigés.
+  - **Leçon :** séparer la fusion du nettoyage ; ne supprimer une branche qu'après avoir vérifié que main la contient.
