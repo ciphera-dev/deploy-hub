@@ -1657,3 +1657,9 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 - **R22 :** la politique root reste ouverte par défaut (décision de l'utilisateur du 2026-12-08), documentée dans le modèle de menaces.
 - **Refus de fond avant le step-up :** adresse non publique, serveur inconnu, local ou révoqué, et nouveau nom déjà pris sont refusés avant le mot de passe, pour ne jamais consommer un essai ni un code de second facteur sur une demande vouée à l'échec (revue P13c, M2).
 - **Pourquoi :** constats faibles de la revue de sécurité de la tranche, corrigés tant que le contexte est frais (carte blanche de l'utilisateur).
+
+## 2026-12-11 — Hook mémoire de Kosmos 3.2.2 et verrou `hooks.lock.json`
+- **Décision :** le hook mémoire propre à Ciphera (`memory_hook.py` d'origine design-to-dev, avec masquage minisign ajouté le 2026-11-26) est remplacé par celui de Kosmos 3.2.2 (`memory_hook.py`, `patterns.py`, `delegation.py`), et `.agents/hooks.lock.json` est régénéré (`kosmos memory refresh-hook .`). Les anciens tests `.agents/hooks/tests/` (non lancés en CI, faits pour l'ancien hook) sont retirés : un fichier en trop dans `.agents/hooks/` est un ❌ de `security-kit verify`.
+- **Avant le remplacement**, les protections de l'ancien hook absentes de Kosmos y ont été ajoutées (accord de l'utilisateur, 2026-12-11) : clé secrète minisign nue (Kosmos 3.2.1), jetons GitLab `glpat-` et sujet d'une note (refusé s'il contient un secret ou une consigne) (Kosmos 3.2.2). Choix volontaires de Kosmos : la clé publique minisign reste lisible ; une consigne cachée est neutralisée à l'injection plutôt que refusée.
+- **Pourquoi :** `security-kit verify` restait ❌ depuis le début du projet ; il passe à 0 ❌ sans perte de protection.
+- **Reste (⚠️, accord de l'utilisateur requis, car c'est un changement de hooks) :** les commandes de hooks de `.claude/settings.json` et `.codex/hooks.json` sans `python -I` ; `kosmos init . --update` les remplacerait.

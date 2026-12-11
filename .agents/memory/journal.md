@@ -837,3 +837,5 @@ Chaque entrée indique l'agent qui l'a écrite.
   - **F1 :** `GET /api/projects/{id}/variables/globals?env=` (`Variables:Read`, compteurs seulement, `no-store`) ; « Nouvel environnement » annonce les globales qui ciblent le nom saisi.
   - **Suivis P13b :** test « chaîne vide », filtre de la liste, tests `--join-file` par lien de dossier et chemin relatif.
   - **Revue :** I1 (ADR qui disait « sans step-up ») et M1–M3, M5, M6 corrigés au tour 3 ; M4 et M7 notés dans `problemes.md`.
+
+- 2026-12-11 (claude) — Hook mémoire passé à Kosmos 3.2.2, `.agents/hooks.lock.json` régénéré, anciens tests du hook retirés : `security-kit verify` à 0 ❌. Avant cela, Kosmos 3.2.1 et 3.2.2 publiés (PR duckysface/kosmos #1 et #2) pour reprendre les protections de l'ancien hook (clé minisign, jetons GitLab, sujet d'une note). Disque de Podman compacté (77 → 11,9 Go, mode sparse retiré).

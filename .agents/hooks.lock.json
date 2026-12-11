@@ -1,0 +1,10 @@
+{
+  "kosmos": "3.2.2",
+  "updated": "2026-12-11 16:48",
+  "algorithme": "sha256 (fins de ligne en LF)",
+  "files": {
+    ".agents/hooks/memory_hook.py": "9137366e2d3dd630ea98958de1b4ee4534f6ae061eb396065a0e97affca12347",
+    ".agents/hooks/patterns.py": "71d33d5c50e2fb62355954380264954b487e3efcbebd0e9e6bf772a5c7c83a37",
+    ".agents/hooks/delegation.py": "80507d331240299bf8cfc7a2929490b30437730938290316047753aa0698d416"
+  }
+}

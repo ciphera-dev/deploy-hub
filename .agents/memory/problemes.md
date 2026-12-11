@@ -436,4 +436,4 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - M4 : un `password` ou un `code` envoyé dans `PATCH /api/servers/{id}` sans changement d'IP est accepté et ignoré sans signal. Piste : le refuser, ou le dire dans la doc utoipa.
 - M7 (information) : le compteur de « Nouvel environnement » peut être trop haut quand une variable copiée par « copier depuis » a la même clé qu'une globale ; l'avertissement penche vers la prudence.
 - Report accepté : 8 fichiers de tests du panneau gardent des délais fixes (assertions d'absence) ; à passer sur des horloges simulées.
-- `hooks.lock.json` : `security-kit verify` reste ❌ tant qu'il n'est pas régénéré, ce qui demande l'accord de l'utilisateur (déjà connu).
+- `hooks.lock.json` : `security-kit verify` reste ❌ tant qu'il n'est pas régénéré, ce qui demande l'accord de l'utilisateur (déjà connu). **Résolu le 2026-12-11 : hook de Kosmos 3.2.2 et verrou régénéré, 0 ❌ (voir decisions.md).**
