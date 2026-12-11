@@ -85,13 +85,9 @@ pub const MOVE_DNS_DEADLINE: std::time::Duration = std::time::Duration::from_sec
 
 /// Etat d'un deplacement : resolutions en cours au plus, toutes requetes et
 /// tous environnements confondus (au-dela, le nom est rendu `unknown` sans
-/// etre resolu).
+/// etre resolu). Une place n'est rendue qu'au retour reel de `getaddrinfo`,
+/// meme apres [`MOVE_DNS_DEADLINE`] : borne aussi les fils bloquants.
 pub const MOVE_DNS_GLOBAL: usize = 64;
-
-/// Etat d'un deplacement : une resolution garde sa place au plus ce temps,
-/// meme apres la reponse de la requete qui l'a lancee (au-dela, la tache
-/// est abandonnee ; `getaddrinfo` peut encore finir dans son fil).
-pub const MOVE_DNS_HOLD: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Etat d'un deplacement : duree de vie des resolutions gardees par
 /// environnement (deux lectures rapprochees, ou plusieurs onglets ouverts,
@@ -112,7 +108,9 @@ struct CachedDns {
 
 /// Bornes des resolutions de l'etat d'un deplacement (revue P12, m1) : un
 /// plafond global de resolutions en cours ([`MOVE_DNS_GLOBAL`]) et un cache
-/// court par environnement ([`MOVE_DNS_CACHE_TTL`]). En memoire seulement.
+/// court par environnement ([`MOVE_DNS_CACHE_TTL`]), qui ne garde que des
+/// resolutions completes (aucun nom prive de place ni hors delai). En
+/// memoire seulement.
 pub struct MoveDnsLimits {
     permits: std::sync::Arc<tokio::sync::Semaphore>,
     cache: std::sync::Mutex<std::collections::HashMap<Uuid, CachedDns>>,
@@ -947,10 +945,14 @@ async fn move_status(
     let resolved = match state.move_dns.cached(environment, &domains) {
         Some(resolved) => resolved,
         None => {
-            let resolved = resolve_bounded(&state, &domains).await;
-            state
-                .move_dns
-                .store(environment, domains.clone(), resolved.clone());
+            let (resolved, complete) = resolve_bounded(&state, &domains).await;
+            // Un resultat degrade (plafond, delai) n'est pas garde : la
+            // lecture suivante retente.
+            if complete {
+                state
+                    .move_dns
+                    .store(environment, domains.clone(), resolved.clone());
+            }
             resolved
         }
     };
@@ -986,8 +988,13 @@ async fn move_status(
 /// parallele, en [`MOVE_DNS_DEADLINE`] au total, dans la limite des places
 /// globales ([`MOVE_DNS_GLOBAL`]). `None` : non resolu (genere, au-dela d'un
 /// plafond, panne ou pas de reponse a temps).
-async fn resolve_bounded(state: &AppState, domains: &[(String, bool)]) -> Vec<Resolved> {
+///
+/// Rend aussi `true` si la resolution est complete : chaque nom tente a eu
+/// une place et a repondu a temps (les noms au-dela de [`MOVE_DNS_LIMIT`]
+/// ne comptent pas : ils ne sont jamais resolus).
+async fn resolve_bounded(state: &AppState, domains: &[(String, bool)]) -> (Vec<Resolved>, bool) {
     let mut out: Vec<Resolved> = domains.iter().map(|_| None).collect();
+    let mut complete = true;
     let mut set = tokio::task::JoinSet::new();
     for (i, (host, _)) in domains
         .iter()
@@ -997,20 +1004,22 @@ async fn resolve_bounded(state: &AppState, domains: &[(String, bool)]) -> Vec<Re
     {
         // Plus de place : le nom reste `unknown`, sans attendre.
         let Ok(permit) = state.move_dns.permits.clone().try_acquire_owned() else {
+            complete = false;
             break;
         };
         let dns = state.dns.clone();
         let host = host.clone();
-        set.spawn(async move {
-            // La place n'est rendue qu'a la fin de la resolution (ou au bout
-            // de MOVE_DNS_HOLD), meme si la requete a deja repondu : des
-            // lectures repetees ne peuvent pas empiler les resolutions.
-            let found = tokio::time::timeout(MOVE_DNS_HOLD, dns.resolve(&host)).await;
+        // `getaddrinfo` dans un fil bloquant qui porte la place : elle n'est
+        // rendue qu'au retour de l'appel systeme, meme si la requete a deja
+        // repondu. Des lectures repetees ne peuvent donc pas empiler les
+        // resolutions, ni les fils bloquants.
+        set.spawn_blocking(move || {
+            let found = dns.resolve_blocking(&host);
             drop(permit);
-            (i, found.ok().and_then(Result::ok))
+            (i, found.ok())
         });
     }
-    let _ = tokio::time::timeout(MOVE_DNS_DEADLINE, async {
+    let finished = tokio::time::timeout(MOVE_DNS_DEADLINE, async {
         while let Some(joined) = set.join_next().await {
             if let Ok((i, found)) = joined {
                 out[i] = found;
@@ -1018,8 +1027,9 @@ async fn resolve_bounded(state: &AppState, domains: &[(String, bool)]) -> Vec<Re
         }
     })
     .await;
-    // Noms restes sans reponse : la tache continue seule jusqu'a
-    // MOVE_DNS_HOLD, en gardant sa place.
+    complete &= finished.is_ok();
+    // Noms restes sans reponse : rendus `unknown` ; leur fil continue seul
+    // jusqu'au retour de getaddrinfo, en gardant sa place.
     set.detach_all();
-    out
+    (out, complete)
 }

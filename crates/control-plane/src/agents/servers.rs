@@ -212,8 +212,10 @@ pub struct Changes {
 ///
 /// IP changees : notees fixees par un administrateur (l'enrolement ne les
 /// propose plus) et domaine genere recree pour chaque environnement place
-/// sur le serveur hors deplacement (`domains::regenerate_environment`,
-/// certificat demande tout de suite : geste d'administrateur, decision P13a).
+/// sur le serveur hors deplacement (`domains::regenerate_environment`), si
+/// son hote change. Ce PATCH n'a pas de step-up : la premiere emission est
+/// reportee comme toute recreation non confirmee (revue P13a, I2), et un
+/// hote inchange (seule l'IPv6 changee) garde son certificat.
 /// Rend les hotes supprimes, dont les certificats sont a retirer apres la
 /// validation (`domains::remove_certificates`, puis `push_routes`).
 pub async fn update(
@@ -317,8 +319,13 @@ pub async fn update(
             .await?;
             for environment in environments {
                 removed_hosts.extend(
-                    crate::domain::domains::regenerate_environment(&mut tx, cfg, environment, true)
-                        .await?,
+                    crate::domain::domains::regenerate_environment(
+                        &mut tx,
+                        cfg,
+                        environment,
+                        false,
+                    )
+                    .await?,
                 );
             }
         }

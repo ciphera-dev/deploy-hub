@@ -16,6 +16,14 @@ pub trait DnsResolver: Send + Sync {
         &'a self,
         host: &'a str,
     ) -> Pin<Box<dyn Future<Output = io::Result<Vec<IpAddr>>> + Send + 'a>>;
+
+    /// Resolution bloquante, a appeler dans `spawn_blocking` : ne rend la
+    /// main qu'au retour reel de la resolution (pas de delai qui la laisse
+    /// continuer en arriere-plan). Par defaut, attend [`Self::resolve`] sur
+    /// le runtime courant (resolveurs de test sans entree-sortie).
+    fn resolve_blocking(&self, host: &str) -> io::Result<Vec<IpAddr>> {
+        tokio::runtime::Handle::current().block_on(self.resolve(host))
+    }
 }
 
 /// Resolveur du systeme (`getaddrinfo`), borne par [`RESOLVE_TIMEOUT`].
@@ -31,18 +39,31 @@ impl DnsResolver for SystemResolver {
             let found = tokio::time::timeout(RESOLVE_TIMEOUT, tokio::net::lookup_host((host, 0)))
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "delai depasse"))?;
-            let mut ips: Vec<IpAddr> = match found {
-                Ok(addrs) => addrs.map(|a| a.ip()).collect(),
-                // Nom inconnu : aucune adresse (verdict negatif). Toute autre
-                // erreur est une panne du resolveur, jamais un verdict.
-                Err(e) if unknown_name(&e) => Vec::new(),
-                Err(e) => return Err(e),
-            };
-            ips.sort();
-            ips.dedup();
-            Ok(ips)
+            addresses(found)
         })
     }
+
+    /// `getaddrinfo` dans le fil appelant, sans delai : rend la main quand
+    /// l'appel systeme rend la sienne.
+    fn resolve_blocking(&self, host: &str) -> io::Result<Vec<IpAddr>> {
+        addresses(std::net::ToSocketAddrs::to_socket_addrs(&(host, 0)))
+    }
+}
+
+/// Adresses triees et sans doublon d'une reponse de `getaddrinfo`.
+fn addresses<I: Iterator<Item = std::net::SocketAddr>>(
+    found: io::Result<I>,
+) -> io::Result<Vec<IpAddr>> {
+    let mut ips: Vec<IpAddr> = match found {
+        Ok(addrs) => addrs.map(|a| a.ip()).collect(),
+        // Nom inconnu : aucune adresse (verdict negatif). Toute autre
+        // erreur est une panne du resolveur, jamais un verdict.
+        Err(e) if unknown_name(&e) => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    ips.sort();
+    ips.dedup();
+    Ok(ips)
 }
 
 /// L'erreur de `getaddrinfo` dit-elle que le nom n'existe pas (ou n'a pas

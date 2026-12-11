@@ -2497,13 +2497,19 @@ async fn an_early_ack_never_closes_a_removal_that_now_purges() {
 // --- Etat d'un deplacement (tache 12, bandeau du panneau) ------------------
 
 /// Resolveur de test : reponses fixees par nom, pannes, noms qui ne
-/// repondent jamais ; compte les resolutions.
+/// repondent pas avant [`MoveDns::release`] (comme un `getaddrinfo` lent) ;
+/// compte les resolutions.
 #[derive(Default)]
 struct MoveDns {
     answers: std::sync::Mutex<Vec<(String, Vec<std::net::IpAddr>)>>,
     failing: std::sync::Mutex<Vec<String>>,
     hanging: std::sync::Mutex<Vec<String>>,
     calls: std::sync::atomic::AtomicUsize,
+    /// Vrai : les noms lents repondent enfin.
+    released: std::sync::Mutex<bool>,
+    wake: std::sync::Condvar,
+    /// Resolutions bloquantes rendues.
+    returned: std::sync::atomic::AtomicUsize,
 }
 
 impl MoveDns {
@@ -2516,6 +2522,31 @@ impl MoveDns {
 
     fn calls(&self) -> usize {
         self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn returned(&self) -> usize {
+        self.returned.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Les noms lents repondent (fin de test : aucun fil laisse bloque ;
+    /// sans appel, ils repondent d'eux-memes au bout de 60 s).
+    fn release(&self) {
+        *self.released.lock().unwrap() = true;
+        self.wake.notify_all();
+    }
+
+    fn answer(&self, host: &str) -> std::io::Result<Vec<std::net::IpAddr>> {
+        if self.failing.lock().unwrap().iter().any(|h| h == host) {
+            return Err(std::io::Error::other("panne du resolveur"));
+        }
+        Ok(self
+            .answers
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(h, _)| h == host)
+            .map(|(_, ips)| ips.clone())
+            .unwrap_or_default())
     }
 }
 
@@ -2546,6 +2577,21 @@ impl control_plane::domain::domains::DnsResolver for MoveDns {
             }
             Ok(found)
         })
+    }
+
+    fn resolve_blocking(&self, host: &str) -> std::io::Result<Vec<std::net::IpAddr>> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.hanging.lock().unwrap().iter().any(|h| h == host) {
+            let released = self.released.lock().unwrap();
+            let _ = self
+                .wake
+                .wait_timeout_while(released, Duration::from_secs(60), |r| !*r)
+                .unwrap();
+        }
+        let found = self.answer(host);
+        self.returned
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        found
     }
 }
 
@@ -2719,6 +2765,7 @@ async fn move_status_is_readable_by_a_viewer_and_bounded() {
     )
     .await;
     assert_eq!(r.status, 404, "{}", r.raw);
+    dns.release();
 }
 
 // --- Suivis de la tranche 2 (P13a) -----------------------------------------
@@ -2732,26 +2779,56 @@ async fn generated_cert_status(state: &AppState, environment: Uuid) -> String {
         .unwrap()
 }
 
-/// Domaine genere recree par un geste d'administrateur confirme (changement
-/// d'IP, fin de deplacement) : certificat demande tout de suite, sans le
-/// report d'un jour d'une reactivation (decision P13a).
-#[tokio::test]
-async fn domain_regenerated_by_an_admin_gesture_is_certified_at_once() {
-    let mut p = placement_setup().await;
-    let r = send(
-        &p.state,
-        &p.admin,
-        "PATCH",
-        &format!("/api/servers/{}", p.a),
-        Some(json!({ "public_ipv4": "203.0.113.50" })),
+/// Taches d'emission ACME en file et dues maintenant (identifiants).
+async fn immediate_acme_jobs(state: &AppState) -> Vec<Uuid> {
+    sqlx::query_scalar(
+        "SELECT id FROM jobs WHERE kind = 'acme_issue' AND status = 'queued' \
+         AND run_at <= now() ORDER BY id",
     )
-    .await;
-    assert_eq!(r.status, 200, "{}", r.raw);
-    assert_eq!(
-        hosts_of(&p.state, p.staging).await,
-        ["staging.web.203.0.113.50.sslip.io"]
-    );
-    assert_eq!(generated_cert_status(&p.state, p.staging).await, "issuing");
+    .fetch_all(&state.db)
+    .await
+    .unwrap()
+}
+
+/// Identifiant du domaine genere de l'environnement.
+async fn generated_id(state: &AppState, environment: Uuid) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM domains WHERE environment_id = $1 AND generated")
+        .bind(environment)
+        .fetch_one(&state.db)
+        .await
+        .unwrap()
+}
+
+/// IP changee par le PATCH des serveurs (sans step-up) : domaine genere
+/// recree, premiere emission reportee ; deux PATCH successifs ne lancent
+/// aucune commande ACME immediate. Seule la fin d'un deplacement (step-up)
+/// demande le certificat tout de suite (revue P13a, I2).
+#[tokio::test]
+async fn only_a_confirmed_move_issues_the_generated_certificate_at_once() {
+    let mut p = placement_setup().await;
+    let before = immediate_acme_jobs(&p.state).await;
+    for ip in ["203.0.113.50", "198.51.100.9"] {
+        let r = send(
+            &p.state,
+            &p.admin,
+            "PATCH",
+            &format!("/api/servers/{}", p.a),
+            Some(json!({ "public_ipv4": ip })),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", r.raw);
+        assert_eq!(
+            hosts_of(&p.state, p.staging).await,
+            [format!("staging.web.{ip}.sslip.io")]
+        );
+        assert_eq!(generated_cert_status(&p.state, p.staging).await, "none");
+    }
+    let new: Vec<Uuid> = immediate_acme_jobs(&p.state)
+        .await
+        .into_iter()
+        .filter(|j| !before.contains(j))
+        .collect();
+    assert!(new.is_empty(), "commandes ACME immediates : {new:?}");
 
     p.moved_and_ready().await;
     let r = p.finish(false).await;
@@ -2761,6 +2838,38 @@ async fn domain_regenerated_by_an_admin_gesture_is_certified_at_once() {
         ["staging.web.203.0.113.20.sslip.io"]
     );
     assert_eq!(generated_cert_status(&p.state, p.staging).await, "issuing");
+}
+
+/// Seule l'IPv6 change (l'hote sslip.io est bati sur l'IPv4) : le domaine
+/// genere n'est pas recree (meme identifiant, meme certificat) et aucune
+/// emission n'est demandee.
+#[tokio::test]
+async fn ipv6_only_change_keeps_the_generated_domain() {
+    let p = placement_setup().await;
+    let id = generated_id(&p.state, p.staging).await;
+    let host = hosts_of(&p.state, p.staging).await;
+    let before = immediate_acme_jobs(&p.state).await;
+    let all_before: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE kind = 'acme_issue'")
+        .fetch_one(&p.state.db)
+        .await
+        .unwrap();
+    let r = send(
+        &p.state,
+        &p.admin,
+        "PATCH",
+        &format!("/api/servers/{}", p.a),
+        Some(json!({ "public_ipv6": "2001:db8::5" })),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(generated_id(&p.state, p.staging).await, id, "domaine garde");
+    assert_eq!(hosts_of(&p.state, p.staging).await, host);
+    assert_eq!(immediate_acme_jobs(&p.state).await, before);
+    let all_after: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE kind = 'acme_issue'")
+        .fetch_one(&p.state.db)
+        .await
+        .unwrap();
+    assert_eq!(all_after, all_before, "aucune tache d'emission");
 }
 
 /// Etat du service de l'environnement `env` (liste des services).
@@ -2913,7 +3022,8 @@ async fn move_status_reuses_recent_resolutions() {
 }
 
 /// Plafond global des resolutions en cours, toutes requetes confondues :
-/// une resolution qui ne repond pas garde sa place jusqu'a son delai.
+/// une resolution lente garde sa place apres le delai de la requete, jusqu'a
+/// son vrai retour ; un resultat incomplet n'est pas garde en cache.
 #[tokio::test]
 async fn move_status_resolutions_are_capped_globally() {
     use control_plane::http::environments::{MOVE_DNS_DEADLINE, MoveDnsLimits};
@@ -2965,4 +3075,37 @@ async fn move_status_resolutions_are_capped_globally() {
         .collect();
     assert_eq!(custom.len(), 1);
     assert_eq!(custom[0]["dns"], "unknown");
+    // Delai de la premiere requete depasse depuis longtemps : les deux
+    // resolutions lentes n'ont pas rendu la main et gardent leur place.
+    assert!(started.elapsed() > MOVE_DNS_DEADLINE);
+    assert_eq!(dns.returned(), 0, "resolutions lentes toujours en cours");
+
+    // Retour reel des resolutions : les places se liberent.
+    dns.release();
+    for _ in 0..50 {
+        if dns.returned() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(dns.returned(), 2);
+    let r = send(
+        &p.state,
+        &p.admin,
+        "GET",
+        &format!("/api/projects/{}/environments/qa/move", p.project),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(
+        dns.calls(),
+        3,
+        "place rendue : l'autre environnement resout"
+    );
+    // Resultat incomplet de staging non garde : la lecture suivante retente
+    // (deux de ses trois noms : deux places).
+    let r = send(&p.state, &p.admin, "GET", &p.path("/move"), None).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(dns.calls(), 5);
 }

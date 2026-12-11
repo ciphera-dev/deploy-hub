@@ -391,21 +391,29 @@ pub async fn create_with(
     .bind(source)
     .execute(&mut *conn)
     .await;
-    if let Err(e) = inserted {
-        sqlx::query("ROLLBACK TO SAVEPOINT environment_insert")
-            .execute(&mut *conn)
-            .await?;
-        return Err(if unique_on(&e, NAME_KEY) {
-            EnvError::NameTaken
-        } else if unique_on(&e, BRANCH_KEY) {
-            EnvError::BranchInUse
-        } else {
-            e.into()
-        });
-    }
+    let inserted = match inserted {
+        Ok(done) => done.rows_affected(),
+        Err(e) => {
+            sqlx::query("ROLLBACK TO SAVEPOINT environment_insert")
+                .execute(&mut *conn)
+                .await?;
+            return Err(if unique_on(&e, NAME_KEY) {
+                EnvError::NameTaken
+            } else if unique_on(&e, BRANCH_KEY) {
+                EnvError::BranchInUse
+            } else {
+                e.into()
+            });
+        }
+    };
     sqlx::query("RELEASE SAVEPOINT environment_insert")
         .execute(&mut *conn)
         .await?;
+    // Source disparue (impossible tant que le projet est verrouille) : rien
+    // n'a ete insere, jamais un faux succes (revue P13a, m1).
+    if inserted != 1 {
+        return Err(EnvError::NotFound);
+    }
 
     // Services et leurs reglages ; jamais la marque d'arret.
     sqlx::query(
@@ -1167,7 +1175,8 @@ pub async fn cancel_move(state: &AppState, environment: Uuid, actor: Uuid) -> Re
 /// [`EnvError::Busy`] pendant un deploiement) : retrait inscrit pour
 /// chaque serveur non revoque ou il a tourne, ou il est place, qu'il quitte
 /// ou ou il a laisse des volumes ; puis la ligne est supprimee (domaines,
-/// services, variables, deploiements en cascade). Les retraits partent
+/// services, variables, deploiements en cascade ; ses deploy hooks sont
+/// supprimes explicitement et nommes dans l'audit). Les retraits partent
 /// apres la validation et repartent a chaque reconnexion jusqu'a l'accuse.
 /// Audit `environment.delete`.
 pub async fn delete(
@@ -1204,10 +1213,22 @@ pub async fn delete(
         .await?;
     }
     let hosts = hosts_of(&mut tx, environment).await?;
+    // Deploy hooks de l'environnement : supprimes avec lui (la cle etrangere
+    // le ferait en cascade), mais explicitement, pour que l'audit les nomme
+    // (identifiant et nom, jamais le secret ; revue P13a, I4).
+    let hooks: Vec<(Uuid, String)> =
+        sqlx::query_as("DELETE FROM deploy_hooks WHERE environment_id = $1 RETURNING id, name")
+            .bind(environment)
+            .fetch_all(&mut *tx)
+            .await?;
     sqlx::query("DELETE FROM environments WHERE id = $1")
         .bind(environment)
         .execute(&mut *tx)
         .await?;
+    let hooks: Vec<serde_json::Value> = hooks
+        .into_iter()
+        .map(|(id, name)| json!({ "id": id, "name": name }))
+        .collect();
     audit_env(
         &mut tx,
         actor,
@@ -1218,6 +1239,7 @@ pub async fn delete(
             "environment": env.name,
             "purge_volumes": purge_volumes,
             "servers": servers,
+            "deploy_hooks": hooks,
         }),
     )
     .await?;
