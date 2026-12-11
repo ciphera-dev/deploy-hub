@@ -406,18 +406,36 @@ async fn update(
         // environnements du serveur et la cible de leurs DNS : confirmation
         // renforcee. Controles d'abord (aucun essai consomme), refaits sous
         // verrou par `servers::update`.
-        let found: Option<(bool, bool)> = sqlx::query_as(
-            "SELECT kind = 'local', revoked_at IS NOT NULL FROM servers WHERE id = $1",
+        let found: Option<(bool, bool, String)> = sqlx::query_as(
+            "SELECT kind = 'local', revoked_at IS NOT NULL, name FROM servers WHERE id = $1",
         )
         .bind(id)
         .fetch_optional(&state.db)
         .await
         .map_err(|e| internal("lecture du serveur", e))?;
-        match found {
+        let current = match found {
             None => return Err(server_not_found()),
-            Some((true, _)) => return Err(local_server_ips()),
-            Some((_, true)) => return Err(manage_error(ManageError::Revoked)),
-            Some(_) => {}
+            Some((true, _, _)) => return Err(local_server_ips()),
+            Some((_, true, _)) => return Err(manage_error(ManageError::Revoked)),
+            Some((_, _, current)) => current,
+        };
+        // Nom deja pris (meme regle que `servers::update`, qui la refait sous
+        // verrou ; l'index unique reste le garde-fou) : refuse avant le
+        // mot de passe, pour ne pas consommer la preuve.
+        if let Some(new_name) = name.as_deref()
+            && !new_name.eq_ignore_ascii_case(&current)
+        {
+            let mut conn = state
+                .db
+                .acquire()
+                .await
+                .map_err(|e| internal("connexion a la base", e))?;
+            if enroll::name_taken(&mut conn, new_name)
+                .await
+                .map_err(|e| internal("lecture des noms", e))?
+            {
+                return Err(manage_error(ManageError::NameTaken));
+            }
         }
         let Some(password) = input.password else {
             return Err(ApiError::new(

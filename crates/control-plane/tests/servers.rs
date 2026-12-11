@@ -2205,6 +2205,113 @@ async fn public_ip_change_requires_step_up() {
     assert_eq!(r.json()["name"], "noeud-2");
 }
 
+/// Refus de fond du changement d'IP qui passent avant le mot de passe (revue
+/// P13c, M2 et M3) : nom deja pris avec un changement d'IP, serveur revoque.
+/// Aucun essai consomme, rien de change.
+#[tokio::test]
+async fn public_ip_refusals_before_step_up_consume_no_attempt() {
+    let inst = instance().await;
+    let state = &inst.state;
+    let id = insert_server(state, "noeud-1").await;
+    insert_server(state, "noeud-2").await;
+    let revoked = insert_server(state, "noeud-3").await;
+    sqlx::query("UPDATE servers SET revoked_at = now() WHERE id = $1")
+        .bind(revoked)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let admin = login(state, "admin").await;
+    let attempts = "SELECT count(*) FROM mfa_attempts";
+    let failures = "SELECT count(*) FROM audit_events WHERE action = 'server.public_ip.failure'";
+    let before = count(state, attempts).await;
+    for password in ["mauvais mot de passe", PASSWORD.as_str()] {
+        let r = send(
+            state,
+            &admin,
+            "PATCH",
+            &format!("{SERVERS}/{id}"),
+            Some(json!({ "name": "NOEUD-2", "public_ipv4": "203.0.113.9", "password": password })),
+        )
+        .await;
+        assert_eq!(r.status, 409, "{}", r.raw);
+        assert_eq!(r.code(), "name_taken");
+        let r = send(
+            state,
+            &admin,
+            "PATCH",
+            &format!("{SERVERS}/{revoked}"),
+            Some(json!({ "public_ipv4": "203.0.113.9", "password": password })),
+        )
+        .await;
+        assert_eq!(r.status, 409, "{}", r.raw);
+        assert_eq!(r.code(), "server_revoked");
+    }
+    assert_eq!(count(state, attempts).await, before);
+    assert_eq!(count(state, failures).await, 0);
+    let unset: Option<String> = server_column(state, id, "host(public_ipv4)").await;
+    assert_eq!(unset, None);
+    // Changer la casse de son propre nom reste permis, avec l'IP.
+    let r = send(
+        state,
+        &admin,
+        "PATCH",
+        &format!("{SERVERS}/{id}"),
+        Some(json!({ "name": "Noeud-1", "public_ipv4": "203.0.113.9", "password": PASSWORD.as_str() })),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(r.json()["name"], "Noeud-1");
+}
+
+/// Compte avec TOTP : le changement d'IP exige le code, et un code deja
+/// utilise ne resert pas sur cette route (revue P13c, M3).
+#[tokio::test]
+async fn public_ip_change_needs_the_second_factor() {
+    let inst = instance().await;
+    let state = &inst.state;
+    let id = insert_server(state, "noeud-1").await;
+    let path = format!("{SERVERS}/{id}");
+    let owner = login(state, "owner").await;
+    let (owner, totp) = enrol_totp(state, &owner).await;
+    let r = send(
+        state,
+        &owner,
+        "PATCH",
+        &path,
+        Some(json!({ "public_ipv4": "203.0.113.9", "password": PASSWORD.as_str() })),
+    )
+    .await;
+    assert_eq!(r.status, 401, "{}", r.raw);
+    assert_eq!(r.code(), "second_factor_required");
+    let unset: Option<String> = server_column(state, id, "host(public_ipv4)").await;
+    assert_eq!(unset, None);
+    away_from_step_boundary().await;
+    let code = totp.generate(unix_now()).to_string();
+    let r = send(
+        state,
+        &owner,
+        "PATCH",
+        &path,
+        Some(json!({ "public_ipv4": "203.0.113.9", "password": PASSWORD.as_str(), "code": code })),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(r.json()["public_ipv4"], "203.0.113.9");
+    // Code rejoue : refuse, l'IP ne change pas.
+    let r = send(
+        state,
+        &owner,
+        "PATCH",
+        &path,
+        Some(json!({ "public_ipv4": "203.0.113.10", "password": PASSWORD.as_str(), "code": code })),
+    )
+    .await;
+    assert_eq!(r.status, 401, "{}", r.raw);
+    assert_eq!(r.code(), "invalid_code");
+    let kept: Option<String> = server_column(state, id, "host(public_ipv4)").await;
+    assert_eq!(kept.as_deref(), Some("203.0.113.9"));
+}
+
 /// IP publiques d'un serveur distant : `Servers` administration, adresses
 /// publiques seulement (precision P02 : 6to4 et Teredo refusees, plages de
 /// documentation admises), effacables par `null` ; le serveur local refuse

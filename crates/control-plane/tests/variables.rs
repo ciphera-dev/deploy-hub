@@ -1856,6 +1856,25 @@ async fn globals_reach_counts_without_keys_or_values() {
                 "environments": ["preview"], "all_projects": true, "projects": [] }),
     )
     .await;
+    // Deux globales de meme cle (une secrete pour alpha, une publique pour
+    // bravo ; deux portees qui se recouvrent sont refusees a l'ecriture) :
+    // chaque projet compte celle qui lui revient, avec son drapeau secret.
+    create_global(
+        &state,
+        &admin,
+        json!({ "key": "ZONE", "value": OTHER_SECRET, "secret": true,
+                "environments": ["staging"], "all_projects": false,
+                "projects": [a.to_string()] }),
+    )
+    .await;
+    create_global(
+        &state,
+        &admin,
+        json!({ "key": "ZONE", "value": "z", "secret": false,
+                "environments": ["staging"], "all_projects": false,
+                "projects": [b.to_string()] }),
+    )
+    .await;
     let path = |p: Uuid, env: &str| format!("/api/projects/{p}/variables/globals?env={env}");
     for role in ["developer", "ops", "admin"] {
         let s = login(&state, role).await;
@@ -1863,10 +1882,15 @@ async fn globals_reach_counts_without_keys_or_values() {
         assert_eq!(r.status, 200, "{role}: {}", r.raw);
         assert_eq!(
             r.json(),
-            json!({ "environment": "staging", "variables": 2, "secrets": 1 }),
+            json!({ "environment": "staging", "variables": 3, "secrets": 2 }),
             "{role}"
         );
-        for leak in ["REGION", "TOKEN", "eu-west", SECRET] {
+        assert_eq!(
+            r.headers.get("cache-control").and_then(|v| v.to_str().ok()),
+            Some("no-store"),
+            "{role}"
+        );
+        for leak in ["REGION", "TOKEN", "ZONE", "eu-west", SECRET, OTHER_SECRET] {
             assert!(!r.raw.contains(leak), "{role}: {}", r.raw);
         }
     }
@@ -1875,7 +1899,7 @@ async fn globals_reach_counts_without_keys_or_values() {
     let r = send(&state, &dev, "GET", &path(b, "staging"), None).await;
     assert_eq!(
         r.json(),
-        json!({ "environment": "staging", "variables": 1, "secrets": 0 })
+        json!({ "environment": "staging", "variables": 2, "secrets": 0 })
     );
     let r = send(&state, &dev, "GET", &path(a, "qa"), None).await;
     assert_eq!(r.json()["variables"], 0);
