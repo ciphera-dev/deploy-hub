@@ -92,7 +92,24 @@ Revue de sécurité de la tranche (tâche 17, 2026-12-09) ; modèle de menaces :
 - [ ] **Révocation cryptographique** (CRL ou certificats courts) : non faite, la révocation repose sur `servers.revoked_at` (threat-model R14).
 - [ ] **Rotation de la clé des ordres** : non faite ; perte ou fuite = réenrôlement de chaque nœud (R17).
 - [ ] **Résultats signés par le nœud** : non faits ; résultats « rapportés par le serveur » (R18).
-- [ ] **Chaîne de jonction hors de l'argv** (`install.sh --join-prompt`, `--join-file`) : non fait (R15).
+- [x] **Chaîne de jonction hors de l'argv** (`install.sh --join-prompt`, `--join-file`) : fait en tranche 2 (P10, P11, P13a) ; la commande du panneau utilise `--join-prompt` ; `--join <chaîne>` reste accepté avec un avertissement (R15).
+
+### Placement des environnements (v0.2, tranche 2)
+
+Revue de sécurité de la tranche (P13c, 2026-12-11) ; décision : `docs/adr/0005-placement-des-environnements.md` ; modèle de menaces : `docs/security/threat-model.md` § 3.7 ; exploitation : `docs/operations/environnements.md`.
+
+- [x] **Cloisonnement par serveur** : table des routes, certificats et variables résolues envoyés au seul serveur de l'environnement ; un domaine jamais déployé n'est servi que par le serveur de son environnement (ASVS V1.4, V4.1 ; CWE-668).
+- [x] **Gestes de placement** (D5) : création et branche `Projects:Write` ; déplacement, fin, annulation et suppression `Projects:Admin` + step-up (mot de passe + second facteur), précontrôle sans consommer d'essai, audit de chaque geste et de chaque échec de confirmation ; matrice testée de bout en bout (ASVS V4.1.3, V4.2.1, V7.1 ; CWE-862, CWE-863).
+- [x] **Secrets à la création d'un environnement** (D3) : non copiés par défaut, copie réservée à `Variables:Admin`, déchiffrés et rescellés côté serveur pour la nouvelle ligne, jamais renvoyés au navigateur, audit du seul nombre (ASVS V6.4, V8.3 ; CWE-200, CWE-312).
+- [x] **Serveur visé par un déploiement** : jamais de repli sur un autre serveur ; refus explicites `server_offline` (action de l'utilisateur), `server_revoked`, `no_server`, `rollback_other_server` ; serveur révoqué ou en drainage refusé pour un nouvel environnement ; révocation refusée tant qu'un environnement y est placé (`server_has_environments`, contrôlé sous verrou) (CWE-284).
+- [x] **Retrait d'un environnement** (protocole v8) : ordre typé, liste de déploiements bornée (1024) et vérifiée par l'agent, volumes seulement sur purge (D6, case décochée par défaut), accusé limité au serveur qui répond ; repli sans purge pour un agent v6/v7 (ASVS V5.1 ; CWE-20).
+- [x] **Deploy hooks par environnement** : environnement fixé à la création, jamais par l'URL ni le corps ; clé étrangère composite dans le projet ; supprimés et audités avec leur environnement, sans secret dans l'audit (ASVS V4.2.1, V7.1 ; CWE-639, CWE-532).
+- [x] **Résolution DNS bornée** (`GET …/move`) : 20 noms et 6 s par requête, cache de 10 s, plafond global de 64, permis rendu au retour réel de l'appel système, journaux sans nom ni adresse (ASVS V11.1.4 ; CWE-400, CWE-770).
+- [x] **IP publiques des serveurs** : adresses non publiques refusées (privées, CGNAT, réservées, 6to4, Teredo, bancs d'essai, ORCHID), changement audité avec les anciennes valeurs (CWE-20).
+- [x] **Fichier de jonction** (`--join-file`) : fichier de root 0600 au plus, 4 Kio au plus, pas un lien, dossiers réels du chemin à root seul, lecture seule, contrôles sur le descripteur, effacé seulement s'il garde son inode, jamais effacé s'il est refusé (ASVS V12.3 ; CWE-59, CWE-367).
+- [ ] **Step-up sur le changement d'IP publique d'un serveur** : non fait ; ops peut changer sans confirmation l'IP du domaine généré des projets du serveur (R25).
+- [ ] **Globales par nom d'environnement** : un environnement nouvellement créé reçoit les globales de sa portée, secrets compris, sans `Variables:Admin` (R24) : documenté, pas de garde.
+- [ ] **Politique root fermée par défaut** : non faite (choix de l'utilisateur, tout permis par défaut) ; `--no-root-access-ops` à l'installation (R22).
 
 ### Secrets et données
 - [ ] Variables secrètes, tokens de connecteurs, clés S3/Supabase, clé Tailscale : chiffrement enveloppe age côté serveur, **écriture seule** (l'API ne renvoie jamais la valeur), export `.env` sans les secrets.
@@ -108,6 +125,7 @@ Revue de sécurité de la tranche (tâche 17, 2026-12-09) ; modèle de menaces :
 - [ ] Re-auth + MFA pour : reset du mot de passe root, révélation des identifiants de base de données, création de jeton, restauration, suppression d'organisation, ouverture du terminal.
   - État v0.1 : step-up mot de passe + second facteur pour la suppression de l'organisation, la création d'un deploy hook et la prolongation de son expiration, la modification des réglages SMTP et les changements d'équipe privilégiés (invitation, changement de rôle, retrait d'un membre, lien de réinitialisation du mot de passe et remise à zéro du second facteur d'un membre, R56) ; chaque changement d'équipe est notifié aux autres propriétaires quand SMTP est configuré. Les autres actions de la liste n'existent pas encore en v0.1.
   - État v0.2 (tranche 1) : step-up aussi pour la création d'un jeton de jonction, la révocation d'un serveur, chaque action serveur (redémarrage, mises à jour, renouvellement du certificat, mot de passe root), le dépôt des clés SSH sur un serveur et la suppression d'une clé SSH de l'instance ; réservés au propriétaire : jeton de jonction, révocation, mot de passe root, dépôt des clés SSH.
+  - État v0.2 (tranche 2) : step-up aussi pour déplacer un environnement, terminer ou annuler un déplacement et supprimer un environnement (admin et propriétaire).
 
 ### Livraison
 - [ ] `install.sh` (ADR 0003) :

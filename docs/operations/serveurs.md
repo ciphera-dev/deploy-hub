@@ -133,7 +133,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://get.ciphera.ch/install.sh | sudo s
 
 - Le plan de contrôle parle les versions 6 à 8 du protocole et choisit la plus basse des deux avec chaque agent : un nœud resté une version en arrière reste connecté et ne reçoit jamais un message qu'il ne sait pas lire.
 - L'inverse ne marche pas : un agent plus récent qu'un plan de contrôle d'avant la négociation est refusé (`VERSION_MISMATCH`), s'arrête, et systemd le relance en boucle jusqu'à la mise à jour du plan de contrôle. Le panneau affiche alors sous le serveur : « Version du protocole incompatible : … Mettez à jour Ciphera sur ce serveur. »
-- Les actions root ne partent qu'en ordres signés (protocole 8). Un agent en version 6 ou 7 reçoit `409 agent_outdated` pour **toute** action, y compris « Mettre à jour l'agent » : un tel nœud se met à jour à la main, sur le nœud :
+- Les actions root ne partent qu'en ordres signés (protocole 8). Un agent en version 6 ou 7 reçoit `409 agent_outdated` pour **toute action root** (redémarrage, mises à jour du système et de l'agent, clés SSH, mot de passe root), y compris « Mettre à jour l'agent » ; seul le renouvellement du certificat, qui passe par le lien et non par l'assistant root, reste possible. Un tel nœud se met à jour à la main, sur le nœud :
 
   ```sh
   sudo ciphera-cli updater --version vX.Y.Z
@@ -143,13 +143,15 @@ curl --proto '=https' --tlsv1.2 -fsSL https://get.ciphera.ch/install.sh | sudo s
 
 La liste des serveurs signale « agent à mettre à jour » dès que la version du protocole d'un agent est plus basse que celle du plan de contrôle.
 
+- **Nœud installé avant la tranche 2 (P09)** : le fichier root `/etc/systemd/system/ciphera-proxy.service.d/10-node.conf` (`CIPHERA_PROXY_PANEL_REDIRECT=off` : le proxy d'un nœud ne redirige plus les hôtes IP vers le panneau, qu'un nœud n'a pas) est posé par `install.sh` et par l'updater. Sur un nœud installé avant, l'updater de la version installée calcule la mise à jour : le fichier n'arrive qu'à la **mise à jour suivante** (aucune version publiée n'a encore de mode nœud, donc aucune installation réelle n'est concernée à ce jour). Vérifier sur le nœud : `systemctl cat ciphera-proxy.service`.
+- **Un nœud en protocole 6 ou 7 ne reçoit jamais `RemoveEnvironment`** : à la fin d'un déplacement ou à la suppression d'un environnement, le panneau retire ses conteneurs un par un, sans toucher aux volumes, et l'environnement affiche « volumes restés sur `<serveur>` » ([environnements.md](environnements.md)).
 ## 4. Gérer un serveur
 
 Page Serveurs › un serveur. Les informations système (nom d'hôte, OS, noyau, architecture, version de l'agent) sont **déclarées par l'agent** : elles s'affichent comme telles et ne servent jamais à une décision. L'état « en ligne » vient de la connexion en cours sur le lien.
 
 | Action | Qui | Confirmation |
 |---|---|---|
-| Renommer, mettre en drainage | owner, admin, ops | — |
+| Renommer, mettre en drainage, modifier les IP publiques | owner, admin, ops | — (changement d'IP audité `server.public_ip`) |
 | Redémarrer, mettre à jour le système, mettre à jour l'agent, renouveler le certificat | owner, admin, ops | mot de passe (+ second facteur) |
 | Déposer les clés SSH, réinitialiser le mot de passe root, révoquer | propriétaire seulement | mot de passe (+ second facteur) |
 
@@ -158,6 +160,15 @@ Le serveur `local` ne se révoque, ne se draine ni ne se renomme (`409 local_ser
 Une seule action à la fois par serveur (`409 op_in_progress`). États d'une action : « en cours », « terminé », « refusé par le serveur » (refus de l'assistant root : politique, système non pris en charge, clé SSH refusée ; le motif s'affiche dessous), « échoué », « sans réponse ». Une action sans issue au bout de **35 minutes** passe « sans réponse » (panneau redémarré pendant l'action, réponse perdue) : vérifier l'état du serveur avant de la relancer.
 
 Les issues sont **rapportées par le serveur** : elles viennent de l'agent du nœud et ne sont pas prouvées par root. Pour un redémarrage, « terminé » veut dire que l'assistant root a lancé `systemctl reboot` ; le retour du serveur en ligne est la vraie confirmation. Pour le renouvellement du certificat, l'état affiché est « renouvellement demandé » ; le nouveau certificat arrive ensuite par le lien.
+
+### IP publiques
+
+Chaque serveur porte une IPv4 et une IPv6 publiques (facultatives) : ce sont les adresses que **le DNS des domaines de ses environnements** doit viser, et celle de son domaine généré (`<env>.<projet>.<ip>.sslip.io`, IPv4 de préférence, sinon IPv6 à tirets).
+
+- **Serveur local** : recopiées de `CIPHERA_PUBLIC_IP` et `CIPHERA_PUBLIC_IP6` à chaque démarrage ; elles ne se modifient pas dans le panneau (`409 local_server`).
+- **Nœud distant** : proposées à l'enrôlement d'après l'adresse vue sur le lien, si elle est publique. **Derrière un NAT**, l'adresse vue est souvent celle du routeur, ou une adresse privée (aucune IP retenue) : la corriger sur la page du serveur, section IP publiques. Une adresse privée, de boucle locale, lien-local, CGNAT, multicast ou réservée est refusée (`422 ip_not_public`) ; les plages de documentation restent admises.
+- **Effet d'un changement** : le domaine généré des environnements placés sur ce serveur est recréé avec la nouvelle IP (première demande de certificat reportée d'un jour, voir [environnements.md](environnements.md) § 7), les routes sont renvoyées et l'ancien certificat retiré. Si l'hôte du domaine généré ne change pas, rien n'est recréé. Un environnement en cours de déplacement garde son domaine jusqu'à la fin du déplacement. Les DNS des domaines personnalisés sont à modifier à la main.
+- La page du serveur liste aussi les **environnements hébergés** (`GET /api/servers/{id}/environments`), y compris ceux qui le quittent pendant un déplacement.
 
 ### Comment une action arrive sur le nœud
 
@@ -211,6 +222,9 @@ Dans tous ces cas : relancer la réinitialisation. Pour l'interdire sur un serve
 
 Propriétaire seulement : page du serveur › **Révoquer** (mot de passe et second facteur), ou sur le plan de contrôle `sudo ciphera admin revoke-agent <id>` (`ciphera admin list-servers` donne l'identifiant).
 
+- **Refusée tant que le serveur héberge un environnement**, ou qu'un environnement le quitte (déplacement en cours) : `409 server_has_environments`, avec la liste `projet/environnement` (dix noms au plus, puis le nombre restant), dans le panneau comme dans la CLI. Les déplacer ([environnements.md](environnements.md) § 5) ou les supprimer d'abord. Le contrôle est refait sous le verrou du serveur : un déplacement vers ce serveur lancé au même moment attend ou est vu.
+- Les retraits d'environnement encore en attente sur ce serveur sont abandonnés : un serveur révoqué ne se reconnecte jamais. Les volumes qui y sont restés y restent (« volumes restés sur `<serveur>` ») jusqu'à `uninstall.sh --purge`.
+
 - La connexion de l'agent est fermée tout de suite (en quelques secondes depuis la CLI), et le lien refuse ensuite cet agent, juste après la poignée de main TLS. **Le certificat n'est pas révoqué cryptographiquement** (pas de CRL) : le refus repose sur la ligne `servers` du plan de contrôle.
 - La ligne est gardée (historique, métriques ; liste « révoqués ») et le nom redevient libre. Une révocation est définitive : pour réutiliser la machine, `sudo sh uninstall.sh --purge` puis un nouveau jeton.
 - **Révoquer ne nettoie pas le nœud.** Les clés SSH déposées restent dans `/root/.ssh/authorized_keys` et le mot de passe root reste celui qui a été posé. Sur le nœud, `sudo sh uninstall.sh` retire le bloc `# BEGIN CIPHERA` ; `--purge` retire aussi l'identité de l'agent, `/etc/ciphera-nodeop` et `/var/lib/ciphera-nodeop`.
@@ -234,7 +248,10 @@ Propriétaire seulement : page du serveur › **Révoquer** (mot de passe et sec
 | `--join-prompt demande un terminal` | Pas de `/dev/tty` (lancement par un outil d'automatisation). | `--join-file`. |
 | Serveur ajouté mais jamais « en ligne » | UDP 7443 fermé entre le nœud et le plan de contrôle (l'enrôlement passe par le TCP 8443, le lien par l'UDP 7443) ; `::` avec `bindv6only = 1`. | Ouvrir l'UDP 7443 (et la redirection NAT) ; `journalctl -u ciphera-agent` sur le nœud. |
 | « Version du protocole incompatible … Mettez à jour Ciphera sur ce serveur » sous le serveur | Agent plus ancien que la version minimale, ou plus récent qu'un plan de contrôle d'avant la négociation. | Mettre à jour le plus ancien des deux, plan de contrôle d'abord (§ 3). |
-| `409 agent_outdated` | Agent en protocole 6 ou 7 : il ne lit pas les ordres signés. | `sudo ciphera-cli updater --version vX.Y.Z` sur le nœud (§ 3). |
+| `409 agent_outdated` | Agent en protocole 6 ou 7 : il ne lit pas les ordres signés (actions root seulement ; le renouvellement du certificat reste possible). | `sudo ciphera-cli updater --version vX.Y.Z` sur le nœud (§ 3). |
+| Révocation refusée : `409 server_has_environments` | Le serveur héberge ou quitte des environnements (liste dans le message). | Les déplacer ou les supprimer, puis révoquer (§ 8). |
+| IP publique refusée : `422 ip_not_public` | Adresse privée, réservée ou de boucle locale : le DNS ne peut pas la viser depuis Internet. | Donner l'IP publique (celle du routeur ou de l'équipement NAT, avec redirection des ports 80 et 443 vers le nœud). |
+| Un nœud redirige encore `http://<IP du nœud>/` vers `:8443` | Nœud installé avant la tranche 2 : `10-node.conf` manque jusqu'à la mise à jour suivante (§ 3). | Mettre à jour le nœud. |
 | `409 already_on_version` | L'agent rapporte déjà la version demandée. | Rien à faire, ou choisir une autre version. |
 | `409 agent_offline` | Agent non connecté. | Attendre le retour du serveur ; voir « jamais en ligne ». |
 | `409 op_in_progress` | Une action est déjà en cours sur ce serveur. | Attendre son issue (35 min au plus). |
