@@ -26,7 +26,9 @@
 #     l'updater) ;
 #   - cas d'erreur : chaine malformee (refus avant tout telechargement, rien
 #     d'installe), --join=..., --join-file refuse (0644, lien symbolique,
-#     autre proprietaire, plus de 4 Kio ; fichier garde, rien d'installe),
+#     autre proprietaire, plus de 4 Kio, dossier modifiable par tous ou
+#     d'un autre compte, dossier sticky avec un fichier d'un autre compte ;
+#     fichier garde, rien d'installe),
 #     deux sources, chaine bien formee mais illisible saisie par
 #     --join-prompt dans un pseudo-terminal (script -qec : envoyee des que
 #     l'invite s'affiche, saisie sans echo, absente de `ps` ; refus de
@@ -402,6 +404,25 @@ jf="$work/jf-big"
 	head -c 5000 /dev/zero | tr '\0' '#'
 } >"$jf")
 join_file_refused "$work/jf-big.log" 'depasse 4096 octets' "$jf" "plus de 4 Kio"
+# Dossiers que d'autres comptes que root peuvent modifier : un tiers pourrait
+# y remplacer le fichier (lien, FIFO) entre les controles et l'ouverture.
+mkdir -m 0777 "$work/jf-open"
+chmod 0777 "$work/jf-open"
+jf="$work/jf-open/join"
+(umask 077 && printf '%s\n' "$bogus" >"$jf")
+join_file_refused "$work/jf-open.log" "modifiable par d'autres comptes que root" "$jf" "dossier modifiable par tous"
+mkdir -m 0755 "$work/jf-alien"
+chown nobody "$work/jf-alien"
+jf="$work/jf-alien/join"
+(umask 077 && printf '%s\n' "$bogus" >"$jf")
+join_file_refused "$work/jf-alien.log" "n'appartient pas a root" "$jf" "dossier d'un autre compte"
+# Dossier a sticky bit (comme /tmp) : admis seulement pour un fichier de root.
+mkdir -m 1777 "$work/jf-sticky"
+chmod 1777 "$work/jf-sticky"
+jf="$work/jf-sticky/join"
+(umask 077 && printf '%s\n' "$bogus" >"$jf")
+chown nobody "$jf"
+join_file_refused "$work/jf-sticky.log" 'doit appartenir a root' "$jf" "dossier sticky, fichier d'un autre compte"
 
 # Chaine bien formee mais illisible, saisie par --join-prompt dans un
 # pseudo-terminal (script ; affichage simple : TERM=dumb) : envoyee des que
@@ -409,6 +430,9 @@ join_file_refused "$work/jf-big.log" 'depasse 4096 octets' "$jf" "plus de 4 Kio"
 # refusee par ciphera-agent join.
 out="$work/bad-content.log"
 prompt_cmd="env TERM=dumb NO_COLOR=1 CIPHERA_INSTALL_TEST=1 CIPHERA_RELEASE_BASE_URL=https://localhost:$port/good CIPHERA_TEST_MINISIGN_PUBKEY=$pubkey CURL_CA_BUNDLE=$work/tls/server.crt sh $installer --non-interactive --join-prompt"
+# Lecture et ecriture du meme fichier voulues : le test guette l'invite
+# dans la sortie que script ecrit au meme moment.
+# shellcheck disable=SC2094
 {
 	wait_for_text 60 'Chaine de jonction (cj1_...' "$out" || :
 	printf '%s\n' "$bogus"
@@ -436,6 +460,9 @@ sh "$root/install/uninstall.sh" --purge >/dev/null 2>&1 || true
 # le shell exterieur ignore le Ctrl-C pour pouvoir le lire).
 out="$work/prompt-int.log"
 int_cmd="sh -c 'trap : INT; $prompt_cmd; echo installeur-code=\$?; stty -a'"
+# Lecture et ecriture du meme fichier voulues : le test guette l'invite
+# dans la sortie que script ecrit au meme moment.
+# shellcheck disable=SC2094
 {
 	wait_for_text 60 'Chaine de jonction (cj1_...' "$out" || :
 	printf '\003'

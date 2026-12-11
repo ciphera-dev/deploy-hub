@@ -736,22 +736,22 @@ read_join_prompt() {
 }
 
 # --join-file CHEMIN : fichier ordinaire de root, au plus 0600, d'au plus
-# JOIN_FILE_MAX octets, jamais un lien. Sans course entre verification et
-# lecture : le fichier est ouvert une fois (descripteur 8) et tout est
-# verifie sur ce descripteur (stat -L de /proc/self/fd/8, qui designe le
-# fichier ouvert, meme si le chemin change ensuite) ; ce qui est lu est ce
-# qui a ete verifie. L'inode du chemin (sans suivre de lien) doit etre celui
-# du descripteur : un lien est refuse, meme vers un fichier de root. Les
-# dossiers du chemin sont d'abord resolus (cd -P) : le chemin suivi ensuite
-# n'en contient plus aucun lien, et un dossier remplace par un lien avant
-# l'ouverture ou avant l'effacement est refuse. Un chemin qui n'est pas un
-# fichier ordinaire (FIFO, peripherique) est refuse avant l'ouverture ; une
-# FIFO glissee au dernier moment ne bloque pas : l'ouverture se fait en
-# lecture-ecriture (<>), qui ne l'attend pas, et le type est verifie sur le
-# descripteur avant toute lecture. Une fois la chaine reconnue (forme
-# cj1_...), le fichier est efface, que l'installation reussisse ou non ; un
-# fichier refuse (droits, proprietaire, contenu) n'est jamais efface : ce
-# pourrait etre un autre fichier de root.
+# JOIN_FILE_MAX octets, jamais un lien, dans des dossiers que seul root peut
+# modifier. Les dossiers du chemin sont resolus (cd -P), puis chacun doit
+# appartenir a root et n'etre modifiable ni par son groupe ni par les autres,
+# sauf un dossier a sticky bit (/tmp) : un autre compte n'y peut ni
+# renommer ni effacer le fichier de root. Personne d'autre que root ne peut
+# donc remplacer un element du chemin (lien, FIFO, autre fichier) entre les
+# controles, l'ouverture et l'effacement. Le fichier est ouvert une fois,
+# en lecture seule (exec 8< : n'en cree jamais aucun), apres le controle de
+# son type ; tout est reverifie sur le descripteur (stat -L de
+# /proc/self/fd/8, qui designe le fichier ouvert) : ce qui est lu est ce qui
+# a ete verifie, et l'inode du chemin (sans suivre de lien) doit etre celui
+# du descripteur. Une FIFO ne peut pas etre glissee avant l'ouverture (les
+# dossiers sont a root), d'ou ni ouverture non bloquante ni delai. Une fois
+# la chaine reconnue (forme cj1_...), le fichier est efface, que
+# l'installation reussisse ou non ; un fichier refuse (droits, proprietaire,
+# contenu) n'est jamais efface : ce pourrait etre un autre fichier de root.
 read_join_file() {
 	[ "$join_source" = file ] || return 0
 	jf_path=$join_file
@@ -759,14 +759,18 @@ read_join_file() {
 		die "--join-file : $jf_path est un lien symbolique, refuse (donner le fichier lui-meme)"
 	fi
 	[ -f "$jf_path" ] || die "--join-file : $jf_path absent ou n'est pas un fichier ordinaire"
-	jf_dir=$(dirname -- "$jf_path") && jf_base=$(basename -- "$jf_path") &&
-		jf_dir=$(cd -P -- "$jf_dir" 2>/dev/null && pwd -P) ||
+	if ! jf_dir=$(dirname -- "$jf_path") || ! jf_base=$(basename -- "$jf_path") ||
+		! jf_dir=$(cd -P -- "$jf_dir" 2>/dev/null && pwd -P); then
 		die "--join-file : dossier de $jf_path illisible"
+	fi
 	jf_path=${jf_dir%/}/$jf_base
-	join_file_dirs_unlinked
-	[ ! -L "$jf_path" ] && [ -f "$jf_path" ] ||
+	join_file_dirs_root_only
+	if [ -L "$jf_path" ] || [ ! -f "$jf_path" ]; then
 		die "--join-file : $jf_path a change pendant la lecture (lien ou remplacement), refuse"
-	exec 8<>"$jf_path"
+	fi
+	[ "$(stat -c '%u' -- "$jf_path" 2>/dev/null)" = 0 ] ||
+		die "--join-file : $jf_path doit appartenir a root (chown root:root, chmod 600), refuse"
+	exec 8<"$jf_path"
 	jf_meta=$(stat -L -c '%d:%i|%u|%a|%s|%F' /proc/self/fd/8) ||
 		die "--join-file : $jf_path illisible (stat)"
 	jf_ident=${jf_meta%%|*}
@@ -796,29 +800,40 @@ read_join_file() {
 	exec 8<&-
 	check_join_string
 	# Chaine reconnue : fichier efface, s'il est toujours celui qui a ete lu,
-	# au meme endroit (aucun dossier du chemin devenu un lien).
-	join_file_dirs_unlinked
+	# au meme endroit (dossiers toujours a root seul).
+	join_file_dirs_root_only
 	[ "$(stat -c '%d:%i' -- "$jf_path" 2>/dev/null)" = "$jf_ident" ] ||
 		die "--join-file : $jf_path a change pendant la lecture, non efface : a examiner"
 	rm -f -- "$jf_path" || die "--join-file : effacement de $jf_path impossible"
 	say "chaine de jonction lue dans $jf_path (fichier efface)"
 }
 
-# Dossiers de jf_dir (chemin deja resolu par cd -P, donc sans lien) : un
-# lien apparu depuis signale un dossier remplace, refuse.
-join_file_dirs_unlinked() {
+# Dossiers de jf_dir (chemin resolu par cd -P), racine comprise : aucun lien
+# (un lien apparu depuis signale un dossier remplace), proprietaire root, et
+# ni groupe ni autres ne peuvent y ecrire, sauf sticky bit (le fichier, lui,
+# doit appartenir a root : verifie par l'appelant).
+join_file_dirs_root_only() {
 	jf_walk=
 	jf_rest=${jf_dir#/}
-	while [ -n "$jf_rest" ]; do
+	while :; do
+		jf_check=${jf_walk:-/}
+		[ ! -L "$jf_check" ] ||
+			die "--join-file : le dossier $jf_check est devenu un lien symbolique, refuse"
+		jf_stat=$(stat -c '%u %a' -- "$jf_check" 2>/dev/null) ||
+			die "--join-file : dossier $jf_check illisible (stat)"
+		[ "${jf_stat%% *}" = 0 ] ||
+			die "--join-file : le dossier $jf_check n'appartient pas a root : y deposer le fichier serait remplacable par un autre compte, refuse"
+		jf_dmode=${jf_stat#* }
+		if [ $((0$jf_dmode & 022)) -ne 0 ] && [ $((0$jf_dmode & 01000)) -eq 0 ]; then
+			die "--join-file : le dossier $jf_check est modifiable par d'autres comptes que root (droits $jf_dmode, sans sticky bit), refuse"
+		fi
+		[ -n "$jf_rest" ] || break
 		jf_part=${jf_rest%%/*}
 		case "$jf_rest" in
 		*/*) jf_rest=${jf_rest#*/} ;;
 		*) jf_rest= ;;
 		esac
-		[ -n "$jf_part" ] || continue
-		jf_walk=$jf_walk/$jf_part
-		[ ! -L "$jf_walk" ] ||
-			die "--join-file : le dossier $jf_walk est devenu un lien symbolique, refuse"
+		[ -n "$jf_part" ] && jf_walk=$jf_walk/$jf_part
 	done
 }
 
