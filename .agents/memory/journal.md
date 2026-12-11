@@ -829,3 +829,11 @@ Chaque entrée indique l'agent qui l'a écrite.
   - **Installeur :** `--join-file` n'ouvre plus qu'en lecture (`exec 8<`, aucune création), chaque dossier du chemin doit être à root seul (sticky admis avec un fichier de root) ; root détecté par `geteuid` ; chemin du drop-in du nœud factorisé.
   - **Revue :** I1 (régression P10 : `exec 8<>` créait un fichier de root), I2 (ACME immédiat répétable), I3 (plafond DNS), I4 (hooks supprimés sans trace) corrigés.
   - **Leçon :** séparer la fusion du nettoyage ; ne supprimer une branche qu'après avoir vérifié que main la contient.
+
+
+- 2026-12-11 (claude) — Tranche 2 : P13c intégrée (00f3e4c..07999d6, PR #35, CI 27/27, implémentation en 3 tours, revue puis re-revue approuvée). **TRANCHE 2 TERMINÉE.**
+  - **Docs :** ADR 0005 (placement des environnements), `docs/operations/environnements.md`, modèle de menaces §3.7 (R22–R29), `docs/security/revue-v0.2-tranche-2.md` (6 constats faibles ou informatifs F1–F6, aucun critique ni important), `CHANGELOG.md` (seul changelog du produit ; `changements.md` est le registre de la mémoire), mises à jour d'`exigences.md`, `serveurs.md`, `screens.md`.
+  - **F2 :** step-up (mot de passe + second facteur) sur le changement d'IP publique d'un serveur ; refus de fond (dont nom déjà pris) avant le mot de passe ; échec audité `server.public_ip.failure` ; panneau par `useStepUp`.
+  - **F1 :** `GET /api/projects/{id}/variables/globals?env=` (`Variables:Read`, compteurs seulement, `no-store`) ; « Nouvel environnement » annonce les globales qui ciblent le nom saisi.
+  - **Suivis P13b :** test « chaîne vide », filtre de la liste, tests `--join-file` par lien de dossier et chemin relatif.
+  - **Revue :** I1 (ADR qui disait « sans step-up ») et M1–M3, M5, M6 corrigés au tour 3 ; M4 et M7 notés dans `problemes.md`.

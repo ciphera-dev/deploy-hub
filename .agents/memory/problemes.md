@@ -430,3 +430,10 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 
 ## 2026-12-10 — Suivis de v0.2 T2 P12, non bloquants
 - `GET /api/projects/{id}/environments/{env}/move` : aucune limite de débit, alors qu'un viewer peut l'appeler et qu'elle lance jusqu'à 20 résolutions DNS (6 s au plus) ; les résolutions abandonnées continuent dans `getaddrinfo`. Prévu en tâche 13 : cache par environnement ou plafond global. **Résolu par P13a (2026-12-11) : cache de 10 s et plafond de 64 résolutions, permis rendu au retour réel.**
+
+## 2026-12-11 — Suivis de v0.2 T2 P13c et de la revue de sécurité de la tranche 2, non bloquants
+- Constats de `docs/security/revue-v0.2-tranche-2.md` restés ouverts : F3 (accusé de retrait d'environnement non prouvé, R29), F4 (données restées sur un ancien serveur, R23, signalé dans le panneau), F5 (résolutions DNS de `GET …/move`, R26), F6 (`--join <chaîne>` encore accepté, à retirer dans une version majeure, R15). F1 réduit par un avertissement (R24), F2 corrigé (R25).
+- M4 : un `password` ou un `code` envoyé dans `PATCH /api/servers/{id}` sans changement d'IP est accepté et ignoré sans signal. Piste : le refuser, ou le dire dans la doc utoipa.
+- M7 (information) : le compteur de « Nouvel environnement » peut être trop haut quand une variable copiée par « copier depuis » a la même clé qu'une globale ; l'avertissement penche vers la prudence.
+- Report accepté : 8 fichiers de tests du panneau gardent des délais fixes (assertions d'absence) ; à passer sur des horloges simulées.
+- `hooks.lock.json` : `security-kit verify` reste ❌ tant qu'il n'est pas régénéré, ce qui demande l'accord de l'utilisateur (déjà connu).

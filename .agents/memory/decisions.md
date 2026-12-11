@@ -1653,6 +1653,7 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 
 ## 2026-12-11 — Tranche 2 P13c : suites de la revue de sécurité
 - **F2 :** changer les IP publiques d'un serveur exige désormais une re-saisie du mot de passe (step-up), comme les autres gestes sensibles : sans cela, ops pouvait rediriger le domaine généré des projets d'un serveur sans confirmation.
-- **F1 :** une variable globale s'applique par nom d'environnement ; la fenêtre « Nouvel environnement » avertit quand des globales ciblent le nom saisi (noms et compteurs seulement, jamais de valeurs). Le comportement reste documenté (R24).
+- **F1 :** une variable globale s'applique par nom d'environnement ; la fenêtre « Nouvel environnement » avertit quand des globales ciblent le nom saisi (compteurs seulement, jamais de clé ni de valeur ; route `GET /api/projects/{id}/variables/globals?env=`, droit `Variables:Read`). Le comportement reste documenté (R24).
 - **R22 :** la politique root reste ouverte par défaut (décision de l'utilisateur du 2026-12-08), documentée dans le modèle de menaces.
+- **Refus de fond avant le step-up :** adresse non publique, serveur inconnu, local ou révoqué, et nouveau nom déjà pris sont refusés avant le mot de passe, pour ne jamais consommer un essai ni un code de second facteur sur une demande vouée à l'échec (revue P13c, M2).
 - **Pourquoi :** constats faibles de la revue de sécurité de la tranche, corrigés tant que le contexte est frais (carte blanche de l'utilisateur).
