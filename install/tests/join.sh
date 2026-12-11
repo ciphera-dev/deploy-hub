@@ -27,7 +27,8 @@
 #   - cas d'erreur : chaine malformee (refus avant tout telechargement, rien
 #     d'installe), --join=..., --join-file refuse (0644, lien symbolique,
 #     autre proprietaire, plus de 4 Kio, dossier modifiable par tous ou
-#     d'un autre compte, dossier sticky avec un fichier d'un autre compte ;
+#     d'un autre compte, y compris par un lien de dossier ou un chemin
+#     relatif, dossier sticky avec un fichier d'un autre compte ;
 #     fichier garde, rien d'installe),
 #     deux sources, chaine bien formee mais illisible saisie par
 #     --join-prompt dans un pseudo-terminal (script -qec : envoyee des que
@@ -414,6 +415,17 @@ chmod 0777 "$work/jf-open"
 jf="$work/jf-open/chaine"
 (umask 077 && printf '%s\n' "$bogus" >"$jf")
 join_file_refused "$work/jf-open.log" "modifiable par d'autres comptes que root" "$jf" "dossier modifiable par tous"
+# Chemin qui passe par un lien vers un dossier, puis chemin relatif : resolus
+# par `cd -P`, ce sont les dossiers reels qui sont verifies (le refus nomme le
+# dossier cible, jamais le lien ; revue P13a tour 2, n4).
+jf_real=$(cd -P "$work/jf-open" && pwd -P)
+ln -s "$work/jf-open" "$work/jf-open-link"
+join_file_refused "$work/jf-dirlink.log" "le dossier $jf_real est modifiable par d'autres comptes que root" \
+	"$work/jf-open-link/chaine" "chemin par un lien de dossier"
+cd "$work/jf-open" || exit 1
+join_file_refused "$work/jf-relative.log" "le dossier $jf_real est modifiable par d'autres comptes que root" \
+	chaine "chemin relatif"
+cd - >/dev/null || exit 1
 mkdir -m 0755 "$work/jf-alien"
 chown nobody "$work/jf-alien"
 jf="$work/jf-alien/chaine"

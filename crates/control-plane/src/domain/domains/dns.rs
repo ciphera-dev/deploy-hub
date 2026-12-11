@@ -17,10 +17,17 @@ pub trait DnsResolver: Send + Sync {
         host: &'a str,
     ) -> Pin<Box<dyn Future<Output = io::Result<Vec<IpAddr>>> + Send + 'a>>;
 
-    /// Resolution bloquante, a appeler dans `spawn_blocking` : ne rend la
-    /// main qu'au retour reel de la resolution (pas de delai qui la laisse
-    /// continuer en arriere-plan). Par defaut, attend [`Self::resolve`] sur
-    /// le runtime courant (resolveurs de test sans entree-sortie).
+    /// Resolution bloquante, a appeler **seulement** depuis un fil de
+    /// `spawn_blocking` : ne rend la main qu'au retour reel de la resolution
+    /// (pas de delai qui la laisse continuer en arriere-plan).
+    ///
+    /// L'implementation par defaut attend [`Self::resolve`] sur le runtime
+    /// courant (`Handle::current().block_on`) : elle panique hors d'un
+    /// runtime Tokio ou depuis du code asynchrone, et elle ne donne la
+    /// garantie de retour reel que si `resolve` n'abandonne rien en
+    /// arriere-plan. Elle ne convient donc qu'aux resolveurs de test sans
+    /// entree-sortie ; un vrai resolveur doit la redefinir (comme
+    /// [`SystemResolver`]).
     fn resolve_blocking(&self, host: &str) -> io::Result<Vec<IpAddr>> {
         tokio::runtime::Handle::current().block_on(self.resolve(host))
     }
