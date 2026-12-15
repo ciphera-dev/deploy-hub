@@ -2,6 +2,8 @@
 
 pub mod compose_rules;
 pub mod config;
+#[cfg(feature = "databases")]
+pub mod databases;
 pub mod error;
 pub mod ids;
 pub mod images;

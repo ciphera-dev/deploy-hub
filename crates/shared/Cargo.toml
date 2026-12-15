@@ -49,6 +49,10 @@ opsig = ["opsig-types", "dep:aws-lc-rs", "dep:zeroize"]
 # au format OpenSSH, sans cryptographie : plan de controle (ajout d'une cle)
 # et assistant root de l'agent (revalidation avant ecriture).
 ssh-key = ["dep:base64", "dep:sha2"]
+# Catalogue des bases managees (moteurs, versions, images epinglees par
+# digest, noms, URL de connexion effacee a sa liberation) : protocole, agent
+# et plan de controle.
+databases = ["dep:zeroize"]
 
 [dependencies]
 # aws-lc-rs (decision D1) : seul fournisseur rustls qui offre l'echange de

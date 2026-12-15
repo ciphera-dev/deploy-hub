@@ -83,6 +83,10 @@ id_type!(
     /// Tache de la file PostgreSQL.
     JobId
 );
+id_type!(
+    /// Base de donnees managee.
+    DatabaseId
+);
 
 #[cfg(test)]
 mod tests {
