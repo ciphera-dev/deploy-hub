@@ -1663,3 +1663,23 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 - **Avant le remplacement**, les protections de l'ancien hook absentes de Kosmos y ont été ajoutées (accord de l'utilisateur, 2026-12-11) : clé secrète minisign nue (Kosmos 3.2.1), jetons GitLab `glpat-` et sujet d'une note (refusé s'il contient un secret ou une consigne) (Kosmos 3.2.2). Choix volontaires de Kosmos : la clé publique minisign reste lisible ; une consigne cachée est neutralisée à l'injection plutôt que refusée.
 - **Pourquoi :** `security-kit verify` restait ❌ depuis le début du projet ; il passe à 0 ❌ sans perte de protection.
 - **Commandes de hooks (accord de l'utilisateur, 2026-12-11) :** `python -I` ajouté aux commandes de `.claude/settings.json` et `.codex/hooks.json`, seul changement repris de `kosmos init . --update`. Le reste de cette mise à jour est écarté : elle effaçait l'exception « Remerciements » d'`AGENTS.md`, renommait « Repères (Ciphera) » d'après le nom du dossier, et ajoutait le garde-fou des délégations en mode bloquant, `CLAUDE_CODE_SUBAGENT_MODEL=sonnet` et les agents `kosmos-*`, ce qui change la façon de travailler et demande une décision à part. Ne pas relancer `kosmos init . --update` sans revoir son diff.
+
+## 2026-12-15 — Tranche 3 (bases managées) : plan et choix D1–D18
+- **Plan :** `docs/superpowers/plans/2026-12-15-ciphera-v0.2-tranche-3-bases.md`, 18 tâches, relu deux fois par un agent indépendant (`.superpowers/sdd/v0.2-t3/review-plan.md`, non versionné) avant exécution. Choix pris selon l'option recommandée (carte blanche du 2026-12-08) ; le détail de chacun est en tête du plan.
+- **Principaux choix :**
+  - D1 : ressource `Databases` (propriétaire et admin 3, ops et développeur 2, lecteur 1) ; suppression au niveau admin, avec step-up.
+  - D2 : une base est liée à un seul environnement, sur le même serveur ; `DATABASE_URL` (ou le nom détecté) est un secret géré.
+  - D3 : Redis plutôt que CouchDB, parce que la spec prime sur la maquette.
+  - D4 : versions PostgreSQL 17/16, MySQL 8.4, MariaDB 11.4/10.11, MongoDB 8.0/7.0, Redis 8 ; images épinglées par digest.
+  - D6 : secrets déposés dans le conteneur, jamais en variable d'environnement ni en argument ; vérificateur SCRAM (PostgreSQL), `#sha256` (Redis) ; comptes d'administration limités à l'intérieur du conteneur, sauf pour Redis (risque résiduel documenté).
+  - D7 : rotation en deux temps, puis redéploiement de l'environnement lié.
+  - D8 : réplicas PostgreSQL seulement.
+  - **D9 : réseau au moindre privilège.** La base n'est que sur `ciphera-db-<uuid>` (interne) ; seuls les conteneurs de l'environnement lié le rejoignent ; l'agent détache les autres. Retenu parce que le plan initial (raccord à `ciphera-p-<projet>`) laissait `staging` joindre la base de `production` et bloquait la suppression d'un projet.
+  - D10 : supprimer un environnement ou un projet délie la base sans l'effacer ; déplacement et révocation d'un serveur porteur refusés (409).
+  - D11 : base créée à la détection sur le serveur de `production`.
+  - D12 : ajouts au protocole v8 non publié.
+  - D13 : identifiants révélés par `POST …/credentials` avec step-up.
+  - D14 : sauvegardes, console et requêtes/s différées aux tranches 4, 7 et 5.
+  - D15 à D18 : spec gelée pendant une rotation ; seule une base `creating` fait attendre un déploiement ; noms réservés refusés ; point interdit dans un nom de service Compose.
+- **Licences :** Redis 8 et MongoDB ne sont pas sous licence OSI ; à noter dans l'ADR 0006, sans bloquer un outil auto-hébergé.
+- **Écart connu jusqu'à la tranche 6 :** sans périmètre par projet, un développeur peut révéler les identifiants de toutes les bases (modèle de menaces, tâche 18).
