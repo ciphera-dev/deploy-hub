@@ -201,8 +201,10 @@ const MAX_DERIVED_LEN: usize = 28;
 const RESERVED_PREFIXES: [&str; 2] = ["ciphera", "pg-"];
 
 /// Noms reserves par les moteurs (bases et comptes systeme).
-const RESERVED_NAMES: [&str; 12] = [
+const RESERVED_NAMES: [&str; 14] = [
     "postgres",
+    "public",
+    "none",
     "template0",
     "template1",
     "admin",
@@ -517,6 +519,8 @@ mod tests {
             "ciphera-replication",
             "pg-x",
             "postgres",
+            "public",
+            "none",
             "template0",
             "template1",
             "admin",
