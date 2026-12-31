@@ -1683,3 +1683,7 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
   - D15 à D18 : spec gelée pendant une rotation ; seule une base `creating` fait attendre un déploiement ; noms réservés refusés ; point interdit dans un nom de service Compose.
 - **Licences :** Redis 8 et MongoDB ne sont pas sous licence OSI ; à noter dans l'ADR 0006, sans bloquer un outil auto-hébergé.
 - **Écart connu jusqu'à la tranche 6 :** sans périmètre par projet, un développeur peut révéler les identifiants de toutes les bases (modèle de menaces, tâche 18).
+
+## 2027-01-01 — js-yaml 4.3.3 (dépendance de build du panneau)
+- `npm audit fix` dans `web/` : js-yaml 4.3.2 → 4.3.3 et @redocly/openapi-core 1.34.24 → 1.34.25, tirés par openapi-typescript (génération des types de l'API, pas dans le paquet livré). Corrige GHSA-2xrw-5p2q-h55j (gravité haute). `npm audit` : 0 vulnérabilité.
+- D17 complété : `public` et `none` réservés (PostgreSQL refuse ces noms de rôle, même entre guillemets).

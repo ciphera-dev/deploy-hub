@@ -841,3 +841,5 @@ Chaque entrée indique l'agent qui l'a écrite.
 - 2026-12-11 (claude) — Hook mémoire passé à Kosmos 3.2.2, `.agents/hooks.lock.json` régénéré, anciens tests du hook retirés : `security-kit verify` à 0 ❌. Avant cela, Kosmos 3.2.1 et 3.2.2 publiés (PR duckysface/kosmos #1 et #2) pour reprendre les protections de l'ancien hook (clé minisign, jetons GitLab, sujet d'une note). Disque de Podman compacté (77 → 11,9 Go, mode sparse retiré).
 
 - 2026-12-15 (claude) — Tranche 3 (bases managées) : plan écrit (18 tâches, D1–D18), relu deux fois par un agent indépendant (1 critique, 15 importants, puis 3 importants, tous corrigés ; réseau de la base au moindre privilège). Exécution par sous-agents à partir de la tâche 1.
+
+- 2027-01-01 (claude) — PR #39 intégrée : js-yaml 4.3.3 et @redocly/openapi-core 1.34.25 (avis GHSA-2xrw-5p2q-h55j publié le 2026-12-31, bloquait `npm audit` de la CI). Q01 : correctifs CI (CodeQL, verrou du fuzz) et I1 de la revue (noms de rôle `public` et `none` réservés, D17 complété) ; Q01 rebasée sur `main`. Q02 et Q03 en cours en parallèle.
