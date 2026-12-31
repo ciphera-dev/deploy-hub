@@ -234,6 +234,7 @@ fn app(project: ProjectId, service: ServiceId, image: &str, tries: u8) -> Deploy
         environment_id: None,
         run_as: None,
         read_only_rootfs: false,
+        database_networks: Vec::new(),
     }
 }
 
@@ -378,6 +379,7 @@ async fn real_compose_deploy_forces_every_service_onto_the_project_network() {
         environment_id: None,
         run_as: None,
         read_only_rootfs: false,
+        database_networks: Vec::new(),
     };
     let (result, stages) = bench.deploy(&spec).await;
     result.unwrap_or_else(|e| panic!("compose : {e} ({stages:?})"));
@@ -555,6 +557,7 @@ async fn real_compose_neutralized_networks_project_volumes_and_read_only_repo_fi
         environment_id: None,
         run_as: None,
         read_only_rootfs: false,
+        database_networks: Vec::new(),
     };
     let (result, stages) = bench.deploy(&spec).await;
     result.unwrap_or_else(|e| panic!("compose : {e} ({stages:?})"));
@@ -691,6 +694,7 @@ async fn real_compose_restart_leaves_previous_deployments_stopped() {
             environment_id: None,
             run_as: None,
             read_only_rootfs: false,
+            database_networks: Vec::new(),
         };
         let (result, stages) = bench.deploy(&spec).await;
         result.unwrap_or_else(|e| panic!("compose : {e} ({stages:?})"));
@@ -899,6 +903,7 @@ async fn deploy_volume_bundle(
         environment_id: Some(env),
         run_as: None,
         read_only_rootfs: false,
+        database_networks: Vec::new(),
     };
     let (result, stages) = bench.deploy(&spec).await;
     result.unwrap_or_else(|e| panic!("compose : {e} ({stages:?})"));
@@ -1170,6 +1175,7 @@ fn compose_spec(
         environment_id: None,
         run_as: None,
         read_only_rootfs: false,
+        database_networks: Vec::new(),
     }
 }
 

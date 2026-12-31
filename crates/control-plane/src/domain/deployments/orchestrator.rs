@@ -1778,6 +1778,7 @@ async fn send_deploy(
         environment_id: Some(EnvironmentId(info.environment_id)),
         run_as: info.run_as.clone(),
         read_only_rootfs: info.read_only_rootfs.unwrap_or(false),
+        database_networks: Vec::new(),
     };
     // Annulation relue juste avant l'envoi (ligne verrouillee par
     // l'appelant) : une annulation arrivee entre la fin du build et cet envoi

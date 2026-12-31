@@ -370,6 +370,7 @@ fn spec(project: ProjectId, service: ServiceId, image: &str) -> DeploySpec {
         environment_id: None,
         run_as: None,
         read_only_rootfs: false,
+        database_networks: Vec::new(),
     }
 }
 
@@ -2658,6 +2659,7 @@ async fn compose_deploy_restarts_others_in_order_and_switches_the_exposed_servic
         environment_id: None,
         run_as: None,
         read_only_rootfs: false,
+        database_networks: Vec::new(),
     };
     let first = deploy(build);
     // Adresses attribuees par le faux Compose : 172.18.1.<100 + rang>.
@@ -2736,6 +2738,7 @@ fn compose_deploy_spec(project: ProjectId, web: ServiceId, id: DeploymentId) -> 
         environment_id: None,
         run_as: None,
         read_only_rootfs: false,
+        database_networks: Vec::new(),
     }
 }
 
@@ -2969,6 +2972,7 @@ async fn compose_env_keys_on_disk_values_only_in_child_env() {
             environment_id: None,
             run_as: None,
             read_only_rootfs: false,
+            database_networks: Vec::new(),
         },
         &[
             ("API_HOST", "from-ciphera"),

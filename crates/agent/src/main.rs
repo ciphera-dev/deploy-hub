@@ -527,5 +527,8 @@ fn kind(msg: &ControlToAgent) -> &'static str {
         ControlToAgent::ServerOp { .. } => "server-op",
         ControlToAgent::SignedServerOp { .. } => "signed-server-op",
         ControlToAgent::RemoveEnvironment { .. } => "remove-environment",
+        ControlToAgent::EnsureDatabase(_) => "ensure-database",
+        ControlToAgent::RemoveDatabase { .. } => "remove-database",
+        ControlToAgent::DatabaseOp { .. } => "database-op",
     }
 }

@@ -9,7 +9,8 @@ use std::fmt;
 use std::net::SocketAddr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use shared::ids::{DeploymentId, EnvironmentId, ProjectId, ServerId, ServiceId};
+use shared::databases::Engine;
+use shared::ids::{DatabaseId, DeploymentId, EnvironmentId, ProjectId, ServerId, ServiceId};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -39,7 +40,7 @@ pub struct ImageRef(pub String);
 /// deploiement du service apres le drainage. Un rollback est un nouveau
 /// deploiement dont `image` (ou `compose.bundle`) est celle d'un
 /// deploiement conserve.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeploySpec {
     pub deployment_id: DeploymentId,
     pub service_id: ServiceId,
@@ -58,27 +59,58 @@ pub struct DeploySpec {
     /// `<nom>.internal` sur le reseau du projet (valide par l'agent ; sans
     /// valeur, aucun alias). Ajoute apres la v1 : champ de fin (une trame
     /// plus ancienne, sans lui, se lit avec `None`).
-    #[serde(default)]
     pub service_name: Option<String>,
     /// Variables d'environnement du conteneur (projet puis globales, deja
     /// resolues), secrets dechiffres par le plan de controle juste avant
     /// l'envoi. L'agent ne les ecrit jamais (etat local, journaux, issues).
     /// Ajoute apres `service_name` : champ de fin (une trame plus ancienne,
     /// sans lui, se lit avec un environnement vide).
-    #[serde(default)]
     pub env: Vec<EnvVar>,
     /// Environnement du deploiement. Ajoute apres `env` (v6) : champ de fin
     /// (une trame plus ancienne, sans lui, se lit avec `None`).
-    #[serde(default)]
     pub environment_id: Option<EnvironmentId>,
     /// Utilisateur du conteneur (v6), sans valeur : celui de l'image. Ajoute
     /// apres `environment_id`.
-    #[serde(default)]
     pub run_as: Option<String>,
     /// Systeme de fichiers racine en lecture seule (v6). Ajoute apres
-    /// `run_as`, en dernier.
-    #[serde(default)]
+    /// `run_as`.
     pub read_only_rootfs: bool,
+    /// Bases managees de l'environnement (v8) : le conteneur (chaque service
+    /// d'un projet Compose) rejoint aussi le reseau interne
+    /// `ciphera-db-<id>` de chacune. Ajoute apres `read_only_rootfs`, en
+    /// dernier, et omis de la trame quand il est vide : la trame reste alors
+    /// celle de la v7 (un agent v7 la lit), et une trame sans lui se lit avec
+    /// une liste vide. Jamais envoye non vide a un agent qui parle une
+    /// version plus ancienne (`min_version`). `MAX_DATABASE_NETWORKS` au
+    /// plus, sans doublon (`ControlToAgent::validate`).
+    pub database_networks: Vec<DatabaseId>,
+}
+
+/// Ecriture de `DeploySpec` : `database_networks` vide n'est pas ecrit, pour
+/// que la trame reste celle de la v7.
+impl Serialize for DeploySpec {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let with_networks = !self.database_networks.is_empty();
+        let len = if with_networks { 13 } else { 12 };
+        let mut s = serializer.serialize_struct("DeploySpec", len)?;
+        s.serialize_field("deployment_id", &self.deployment_id)?;
+        s.serialize_field("service_id", &self.service_id)?;
+        s.serialize_field("image", &self.image)?;
+        s.serialize_field("internal_port", &self.internal_port)?;
+        s.serialize_field("project_id", &self.project_id)?;
+        s.serialize_field("healthcheck", &self.healthcheck)?;
+        s.serialize_field("compose", &self.compose)?;
+        s.serialize_field("service_name", &self.service_name)?;
+        s.serialize_field("env", &self.env)?;
+        s.serialize_field("environment_id", &self.environment_id)?;
+        s.serialize_field("run_as", &self.run_as)?;
+        s.serialize_field("read_only_rootfs", &self.read_only_rootfs)?;
+        if with_networks {
+            s.serialize_field("database_networks", &self.database_networks)?;
+        }
+        s.end()
+    }
 }
 
 /// `DeploySpec::run_as` valide : `^[0-9]{1,10}(:[0-9]{1,10})?$` (uid, ou
@@ -134,10 +166,12 @@ impl<'de> Deserialize<'de> for EnvValue {
     }
 }
 
-/// Lecture de `DeploySpec`, comme `BuildSpec` : `service_name` puis `env`
-/// absents (fin de la charge, trame d'un pair plus ancien) se lisent `None`
-/// et vide ; toute autre erreur, et une fin de charge sur un autre champ,
-/// restent des erreurs.
+/// Lecture de `DeploySpec`, comme `BuildSpec` : les champs de fin
+/// (`service_name`, `env`, `environment_id`, `run_as`, `read_only_rootfs`,
+/// `database_networks`) absents (fin de la charge, trame d'un pair plus
+/// ancien) se lisent avec leur valeur par defaut ; toute autre erreur, et une
+/// fin de charge sur un autre champ, restent des erreurs. Une liste
+/// `database_networks` vide ecrite (jamais produite) est refusee.
 impl<'de> Deserialize<'de> for DeploySpec {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::{Error, SeqAccess, Visitor};
@@ -155,6 +189,7 @@ impl<'de> Deserialize<'de> for DeploySpec {
             "environment_id",
             "run_as",
             "read_only_rootfs",
+            "database_networks",
         ];
         const EXPECTING: &str = "un ordre de deploiement";
 
@@ -204,11 +239,25 @@ impl<'de> Deserialize<'de> for DeploySpec {
                 } else {
                     Tail::Absent
                 };
+                let database_networks = if read_only_rootfs.is_present() {
+                    tail_vec::<_, DatabaseId>(&mut seq)?
+                } else {
+                    Tail::Absent
+                };
+                // Absent s'ecrit en omettant le champ : une liste vide ecrite
+                // (octet 0 en fin de trame) n'est jamais produite, elle est
+                // refusee.
+                if matches!(&database_networks, Tail::Present(v) if v.is_empty()) {
+                    return Err(A::Error::custom(
+                        "database_networks vide ecrit en fin de trame",
+                    ));
+                }
                 let service_name = service_name.into_value();
                 let env = env.into_value();
                 let environment_id = environment_id.into_value();
                 let run_as = run_as.into_value();
                 let read_only_rootfs = read_only_rootfs.into_value();
+                let database_networks = database_networks.into_value();
                 Ok(DeploySpec {
                     deployment_id,
                     service_id,
@@ -222,6 +271,7 @@ impl<'de> Deserialize<'de> for DeploySpec {
                     environment_id,
                     run_as,
                     read_only_rootfs,
+                    database_networks,
                 })
             }
         }
@@ -1193,6 +1243,174 @@ impl fmt::Debug for ServerOpOutcome {
     }
 }
 
+/// Longueur maximale (octets) d'un message des rapports des bases
+/// (`DatabaseState::Failed`, `AgentToControl::DatabaseOpResult`), verifiee
+/// a la reception. Les messages viennent d'une liste fixe de l'agent : jamais
+/// la sortie d'un exec ni d'un moteur.
+pub const MAX_DATABASE_MESSAGE: usize = 512;
+/// Reseaux de bases au plus dans un `DeploySpec` (`database_networks`).
+pub const MAX_DATABASE_NETWORKS: usize = 8;
+
+/// Environnement d'un projet relie a une base (un seul, sur le meme
+/// serveur) : ses conteneurs seuls rejoignent le reseau de la base.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatabaseLink {
+    pub project_id: ProjectId,
+    pub environment_id: EnvironmentId,
+}
+
+/// Etat voulu d'une base managee (v8), renvoye en entier a chaque
+/// `EnsureDatabase` : l'agent cree ou met a jour le conteneur, son volume et
+/// son reseau interne `ciphera-db-<id>`, depose les mots de passe dans le
+/// conteneur, et detache du reseau tout conteneur hors de l'environnement
+/// lie (`link`, `None` : aucun). Mots de passe effaces de la memoire a leur
+/// liberation et masques par `Debug` ([`EnvValue`]) ; jamais ecrits par
+/// l'agent (etat local, journaux, argument ou environnement d'un exec).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatabaseSpec {
+    pub database_id: DatabaseId,
+    pub engine: Engine,
+    /// Image du catalogue (`shared::databases::in_catalog`), verifiee par
+    /// l'agent.
+    pub image: ImageRef,
+    /// Nom de la base (`shared::databases::valid_name`).
+    pub name: String,
+    pub link: Option<DatabaseLink>,
+    /// Replicas voulus (PostgreSQL), par rang croissant dans
+    /// `1..=MAX_REPLICAS`, sans doublon ; un replica absent de la liste est
+    /// supprime avec son volume.
+    pub replicas: Vec<u8>,
+    /// Compte application (revele a l'utilisateur).
+    pub app_password: EnvValue,
+    /// Compte administration (agent seulement, jamais revele).
+    pub admin_password: EnvValue,
+    /// Compte replication (PostgreSQL).
+    pub replication_password: Option<EnvValue>,
+}
+
+/// Operation ponctuelle sur une base, accusee par
+/// `AgentToControl::DatabaseOpResult` du meme `op_id` et rejouable avec lui.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DatabaseOpKind {
+    /// Nouveau mot de passe du compte application (le seul qui tourne en
+    /// v0.2) ; masque par `Debug`.
+    RotatePassword { password: EnvValue },
+    /// Redemarre la base et ses replicas.
+    Restart,
+}
+
+/// Etat d'une base ou d'un replica sur le noeud.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DatabaseState {
+    Creating,
+    Running,
+    /// Message d'une liste fixe de l'agent, `MAX_DATABASE_MESSAGE` octets au
+    /// plus.
+    Failed {
+        message: String,
+    },
+}
+
+/// Etat d'un replica (rang `index`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicaStatus {
+    pub index: u8,
+    pub state: DatabaseState,
+}
+
+/// Rapport d'une base : etat, replicas (`MAX_REPLICAS` au plus), stockage
+/// utilise et connexions actives quand ils sont mesures.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatabaseStatus {
+    pub database_id: DatabaseId,
+    pub state: DatabaseState,
+    pub replicas: Vec<ReplicaStatus>,
+    pub used_bytes: Option<u64>,
+    pub connections: Option<u32>,
+}
+
+impl DatabaseState {
+    fn validate(&self) -> Result<(), Invalid> {
+        match self {
+            Self::Creating | Self::Running => Ok(()),
+            Self::Failed { message } => {
+                bounded(message, MAX_DATABASE_MESSAGE, "message de base trop long")
+            }
+        }
+    }
+}
+
+impl DatabaseSpec {
+    /// Limites a la reception : nom valide, mots de passe conformes a
+    /// `valid_password` (ils entrent dans des instructions du moteur),
+    /// replicas par rang strictement croissant dans `1..=MAX_REPLICAS`.
+    fn validate(&self) -> Result<(), Invalid> {
+        use shared::databases::{MAX_REPLICAS, valid_name, valid_password};
+        if !valid_name(&self.name) {
+            return Err(Invalid("nom de base invalide"));
+        }
+        if [&self.app_password, &self.admin_password]
+            .into_iter()
+            .chain(self.replication_password.as_ref())
+            .any(|p| !valid_password(p.expose()))
+        {
+            return Err(Invalid("mot de passe de base invalide"));
+        }
+        let in_range = |&r: &u8| (1..=MAX_REPLICAS).contains(&r);
+        if self.replicas.len() > usize::from(MAX_REPLICAS)
+            || !self.replicas.iter().all(in_range)
+            || !self.replicas.windows(2).all(|w| w[0] < w[1])
+        {
+            return Err(Invalid("replicas de base invalides"));
+        }
+        Ok(())
+    }
+}
+
+impl DatabaseOpKind {
+    fn validate(&self) -> Result<(), Invalid> {
+        match self {
+            Self::RotatePassword { password } => {
+                if shared::databases::valid_password(password.expose()) {
+                    Ok(())
+                } else {
+                    Err(Invalid("mot de passe de base invalide"))
+                }
+            }
+            Self::Restart => Ok(()),
+        }
+    }
+}
+
+impl DatabaseStatus {
+    fn validate(&self) -> Result<(), Invalid> {
+        if self.replicas.len() > usize::from(shared::databases::MAX_REPLICAS) {
+            return Err(Invalid("trop de replicas"));
+        }
+        self.state.validate()?;
+        self.replicas.iter().try_for_each(|r| r.state.validate())
+    }
+}
+
+impl DeploySpec {
+    /// Limites a la reception : `MAX_DATABASE_NETWORKS` reseaux de bases au
+    /// plus, sans doublon.
+    fn validate(&self) -> Result<(), Invalid> {
+        let networks = &self.database_networks;
+        if networks.len() > MAX_DATABASE_NETWORKS {
+            return Err(Invalid("trop de reseaux de bases"));
+        }
+        if networks
+            .iter()
+            .enumerate()
+            .any(|(i, id)| networks[..i].contains(id))
+        {
+            return Err(Invalid("reseau de base en double"));
+        }
+        Ok(())
+    }
+}
+
 /// Message recu hors des limites du protocole (`validate`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Invalid(pub &'static str);
@@ -1229,7 +1447,12 @@ pub fn min_version(msg: &ControlToAgent) -> u16 {
             | ServerOp::ResetRootPassword => 7,
         },
         ControlToAgent::Build(spec) if spec.build_args.is_some() => 8,
-        ControlToAgent::SignedServerOp { .. } | ControlToAgent::RemoveEnvironment { .. } => 8,
+        ControlToAgent::Deploy(spec) if !spec.database_networks.is_empty() => 8,
+        ControlToAgent::SignedServerOp { .. }
+        | ControlToAgent::RemoveEnvironment { .. }
+        | ControlToAgent::EnsureDatabase(_)
+        | ControlToAgent::RemoveDatabase { .. }
+        | ControlToAgent::DatabaseOp { .. } => 8,
         ControlToAgent::Hello { .. }
         | ControlToAgent::Deploy(_)
         | ControlToAgent::Stop { .. }
@@ -1271,6 +1494,9 @@ impl ControlToAgent {
                     Ok(())
                 }
             }
+            Self::Deploy(spec) => spec.validate(),
+            Self::EnsureDatabase(spec) => spec.validate(),
+            Self::DatabaseOp { op, .. } => op.validate(),
             _ => Ok(()),
         }
     }
@@ -1322,6 +1548,10 @@ impl AgentToControl {
                     bounded(t, MAX_OUTCOME_TEXT, "issue d'action trop longue")
                 }
             },
+            Self::DatabaseStatus(status) => status.validate(),
+            Self::DatabaseOpResult { message, .. } => message.as_deref().map_or(Ok(()), |m| {
+                bounded(m, MAX_DATABASE_MESSAGE, "message de base trop long")
+            }),
             _ => Ok(()),
         }
     }
@@ -1463,6 +1693,28 @@ pub enum ControlToAgent {
         purge_volumes: bool,
         deployments: Vec<DeploymentId>,
     },
+    /// Etat voulu complet d'une base managee (creation, mise a jour, lien ou
+    /// delien, replicas), envoye a chaque changement et renvoye a chaque
+    /// `State` ; l'agent repond par `AgentToControl::DatabaseStatus`. Jamais
+    /// envoye a un agent v6 ou v7 (`min_version`). Ajoute apres
+    /// `RemoveEnvironment`, en dernier (v8).
+    EnsureDatabase(DatabaseSpec),
+    /// Supprime la base : detache d'abord tout conteneur de son reseau, puis
+    /// supprime ses conteneurs, ses replicas, son reseau et toujours ses
+    /// volumes ; reponse `AgentToControl::DatabaseRemoved`, aussi quand il
+    /// n'y avait rien. Ajoute apres `EnsureDatabase`, en dernier (v8).
+    RemoveDatabase {
+        database_id: DatabaseId,
+    },
+    /// Operation ponctuelle `op` sur la base ; reponse
+    /// `AgentToControl::DatabaseOpResult` du meme `op_id`. Renvoyee avec le
+    /// meme `op_id` tant qu'elle n'est pas accusee : l'agent la rejoue sans
+    /// erreur. Ajoute apres `RemoveDatabase`, en dernier (v8).
+    DatabaseOp {
+        op_id: Uuid,
+        database_id: DatabaseId,
+        op: DatabaseOpKind,
+    },
 }
 
 /// Agent -> plan de controle.
@@ -1514,5 +1766,24 @@ pub enum AgentToControl {
     /// `ServerOpResult`, en dernier (v8).
     EnvironmentRemoved {
         environment_id: EnvironmentId,
+    },
+    /// Etat d'une base managee (apres chaque `EnsureDatabase`, a chaque
+    /// changement, puis periodiquement pour les mesures). Ajoute apres
+    /// `EnvironmentRemoved`, en dernier (v8).
+    DatabaseStatus(DatabaseStatus),
+    /// Accuse de `ControlToAgent::RemoveDatabase` : plus rien de la base sur
+    /// ce noeud. Ajoute apres `DatabaseStatus`, en dernier (v8).
+    DatabaseRemoved {
+        database_id: DatabaseId,
+    },
+    /// Issue de `ControlToAgent::DatabaseOp` du meme `op_id` : `ok: true`,
+    /// appliquee ; `ok: false`, certainement pas appliquee (message d'une
+    /// liste fixe). Une issue inconnue n'est jamais accusee. Ajoute apres
+    /// `DatabaseRemoved`, en dernier (v8).
+    DatabaseOpResult {
+        op_id: Uuid,
+        database_id: DatabaseId,
+        ok: bool,
+        message: Option<String>,
     },
 }

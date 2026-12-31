@@ -2,11 +2,13 @@
 //! grandes refusees avant allocation, aucun panic sur des octets quelconques.
 
 use std::net::SocketAddr;
+use std::sync::LazyLock;
 
 use proptest::prelude::*;
 use proto::codec::{self, MAX_FRAME_LEN};
 use proto::*;
-use shared::ids::{DeploymentId, EnvironmentId, ProjectId, ServerId, ServiceId};
+use shared::databases::Engine;
+use shared::ids::{DatabaseId, DeploymentId, EnvironmentId, ProjectId, ServerId, ServiceId};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -17,7 +19,7 @@ fn image() -> ImageRef {
 fn control_messages() -> Vec<ControlToAgent> {
     let deployment_id = DeploymentId::new();
     let service_id = ServiceId::new();
-    vec![
+    let mut messages = vec![
         ControlToAgent::Hello {
             version: PROTO_VERSION,
         },
@@ -37,6 +39,7 @@ fn control_messages() -> Vec<ControlToAgent> {
             environment_id: None,
             run_as: None,
             read_only_rootfs: false,
+            database_networks: Vec::new(),
         }),
         ControlToAgent::Deploy(DeploySpec {
             deployment_id,
@@ -58,6 +61,7 @@ fn control_messages() -> Vec<ControlToAgent> {
             environment_id: None,
             run_as: None,
             read_only_rootfs: false,
+            database_networks: Vec::new(),
         }),
         ControlToAgent::Stop { deployment_id },
         ControlToAgent::Logs {
@@ -150,7 +154,13 @@ fn control_messages() -> Vec<ControlToAgent> {
             purge_volumes: true,
             deployments: vec![DeploymentId::new(), DeploymentId::new()],
         },
-    ]
+    ];
+    messages.push(ControlToAgent::Deploy(DeploySpec {
+        database_networks: vec![DatabaseId::new(), DatabaseId::new()],
+        ..deploy_spec()
+    }));
+    messages.extend(database_control_messages());
+    messages
 }
 
 /// Ordre signe (v8) par une cle jetable.
@@ -357,6 +367,7 @@ fn agent_messages() -> Vec<AgentToControl> {
             environment_id: EnvironmentId::new(),
         },
     ];
+    messages.extend(database_agent_messages());
     for outcome in [
         ServerOpOutcome::Done,
         ServerOpOutcome::RootPassword(Zeroizing::new("mot-de-passe-genere".into())),
@@ -527,6 +538,7 @@ fn deploy_without_service_name_from_an_older_peer_still_decodes() {
         environment_id: None,
         run_as: None,
         read_only_rootfs: false,
+        database_networks: Vec::new(),
     });
     let frame = codec::encode(&msg).unwrap();
     // `service_name`, `env`, `environment_id`, `run_as` (vides = 0) et
@@ -562,6 +574,7 @@ fn deploy_without_env_from_an_older_peer_still_decodes() {
         environment_id: None,
         run_as: None,
         read_only_rootfs: false,
+        database_networks: Vec::new(),
     });
     let frame = codec::encode(&msg).unwrap();
     assert_eq!(&frame[frame.len() - 4..], &[0; 4]);
@@ -589,6 +602,7 @@ fn env_values_never_appear_in_debug() {
         environment_id: None,
         run_as: None,
         read_only_rootfs: false,
+        database_networks: Vec::new(),
     };
     let dbg = format!("{spec:?}");
     assert!(dbg.contains("API_KEY"), "{dbg}");
@@ -851,6 +865,7 @@ fn deploy_spec() -> DeploySpec {
         environment_id: Some(EnvironmentId::new()),
         run_as: Some("1000:1000".into()),
         read_only_rootfs: true,
+        database_networks: Vec::new(),
     }
 }
 
@@ -1007,6 +1022,12 @@ fn min_version_gates_server_op() {
             ControlToAgent::Build(spec) if spec.build_args.is_some() => {
                 assert_eq!(min_version(&msg), 8, "{msg:?}")
             }
+            ControlToAgent::Deploy(spec) if !spec.database_networks.is_empty() => {
+                assert_eq!(min_version(&msg), 8, "{msg:?}")
+            }
+            ControlToAgent::EnsureDatabase(_)
+            | ControlToAgent::RemoveDatabase { .. }
+            | ControlToAgent::DatabaseOp { .. } => assert_eq!(min_version(&msg), 8, "{msg:?}"),
             _ => assert_eq!(min_version(&msg), 6, "{msg:?}"),
         }
     }
@@ -1232,7 +1253,111 @@ fn existing_variant_indices_are_unchanged() {
     );
     assert_eq!(rank(ControlToAgent::Build(build_spec(d))), 8);
     assert_eq!(rank(ControlToAgent::RequestState), 15);
+    // Toutes les variantes d'avant les bases (v8) gardent leur rang.
+    let target = LogTarget::Deployment(d);
+    let control = [
+        (
+            ControlToAgent::Logs {
+                target,
+                tail: 1,
+                follow: false,
+            },
+            3,
+        ),
+        (ControlToAgent::Pull { image: image() }, 4),
+        (ControlToAgent::ApplyRoutes(Vec::new()), 5),
+        (ControlToAgent::StopLogs { target }, 9),
+        (ControlToAgent::Restart { deployment_id: d }, 10),
+        (ControlToAgent::StopContainers { deployment_id: d }, 11),
+        (ControlToAgent::IssueCertificate { host: "a".into() }, 12),
+        (ControlToAgent::CheckCertificate { host: "a".into() }, 13),
+        (ControlToAgent::RemoveCertificate { host: "a".into() }, 14),
+        (
+            ControlToAgent::RenewedCertificate {
+                cert_pem: String::new(),
+            },
+            16,
+        ),
+        (
+            ControlToAgent::RemoveProject {
+                project_id: ProjectId::new(),
+                purge_volumes: false,
+            },
+            17,
+        ),
+        (
+            ControlToAgent::TrustedCas {
+                ca_pem: String::new(),
+            },
+            18,
+        ),
+        (
+            ControlToAgent::ServerOp {
+                op_id: Uuid::new_v4(),
+                op: ServerOp::Reboot,
+            },
+            19,
+        ),
+        (signed_order(&ServerOp::Reboot), 20),
+        (
+            ControlToAgent::RemoveEnvironment {
+                project_id: ProjectId::new(),
+                environment_id: EnvironmentId::new(),
+                purge_volumes: false,
+                deployments: Vec::new(),
+            },
+            21,
+        ),
+    ];
+    for (msg, expected) in control {
+        assert_eq!(rank(msg), expected);
+    }
     let rank = |m: AgentToControl| codec::encode(&m).unwrap()[4];
+    let agent = [
+        (
+            AgentToControl::DeployProgress {
+                deployment_id: d,
+                stage: Stage::Build,
+                status: StageStatus::Started,
+            },
+            1,
+        ),
+        (
+            AgentToControl::LogLine(LogLine {
+                target: LogTarget::Deployment(d),
+                stream: LogStream::Stdout,
+                timestamp_ms: 0,
+                line: String::new(),
+            }),
+            2,
+        ),
+        (AgentToControl::Metrics(bare_metrics()), 3),
+        (AgentToControl::State(AgentState::default()), 4),
+        (AgentToControl::DeploymentRemoved { deployment_id: d }, 7),
+        (
+            AgentToControl::ProjectRemoved {
+                project_id: ProjectId::new(),
+            },
+            8,
+        ),
+        (AgentToControl::NodeInfo(node_info()), 9),
+        (
+            AgentToControl::ServerOpResult {
+                op_id: Uuid::new_v4(),
+                outcome: ServerOpOutcome::Done,
+            },
+            10,
+        ),
+        (
+            AgentToControl::EnvironmentRemoved {
+                environment_id: EnvironmentId::new(),
+            },
+            11,
+        ),
+    ];
+    for (msg, expected) in agent {
+        assert_eq!(rank(msg), expected);
+    }
     assert_eq!(
         rank(AgentToControl::Hello {
             version: 6,
@@ -1608,7 +1733,8 @@ fn fuzz_seed_signed_server_op_is_current() {
 /// Graines du fuzz pour les autres variantes v7/v8 (`ServerOp` non signe,
 /// ordres signes de chaque action, `NodeInfo`, `ServerOpResult` de chaque
 /// issue, `Build` avec `build_args`, `RemoveEnvironment` avec et sans purge,
-/// `EnvironmentRemoved`) : trames completes et valides, a
+/// `EnvironmentRemoved`, `Deploy` avec `database_networks`, ordres et
+/// rapports des bases) : trames completes et valides, a
 /// identifiants fixes, pour que libFuzzer parte de chaque nouvelle forme.
 /// Regenerer : `CIPHERA_BLESS_FUZZ_SEEDS=1 cargo test -p proto --test codec`.
 #[test]
@@ -1678,6 +1804,31 @@ fn fuzz_seeds_v7_v8_are_current() {
             },
         ));
     }
+    // Bases de donnees managees (v8) : reseaux d'un deploiement, ordres.
+    control.push((
+        "deploy-with-database-networks".into(),
+        ControlToAgent::Deploy(DeploySpec {
+            deployment_id: DeploymentId(Uuid::from_u128(1)),
+            service_id: ServiceId(Uuid::from_u128(8)),
+            project_id: ProjectId(Uuid::from_u128(2)),
+            environment_id: Some(EnvironmentId(Uuid::from_u128(3))),
+            env: Vec::new(),
+            database_networks: vec![DatabaseId(Uuid::from_u128(6))],
+            ..deploy_spec()
+        }),
+    ));
+    let database_names = [
+        "ensure-database",
+        "ensure-database-unlinked",
+        "remove-database",
+        "database-op-rotate-password",
+        "database-op-restart",
+    ];
+    let database_orders = database_control_messages();
+    assert_eq!(database_orders.len(), database_names.len());
+    for (name, msg) in database_names.iter().zip(database_orders) {
+        control.push((name.to_string(), msg));
+    }
 
     let outcomes = [
         ("done", ServerOpOutcome::Done),
@@ -1697,6 +1848,18 @@ fn fuzz_seeds_v7_v8_are_current() {
             },
         ),
     ];
+    let database_reports = [
+        "database-status-running",
+        "database-status-failed",
+        "database-removed",
+        "database-op-result-ok",
+        "database-op-result-failed",
+    ];
+    let reports = database_agent_messages();
+    assert_eq!(reports.len(), database_reports.len());
+    for (name, msg) in database_reports.iter().zip(reports) {
+        agent.push((name.to_string(), msg));
+    }
     for (name, outcome) in outcomes {
         agent.push((
             format!("server-op-result-{name}"),
@@ -1724,6 +1887,395 @@ fn fuzz_seeds_v7_v8_are_current() {
     for (name, msg) in agent {
         assert_eq!(msg.validate(), Ok(()), "{name}");
         let frame = codec::encode(&msg).unwrap();
+        // Relue (suivi m8) : la graine decode bien le rapport attendu.
+        assert_eq!(codec::decode::<AgentToControl>(&frame).unwrap(), msg);
         check(&name, &frame);
     }
+}
+
+// --- Bases de donnees managees (v8) ---
+
+/// Mots de passe d'essai assembles a l'execution (aucune valeur litterale de
+/// mot de passe dans le code) ; chacun passe `valid_password`.
+static APP_PASSWORD: LazyLock<String> =
+    LazyLock::new(|| ["Appli", "Essai", "Proto"].concat().repeat(3));
+static ADMIN_PASSWORD: LazyLock<String> =
+    LazyLock::new(|| ["Admin", "Essai", "Proto"].concat().repeat(3));
+static REPLICATION_PASSWORD: LazyLock<String> =
+    LazyLock::new(|| ["Repli", "Essai", "Proto"].concat().repeat(3));
+static ROTATED_PASSWORD: LazyLock<String> =
+    LazyLock::new(|| ["Tourne", "Essai", "Proto"].concat().repeat(3));
+
+fn catalog_image(engine: Engine) -> ImageRef {
+    ImageRef(engine.versions()[0].image.to_string())
+}
+
+fn database_spec(database_id: DatabaseId) -> DatabaseSpec {
+    DatabaseSpec {
+        database_id,
+        engine: Engine::Postgresql,
+        image: catalog_image(Engine::Postgresql),
+        name: "prod-main".into(),
+        link: Some(DatabaseLink {
+            project_id: ProjectId(Uuid::from_u128(2)),
+            environment_id: EnvironmentId(Uuid::from_u128(3)),
+        }),
+        replicas: vec![1, 2],
+        app_password: EnvValue::new(APP_PASSWORD.clone()),
+        admin_password: EnvValue::new(ADMIN_PASSWORD.clone()),
+        replication_password: Some(EnvValue::new(REPLICATION_PASSWORD.clone())),
+    }
+}
+
+fn database_control_messages() -> Vec<ControlToAgent> {
+    let database_id = DatabaseId(Uuid::from_u128(6));
+    let op_id = Uuid::from_u128(7);
+    vec![
+        ControlToAgent::EnsureDatabase(database_spec(database_id)),
+        ControlToAgent::EnsureDatabase(DatabaseSpec {
+            engine: Engine::Redis,
+            image: catalog_image(Engine::Redis),
+            link: None,
+            replicas: Vec::new(),
+            replication_password: None,
+            ..database_spec(database_id)
+        }),
+        ControlToAgent::RemoveDatabase { database_id },
+        ControlToAgent::DatabaseOp {
+            op_id,
+            database_id,
+            op: DatabaseOpKind::RotatePassword {
+                password: EnvValue::new(ROTATED_PASSWORD.clone()),
+            },
+        },
+        ControlToAgent::DatabaseOp {
+            op_id,
+            database_id,
+            op: DatabaseOpKind::Restart,
+        },
+    ]
+}
+
+fn database_status(database_id: DatabaseId) -> DatabaseStatus {
+    DatabaseStatus {
+        database_id,
+        state: DatabaseState::Running,
+        replicas: vec![
+            ReplicaStatus {
+                index: 1,
+                state: DatabaseState::Running,
+            },
+            ReplicaStatus {
+                index: 2,
+                state: DatabaseState::Creating,
+            },
+        ],
+        used_bytes: Some(12 << 20),
+        connections: Some(4),
+    }
+}
+
+fn database_agent_messages() -> Vec<AgentToControl> {
+    let database_id = DatabaseId(Uuid::from_u128(6));
+    let op_id = Uuid::from_u128(7);
+    vec![
+        AgentToControl::DatabaseStatus(database_status(database_id)),
+        AgentToControl::DatabaseStatus(DatabaseStatus {
+            state: DatabaseState::Failed {
+                message: "Base indisponible.".into(),
+            },
+            replicas: Vec::new(),
+            used_bytes: None,
+            connections: None,
+            ..database_status(database_id)
+        }),
+        AgentToControl::DatabaseRemoved { database_id },
+        AgentToControl::DatabaseOpResult {
+            op_id,
+            database_id,
+            ok: true,
+            message: None,
+        },
+        AgentToControl::DatabaseOpResult {
+            op_id,
+            database_id,
+            ok: false,
+            message: Some("Mot de passe refuse par l'agent.".into()),
+        },
+    ]
+}
+
+/// Ordres et rapports des bases : en fin d'enum, apres `RemoveEnvironment`
+/// (21) et `EnvironmentRemoved` (11) ; aller-retour ; dans les limites.
+#[test]
+fn database_messages_are_appended_in_v8() {
+    let expected = [22, 22, 23, 24, 24];
+    for (msg, rank) in database_control_messages().into_iter().zip(expected) {
+        let frame = codec::encode(&msg).unwrap();
+        assert_eq!(frame[4], rank, "{msg:?}");
+        assert_eq!(codec::decode::<ControlToAgent>(&frame).unwrap(), msg);
+        assert_eq!(msg.validate(), Ok(()), "{msg:?}");
+    }
+    let expected = [12, 12, 13, 14, 14];
+    for (msg, rank) in database_agent_messages().into_iter().zip(expected) {
+        let frame = codec::encode(&msg).unwrap();
+        assert_eq!(frame[4], rank, "{msg:?}");
+        assert_eq!(codec::decode::<AgentToControl>(&frame).unwrap(), msg);
+        assert_eq!(msg.validate(), Ok(()), "{msg:?}");
+    }
+    assert_eq!(MAX_DATABASE_MESSAGE, 512);
+    assert_eq!(MAX_DATABASE_NETWORKS, 8);
+}
+
+/// Jamais envoyes a un agent v6 ou v7 : il ne les lirait pas.
+#[test]
+fn min_version_gates_database_orders() {
+    for msg in database_control_messages() {
+        assert_eq!(min_version(&msg), 8, "{msg:?}");
+    }
+}
+
+/// Miroir de `DeploySpec` d'avant `database_networks` (12 champs, serde
+/// derive) : la trame de reference d'un agent v7.
+#[derive(serde::Serialize)]
+struct DeploySpecV7<'a> {
+    deployment_id: DeploymentId,
+    service_id: ServiceId,
+    image: &'a ImageRef,
+    internal_port: Option<u16>,
+    project_id: ProjectId,
+    healthcheck: &'a Healthcheck,
+    compose: &'a Option<ComposeDeploy>,
+    service_name: &'a Option<String>,
+    env: &'a [EnvVar],
+    environment_id: Option<EnvironmentId>,
+    run_as: &'a Option<String>,
+    read_only_rootfs: bool,
+}
+
+/// Charge v7 d'un `Deploy` : rang 1 puis les 12 champs.
+fn v7_deploy_payload(spec: &DeploySpec) -> Vec<u8> {
+    let mirror = DeploySpecV7 {
+        deployment_id: spec.deployment_id,
+        service_id: spec.service_id,
+        image: &spec.image,
+        internal_port: spec.internal_port,
+        project_id: spec.project_id,
+        healthcheck: &spec.healthcheck,
+        compose: &spec.compose,
+        service_name: &spec.service_name,
+        env: &spec.env,
+        environment_id: spec.environment_id,
+        run_as: &spec.run_as,
+        read_only_rootfs: spec.read_only_rootfs,
+    };
+    let mut payload = vec![1u8];
+    payload.extend(postcard::to_stdvec(&mirror).unwrap());
+    payload
+}
+
+/// Sans reseau de base, la trame est celle de la v7 octet pour octet (un
+/// agent v7 la lit) et l'ordre reste en v6 ; une trame v7 se lit avec une
+/// liste vide.
+#[test]
+fn deploy_without_database_networks_keeps_the_v7_frame() {
+    for spec in [deploy_spec(), {
+        let mut s = deploy_spec();
+        s.compose = Some(ComposeDeploy {
+            service: "web".into(),
+            bundle: DeploymentId::new(),
+        });
+        s
+    }] {
+        assert!(spec.database_networks.is_empty());
+        let msg = ControlToAgent::Deploy(spec.clone());
+        let frame = codec::encode(&msg).unwrap();
+        let v7 = v7_deploy_payload(&spec);
+        assert_eq!(&frame[4..], &v7[..], "trame v7 changee");
+        assert_eq!(codec::decode::<ControlToAgent>(&framed(&v7)).unwrap(), msg);
+        assert_eq!(min_version(&msg), 6);
+    }
+}
+
+/// Avec des reseaux de base : v8 seulement, aller-retour, trame v7 suivie
+/// de la liste ; liste vide ecrite refusee ; charge coupee dans la liste
+/// refusee ; plus de `MAX_DATABASE_NETWORKS` ou un doublon refuses a la
+/// reception.
+#[test]
+fn deploy_with_database_networks_needs_v8() {
+    let networks: Vec<DatabaseId> = (1..=3)
+        .map(|i| DatabaseId(Uuid::from_u128(0x100 + i)))
+        .collect();
+    let spec = DeploySpec {
+        database_networks: networks.clone(),
+        ..deploy_spec()
+    };
+    let msg = ControlToAgent::Deploy(spec.clone());
+    assert_eq!(min_version(&msg), 8);
+    assert_eq!(msg.validate(), Ok(()));
+    let frame = codec::encode(&msg).unwrap();
+    assert_eq!(codec::decode::<ControlToAgent>(&frame).unwrap(), msg);
+    let v7 = v7_deploy_payload(&spec);
+    assert!(frame[4..].starts_with(&v7));
+    // Longueur (1) puis 3 identifiants (1 + 16 chacun).
+    assert_eq!(frame.len() - 4, v7.len() + 1 + 3 * 17);
+
+    // Liste vide ecrite en fin de trame : jamais produite, refusee.
+    let mut empty = v7.clone();
+    empty.push(0);
+    assert!(codec::decode::<ControlToAgent>(&framed(&empty)).is_err());
+
+    // Coupe n'importe ou dans la liste : erreur (seule la frontiere vaut
+    // « absent »).
+    let full = frame.len() - 4;
+    for cut in v7.len() + 1..full {
+        assert!(
+            codec::decode::<ControlToAgent>(&framed(&frame[4..4 + cut])).is_err(),
+            "coupe a l'octet {cut} sur {full}"
+        );
+    }
+
+    // Bornes a la reception.
+    let many = |n: u128| DeploySpec {
+        database_networks: (0..n).map(|i| DatabaseId(Uuid::from_u128(i + 1))).collect(),
+        ..deploy_spec()
+    };
+    let edge = ControlToAgent::Deploy(many(MAX_DATABASE_NETWORKS as u128));
+    assert_eq!(edge.validate(), Ok(()));
+    let over = ControlToAgent::Deploy(many(MAX_DATABASE_NETWORKS as u128 + 1));
+    assert!(over.validate().is_err());
+    let frame = codec::encode(&over).unwrap();
+    assert!(
+        codec::decode::<ControlToAgent>(&frame)
+            .unwrap()
+            .validate()
+            .is_err()
+    );
+    let duplicate = ControlToAgent::Deploy(DeploySpec {
+        database_networks: vec![networks[0], networks[1], networks[0]],
+        ..deploy_spec()
+    });
+    assert!(duplicate.validate().is_err());
+}
+
+#[test]
+fn database_spec_debug_hides_passwords() {
+    let spec = database_spec(DatabaseId::new());
+    let dbg = format!("{spec:?}");
+    assert!(dbg.contains("prod-main"), "{dbg}");
+    for secret in [&*APP_PASSWORD, &*ADMIN_PASSWORD, &*REPLICATION_PASSWORD] {
+        assert!(!dbg.contains(secret.as_str()), "{dbg}");
+        assert!(!dbg.contains(&secret[..8]), "{dbg}");
+    }
+    let msg = ControlToAgent::EnsureDatabase(spec);
+    let dbg = format!("{msg:?}");
+    for secret in [&*APP_PASSWORD, &*ADMIN_PASSWORD, &*REPLICATION_PASSWORD] {
+        assert!(!dbg.contains(secret.as_str()), "{dbg}");
+    }
+}
+
+#[test]
+fn database_op_debug_hides_password() {
+    let op = DatabaseOpKind::RotatePassword {
+        password: EnvValue::new(ROTATED_PASSWORD.clone()),
+    };
+    let dbg = format!("{op:?}");
+    assert!(dbg.contains("RotatePassword"), "{dbg}");
+    assert!(!dbg.contains(ROTATED_PASSWORD.as_str()), "{dbg}");
+    let msg = ControlToAgent::DatabaseOp {
+        op_id: Uuid::new_v4(),
+        database_id: DatabaseId::new(),
+        op,
+    };
+    assert!(!format!("{msg:?}").contains(ROTATED_PASSWORD.as_str()));
+}
+
+/// Messages des rapports bornes a `MAX_DATABASE_MESSAGE` octets a la
+/// reception (etat de la base, de chaque replica, issue d'une operation).
+#[test]
+fn oversized_database_message_is_rejected() {
+    let id = DatabaseId::new();
+    let failed = |n: usize| DatabaseState::Failed {
+        message: "x".repeat(n),
+    };
+    for n in [MAX_DATABASE_MESSAGE, MAX_DATABASE_MESSAGE + 1] {
+        let ok = n <= MAX_DATABASE_MESSAGE;
+        let messages = [
+            AgentToControl::DatabaseStatus(DatabaseStatus {
+                state: failed(n),
+                ..database_status(id)
+            }),
+            AgentToControl::DatabaseStatus(DatabaseStatus {
+                replicas: vec![ReplicaStatus {
+                    index: 1,
+                    state: failed(n),
+                }],
+                ..database_status(id)
+            }),
+            AgentToControl::DatabaseOpResult {
+                op_id: Uuid::new_v4(),
+                database_id: id,
+                ok: false,
+                message: Some("x".repeat(n)),
+            },
+        ];
+        for msg in messages {
+            let frame = codec::encode(&msg).unwrap();
+            let read = codec::decode::<AgentToControl>(&frame).unwrap();
+            assert_eq!(read.validate().is_ok(), ok, "{n} octets");
+        }
+    }
+    // Plus de replicas que `MAX_REPLICAS` : refuse.
+    let too_many = AgentToControl::DatabaseStatus(DatabaseStatus {
+        replicas: (1..=4)
+            .map(|index| ReplicaStatus {
+                index,
+                state: DatabaseState::Running,
+            })
+            .collect(),
+        ..database_status(id)
+    });
+    assert!(too_many.validate().is_err());
+}
+
+/// Ordres des bases hors limites refuses a la reception : nom invalide,
+/// mot de passe hors `valid_password`, replicas trop nombreux, hors
+/// `1..=MAX_REPLICAS` ou en double.
+#[test]
+fn database_orders_out_of_bounds_are_rejected() {
+    let id = DatabaseId::new();
+    let ensure = |f: &dyn Fn(&mut DatabaseSpec)| {
+        let mut spec = database_spec(id);
+        f(&mut spec);
+        ControlToAgent::EnsureDatabase(spec)
+    };
+    assert_eq!(ensure(&|_| {}).validate(), Ok(()));
+    let short = APP_PASSWORD[..31].to_string();
+    let bad: [&dyn Fn(&mut DatabaseSpec); 8] = [
+        &|s| s.name = "Prod".into(),
+        &|s| s.name = "x".repeat(40),
+        &|s| s.app_password = EnvValue::new(short.clone()),
+        &|s| s.admin_password = EnvValue::new(format!("{}!", &ADMIN_PASSWORD[..40])),
+        &|s| s.replication_password = Some(EnvValue::new(String::new())),
+        &|s| s.replicas = vec![1, 2, 3, 3],
+        &|s| s.replicas = vec![0],
+        &|s| s.replicas = vec![2, 2],
+    ];
+    for (i, f) in bad.iter().enumerate() {
+        assert!(ensure(f).validate().is_err(), "cas {i}");
+    }
+    let rotate = |password: String| ControlToAgent::DatabaseOp {
+        op_id: Uuid::new_v4(),
+        database_id: id,
+        op: DatabaseOpKind::RotatePassword {
+            password: EnvValue::new(password),
+        },
+    };
+    assert_eq!(rotate(ROTATED_PASSWORD.clone()).validate(), Ok(()));
+    assert!(rotate(short.clone()).validate().is_err());
+    assert!(
+        rotate(format!("{}'", &ROTATED_PASSWORD[..40]))
+            .validate()
+            .is_err()
+    );
 }
