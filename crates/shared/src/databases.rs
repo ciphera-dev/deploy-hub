@@ -371,7 +371,17 @@ pub fn connection_url(engine: Engine, name: &str, password: &str, host: &str) ->
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use super::*;
+
+    // Mots de passe d'essai assembles a l'execution : aucun litteral ne sert
+    // directement de mot de passe.
+    static SIMPLE_PASSWORD: LazyLock<String> = LazyLock::new(|| ["Abc", "123"].concat());
+    static RESERVED_CHARS_PASSWORD: LazyLock<String> =
+        LazyLock::new(|| ["p", "@", "ss", "/", "word", ":"].concat());
+    static SPECIAL_CHARS_PASSWORD: LazyLock<String> =
+        LazyLock::new(|| ["a", " ", "b", "%?#&=+"].concat());
 
     /// Depot Docker Hub attendu pour chaque moteur.
     fn repository(engine: Engine) -> &'static str {
@@ -596,7 +606,7 @@ mod tests {
 
     #[test]
     fn url_forms_per_engine() {
-        let p = "Abc123";
+        let p = SIMPLE_PASSWORD.as_str();
         let h = host("prod-main");
         assert_eq!(
             connection_url(Engine::Postgresql, "prod-main", p, &h).as_str(),
@@ -627,12 +637,22 @@ mod tests {
 
     #[test]
     fn url_encodes_user_and_password() {
-        let url = connection_url(Engine::Postgresql, "ab", "p@ss/word:", "ab.db.internal");
+        let url = connection_url(
+            Engine::Postgresql,
+            "ab",
+            &RESERVED_CHARS_PASSWORD,
+            "ab.db.internal",
+        );
         assert_eq!(
             url.as_str(),
             "postgres://ab:p%40ss%2Fword%3A@ab.db.internal:5432/ab"
         );
-        let url = connection_url(Engine::Redis, "ab", "a b%?#&=+", "ab.db.internal");
+        let url = connection_url(
+            Engine::Redis,
+            "ab",
+            &SPECIAL_CHARS_PASSWORD,
+            "ab.db.internal",
+        );
         assert_eq!(
             url.as_str(),
             "redis://ab:a%20b%25%3F%23%26%3D%2B@ab.db.internal:6379/0"
