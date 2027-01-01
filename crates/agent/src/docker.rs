@@ -2392,8 +2392,12 @@ impl DockerOps for BollardDocker {
         let options = bollard::query_parameters::UploadToContainerOptions {
             path: "/".to_string(),
             no_overwrite_dir_non_dir: Some("true".to_string()),
-            // Proprietaires de l'archive conserves (compte du moteur).
-            copy_uidgid: Some("true".to_string()),
+            // Proprietaires des en-tetes du tar gardes : le compte du moteur
+            // (uid et gid 999 dans les images epinglees). `copyUIDGID` ne
+            // change rien chez Docker sans `User` dans le conteneur (cas de
+            // toutes les bases) ; avec un `User`, il forcerait tous les
+            // fichiers a ce compte, et Podman les donne a root.
+            copy_uidgid: None,
         };
         // Tampon partage sans copie avec hyper, efface a sa liberation.
         let body = bytes::Bytes::from_owner(secret_archive(files));

@@ -6,8 +6,10 @@
 //! nomme. Les mots de passe sont deposes dans le conteneur par l'API
 //! d'archive avant son premier demarrage (`docker::SecretFile`) : jamais en
 //! variable d'environnement, en argument, en etiquette, dans un fichier de
-//! l'hote ni dans l'etat local. Les comptes initiaux de PostgreSQL sont
-//! crees a partir de verificateurs SCRAM (`scram`).
+//! l'hote ni dans l'etat local. Les comptes initiaux sont crees a partir
+//! d'empreintes quand le moteur le permet : SCRAM pour PostgreSQL
+//! (`scram`), `mysql_native_password` pour MariaDB, `#sha256` pour Redis.
+//! Moteurs : PostgreSQL, MySQL, MariaDB, MongoDB et Redis (`engines`).
 //!
 //! A chaque `EnsureDatabase`, tout conteneur du reseau de la base qui n'est
 //! ni la base, ni un de ses replicas, ni un conteneur de l'environnement lie

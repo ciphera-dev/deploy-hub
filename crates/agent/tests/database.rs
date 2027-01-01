@@ -11,8 +11,11 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use ciphera_agent::database::engines::{
-    POSTGRES_ADMIN_FILE, POSTGRES_CAPS, POSTGRES_GID, POSTGRES_HBA, POSTGRES_INIT_FILE,
-    POSTGRES_UID,
+    ADMIN_PASSWORD_FILE, APP_PASSWORD_FILE, MARIADB_ADMIN_HASH_FILE, MARIADB_APP_HASH_FILE,
+    MONGODB_CAPS, MONGODB_GID, MONGODB_INIT_FILE, MONGODB_UID, MYSQL_ADMIN_CNF, MYSQL_CAPS,
+    MYSQL_GID, MYSQL_INIT_FILE, MYSQL_UID, POSTGRES_ADMIN_FILE, POSTGRES_CAPS, POSTGRES_GID,
+    POSTGRES_HBA, POSTGRES_INIT_FILE, POSTGRES_UID, REDIS_ACL_FILE, REDIS_CAPS, REDIS_CONF_FILE,
+    REDIS_GID, REDIS_UID, connections, container_spec, data_dir, parse_connections, ready, size,
 };
 use ciphera_agent::database::{DatabaseConfig, Databases, messages, refusal, unsupported_op};
 use ciphera_agent::docker::{
@@ -51,6 +54,18 @@ fn leaks(hay: &[u8]) -> bool {
 
 fn pg17() -> &'static str {
     image_for(Engine::Postgresql, "17").unwrap()
+}
+
+/// Spec d'un moteur, derniere version du catalogue ; compte replication
+/// pour PostgreSQL seulement.
+fn spec_for(engine: Engine) -> DatabaseSpec {
+    let mut s = spec(None);
+    s.engine = engine;
+    s.image = ImageRef(engine.versions()[0].image.to_string());
+    if engine != Engine::Postgresql {
+        s.replication_password = None;
+    }
+    s
 }
 
 fn spec(link: Option<DatabaseLink>) -> DatabaseSpec {
@@ -476,14 +491,27 @@ async fn image_outside_catalog_fails() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn other_engines_are_refused_with_a_fixed_message() {
-    let b = bench();
-    let mut s = spec(None);
-    s.engine = Engine::Mysql;
-    s.image = ImageRef(image_for(Engine::Mysql, "8.4").unwrap().into());
-    let msgs = b.ensure(&s).await;
-    assert_eq!(states(&msgs), [failed(messages::UNSUPPORTED_ENGINE)]);
-    assert!(b.docker.created.lock().unwrap().is_empty());
+async fn every_engine_reaches_running() {
+    for engine in Engine::ALL {
+        let b = bench();
+        let s = spec_for(engine);
+        let msgs = b.ensure(&s).await;
+        assert_eq!(
+            states(&msgs),
+            [DatabaseState::Creating, DatabaseState::Running],
+            "{engine:?}"
+        );
+        let cid = b.primary(s.database_id);
+        let calls = b.docker.calls();
+        let upload = calls.iter().position(|c| *c == format!("upload:{cid}"));
+        let start = calls.iter().position(|c| *c == format!("start:{cid}"));
+        assert!(upload.is_some() && upload < start, "{engine:?}");
+        let ready = ready(&s).unwrap();
+        assert!(
+            calls.contains(&format!("exec:{cid}:{}", ready.argv[0])),
+            "{engine:?}"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1120,6 +1148,445 @@ async fn measures_report_connections_and_size() {
         panic!("rapport attendu");
     };
     assert_eq!(status.used_bytes, Some(123_456));
+}
+
+// --- MySQL, MariaDB, MongoDB et Redis ------------------------------------------
+
+/// Fichiers deposes dans le conteneur primaire, par chemin.
+fn uploaded(b: &Bench) -> HashMap<String, common::UploadedFile> {
+    let uploads = b.docker.uploads.lock().unwrap().clone();
+    assert_eq!(uploads.len(), 1);
+    uploads[0]
+        .1
+        .iter()
+        .map(|f| (f.path.clone(), f.clone()))
+        .collect()
+}
+
+fn text(f: &common::UploadedFile) -> String {
+    String::from_utf8(f.content.clone()).unwrap()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Environnement du conteneur cree, `CLE=valeur`.
+fn created_env(b: &Bench) -> Vec<String> {
+    let created = b.docker.created.lock().unwrap().clone();
+    assert_eq!(created.len(), 1);
+    created[0]
+        .env()
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect()
+}
+
+/// Sorties simulees des mesures, valables pour chaque moteur.
+fn measure_outputs(b: &Bench) {
+    let mut out = b.docker.exec_output.lock().unwrap();
+    out.insert("psql".into(), b"3\n".to_vec());
+    out.insert("mysql".into(), b"3\n".to_vec());
+    out.insert("mariadb".into(), b"3\n".to_vec());
+    out.insert("mongosh".into(), b"4\n".to_vec());
+    out.insert(
+        "redis-cli".into(),
+        b"# Clients\r\nconnected_clients:5\r\ncluster_connections:0\r\n".to_vec(),
+    );
+    out.insert("du".into(), b"4096\t/data\n".to_vec());
+}
+
+#[test]
+fn exec_argv_never_use_a_shell() {
+    for engine in Engine::ALL {
+        let s = spec_for(engine);
+        let plans = [ready(&s), connections(&s), size(engine)];
+        for plan in plans {
+            let plan = plan.unwrap_or_else(|| panic!("{engine:?} : plan manquant"));
+            let argv = plan.argv;
+            assert!(
+                !["sh", "bash", "dash", "env"].contains(&argv[0]),
+                "{engine:?} : shell {argv:?}"
+            );
+            for a in argv {
+                // `-c` n'est permis qu'a psql (requete fixe), jamais a un shell.
+                assert!(*a != "-c" || argv[0] == "psql", "{engine:?} : {argv:?}");
+                // Jamais un mot de passe colle a l'option (`-p<mdp>`).
+                assert!(
+                    !(a.starts_with("-p") && a.len() > 2) && !a.starts_with("--password"),
+                    "{engine:?} : {argv:?}"
+                );
+                assert!(
+                    !a.starts_with("-a") || a.len() == 2,
+                    "{engine:?} : {argv:?}"
+                );
+            }
+            if matches!(engine, Engine::Mysql | Engine::Mariadb) && argv[0] != "du" {
+                assert_eq!(
+                    argv[1], "--defaults-extra-file=/run/ciphera/admin.cnf",
+                    "{engine:?} : {argv:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_password_in_any_exec_argv_or_env() {
+    for engine in Engine::ALL {
+        let b = bench();
+        let s = spec_for(engine);
+        b.ensure(&s).await;
+        measure_outputs(&b);
+        let (tx, rx) = mpsc::channel(64);
+        b.dbs.measure(true, &tx).await;
+        drop(tx);
+        let msgs = drain(rx).await;
+        assert!(!msgs.is_empty(), "{engine:?} : aucune mesure");
+        // Environnement du conteneur (herite par chaque exec) et requete de
+        // creation : aucun secret.
+        let created = b.docker.created.lock().unwrap().clone();
+        let body = serde_json::to_string(&create_body(&created[0])).unwrap();
+        assert!(!leaks(body.as_bytes()), "{engine:?} : secret a la creation");
+        assert!(!leaks(created_env(&b).join("\n").as_bytes()), "{engine:?}");
+        let execs = b.docker.execs.lock().unwrap().clone();
+        assert!(execs.len() >= 3, "{engine:?} : pret, connexions, taille");
+        for call in &execs {
+            assert!(
+                !leaks(call.argv.join(" ").as_bytes()),
+                "{engine:?} : secret dans un argv"
+            );
+            if engine == Engine::Redis && call.argv[0] == "redis-cli" {
+                // Redis : le mot de passe administration sur stdin, seul.
+                let mut expected = ADMIN.as_bytes().to_vec();
+                expected.push(b'\n');
+                assert!(call.stdin == expected, "{engine:?} : entree de redis-cli");
+                assert!(call.argv.contains(&"--askpass".to_string()));
+            } else {
+                assert!(call.stdin.is_empty(), "{engine:?} : entree non vide");
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn data_volumes_are_named_and_cover_the_image_volumes() {
+    // `VOLUME` des images epinglees (relevees sur les images) : chacun est
+    // couvert par le volume nomme de la base, jamais un volume anonyme.
+    let expected: [(Engine, &[&str]); 5] = [
+        (Engine::Postgresql, &["/var/lib/postgresql/data"]),
+        (Engine::Mysql, &["/var/lib/mysql"]),
+        (Engine::Mariadb, &["/var/lib/mysql"]),
+        (Engine::Mongodb, &["/data/db", "/data/configdb"]),
+        (Engine::Redis, &["/data"]),
+    ];
+    for (engine, targets) in expected {
+        let b = bench();
+        let s = spec_for(engine);
+        b.ensure(&s).await;
+        let created = b.docker.created.lock().unwrap().clone();
+        let mounts = create_body(&created[0])
+            .host_config
+            .unwrap()
+            .mounts
+            .unwrap();
+        let got: Vec<(&str, &str)> = mounts
+            .iter()
+            .map(|m| (m.source.as_deref().unwrap(), m.target.as_deref().unwrap()))
+            .collect();
+        let volume = database_volume(s.database_id, None);
+        let want: Vec<(&str, &str)> = targets.iter().map(|t| (volume.as_str(), *t)).collect();
+        assert_eq!(got, want, "{engine:?}");
+        assert!(
+            mounts
+                .iter()
+                .all(|m| m.typ == Some(bollard::models::MountTypeEnum::VOLUME))
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn mongodb_config_volume_is_named() {
+    let b = bench();
+    let s = spec_for(Engine::Mongodb);
+    b.ensure(&s).await;
+    let created = b.docker.created.lock().unwrap().clone();
+    let mounts = create_body(&created[0])
+        .host_config
+        .unwrap()
+        .mounts
+        .unwrap();
+    let config = mounts
+        .iter()
+        .find(|m| m.target.as_deref() == Some("/data/configdb"))
+        .expect("/data/configdb monte");
+    assert_eq!(
+        config.source.as_deref(),
+        Some(database_volume(s.database_id, None).as_str())
+    );
+    assert_eq!(
+        config.typ,
+        Some(bollard::models::MountTypeEnum::VOLUME),
+        "volume nomme, pas anonyme"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn redis_acl_file_uses_hashed_passwords() {
+    let b = bench();
+    let s = spec_for(Engine::Redis);
+    b.ensure(&s).await;
+    let files = uploaded(&b);
+    assert_eq!(files.len(), 2);
+    for f in files.values() {
+        assert_eq!((f.uid, f.gid), (REDIS_UID, REDIS_GID));
+        assert!(!leaks(&f.content), "mot de passe en clair chez Redis");
+    }
+    let sha =
+        |p: &str| hex(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, p.as_bytes()).as_ref());
+    assert_eq!(
+        text(&files[REDIS_ACL_FILE]),
+        format!(
+            "user default off resetkeys resetchannels -@all\n\
+             user ciphera_admin on #{} ~* &* +@all\n\
+             user prod_main on #{} ~* &* +@all -@admin -@dangerous\n",
+            sha(&ADMIN),
+            sha(&APP)
+        )
+    );
+    let conf = text(&files[REDIS_CONF_FILE]);
+    assert!(conf.contains("\naclfile /run/ciphera/users.acl\n"));
+    assert!(conf.contains("\nappendonly yes\n"));
+    assert!(conf.contains("\ndir /data\n"));
+    // Demarre sur ce fichier, sans aucune variable d'environnement.
+    let created = b.docker.created.lock().unwrap().clone();
+    let body = create_body(&created[0]);
+    assert_eq!(
+        body.cmd,
+        Some(vec![
+            "redis-server".to_string(),
+            "/run/ciphera/redis.conf".to_string()
+        ])
+    );
+    assert!(created_env(&b).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn mysql_root_is_local_only() {
+    let b = bench();
+    let s = spec_for(Engine::Mysql);
+    b.ensure(&s).await;
+    // L'entrypoint de MySQL laisse `MYSQL_ROOT_PASSWORD` et `MYSQL_PASSWORD`
+    // dans l'environnement du moteur : aucun n'est fourni, ni en `_FILE`.
+    assert_eq!(
+        created_env(&b),
+        [
+            "MYSQL_ALLOW_EMPTY_PASSWORD=yes",
+            "MYSQL_ROOT_HOST=localhost",
+            "MYSQL_DATABASE=prod_main",
+        ]
+    );
+    let files = uploaded(&b);
+    let mut paths: Vec<&str> = files.keys().map(String::as_str).collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        [
+            MYSQL_INIT_FILE,
+            MYSQL_ADMIN_CNF,
+            ADMIN_PASSWORD_FILE,
+            APP_PASSWORD_FILE,
+        ]
+    );
+    for f in files.values() {
+        assert_eq!((f.uid, f.gid), (MYSQL_UID, MYSQL_GID));
+    }
+    assert!(files[ADMIN_PASSWORD_FILE].content == ADMIN.as_bytes());
+    assert!(files[APP_PASSWORD_FILE].content == APP.as_bytes());
+    assert!(
+        text(&files[MYSQL_ADMIN_CNF]) == format!("[client]\nuser=root\npassword={}\n", *ADMIN),
+        "fichier d'options du compte administration"
+    );
+    let init = text(&files[MYSQL_INIT_FILE]);
+    assert!(
+        !leaks(init.as_bytes()),
+        "mot de passe en clair dans le script"
+    );
+    // root reste local : son mot de passe est pose sur root@localhost, et
+    // aucun autre root n'est cree.
+    assert!(init.contains("ALTER USER 'root'@'localhost' IDENTIFIED BY '%s';"));
+    assert!(!init.contains("'root'@'%'"));
+    assert!(init.contains("\"$(< /run/ciphera/admin_password)\""));
+    assert!(init.contains("CREATE USER 'prod_main'@'%%' IDENTIFIED BY '%s';"));
+    assert!(init.contains("\"$(< /run/ciphera/app_password)\""));
+    assert!(init.contains("GRANT ALL ON \\`prod\\\\_main\\`.* TO 'prod_main'@'%';"));
+    // Jamais exporte vers le moteur.
+    assert!(init.starts_with("# ") && init.contains("\nexport -n MYSQL_ROOT_PASSWORD\n"));
+    assert!(init.ends_with("MYSQL_ROOT_PASSWORD=\"$(< /run/ciphera/admin_password)\"\n"));
+
+    // MariaDB : root local, comptes crees par des empreintes.
+    let b = bench();
+    let s = spec_for(Engine::Mariadb);
+    b.ensure(&s).await;
+    assert_eq!(
+        created_env(&b),
+        [
+            "MARIADB_ROOT_PASSWORD_HASH_FILE=/run/ciphera/admin_hash",
+            "MARIADB_ROOT_HOST=localhost",
+            "MARIADB_DATABASE=prod_main",
+            "MARIADB_USER=prod_main",
+            "MARIADB_PASSWORD_HASH_FILE=/run/ciphera/app_hash",
+            "MARIADB_AUTO_UPGRADE=1",
+        ]
+    );
+    let files = uploaded(&b);
+    assert!(
+        text(&files[MYSQL_ADMIN_CNF]) == format!("[client]\nuser=root\npassword={}\n", *ADMIN),
+        "fichier d'options du compte administration"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn mariadb_accounts_are_created_from_hashes() {
+    let b = bench();
+    let s = spec_for(Engine::Mariadb);
+    b.ensure(&s).await;
+    let files = uploaded(&b);
+    let mut paths: Vec<&str> = files.keys().map(String::as_str).collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        [
+            MYSQL_ADMIN_CNF,
+            MARIADB_ADMIN_HASH_FILE,
+            MARIADB_APP_HASH_FILE
+        ]
+    );
+    for f in files.values() {
+        assert_eq!((f.uid, f.gid), (MYSQL_UID, MYSQL_GID));
+    }
+    // `mysql_native_password` : `*` + SHA1(SHA1(mdp)) en hexadecimal
+    // majuscule ; le mot de passe de l'application n'entre jamais dans le
+    // conteneur.
+    let native = |p: &str| {
+        use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
+        let once = digest(&SHA1_FOR_LEGACY_USE_ONLY, p.as_bytes());
+        format!(
+            "*{}",
+            hex(digest(&SHA1_FOR_LEGACY_USE_ONLY, once.as_ref()).as_ref()).to_uppercase()
+        )
+    };
+    assert!(text(&files[MARIADB_ADMIN_HASH_FILE]) == native(&ADMIN));
+    assert!(text(&files[MARIADB_APP_HASH_FILE]) == native(&APP));
+    let app = APP.as_bytes();
+    for f in files.values() {
+        assert!(!f.content.windows(app.len()).any(|w| w == app));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn mongodb_init_script_reads_the_deposited_files() {
+    let b = bench();
+    let s = spec_for(Engine::Mongodb);
+    b.ensure(&s).await;
+    assert_eq!(
+        created_env(&b),
+        [
+            "MONGO_INITDB_ROOT_USERNAME=ciphera_admin",
+            "MONGO_INITDB_ROOT_PASSWORD_FILE=/run/ciphera/admin_password",
+        ]
+    );
+    let files = uploaded(&b);
+    let mut paths: Vec<&str> = files.keys().map(String::as_str).collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        [MONGODB_INIT_FILE, ADMIN_PASSWORD_FILE, APP_PASSWORD_FILE]
+    );
+    for f in files.values() {
+        assert_eq!((f.uid, f.gid), (MONGODB_UID, MONGODB_GID));
+    }
+    let init = text(&files[MONGODB_INIT_FILE]);
+    assert!(
+        !leaks(init.as_bytes()),
+        "mot de passe en clair dans le script"
+    );
+    assert!(init.contains(
+        "db.getSiblingDB('prod_main').createUser({ user: 'prod_main', pwd: \
+         fs.readFileSync('/run/ciphera/app_password', 'utf8'), roles: [{ role: \
+         'readWrite', db: 'prod_main' }] });"
+    ));
+    // Compte administration joignable depuis la boucle locale seulement.
+    assert!(init.contains(
+        "db.getSiblingDB('admin').updateUser('ciphera_admin', { \
+         authenticationRestrictions: [{ clientSource: ['127.0.0.1'] }] });"
+    ));
+}
+
+#[test]
+fn engine_accounts_and_capabilities() {
+    let accounts = [
+        (Engine::Postgresql, "postgres", POSTGRES_CAPS.as_slice()),
+        (Engine::Mysql, "mysql", MYSQL_CAPS.as_slice()),
+        (Engine::Mariadb, "mysql", MYSQL_CAPS.as_slice()),
+        (Engine::Mongodb, "mongodb", MONGODB_CAPS.as_slice()),
+        (Engine::Redis, "redis", REDIS_CAPS.as_slice()),
+    ];
+    for (engine, user, caps) in accounts {
+        let s = spec_for(engine);
+        for plan in [ready(&s), connections(&s), size(engine)] {
+            assert_eq!(plan.unwrap().user, user, "{engine:?}");
+        }
+        let c = container_spec(&s, None);
+        let body = create_body(&c);
+        let host = body.host_config.unwrap();
+        assert_eq!(host.cap_drop, Some(vec!["ALL".to_string()]));
+        assert_eq!(
+            host.cap_add,
+            Some(caps.iter().map(|c| c.to_string()).collect()),
+            "{engine:?}"
+        );
+        assert_eq!(
+            host.security_opt,
+            Some(vec!["no-new-privileges:true".to_string()])
+        );
+        assert!(host.port_bindings.is_none() && body.exposed_ports.is_none());
+        assert_eq!(data_dir(engine), size(engine).unwrap().argv[2]);
+    }
+    // Comptes des images epinglees : 999 partout (releve sur les images).
+    assert_eq!((MYSQL_UID, MYSQL_GID), (999, 999));
+    assert_eq!((MONGODB_UID, MONGODB_GID), (999, 999));
+    assert_eq!((REDIS_UID, REDIS_GID), (999, 999));
+}
+
+#[tokio::test(start_paused = true)]
+async fn measures_parse_each_engine() {
+    // Connexion de la mesure deja retiree ; MongoDB l'exclut lui-meme.
+    let expected = [
+        (Engine::Postgresql, 2),
+        (Engine::Mysql, 2),
+        (Engine::Mariadb, 2),
+        (Engine::Mongodb, 4),
+        (Engine::Redis, 4),
+    ];
+    for (engine, connections) in expected {
+        let b = bench();
+        b.ensure(&spec_for(engine)).await;
+        measure_outputs(&b);
+        let (tx, rx) = mpsc::channel(64);
+        b.dbs.measure(true, &tx).await;
+        drop(tx);
+        let msgs = drain(rx).await;
+        let Some(AgentToControl::DatabaseStatus(status)) = msgs.last() else {
+            panic!("{engine:?} : rapport attendu");
+        };
+        assert_eq!(status.connections, Some(connections), "{engine:?}");
+        assert_eq!(status.used_bytes, Some(4096), "{engine:?}");
+    }
+    // Sortie inattendue : aucune valeur plutot qu'une fausse.
+    assert_eq!(parse_connections(Engine::Redis, b"NOAUTH\n"), None);
+    assert_eq!(parse_connections(Engine::Mysql, b"abc\n"), None);
+    assert_eq!(parse_connections(Engine::Postgresql, b"0\n"), Some(0));
 }
 
 // --- ordres hors limites (I2) ------------------------------------------------

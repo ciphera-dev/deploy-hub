@@ -1,7 +1,17 @@
 //! Tout ce qui depend du moteur : conteneur, fichiers secrets deposes,
 //! commandes d'exec (argv fixes, jamais `sh -c`), dossier des donnees.
-//! PostgreSQL seulement dans cette version ; les autres moteurs sont
-//! refuses par `supported` (message fixe).
+//!
+//! Comptes : application (revele), administration (agent seulement).
+//! Aucun mot de passe n'entre dans l'environnement du conteneur ni dans un
+//! argv ; ils sont deposes en fichiers 0400 du compte du moteur, et les
+//! comptes sont crees a partir d'empreintes quand le moteur le permet
+//! (SCRAM pour PostgreSQL, `mysql_native_password` pour MariaDB,
+//! `#sha256` pour Redis). Execs d'administration, par moteur :
+//! - PostgreSQL : socket locale en tant que `postgres` (`trust` local) ;
+//! - MySQL et MariaDB : fichier d'options depose, `--defaults-extra-file`
+//!   en premier argument ;
+//! - MongoDB : `mongosh --nodb`, script fixe qui lit le fichier depose ;
+//! - Redis : `redis-cli --askpass`, mot de passe sur stdin (memoire).
 
 use proto::DatabaseSpec;
 use shared::databases::{Account, Engine, account_name, host};
@@ -12,6 +22,7 @@ use crate::docker::{
     APP_PIDS_LIMIT, AppLimits, ContainerSpec, DATABASE_LABEL, DATABASE_ROLE, MountSpec, ROLE_LABEL,
     SecretFile, database_container, database_network, database_volume, scope_labels,
 };
+use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, SHA256, digest};
 
 /// Commande d'exec : compte, argv fixe, entree construite (effacee a sa
 /// liberation ; `Debug` ne la montre pas).
@@ -30,10 +41,22 @@ impl std::fmt::Debug for ExecPlan {
     }
 }
 
-/// Moteurs pris en charge par cet agent.
+/// Moteurs pris en charge par cet agent (tous ceux du catalogue ; un
+/// nouveau moteur doit etre ajoute ici explicitement).
 pub fn supported(engine: Engine) -> bool {
-    engine == Engine::Postgresql
+    match engine {
+        Engine::Postgresql | Engine::Mysql | Engine::Mariadb | Engine::Mongodb | Engine::Redis => {
+            true
+        }
+    }
 }
+
+/// Fichier du mot de passe du compte administration (PostgreSQL, MySQL,
+/// MongoDB).
+pub const ADMIN_PASSWORD_FILE: &str = "run/ciphera/admin_password";
+/// Fichier du mot de passe du compte application, lu a l'initialisation
+/// (MySQL, MongoDB).
+pub const APP_PASSWORD_FILE: &str = "run/ciphera/app_password";
 
 /// Compte, uid et gid du moteur dans son image officielle (Debian).
 pub const POSTGRES_USER: &str = "postgres";
@@ -46,7 +69,7 @@ pub const POSTGRES_CAPS: [&str; 5] = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID
 /// Dossier des donnees de PostgreSQL (`PGDATA` de l'image, son `VOLUME`).
 pub const POSTGRES_DATA_DIR: &str = "/var/lib/postgresql/data";
 /// Fichier du mot de passe du compte administration (`POSTGRES_PASSWORD_FILE`).
-pub const POSTGRES_ADMIN_FILE: &str = "run/ciphera/admin_password";
+pub const POSTGRES_ADMIN_FILE: &str = ADMIN_PASSWORD_FILE;
 /// Script d'initialisation (lu par l'entrypoint au premier demarrage
 /// seulement, source en tant que `postgres`).
 pub const POSTGRES_INIT_FILE: &str = "docker-entrypoint-initdb.d/10-ciphera.sh";
@@ -59,6 +82,70 @@ pub const POSTGRES_HBA: &str = "local all all trust\n\
 host all ciphera_admin all reject\n\
 host replication ciphera_replication samenet scram-sha-256\n\
 host all all all scram-sha-256\n";
+
+/// Compte `mysql` des images MySQL (Oracle Linux) et MariaDB (Ubuntu).
+pub const MYSQL_USER: &str = "mysql";
+pub const MYSQL_UID: u32 = 999;
+pub const MYSQL_GID: u32 = 999;
+/// Capacites de l'entrypoint de MySQL et de MariaDB : `find` et `chown` des
+/// dossiers du moteur en root (dont `/var/lib/mysql-files`, 0750, d'ou
+/// DAC_OVERRIDE, qui sert aussi a MariaDB pour lire les empreintes
+/// deposees avant `gosu`), puis `gosu mysql`.
+pub const MYSQL_CAPS: [&str; 4] = ["CHOWN", "DAC_OVERRIDE", "SETGID", "SETUID"];
+/// Dossier des donnees de MySQL et de MariaDB (`VOLUME` des images).
+pub const MYSQL_DATA_DIR: &str = "/var/lib/mysql";
+/// Fichier d'options du compte administration (`root`, local seulement),
+/// lu par les execs : `--defaults-extra-file` en premier argument.
+pub const MYSQL_ADMIN_CNF: &str = "run/ciphera/admin.cnf";
+/// Script d'initialisation de MySQL (source par l'entrypoint, en tant que
+/// `mysql`, au premier demarrage seulement).
+pub const MYSQL_INIT_FILE: &str = "docker-entrypoint-initdb.d/10-ciphera.sh";
+/// Empreintes `mysql_native_password` des comptes de MariaDB
+/// (`MARIADB_*_PASSWORD_HASH_FILE`).
+pub const MARIADB_ADMIN_HASH_FILE: &str = "run/ciphera/admin_hash";
+pub const MARIADB_APP_HASH_FILE: &str = "run/ciphera/app_hash";
+
+/// Compte `mongodb` de l'image MongoDB.
+pub const MONGODB_USER: &str = "mongodb";
+pub const MONGODB_UID: u32 = 999;
+pub const MONGODB_GID: u32 = 999;
+/// Capacites de l'entrypoint de MongoDB : `find -exec chown` des dossiers
+/// des donnees en root (au redemarrage, ils contiennent des dossiers 0700
+/// de `mongodb`, d'ou DAC_READ_SEARCH : sans elle, `find` echoue et le
+/// conteneur s'arrete), puis `gosu mongodb` (les fichiers deposes sont lus
+/// apres `gosu`, par leur proprietaire).
+pub const MONGODB_CAPS: [&str; 4] = ["CHOWN", "DAC_READ_SEARCH", "SETGID", "SETUID"];
+/// Dossiers de MongoDB (`VOLUME` de l'image) : les donnees et celui d'un
+/// serveur de configuration, tous deux sur le volume nomme.
+pub const MONGODB_DATA_DIR: &str = "/data/db";
+pub const MONGODB_CONFIG_DIR: &str = "/data/configdb";
+/// Script d'initialisation de MongoDB (lu par `mongosh` au premier
+/// demarrage seulement).
+pub const MONGODB_INIT_FILE: &str = "docker-entrypoint-initdb.d/10-ciphera.js";
+
+/// Compte `redis` de l'image Redis.
+pub const REDIS_USER: &str = "redis";
+pub const REDIS_UID: u32 = 999;
+pub const REDIS_GID: u32 = 999;
+/// Capacites de l'entrypoint de Redis : correction des droits du dossier
+/// des donnees (`chown`, `chmod`) en root, puis `setpriv --reuid redis
+/// --bounding-set=-all` (SETPCAP pour vider l'ensemble limitant ; sans
+/// SETUID et SETGID, l'entrypoint laisserait Redis tourner en root).
+pub const REDIS_CAPS: [&str; 5] = ["CHOWN", "FOWNER", "SETGID", "SETPCAP", "SETUID"];
+/// Dossier des donnees de Redis (`dir`).
+pub const REDIS_DATA_DIR: &str = "/data";
+/// Configuration fixe de Redis et sa liste d'acces (empreintes).
+pub const REDIS_CONF_FILE: &str = "run/ciphera/redis.conf";
+pub const REDIS_ACL_FILE: &str = "run/ciphera/users.acl";
+/// Configuration de Redis : donnees persistees (AOF) dans `/data`, comptes
+/// dans `users.acl`, mode protege inutile (compte `default` desactive).
+pub const REDIS_CONF: &str = "# Ciphera : configuration fixe ; comptes dans users.acl (empreintes SHA-256).\n\
+bind * -::*\n\
+protected-mode no\n\
+port 6379\n\
+dir /data\n\
+appendonly yes\n\
+aclfile /run/ciphera/users.acl\n";
 
 /// Conteneur de la base (`replica` : `None` pour le primaire) : image du
 /// catalogue, seul reseau celui de la base (alias `<nom>.db.internal`),
@@ -79,7 +166,14 @@ pub fn container_spec(spec: &DatabaseSpec, replica: Option<u8>) -> ContainerSpec
         }
     }
     labels.push((DATABASE_LABEL.to_string(), id.to_string()));
-    let (env, caps, target) = match spec.engine {
+    let app = account_name(&spec.name, Account::App);
+    let env = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect()
+    };
+    let (env, caps, targets, cmd): (_, &[&str], &[&str], &[&str]) = match spec.engine {
         Engine::Postgresql => (
             vec![
                 (
@@ -91,25 +185,78 @@ pub fn container_spec(spec: &DatabaseSpec, replica: Option<u8>) -> ContainerSpec
                     format!("/{POSTGRES_ADMIN_FILE}"),
                 ),
             ],
-            POSTGRES_CAPS.as_slice(),
-            POSTGRES_DATA_DIR,
+            &POSTGRES_CAPS,
+            &[POSTGRES_DATA_DIR],
+            &[],
         ),
-        // Refuses avant (`supported`) : conteneur sans capacite ni
-        // environnement, jamais cree.
-        _ => (Vec::new(), [].as_slice(), "/data"),
+        // L'entrypoint de MySQL laisse `MYSQL_ROOT_PASSWORD` et
+        // `MYSQL_PASSWORD` dans l'environnement du moteur : aucun n'est
+        // fourni. root (local seulement) n'a pas de mot de passe le temps de
+        // l'initialisation (serveur temporaire sans reseau) ; le script
+        // depose cree le compte application et pose celui de root.
+        Engine::Mysql => (
+            env(&[
+                ("MYSQL_ALLOW_EMPTY_PASSWORD", "yes"),
+                ("MYSQL_ROOT_HOST", "localhost"),
+                ("MYSQL_DATABASE", app.as_str()),
+            ]),
+            &MYSQL_CAPS,
+            &[MYSQL_DATA_DIR],
+            &[],
+        ),
+        // MariaDB cree ses comptes a partir d'empreintes, et retire toutes
+        // ses variables de mots de passe avant de lancer le moteur.
+        Engine::Mariadb => (
+            env(&[
+                ("MARIADB_ROOT_PASSWORD_HASH_FILE", "/run/ciphera/admin_hash"),
+                ("MARIADB_ROOT_HOST", "localhost"),
+                ("MARIADB_DATABASE", app.as_str()),
+                ("MARIADB_USER", app.as_str()),
+                ("MARIADB_PASSWORD_HASH_FILE", "/run/ciphera/app_hash"),
+                ("MARIADB_AUTO_UPGRADE", "1"),
+            ]),
+            &MYSQL_CAPS,
+            &[MYSQL_DATA_DIR],
+            &[],
+        ),
+        // L'entrypoint retire `MONGO_INITDB_*` avant de lancer le moteur.
+        Engine::Mongodb => (
+            env(&[
+                ("MONGO_INITDB_ROOT_USERNAME", "ciphera_admin"),
+                (
+                    "MONGO_INITDB_ROOT_PASSWORD_FILE",
+                    "/run/ciphera/admin_password",
+                ),
+            ]),
+            &MONGODB_CAPS,
+            // Meme volume nomme pour les deux `VOLUME` de l'image : jamais
+            // de volume anonyme (un serveur seul n'ecrit pas configdb).
+            &[MONGODB_DATA_DIR, MONGODB_CONFIG_DIR],
+            &[],
+        ),
+        Engine::Redis => (
+            Vec::new(),
+            &REDIS_CAPS,
+            &[REDIS_DATA_DIR],
+            &["redis-server", "/run/ciphera/redis.conf"],
+        ),
     };
+    let volume = database_volume(id, replica);
     ContainerSpec {
         name: database_container(id, replica),
         image: spec.image.0.clone(),
         network: database_network(id),
-        cmd: Vec::new(),
+        cmd: cmd.iter().map(|c| (*c).to_string()).collect(),
         env,
         env_is_public: true,
         user: None,
-        mounts: vec![MountSpec::Volume {
-            name: database_volume(id, replica),
-            target: target.to_string(),
-        }],
+        mounts: targets
+            .iter()
+            .map(|t| MountSpec::Volume {
+                name: volume.clone(),
+                target: (*t).to_string(),
+            })
+            .collect(),
         cap_drop: vec!["ALL".to_string()],
         cap_add: caps.iter().map(|c| (*c).to_string()).collect(),
         no_new_privileges: true,
@@ -177,48 +324,297 @@ pub fn postgres_init_script(
     s
 }
 
+/// Script d'initialisation de MySQL, source par l'entrypoint (bash, en
+/// tant que `mysql`) au premier demarrage seulement : contenu fixe hormis le
+/// nom du compte (deja valide : `[a-z0-9_]`). Les mots de passe sont lus des
+/// fichiers deposes et passes au client `mysql` de l'entrypoint par un tube
+/// (`printf`, commande interne) : ni le script, ni l'environnement du
+/// moteur ne les contiennent. root reste `root@localhost`.
+pub fn mysql_init_script(app: &str) -> Zeroizing<Vec<u8>> {
+    // `_` est un joker dans le nom de base d'un GRANT : echappe (`\_`).
+    let grant_db = app.replace('_', "\\\\_");
+    let mut s = Zeroizing::new(Vec::with_capacity(1024));
+    for part in [
+        "# Ciphera : compte application et mot de passe de root@localhost, lus\n\
+         # des fichiers deposes. Lu une seule fois, a l'initialisation.\n\
+         export -n MYSQL_ROOT_PASSWORD\n\
+         {\n\
+         \tprintf '%s\\n' \"SET @@SESSION.SQL_LOG_BIN=0;\"\n\
+         \tprintf \"CREATE USER '",
+        app,
+        "'@'%%' IDENTIFIED BY '%s';\\n\" \"$(< /run/ciphera/app_password)\"\n\
+         \tprintf '%s\\n' \"GRANT ALL ON \\`",
+        &grant_db,
+        "\\`.* TO '",
+        app,
+        "'@'%';\"\n\
+         \tprintf \"ALTER USER 'root'@'localhost' IDENTIFIED BY '%s';\\n\" \
+         \"$(< /run/ciphera/admin_password)\"\n\
+         } | docker_process_sql --database=mysql\n\
+         # Pour l'arret du serveur temporaire, sans export vers le moteur.\n\
+         MYSQL_ROOT_PASSWORD=\"$(< /run/ciphera/admin_password)\"\n",
+    ] {
+        s.extend_from_slice(part.as_bytes());
+    }
+    s
+}
+
+/// Script d'initialisation de MongoDB, lu par `mongosh` au premier
+/// demarrage seulement : cree le compte application (`readWrite` sur sa
+/// base, mot de passe lu du fichier depose) et restreint `ciphera_admin` a
+/// la boucle locale. Contenu fixe hormis le nom du compte.
+pub fn mongodb_init_script(app: &str) -> Zeroizing<Vec<u8>> {
+    let mut s = Zeroizing::new(Vec::with_capacity(1024));
+    for part in [
+        "// Ciphera : compte application, et compte administration limite a la\n\
+         // boucle locale. Lu une seule fois, a l'initialisation.\n\
+         const fs = require('fs');\n\
+         db.getSiblingDB('",
+        app,
+        "').createUser({ user: '",
+        app,
+        "', pwd: fs.readFileSync('/run/ciphera/app_password', 'utf8'), roles: [{ role: \
+         'readWrite', db: '",
+        app,
+        "' }] });\n\
+         db.getSiblingDB('admin').updateUser('ciphera_admin', { \
+         authenticationRestrictions: [{ clientSource: ['127.0.0.1'] }] });\n",
+    ] {
+        s.extend_from_slice(part.as_bytes());
+    }
+    s
+}
+
+/// Hexadecimal de `bytes` (majuscules si `upper`).
+fn push_hex(out: &mut Zeroizing<Vec<u8>>, bytes: &[u8], upper: bool) {
+    let digits: &[u8; 16] = if upper {
+        b"0123456789ABCDEF"
+    } else {
+        b"0123456789abcdef"
+    };
+    for b in bytes {
+        out.push(digits[usize::from(b >> 4)]);
+        out.push(digits[usize::from(b & 0x0f)]);
+    }
+}
+
+/// Empreinte `mysql_native_password` de MariaDB : `*` puis
+/// SHA1(SHA1(mot de passe)) en hexadecimal majuscule (format impose par le
+/// moteur ; le mot de passe genere a 190 bits d'entropie).
+pub fn mariadb_native_hash(password: &str) -> Zeroizing<Vec<u8>> {
+    let once = digest(&SHA1_FOR_LEGACY_USE_ONLY, password.as_bytes());
+    let twice = digest(&SHA1_FOR_LEGACY_USE_ONLY, once.as_ref());
+    let mut out = Zeroizing::new(Vec::with_capacity(41));
+    out.push(b'*');
+    push_hex(&mut out, twice.as_ref(), true);
+    out
+}
+
+/// Liste d'acces de Redis : `default` desactive, administration, et
+/// application sans `@admin` ni `@dangerous` ; mots de passe en `#<sha256>`
+/// (format impose par Redis), jamais en clair.
+pub fn redis_acl(app: &str, app_password: &str, admin_password: &str) -> Zeroizing<Vec<u8>> {
+    let mut s = Zeroizing::new(Vec::with_capacity(512));
+    s.extend_from_slice(b"user default off resetkeys resetchannels -@all\nuser ciphera_admin on #");
+    push_hex(
+        &mut s,
+        digest(&SHA256, admin_password.as_bytes()).as_ref(),
+        false,
+    );
+    s.extend_from_slice(b" ~* &* +@all\nuser ");
+    s.extend_from_slice(app.as_bytes());
+    s.extend_from_slice(b" on #");
+    push_hex(
+        &mut s,
+        digest(&SHA256, app_password.as_bytes()).as_ref(),
+        false,
+    );
+    s.extend_from_slice(b" ~* &* +@all -@admin -@dangerous\n");
+    s
+}
+
+/// Fichier d'options du client MySQL ou MariaDB pour `root` (execs de
+/// l'agent) : lu par `--defaults-extra-file`, jamais passe en argument.
+fn mysql_admin_cnf(admin_password: &str) -> Zeroizing<Vec<u8>> {
+    let mut s = Zeroizing::new(Vec::with_capacity(64 + admin_password.len()));
+    s.extend_from_slice(b"[client]\nuser=root\npassword=");
+    s.extend_from_slice(admin_password.as_bytes());
+    s.push(b'\n');
+    s
+}
+
 /// Fichiers secrets a deposer avant chaque demarrage d'un conteneur neuf
 /// (0400, compte du moteur) ; `None` si l'aleatoire du systeme manque (sel
 /// des verificateurs).
 pub fn secret_files(spec: &DatabaseSpec) -> Option<Vec<SecretFile>> {
+    let app = account_name(&spec.name, Account::App);
+    let app_password = spec.app_password.expose();
+    let admin_password = spec.admin_password.expose();
+    let file = |path: &'static str, uid: u32, gid: u32, content: Zeroizing<Vec<u8>>| SecretFile {
+        path,
+        uid,
+        gid,
+        content,
+    };
+    let bytes = |v: &str| Zeroizing::new(v.as_bytes().to_vec());
     match spec.engine {
         Engine::Postgresql => {
-            let app = account_name(&spec.name, Account::App);
-            let app_verifier = scram::new_verifier(spec.app_password.expose())?;
+            let app_verifier = scram::new_verifier(app_password)?;
             let replication_verifier = match &spec.replication_password {
                 Some(p) => Some(scram::new_verifier(p.expose())?),
                 None => None,
             };
             Some(vec![
-                SecretFile {
-                    path: POSTGRES_ADMIN_FILE,
-                    uid: POSTGRES_UID,
-                    gid: POSTGRES_GID,
-                    content: Zeroizing::new(spec.admin_password.expose().as_bytes().to_vec()),
-                },
-                SecretFile {
-                    path: POSTGRES_INIT_FILE,
-                    uid: POSTGRES_UID,
-                    gid: POSTGRES_GID,
-                    content: postgres_init_script(
+                file(
+                    POSTGRES_ADMIN_FILE,
+                    POSTGRES_UID,
+                    POSTGRES_GID,
+                    bytes(admin_password),
+                ),
+                file(
+                    POSTGRES_INIT_FILE,
+                    POSTGRES_UID,
+                    POSTGRES_GID,
+                    postgres_init_script(
                         &app,
                         &app_verifier,
                         replication_verifier.as_deref().map(|v| v.as_str()),
                     ),
-                },
+                ),
             ])
         }
-        _ => None,
+        Engine::Mysql => Some(vec![
+            file(
+                ADMIN_PASSWORD_FILE,
+                MYSQL_UID,
+                MYSQL_GID,
+                bytes(admin_password),
+            ),
+            file(APP_PASSWORD_FILE, MYSQL_UID, MYSQL_GID, bytes(app_password)),
+            file(
+                MYSQL_ADMIN_CNF,
+                MYSQL_UID,
+                MYSQL_GID,
+                mysql_admin_cnf(admin_password),
+            ),
+            file(
+                MYSQL_INIT_FILE,
+                MYSQL_UID,
+                MYSQL_GID,
+                mysql_init_script(&app),
+            ),
+        ]),
+        Engine::Mariadb => Some(vec![
+            file(
+                MARIADB_ADMIN_HASH_FILE,
+                MYSQL_UID,
+                MYSQL_GID,
+                mariadb_native_hash(admin_password),
+            ),
+            file(
+                MARIADB_APP_HASH_FILE,
+                MYSQL_UID,
+                MYSQL_GID,
+                mariadb_native_hash(app_password),
+            ),
+            file(
+                MYSQL_ADMIN_CNF,
+                MYSQL_UID,
+                MYSQL_GID,
+                mysql_admin_cnf(admin_password),
+            ),
+        ]),
+        Engine::Mongodb => Some(vec![
+            file(
+                ADMIN_PASSWORD_FILE,
+                MONGODB_UID,
+                MONGODB_GID,
+                bytes(admin_password),
+            ),
+            file(
+                APP_PASSWORD_FILE,
+                MONGODB_UID,
+                MONGODB_GID,
+                bytes(app_password),
+            ),
+            file(
+                MONGODB_INIT_FILE,
+                MONGODB_UID,
+                MONGODB_GID,
+                mongodb_init_script(&app),
+            ),
+        ]),
+        Engine::Redis => Some(vec![
+            file(REDIS_CONF_FILE, REDIS_UID, REDIS_GID, bytes(REDIS_CONF)),
+            file(
+                REDIS_ACL_FILE,
+                REDIS_UID,
+                REDIS_GID,
+                redis_acl(&app, app_password, admin_password),
+            ),
+        ]),
     }
 }
 
-/// Base prete : PostgreSQL accepte les connexions par TCP (pas le serveur
-/// temporaire de l'initialisation, qui n'ecoute que sur la socket).
-pub fn ready(engine: Engine) -> Option<ExecPlan> {
-    match engine {
-        Engine::Postgresql => Some(ExecPlan {
-            user: POSTGRES_USER,
-            argv: &[
+/// Connexion de `mongosh` au moteur en `ciphera_admin` (boucle locale,
+/// mot de passe lu du fichier depose) ; `appName` distingue la mesure des
+/// clients.
+macro_rules! mongo_admin {
+    () => {
+        "const a = new Mongo('mongodb://127.0.0.1:27017/?directConnection=true\
+         &appName=ciphera-agent&serverSelectionTimeoutMS=5000').getDB('admin'); \
+         a.auth('ciphera_admin', require('fs').readFileSync('/run/ciphera/admin_password', \
+         'utf8')); "
+    };
+}
+
+/// Prete : le serveur final repond et applique l'authentification (le
+/// serveur temporaire de l'initialisation tourne sans `--auth`).
+const MONGODB_READY: &str = concat!(
+    mongo_admin!(),
+    "const o = a.adminCommand({ getCmdLineOpts: 1 }); \
+     if (!(o.parsed && o.parsed.security && o.parsed.security.authorization === 'enabled')) \
+     { quit(1); }"
+);
+
+/// Connexions des clients, la mesure exclue (par son `appName`).
+const MONGODB_CONNECTIONS: &str = concat!(
+    mongo_admin!(),
+    "const n = a.aggregate([{ $currentOp: { allUsers: true, idleConnections: true } }, \
+     { $match: { client: { $exists: true }, appName: { $ne: 'ciphera-agent' } } }, \
+     { $count: 'n' }]).toArray(); print(n.length ? n[0].n : 0);"
+);
+
+/// Mot de passe administration de Redis pour `--askpass` : sur stdin, une
+/// ligne (efface a la liberation).
+fn redis_askpass(spec: &DatabaseSpec) -> Zeroizing<Vec<u8>> {
+    let password = spec.admin_password.expose();
+    let mut stdin = Zeroizing::new(Vec::with_capacity(password.len() + 1));
+    stdin.extend_from_slice(password.as_bytes());
+    stdin.push(b'\n');
+    stdin
+}
+
+fn plan(user: &'static str, argv: &'static [&'static str]) -> ExecPlan {
+    ExecPlan {
+        user,
+        argv,
+        stdin: Zeroizing::new(Vec::new()),
+    }
+}
+
+/// Base prete, et jamais le serveur temporaire de l'initialisation :
+/// - PostgreSQL et MySQL/MariaDB : connexion TCP acceptee (le serveur
+///   temporaire n'ecoute que sur la socket). `mysqladmin ping` rend 0 des
+///   que le serveur repond, acces refuse compris (root est local) ;
+/// - MongoDB : authentification appliquee ;
+/// - Redis : `PING` en `ciphera_admin` ; `-e` donne un code de sortie non
+///   nul sur une erreur (chargement, mot de passe refuse).
+pub fn ready(spec: &DatabaseSpec) -> Option<ExecPlan> {
+    Some(match spec.engine {
+        Engine::Postgresql => plan(
+            POSTGRES_USER,
+            &[
                 "pg_isready",
                 "-q",
                 "-h",
@@ -230,20 +626,73 @@ pub fn ready(engine: Engine) -> Option<ExecPlan> {
                 "-d",
                 "ciphera_admin",
             ],
-            stdin: Zeroizing::new(Vec::new()),
-        }),
-        _ => None,
-    }
+        ),
+        Engine::Mysql => plan(
+            MYSQL_USER,
+            &[
+                "mysqladmin",
+                "--defaults-extra-file=/run/ciphera/admin.cnf",
+                "--protocol=TCP",
+                "--host=127.0.0.1",
+                "--port=3306",
+                "--connect-timeout=5",
+                "ping",
+            ],
+        ),
+        Engine::Mariadb => plan(
+            MYSQL_USER,
+            &[
+                "mariadb-admin",
+                "--defaults-extra-file=/run/ciphera/admin.cnf",
+                "--protocol=TCP",
+                "--host=127.0.0.1",
+                "--port=3306",
+                "--connect-timeout=5",
+                "ping",
+            ],
+        ),
+        Engine::Mongodb => plan(
+            MONGODB_USER,
+            &[
+                "mongosh",
+                "--quiet",
+                "--nodb",
+                "--norc",
+                "--eval",
+                MONGODB_READY,
+            ],
+        ),
+        Engine::Redis => ExecPlan {
+            stdin: redis_askpass(spec),
+            ..plan(
+                REDIS_USER,
+                &[
+                    "redis-cli",
+                    "-e",
+                    "--no-auth-warning",
+                    "--user",
+                    "ciphera_admin",
+                    "--askpass",
+                    "PING",
+                ],
+            )
+        },
+    })
 }
 
-/// Connexions actives des clients (celle de la mesure comprise : l'appelant
-/// la retire). Sortie : un entier seul. Requete fixe, sans secret, passee
-/// par `-c` : la mesure ne depend pas de la fermeture de stdin.
-pub fn connections(engine: Engine) -> Option<ExecPlan> {
-    match engine {
-        Engine::Postgresql => Some(ExecPlan {
-            user: POSTGRES_USER,
-            argv: &[
+/// Requete fixe des connexions de MySQL et MariaDB : sessions hors fils
+/// internes (`Daemon`), celle de la mesure comprise.
+const MYSQL_CONNECTIONS: &str =
+    "--execute=SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE COMMAND <> 'Daemon'";
+
+/// Connexions actives des clients ; sortie lue par `parse_connections`.
+/// Requetes fixes, sans secret, dans l'argv : la mesure ne depend pas de la
+/// fermeture de stdin (sauf Redis, qui y lit son mot de passe).
+pub fn connections(spec: &DatabaseSpec) -> Option<ExecPlan> {
+    Some(match spec.engine {
+        Engine::Postgresql => plan(
+            POSTGRES_USER,
+            &[
                 "psql",
                 "-X",
                 "-q",
@@ -260,30 +709,94 @@ pub fn connections(engine: Engine) -> Option<ExecPlan> {
                 "-c",
                 "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend';",
             ],
-            stdin: Zeroizing::new(Vec::new()),
-        }),
-        _ => None,
+        ),
+        Engine::Mysql => plan(
+            MYSQL_USER,
+            &[
+                "mysql",
+                "--defaults-extra-file=/run/ciphera/admin.cnf",
+                "--batch",
+                "--skip-column-names",
+                MYSQL_CONNECTIONS,
+            ],
+        ),
+        Engine::Mariadb => plan(
+            MYSQL_USER,
+            &[
+                "mariadb",
+                "--defaults-extra-file=/run/ciphera/admin.cnf",
+                "--batch",
+                "--skip-column-names",
+                MYSQL_CONNECTIONS,
+            ],
+        ),
+        Engine::Mongodb => plan(
+            MONGODB_USER,
+            &[
+                "mongosh",
+                "--quiet",
+                "--nodb",
+                "--norc",
+                "--eval",
+                MONGODB_CONNECTIONS,
+            ],
+        ),
+        Engine::Redis => ExecPlan {
+            stdin: redis_askpass(spec),
+            ..plan(
+                REDIS_USER,
+                &[
+                    "redis-cli",
+                    "-e",
+                    "--no-auth-warning",
+                    "--user",
+                    "ciphera_admin",
+                    "--askpass",
+                    "INFO",
+                    "clients",
+                ],
+            )
+        },
+    })
+}
+
+/// Nombre de connexions des clients d'apres la sortie de `connections`,
+/// celle de la mesure retiree ; `None` sur une sortie inattendue.
+pub fn parse_connections(engine: Engine, out: &[u8]) -> Option<u32> {
+    let own = |n: u64| u32::try_from(n.saturating_sub(1)).unwrap_or(u32::MAX);
+    match engine {
+        Engine::Postgresql | Engine::Mysql | Engine::Mariadb => parse_count(out).map(own),
+        // La mesure s'exclut elle-meme (`appName`).
+        Engine::Mongodb => parse_count(out).map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+        Engine::Redis => std::str::from_utf8(out)
+            .ok()?
+            .lines()
+            .find_map(|l| l.trim_end().strip_prefix("connected_clients:"))?
+            .parse()
+            .ok()
+            .map(own),
     }
 }
 
-/// Dossier des donnees, mesure par `du -sb` (`SIZE_ARGV`).
+/// Dossier des donnees, mesure par `du -sb` (`size`).
 pub fn data_dir(engine: Engine) -> &'static str {
     match engine {
         Engine::Postgresql => POSTGRES_DATA_DIR,
-        _ => "/data",
+        Engine::Mysql | Engine::Mariadb => MYSQL_DATA_DIR,
+        Engine::Mongodb => MONGODB_DATA_DIR,
+        Engine::Redis => REDIS_DATA_DIR,
     }
 }
 
-/// Taille des donnees (`du -sb <data_dir>`), par moteur : argv fixe.
+/// Taille des donnees (`du -sb <data_dir>`), par moteur : argv fixe, en
+/// tant que le compte du moteur.
 pub fn size(engine: Engine) -> Option<ExecPlan> {
-    match engine {
-        Engine::Postgresql => Some(ExecPlan {
-            user: POSTGRES_USER,
-            argv: &["du", "-sb", POSTGRES_DATA_DIR],
-            stdin: Zeroizing::new(Vec::new()),
-        }),
-        _ => None,
-    }
+    Some(match engine {
+        Engine::Postgresql => plan(POSTGRES_USER, &["du", "-sb", POSTGRES_DATA_DIR]),
+        Engine::Mysql | Engine::Mariadb => plan(MYSQL_USER, &["du", "-sb", MYSQL_DATA_DIR]),
+        Engine::Mongodb => plan(MONGODB_USER, &["du", "-sb", MONGODB_DATA_DIR]),
+        Engine::Redis => plan(REDIS_USER, &["du", "-sb", REDIS_DATA_DIR]),
+    })
 }
 
 /// Premier entier de la sortie d'une mesure (`du -sb` : `<octets>\t<chemin>`).

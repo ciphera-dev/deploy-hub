@@ -1,5 +1,6 @@
-//! Bases managees contre un vrai Docker (PostgreSQL 17 du catalogue) :
-//! ignores par defaut, executes par le job `agent-docker` de la CI
+//! Bases managees contre un vrai Docker (PostgreSQL 17, MySQL 8.4,
+//! MariaDB 11.4, MongoDB 8.0 et Redis 8 du catalogue) : ignores par defaut,
+//! executes par le job `agent-docker` de la CI
 //! (`cargo test -p ciphera-agent -- --ignored --test-threads=1`).
 #![cfg(unix)]
 
@@ -8,13 +9,14 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use ciphera_agent::database::Databases;
+use ciphera_agent::database::engines;
 use ciphera_agent::docker::{
     BollardDocker, ContainerId, DockerOps, database_container, database_network,
 };
 use ciphera_agent::ops::Operations;
 use ciphera_agent::state::StateDb;
 use proto::{AgentToControl, DatabaseSpec, DatabaseState, EnvValue, ImageRef};
-use shared::databases::{Engine, host, image_for};
+use shared::databases::{Engine, connection_url, host, image_for};
 use shared::ids::{DatabaseId, DeploymentId};
 use tokio::sync::mpsc;
 
@@ -42,21 +44,31 @@ struct Bench {
 
 impl Bench {
     fn new() -> Self {
+        Self::of(Engine::Postgresql)
+    }
+
+    /// Base de `engine`, derniere version du catalogue.
+    fn of(engine: Engine) -> Self {
         let dir = std::env::temp_dir().join(format!("ciphera-db-it-{}", DeploymentId::new()));
         std::fs::create_dir_all(&dir).unwrap();
         let state = StateDb::open(&dir.join("state.db")).unwrap();
         let docker = Arc::new(BollardDocker::connect().unwrap());
         let dbs = Arc::new(Databases::new(docker.clone(), state, Operations::default()));
+        let image = match engine {
+            Engine::Postgresql => image_for(engine, "17").unwrap(),
+            _ => engine.versions()[0].image,
+        };
         let spec = DatabaseSpec {
             database_id: DatabaseId::new(),
-            engine: Engine::Postgresql,
-            image: ImageRef(image_for(Engine::Postgresql, "17").unwrap().into()),
+            engine,
+            image: ImageRef(image.into()),
             name: "it-main".into(),
             link: None,
             replicas: Vec::new(),
             app_password: EnvValue::new(APP.clone()),
             admin_password: EnvValue::new(ADMIN.clone()),
-            replication_password: Some(EnvValue::new(REPL.clone())),
+            replication_password: (engine == Engine::Postgresql)
+                .then(|| EnvValue::new(REPL.clone())),
         };
         Self {
             dir,
@@ -84,12 +96,17 @@ impl Bench {
         last.expect("rapport")
     }
 
+    /// Compte du moteur (celui de PID 1 apres l'entrypoint).
+    fn user(&self) -> &'static str {
+        engines::ready(&self.spec).unwrap().user
+    }
+
     /// Environnement de PID 1 (le moteur), lu par l'exec bornee de l'agent.
     async fn pid1_environ(&self) -> Vec<u8> {
         self.docker
             .exec_read(
                 &ContainerId(self.container()),
-                "postgres",
+                self.user(),
                 &["cat", "/proc/1/environ"],
                 &[],
                 Duration::from_secs(30),
@@ -135,6 +152,34 @@ impl Bench {
             "-c",
             sql,
         ])
+    }
+
+    /// Client de test sur le reseau de la base, image du moteur : `script`
+    /// lit ses valeurs dans l'environnement (`env`, transmis par nom,
+    /// jamais dans un argv).
+    fn client(&self, env: &[(&str, &str)], script: &str) -> Output {
+        let net = database_network(self.spec.database_id);
+        let mut args = vec!["run", "--rm", "--network", net.as_str()];
+        for (k, _) in env {
+            args.extend(["-e", k]);
+        }
+        args.extend([self.spec.image.0.as_str(), "sh", "-c", script]);
+        let mut cmd = Command::new("docker");
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        cmd.args(&args).output().unwrap()
+    }
+
+    /// URL de connexion du compte application (`connection_url`).
+    fn url(&self) -> String {
+        connection_url(
+            self.spec.engine,
+            &self.spec.name,
+            &APP,
+            &host(&self.spec.name),
+        )
+        .to_string()
     }
 
     async fn cleanup(&self) {
@@ -295,4 +340,202 @@ async fn exec_reading_stdin_terminates_once_stdin_is_written() {
         .expect("cat se termine");
     assert_eq!(ran.exit_code, 0);
     b.cleanup().await;
+}
+
+/// Sortie standard d'un client : une ligne egale a `want`.
+fn has_line(out: &Output, want: &str) -> bool {
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .any(|l| l.trim() == want)
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// Parties de l'URL MySQL/MariaDB `mysql://<user>:<mdp>@<hote>:<port>/<base>`
+/// (mot de passe alphanumerique : aucun encodage).
+fn mysql_parts(url: &str) -> (String, String, String, String) {
+    let rest = url.strip_prefix("mysql://").expect("schema mysql");
+    let (userinfo, rest) = rest.split_once('@').unwrap();
+    let (user, password) = userinfo.split_once(':').unwrap();
+    let (hostport, db) = rest.split_once('/').unwrap();
+    let (host, port) = hostport.split_once(':').unwrap();
+    assert_eq!(port, "3306");
+    (user.into(), password.into(), host.into(), db.into())
+}
+
+/// Ecrit (`write`) puis relit une valeur par le compte application, depuis
+/// un conteneur du reseau de la base, a partir de l'URL de connexion.
+fn app_roundtrip(b: &Bench, write: bool) -> bool {
+    let url = b.url();
+    let out = match b.spec.engine {
+        Engine::Mysql => {
+            let sql = if write {
+                "CREATE TABLE garde (x int); INSERT INTO garde VALUES (7); SELECT x FROM garde;"
+            } else {
+                "SELECT x FROM garde;"
+            };
+            b.client(
+                &[("CIPHERA_IT_URL", &url), ("CIPHERA_IT_SQL", sql)],
+                "mysqlsh --sql --uri \"$CIPHERA_IT_URL\" --quiet-start=2 -e \"$CIPHERA_IT_SQL\"",
+            )
+        }
+        Engine::Mariadb => {
+            let (user, password, host, db) = mysql_parts(&url);
+            let sql = if write {
+                "CREATE TABLE garde (x int); INSERT INTO garde VALUES (7); SELECT x FROM garde;"
+            } else {
+                "SELECT x FROM garde;"
+            };
+            b.client(
+                &[
+                    ("MYSQL_PWD", &password),
+                    ("CIPHERA_IT_USER", &user),
+                    ("CIPHERA_IT_HOST", &host),
+                    ("CIPHERA_IT_DB", &db),
+                    ("CIPHERA_IT_SQL", sql),
+                ],
+                "mariadb -N -B -h \"$CIPHERA_IT_HOST\" -u \"$CIPHERA_IT_USER\" \
+                 \"$CIPHERA_IT_DB\" -e \"$CIPHERA_IT_SQL\"",
+            )
+        }
+        Engine::Mongodb => {
+            let js = if write {
+                "db.garde.insertOne({ x: 7 }); print(db.garde.findOne().x)"
+            } else {
+                "print(db.garde.findOne().x)"
+            };
+            b.client(
+                &[("CIPHERA_IT_URL", &url), ("CIPHERA_IT_JS", js)],
+                "mongosh --quiet \"$CIPHERA_IT_URL\" --eval \"$CIPHERA_IT_JS\"",
+            )
+        }
+        Engine::Redis => {
+            let cmd = if write {
+                "redis-cli --no-auth-warning -u \"$CIPHERA_IT_URL\" SET garde 7 && \
+                 redis-cli --no-auth-warning -u \"$CIPHERA_IT_URL\" GET garde"
+            } else {
+                "redis-cli --no-auth-warning -u \"$CIPHERA_IT_URL\" GET garde"
+            };
+            b.client(&[("CIPHERA_IT_URL", &url)], cmd)
+        }
+        Engine::Postgresql => unreachable!("teste a part"),
+    };
+    has_line(&out, "7")
+}
+
+/// Le compte administration (ou `default` pour Redis) est refuse depuis un
+/// autre conteneur du reseau de la base, avec le bon mot de passe.
+fn admin_refused_over_the_network(b: &Bench) {
+    let h = host(&b.spec.name);
+    match b.spec.engine {
+        Engine::Mysql | Engine::Mariadb => {
+            let client = if b.spec.engine == Engine::Mysql {
+                "mysql"
+            } else {
+                "mariadb"
+            };
+            let out = b.client(
+                &[
+                    ("MYSQL_PWD", ADMIN.as_str()),
+                    ("CIPHERA_IT_HOST", &h),
+                    ("CIPHERA_IT_CLIENT", client),
+                ],
+                "\"$CIPHERA_IT_CLIENT\" -h \"$CIPHERA_IT_HOST\" -u root --connect-timeout=5 \
+                 -e \"SELECT 1\"",
+            );
+            assert!(!out.status.success(), "root joignable par le reseau");
+            assert!(stderr(&out).contains("Access denied"), "refus attendu");
+        }
+        Engine::Mongodb => {
+            let url = format!("mongodb://ciphera_admin:{}@{h}:27017/admin", *ADMIN);
+            let out = b.client(
+                &[("CIPHERA_IT_URL", &url)],
+                "mongosh --quiet \"$CIPHERA_IT_URL\" --eval \"db.runCommand({ ping: 1 }).ok\"",
+            );
+            assert!(
+                !out.status.success(),
+                "ciphera_admin joignable par le reseau"
+            );
+            let all = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
+            assert!(all.contains("Authentication failed"), "refus attendu");
+        }
+        // Redis ne restreint pas un compte par adresse (risque note, borne
+        // par D9) : le compte `default`, lui, est desactive.
+        Engine::Redis => {
+            let out = b.client(
+                &[("CIPHERA_IT_HOST", &h)],
+                "redis-cli -h \"$CIPHERA_IT_HOST\" PING",
+            );
+            let all = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
+            assert!(all.contains("NOAUTH"), "compte default actif");
+        }
+        Engine::Postgresql => unreachable!("teste a part"),
+    }
+}
+
+/// Un moteur du catalogue : pret en moins de 3 min, aucun secret dans la
+/// configuration, les journaux, l'argv ou l'environnement du moteur,
+/// mesures reelles, compte application joignable par son URL, compte
+/// administration refuse par le reseau, donnees gardees au redemarrage.
+async fn engine_is_usable_and_hides_its_secrets(engine: Engine) {
+    let b = Bench::of(engine);
+    let started = std::time::Instant::now();
+    assert_eq!(b.ensure().await, DatabaseState::Running, "{engine:?}");
+    assert!(started.elapsed() < Duration::from_secs(180));
+
+    let inspect = docker(&["inspect", &b.container()]);
+    assert!(inspect.status.success());
+    assert!(!leaks(&inspect.stdout), "secret dans docker inspect");
+    let cmdline = docker(&["exec", &b.container(), "cat", "/proc/1/cmdline"]);
+    assert!(cmdline.status.success());
+    assert!(!leaks(&cmdline.stdout), "secret dans l'argv du moteur");
+    let environ = b.pid1_environ().await;
+    assert!(!leaks(&environ), "secret dans l'environnement du moteur");
+
+    let (connections, used) = b.measure().await;
+    assert!(connections.is_some(), "connexions non mesurees");
+    assert!(used.is_some_and(|n| n > 0), "taille non mesuree");
+
+    assert!(app_roundtrip(&b, true), "compte application inutilisable");
+    admin_refused_over_the_network(&b);
+
+    assert!(docker(&["restart", &b.container()]).status.success());
+    assert_eq!(b.ensure().await, DatabaseState::Running, "{engine:?}");
+    assert!(app_roundtrip(&b, false), "donnees perdues au redemarrage");
+    assert!(!leaks(&b.pid1_environ().await), "secret apres redemarrage");
+
+    let logs = docker(&["logs", &b.container()]);
+    assert!(
+        !leaks(&logs.stdout) && !leaks(&logs.stderr),
+        "secret dans les journaux du moteur"
+    );
+
+    b.cleanup().await;
+    assert!(!docker(&["inspect", &b.container()]).status.success());
+}
+
+#[tokio::test]
+#[ignore = "vrai Docker : job agent-docker"]
+async fn mysql_8_4_is_usable_and_hides_its_secrets() {
+    engine_is_usable_and_hides_its_secrets(Engine::Mysql).await;
+}
+
+#[tokio::test]
+#[ignore = "vrai Docker : job agent-docker"]
+async fn mariadb_11_4_is_usable_and_hides_its_secrets() {
+    engine_is_usable_and_hides_its_secrets(Engine::Mariadb).await;
+}
+
+#[tokio::test]
+#[ignore = "vrai Docker : job agent-docker"]
+async fn mongodb_8_0_is_usable_and_hides_its_secrets() {
+    engine_is_usable_and_hides_its_secrets(Engine::Mongodb).await;
+}
+
+#[tokio::test]
+#[ignore = "vrai Docker : job agent-docker"]
+async fn redis_8_is_usable_and_hides_its_secrets() {
+    engine_is_usable_and_hides_its_secrets(Engine::Redis).await;
 }

@@ -320,7 +320,7 @@ impl<D: DockerOps> Databases<D> {
                 }
             }
         };
-        if !self.wait_ready(spec.engine, &container).await {
+        if !self.wait_ready(spec, &container).await {
             tracing::warn!("base {id} : pas prete apres {:?}", self.cfg.ready_timeout);
             return failed(messages::NOT_READY);
         }
@@ -391,8 +391,8 @@ impl<D: DockerOps> Databases<D> {
     }
 
     /// `engines::ready` reussit avant `ready_timeout`.
-    async fn wait_ready(&self, engine: Engine, container: &ContainerId) -> bool {
-        let Some(plan) = engines::ready(engine) else {
+    async fn wait_ready(&self, spec: &DatabaseSpec, container: &ContainerId) -> bool {
+        let Some(plan) = engines::ready(spec) else {
             return false;
         };
         let deadline = tokio::time::Instant::now() + self.cfg.ready_timeout;
@@ -543,29 +543,43 @@ impl<D: DockerOps> Databases<D> {
     /// si `with_size` ; puis rapport de chacune. Une base occupee (ordre en
     /// cours) est sautee. Sortie des execs bornee, jamais journalisee.
     pub async fn measure(&self, with_size: bool, outbox: &mpsc::Sender<AgentToControl>) {
-        let targets: Vec<(DatabaseId, Engine, Arc<tokio::sync::Mutex<()>>)> = self
+        // Commandes construites depuis la spec en memoire (Redis y lit son
+        // mot de passe administration).
+        type Target = (
+            DatabaseId,
+            Engine,
+            Arc<tokio::sync::Mutex<()>>,
+            Option<engines::ExecPlan>,
+        );
+        let targets: Vec<Target> = self
             .entries()
             .iter()
             .filter(|(_, e)| e.state == Some(DatabaseState::Running))
-            .filter_map(|(id, e)| Some((*id, e.spec.as_ref()?.engine, e.lock.clone())))
+            .filter_map(|(id, e)| {
+                let spec = e.spec.as_ref()?;
+                Some((*id, spec.engine, e.lock.clone(), engines::connections(spec)))
+            })
             .collect();
-        for (id, engine, lock) in targets {
+        for (id, engine, lock, connections_plan) in targets {
             let Ok(_one) = lock.try_lock() else {
                 continue;
             };
             let Ok(Some(c)) = self.find_container(id, None).await else {
                 continue;
             };
-            let connections = match engines::connections(engine) {
+            let connections = match connections_plan {
                 Some(plan) => self
                     .read(&c.id, &plan)
                     .await
-                    .map(|n| u32::try_from(n.saturating_sub(1)).unwrap_or(u32::MAX)),
+                    .and_then(|out| engines::parse_connections(engine, &out)),
                 None => None,
             };
             let used = if with_size {
                 match engines::size(engine) {
-                    Some(plan) => self.read(&c.id, &plan).await,
+                    Some(plan) => self
+                        .read(&c.id, &plan)
+                        .await
+                        .and_then(|out| engines::parse_count(&out)),
                     None => None,
                 }
             } else {
@@ -585,9 +599,10 @@ impl<D: DockerOps> Databases<D> {
         }
     }
 
-    async fn read(&self, container: &ContainerId, plan: &engines::ExecPlan) -> Option<u64> {
-        let out = self
-            .docker
+    /// Sortie bornee d'une mesure (jamais journalisee) ; `None` sur un
+    /// echec.
+    async fn read(&self, container: &ContainerId, plan: &engines::ExecPlan) -> Option<Vec<u8>> {
+        self.docker
             .exec_read(
                 container,
                 plan.user,
@@ -597,7 +612,6 @@ impl<D: DockerOps> Databases<D> {
                 MAX_MEASURE_OUTPUT,
             )
             .await
-            .ok()?;
-        engines::parse_count(&out)
+            .ok()
     }
 }
