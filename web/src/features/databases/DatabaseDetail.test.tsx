@@ -24,6 +24,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
   server.resetHandlers();
 });
 
@@ -194,14 +195,19 @@ it("la rotation réussie efface aussitôt le mot de passe révélé", async () =
   }));
   const { client } = mount();
   const pg = await reveal();
+  // Cas vu en CI : la relecture de la liste revient avant que React ne rende l'état « rotation en
+  // attente » posé dans le cache. On le reproduit en neutralisant cette mise à jour du cache :
+  // l'effacement ne doit pas en dépendre.
+  vi.spyOn(client, "setQueryData").mockImplementation(() => undefined);
   fireEvent.click(within(pg).getByRole("button", { name: "Régénérer le mot de passe" }));
   const dialog = await screen.findByRole("dialog", { name: "Régénérer le mot de passe de prod-main ?" });
   fireEvent.click(within(dialog).getByRole("button", { name: "Régénérer" }));
   await waitFor(() => expect(state.sent.filter((s) => s.path.endsWith("/rotate"))).toHaveLength(1));
   await waitFor(() => expect(text(pg)).toHaveTextContent("••••••••"));
   expect(document.body.textContent).not.toContain(state.secret);
-  // L'opération en attente a été posée dans le cache avant la relecture.
-  await waitFor(() => expect(client.getQueryCache().find({ queryKey: ["databases"], exact: true })?.state.dataUpdateCount).toBeGreaterThan(1));
+  // La relecture (sans opération en attente) ne ramène pas le mot de passe.
+  await waitFor(() => expect(client.isFetching({ queryKey: ["databases"] })).toBe(0));
+  expect(text(pg)).toHaveTextContent("••••••••");
   expect(document.body.textContent).not.toContain(state.secret);
 });
 

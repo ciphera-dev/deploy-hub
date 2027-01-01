@@ -139,6 +139,8 @@ export function DatabaseRow({ database: d, rights, open, onToggle }: { database:
   const client = useQueryClient();
   const { flash } = useToast();
   const [dialog, setDialog] = useState<Dialog | null>(null);
+  // Rotations réussies : remonte la carte Connexion, ce qui efface le mot de passe révélé.
+  const [rotations, setRotations] = useState(0);
   const rotate = useRotate(d.id);
   const restart = useRestart(d.id);
   const update = useUpdateImage(d.id);
@@ -183,7 +185,7 @@ export function DatabaseRow({ database: d, rights, open, onToggle }: { database:
         icon="KeyRound"
         busy={rotate.isPending}
         onClose={close}
-        onConfirm={() => rotate.mutate(undefined, { onSuccess: () => { close(); flash("Rotation du mot de passe demandée."); }, onError: fail })}
+        onConfirm={() => rotate.mutate(undefined, { onSuccess: () => { setRotations((n) => n + 1); close(); flash("Rotation du mot de passe demandée."); }, onError: fail })}
       />
     );
   else if (dialog === "restart")
@@ -267,7 +269,7 @@ export function DatabaseRow({ database: d, rights, open, onToggle }: { database:
           {items.length > 0 && <Menu items={items} label={`Actions sur ${d.name}`} />}
         </div>
       </div>
-      {open && <DatabaseDetail database={d} rights={rights} onAction={act} />}
+      {open && <DatabaseDetail database={d} rights={rights} revealKey={rotations} onAction={act} />}
       {modal}
     </li>
   );

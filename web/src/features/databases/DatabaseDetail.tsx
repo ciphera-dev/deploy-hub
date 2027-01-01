@@ -49,7 +49,12 @@ function Stat({ icon, label, value }: { icon: IconName; label: string; value: Re
   );
 }
 
-export function DatabaseDetail({ database: d, rights, onAction }: { database: DatabaseView; rights: DatabaseRights; onAction: (a: DatabaseAction) => void }) {
+/**
+ * `revealKey` change à chaque rotation réussie : la carte Connexion est remontée, et le mot de
+ * passe révélé (périmé) est effacé sans dépendre d'un état transitoire du cache (`pending_op`),
+ * qu'une relecture rapide de la liste peut écraser avant le rendu.
+ */
+export function DatabaseDetail({ database: d, rights, revealKey = 0, onAction }: { database: DatabaseView; rights: DatabaseRights; revealKey?: number; onAction: (a: DatabaseAction) => void }) {
   const blocked = blockedReason(d);
   const variable = d.link?.variable ?? defaultVariable(d.engine);
   const engine = ENGINE_LABELS[d.engine] ?? d.engine;
@@ -107,7 +112,7 @@ export function DatabaseDetail({ database: d, rights, onAction }: { database: Da
               {d.state_message || "La base est en échec."}
             </p>
           )}
-          <RevealCredentials database={d} variable={variable} canReveal={rights.write} blocked={blocked} />
+          <RevealCredentials key={revealKey} database={d} variable={variable} canReveal={rights.write} blocked={blocked} />
           <div className="db-stats">
             <Stat icon="Server" label="Hôte" value={d.host} />
             <Stat icon="Plug" label="Port" value={d.port} />
