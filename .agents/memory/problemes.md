@@ -454,7 +454,7 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - M2 : `unique_name` : le cas de coupe sur un `-` et le suffixe aléatoire après 99 ne sont pas testés.
 - M4 : `MIN_AGENT_PROTO` (domaine des bases) n'est relié à aucune valeur de `proto` : un test d'égalité à la tâche 9.
 - À la charge des tâches 9, 10 et 15 : `create`, `lock` et `set_storage` dans une transaction ; réessayer `unique_name` sur `NameTaken` ; traduire `DbError::Db`/`Server` en erreurs d'API fixes.
-- e2e-golden-path intermittent : `golden-path/setup.sh:186` échoue parfois sur « une autre écoute occupe le port 443 » (127.0.0.2:443 déjà en écoute avant le GitHub simulé) ; vu 2 fois (PR #38, PR #40), passe au relancement. À diagnostiquer.
+- e2e-golden-path intermittent : `golden-path/setup.sh:186` échoue parfois sur « une autre écoute occupe le port 443 » (127.0.0.2:443 déjà en écoute avant le GitHub simulé) ; vu 2 fois (PR #38, PR #40), passe au relancement. Contourné le 2027-01-01 (PR #44) : le GitHub simulé prend la première adresse 127.0.0.N:443 libre et affiche les écoutes avec leur processus ; seule une écoute sur toutes les adresses reste refusée. Cause exacte sur la machine de CI inconnue.
 
 ## 2027-01-01 — Suivis de v0.2 T3 Q04, non bloquants
 - M2 (T9) : `remove` efface l'entrée locale de la base pendant qu'il tient son verrou ; un `ensure` tardif pourrait recréer la base.

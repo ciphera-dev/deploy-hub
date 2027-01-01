@@ -851,3 +851,5 @@ Chaque entrée indique l'agent qui l'a écrite.
 - 2027-01-01 (claude) — Q02 intégrée (PR #40) : migration 0054 (`databases`, `database_ops`, liens), domaine `databases` (store, scellement `seal_bound`, D10, D15). Revue : APPROUVÉ ; mineurs dans `problemes.md`.
 
 - 2027-01-01 (claude) — Q04 intégrée (PR #42) : socle des bases côté agent (réseau interne `cphd*`, secrets déposés en tar 0400, vérificateur SCRAM, état local v9, pare-feu) et moteur PostgreSQL ; I2 et I4 de la revue Q03 corrigés. Revue : 2 tours, APPROUVÉ. Tests Docker réels (`database_it`) verts en CI au premier passage.
+
+- 2027-01-01 (claude) — PR #44 intégrée : e2e-golden-path ne dépend plus de 127.0.0.2:443 libre (échec intermittent 3 fois sur ~15). Vu aussi une panne passagère de Docker Hub (502 sur auth.docker.io) dans `agent-docker`, réglée par une relance.
