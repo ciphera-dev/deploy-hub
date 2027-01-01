@@ -524,3 +524,9 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - M4 : le message de l'agent passe tel quel (masqué, borné) dans l'erreur du déploiement ; le comparer aux constantes connues.
 - M5 : `fail_outdated` ne prévient pas les déploiements en attente (ils échouent 30 s plus tard avec `AGENT_OUTDATED_FOR_DATABASES`).
 - Pas de test de M3 de Q12 (journal `tracing`).
+
+## 2027-01-01 — Suivis de v0.2 T3 Q15
+- M2 : un nom pris au 3e essai rend `409 name_taken` (« Ce nom de base… ») sur `POST /api/projects`, confondu avec le nom du projet ; code distinct à prévoir.
+- M4 : doc de `Project` (`api-types/src/projects.rs`) encore « Reponse de GET|POST|PATCH ».
+- M5 : pas de test d'annulation après une première base créée (plafond dépassé au lien de la 2e base) ; `first_deploy_…` ne vérifie pas l'envoi d'`EnsureDatabase`.
+- M1 : `databases_forbidden` inatteignable et non testé (le test ops ne vérifie que 403).

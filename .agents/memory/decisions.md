@@ -1723,3 +1723,8 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 - Seule une base `creating` reliée fait attendre le plus ancien déploiement en file ; reprise toutes les 30 s (table `jobs`, survit à un redémarrage) et immédiate au passage `running` ; borne de 10 min depuis max(création de la base, mise en file).
 - L'échec est constaté au passage `creating` → `failed` : tous les déploiements en file de l'environnement échouent avec la raison ; une base `failed` ne bloque jamais un déploiement mis en file ensuite (D16).
 - Verrous : base → verrou consultatif de l'environnement → ligne de l'environnement ; `start_next` et `readiness` ne verrouillent jamais `databases`.
+
+## 2027-01-01 — Création automatique des bases (Q15)
+- `POST /api/projects` accepte `databases: [{engine, version?, variable}]` (5 au plus) et rend `201 ProjectCreated` (`Project` + `databases`). Tout se fait dans la transaction du projet ; le nom dérivé est réessayé 3 fois sous `SAVEPOINT` sur `NameTaken`.
+- « J'utilise ma propre base » : la variable va dans `variables[]`, rien dans `databases[]` ; une même variable dans les deux → `422 database_variable_conflict`. Aucun serveur pour la production → `409 no_server`.
+- Le serveur ne relit pas le dépôt : éviter de recréer une base du Compose repose sur `expected_databases` (Q14) et l'assistant (Q17). `databases_forbidden` est gardé en défense en profondeur (inatteignable avec la matrice actuelle).
