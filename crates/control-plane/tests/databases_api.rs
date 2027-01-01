@@ -210,6 +210,74 @@ impl Api {
         .await
     }
 
+    /// Projet image `name` cree par le proprietaire, production sur A :
+    /// (projet, environnement production).
+    async fn project(&mut self, name: &str) -> (Uuid, Uuid) {
+        let a = self.a;
+        self.project_on(name, a).await
+    }
+
+    async fn project_on(&mut self, name: &str, server: Uuid) -> (Uuid, Uuid) {
+        sqlx::query(
+            "UPDATE servers SET public_ipv4 = '198.51.100.9'::inet \
+             WHERE id = $1 AND public_ipv4 IS NULL",
+        )
+        .bind(server)
+        .execute(&self.state.db)
+        .await
+        .unwrap();
+        let owner = self.owner.1.clone();
+        let r = send(
+            &self.state,
+            &owner,
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": name,
+                "source": { "type": "image", "image": "ghcr.io/acme/app:1" },
+                "internal_port": 8080,
+                "server_id": server,
+            })),
+        )
+        .await;
+        assert_eq!(r.status, 201, "{}", r.raw);
+        let project = Uuid::parse_str(r.json()["id"].as_str().unwrap()).unwrap();
+        let production: Uuid = sqlx::query_scalar(
+            "SELECT id FROM environments WHERE project_id = $1 AND name = 'production'",
+        )
+        .bind(project)
+        .fetch_one(&self.state.db)
+        .await
+        .unwrap();
+        drain(&mut self.rx_a);
+        (project, production)
+    }
+
+    /// `PUT /api/databases/{id}/link` vers l'environnement `production` du
+    /// projet, champs de `extra` en plus (ou a la place).
+    async fn link(
+        &self,
+        session: &(String, String),
+        id: Uuid,
+        project: Uuid,
+        extra: Value,
+    ) -> Reply {
+        let mut body = json!({ "project_id": project, "environment": "production" });
+        if let (Some(b), Some(e)) = (body.as_object_mut(), extra.as_object()) {
+            for (k, v) in e {
+                b.insert(k.clone(), v.clone());
+            }
+        }
+        send(
+            &self.state,
+            session,
+            "PUT",
+            &format!("/api/databases/{id}/link"),
+            Some(body),
+        )
+        .await
+    }
+
     async fn exists(&self, id: Uuid) -> bool {
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM databases WHERE id = $1)")
             .bind(id)
@@ -975,6 +1043,21 @@ async fn unknown_fields_are_refused() {
             format!("{path}/credentials"),
             json!({ "password": PASSWORD.as_str(), "account": "admin" }),
         ),
+        // Tache 12 : corps du lien, seul ou dans la creation.
+        (
+            "PUT",
+            format!("{path}/link"),
+            json!({ "project_id": Uuid::new_v4(), "environment": "production", "value": "x" }),
+        ),
+        (
+            "POST",
+            "/api/databases".to_owned(),
+            json!({
+                "name": "other", "engine": "redis", "version": "8",
+                "server_id": t.a, "storage_gb": 10,
+                "link": { "project_id": Uuid::new_v4(), "environment": "production", "secret": false },
+            }),
+        ),
     ];
     for (method, path, body) in cases {
         let r = send(&t.state, &dev, method, &path, Some(body)).await;
@@ -1512,6 +1595,12 @@ async fn no_password_in_logs() {
     let dev = t.developer.1.clone();
     let id = t.create("main", "postgresql", "17").await;
     let initial = t.secrets(id).await;
+    // Tache 12 : base reliee, sa variable geree est ecrite puis reecrite a
+    // la rotation adoptee.
+    let (project, _) = t.project("web").await;
+    let r = t.link(&dev, id, project, json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    drain(&mut t.rx_a);
 
     let r = t.reveal(&dev, id, reveal_body(&PASSWORD)).await;
     assert_eq!(r.status, 200, "{}", r.code());
@@ -1555,13 +1644,963 @@ async fn no_password_in_logs() {
 
     let text = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
     assert!(!text.is_empty(), "aucun journal capture");
-    let mut passwords = vec![initial.app.clone(), initial.admin.clone(), refused, adopted];
+    let mut passwords = vec![
+        initial.app.clone(),
+        initial.admin.clone(),
+        refused,
+        adopted.clone(),
+    ];
     passwords.extend(initial.replication.clone());
     for p in &passwords {
         for form in encodings(p) {
             assert!(!text.contains(&form), "mot de passe dans les journaux");
         }
     }
-    let url = connection_url(Engine::Postgresql, "main", &initial.app, "main.db.internal");
-    assert!(!text.contains(url.as_str()), "URL dans les journaux");
+    for p in [&initial.app, &adopted] {
+        let url = connection_url(Engine::Postgresql, "main", p, "main.db.internal");
+        assert!(!text.contains(url.as_str()), "URL dans les journaux");
+    }
+}
+
+// --- Tache 12 : lien a un environnement et variable geree -----------------
+
+mod linking {
+    use control_plane::domain::databases::link;
+    use control_plane::domain::deployments::orchestrator::on_agent_message;
+    use control_plane::domain::variables::{self as vars, Owner};
+    use proto::AgentToControl;
+    use shared::ids::DatabaseId;
+
+    use super::*;
+
+    /// Ligne `key` de l'environnement : (secret, base qui la gere, chiffre,
+    /// valeur publique).
+    type VarRow = (bool, Option<Uuid>, Option<Vec<u8>>, Option<String>);
+
+    async fn variable(state: &AppState, environment: Uuid, key: &str) -> Option<VarRow> {
+        sqlx::query_as(
+            "SELECT secret, database_id, value_sealed, value FROM project_variables \
+             WHERE environment_id = $1 AND key = $2",
+        )
+        .bind(environment)
+        .bind(key)
+        .fetch_optional(&state.db)
+        .await
+        .unwrap()
+    }
+
+    /// Valeur en clair d'une variable secrete (jamais affichee).
+    async fn opened(state: &AppState, environment: Uuid, key: &str) -> Zeroizing<String> {
+        let (_, _, sealed, _) = variable(state, environment, key)
+            .await
+            .expect("variable presente");
+        let clear = Owner::Project { environment, key }
+            .open(&state.secrets, &sealed.expect("secret scelle"))
+            .expect("secret lisible pour sa ligne");
+        Zeroizing::new(String::from_utf8(clear.to_vec()).unwrap())
+    }
+
+    /// URL attendue de la base `name` (PostgreSQL) avec son mot de passe
+    /// application actuel.
+    async fn url_of(t: &Api, id: Uuid, engine: Engine, name: &str) -> Zeroizing<String> {
+        let app = t.secrets(id).await.app;
+        connection_url(engine, name, &app, &shared::databases::host(name))
+    }
+
+    async fn pending_apply(t: &Api, project: Uuid, env: &str) -> bool {
+        let r = send(
+            &t.state,
+            &t.developer.1,
+            "GET",
+            &format!("/api/projects/{project}/variables/status?env={env}"),
+            None,
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", r.raw);
+        r.json()["pending_apply"].as_bool().unwrap()
+    }
+
+    async fn variables_of(t: &Api, project: Uuid, env: &str) -> Reply {
+        let r = send(
+            &t.state,
+            &t.developer.1,
+            "GET",
+            &format!("/api/projects/{project}/variables?env={env}"),
+            None,
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", r.raw);
+        r
+    }
+
+    fn entry(list: &Value, key: &str) -> Value {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["key"] == key)
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    async fn managed_count(t: &Api) -> i64 {
+        count(
+            &t.state,
+            "SELECT count(*) FROM project_variables WHERE database_id IS NOT NULL",
+        )
+        .await
+    }
+
+    async fn put_var(t: &Api, project: Uuid, body: Value) -> Reply {
+        send(
+            &t.state,
+            &t.developer.1,
+            "PUT",
+            &format!("/api/projects/{project}/variables?env=production"),
+            Some(body),
+        )
+        .await
+    }
+
+    /// Valeur publique tiree a l'execution (jamais un secret litteral).
+    fn public_value() -> String {
+        [
+            "postgres://ailleurs.example/",
+            &Uuid::new_v4().simple().to_string(),
+        ]
+        .concat()
+    }
+
+    #[tokio::test]
+    async fn link_injects_a_managed_secret_url() {
+        let t = &mut api().await;
+        let id = t.create("main", "postgresql", "17").await;
+        let (project, production) = t.project("web").await;
+        let dev = t.developer.clone();
+        let r = t.link(&dev.1, id, project, json!({})).await;
+        assert_eq!(r.status, 200, "{}", r.raw);
+        let view = r.json();
+        assert_eq!(view["link"]["project_id"], project.to_string());
+        assert_eq!(view["link"]["environment"], "production");
+        assert_eq!(view["link"]["variable"], "DATABASE_URL");
+
+        // Secret gere, scelle pour sa ligne : l'URL du compte application.
+        let (secret, managed, _, plain) = variable(&t.state, production, "DATABASE_URL")
+            .await
+            .expect("variable geree");
+        assert!(secret && plain.is_none());
+        assert_eq!(managed, Some(id));
+        let url = url_of(t, id, Engine::Postgresql, "main").await;
+        assert!(
+            opened(&t.state, production, "DATABASE_URL").await == url,
+            "URL geree differente"
+        );
+
+        // L'etat voulu rattache l'environnement.
+        let sent = drain(&mut t.rx_a);
+        assert!(
+            sent.iter().any(|m| matches!(
+                m,
+                ControlToAgent::EnsureDatabase(s)
+                    if s.database_id.0 == id
+                        && s.link.as_ref().is_some_and(|l| l.environment_id.0 == production)
+            )),
+            "EnsureDatabase avec le lien attendu"
+        );
+
+        // Liste : secret sans valeur, gere par la base ; « a appliquer ».
+        let r = variables_of(t, project, "production").await;
+        let v = entry(&r.json(), "DATABASE_URL");
+        assert_eq!(v["secret"], true);
+        assert_eq!(v["value"], Value::Null);
+        assert_eq!(v["inherited"], false);
+        assert_eq!(v["managed_by"]["database_id"], id.to_string());
+        assert_eq!(v["managed_by"]["database"], "main");
+        assert!(!r.raw.contains(url.as_str()), "URL dans la liste");
+        assert!(pending_apply(t, project, "production").await);
+
+        // Deploiement : la variable part dans l'environnement resolu.
+        let mut conn = t.state.db.acquire().await.unwrap();
+        let env = vars::resolve_env(
+            &mut conn,
+            &t.state.secrets,
+            project,
+            production,
+            "production",
+        )
+        .await
+        .unwrap();
+        drop(conn);
+        assert!(
+            env.iter()
+                .any(|v| v.key == "DATABASE_URL" && v.value.expose() == url.as_str()),
+            "variable geree absente de l'environnement resolu"
+        );
+
+        // Audit sans valeur.
+        let audits = t.audits("database.link").await;
+        assert_eq!(audits.len(), 1);
+        let (actor, detail) = &audits[0];
+        assert_eq!(*actor, Some(dev.0));
+        assert_eq!(detail["database_id"], id.to_string());
+        assert_eq!(detail["project_id"], project.to_string());
+        assert_eq!(detail["environment"], "production");
+        assert_eq!(detail["variable"], "DATABASE_URL");
+        assert_eq!(detail["replaced"], false);
+        let app = t.secrets(id).await.app;
+        assert!(
+            !detail.to_string().contains(app.as_str()),
+            "mot de passe dans l'audit"
+        );
+
+        // Meme lien : rien ne change, aucun audit de plus.
+        let r = t.link(&dev.1, id, project, json!({})).await;
+        assert_eq!(r.status, 200, "{}", r.raw);
+        assert_eq!(t.audits("database.link").await.len(), 1);
+        assert_eq!(managed_count(t).await, 1);
+    }
+
+    #[tokio::test]
+    async fn link_to_another_server_is_refused() {
+        let t = &mut api().await;
+        let id = t.create("main", "postgresql", "17").await;
+        let b = server(&t.state, "noeud-b", Some(8)).await;
+        let (project, _) = t.project_on("web", b).await;
+        let r = t.link(&t.developer.1, id, project, json!({})).await;
+        assert_eq!(r.status, 409, "{}", r.raw);
+        assert_eq!(r.code(), "database_other_server");
+        assert_eq!(
+            count(&t.state, "SELECT count(*) FROM database_links").await,
+            0
+        );
+        assert_eq!(managed_count(t).await, 0);
+        assert!(t.audits("database.link").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn link_during_a_move_is_refused() {
+        let t = &mut api().await;
+        let id = t.create("main", "postgresql", "17").await;
+        let b = server(&t.state, "noeud-b", Some(8)).await;
+        let (project, production) = t.project("web").await;
+        sqlx::query(
+            "UPDATE environments SET moving_from = $2, move_started_at = now() WHERE id = $1",
+        )
+        .bind(production)
+        .bind(b)
+        .execute(&t.state.db)
+        .await
+        .unwrap();
+        let r = t.link(&t.developer.1, id, project, json!({})).await;
+        assert_eq!(r.status, 409, "{}", r.raw);
+        assert_eq!(r.code(), "move_in_progress");
+        assert_eq!(
+            count(&t.state, "SELECT count(*) FROM database_links").await,
+            0
+        );
+        assert_eq!(managed_count(t).await, 0);
+    }
+
+    /// Point de revue 5 : une variable deja declaree n'est jamais ecrasee
+    /// sans `replace`.
+    #[tokio::test]
+    async fn existing_variable_is_not_overwritten() {
+        let t = &mut api().await;
+        let id = t.create("main", "postgresql", "17").await;
+        let (project, production) = t.project("web").await;
+        let mine = public_value();
+        let r = put_var(
+            t,
+            project,
+            json!({ "key": "DATABASE_URL", "value": mine, "secret": false }),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", r.raw);
+        let r = t.link(&t.developer.1, id, project, json!({})).await;
+        assert_eq!(r.status, 409, "{}", r.raw);
+        assert_eq!(r.code(), "variable_exists");
+        let (secret, managed, _, plain) = variable(&t.state, production, "DATABASE_URL")
+            .await
+            .unwrap();
+        assert!(!secret && managed.is_none());
+        assert_eq!(plain.as_deref(), Some(mine.as_str()));
+        assert_eq!(
+            count(&t.state, "SELECT count(*) FROM database_links").await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn replace_overwrites_and_audits() {
+        let t = &mut api().await;
+        let id = t.create("main", "postgresql", "17").await;
+        let (project, production) = t.project("web").await;
+        let r = put_var(
+            t,
+            project,
+            json!({ "key": "DATABASE_URL", "value": public_value(), "secret": false }),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", r.raw);
+        let r = t
+            .link(&t.developer.1, id, project, json!({ "replace": true }))
+            .await;
+        assert_eq!(r.status, 200, "{}", r.raw);
+        let (secret, managed, _, plain) = variable(&t.state, production, "DATABASE_URL")
+            .await
+            .unwrap();
+        assert!(secret && plain.is_none());
+        assert_eq!(managed, Some(id));
+        let url = url_of(t, id, Engine::Postgresql, "main").await;
+        assert!(opened(&t.state, production, "DATABASE_URL").await == url);
+        let audits = t.audits("database.link").await;
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].1["replaced"], true);
+    }
+
+    #[tokio::test]
+    async fn managed_variable_cannot_be_edited_or_deleted() {
+        let t = &mut api().await;
+        let id = t.create("main", "postgresql", "17").await;
+        let (project, production) = t.project("web").await;
+        let r = t.link(&t.developer.1, id, project, json!({})).await;
+        assert_eq!(r.status, 200, "{}", r.raw);
+        let before = variable(&t.state, production, "DATABASE_URL").await;
+        let other = json!({ "key": "OTHER", "value": public_value(), "secret": false });
+        assert_eq!(put_var(t, project, other).await.status, 200);
+
+        let refused = [
+            json!({ "key": "DATABASE_URL", "value": public_value(), "secret": true }),
+            json!({ "key": "DATABASE_URL", "secret": false }),
+            json!({ "key": "DATABASE_URL", "previous_key": "OTHER", "secret": false }),
+            json!({ "key": "RENAMED", "previous_key": "DATABASE_URL", "secret": true }),
+        ];
+        for body in refused {
+            let r = put_var(t, project, body.clone()).await;
+            assert_eq!(r.status, 409, "{body} : {}", r.raw);
+            assert_eq!(r.code(), "variable_managed_by_database", "{body}");
+        }
+        let r = send(
+            &t.state,
+            &t.developer.1,
+            "DELETE",
+            &format!("/api/projects/{project}/variables/DATABASE_URL?env=production"),
+            None,
+        )
+        .await;
+        assert_eq!(r.status, 409, "{}", r.raw);
+        assert_eq!(r.code(), "variable_managed_by_database");
+        assert!(variable(&t.state, production, "DATABASE_URL").await == before);
+        assert!(variable(&t.state, production, "OTHER").await.is_some());
+        assert!(variable(&t.state, production, "RENAMED").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn dotenv_import_keeps_the_managed_variable() {
+        let t = &mut api().await;
+        let id = t.create("main", "postgresql", "17").await;
+        let (project, production) = t.project("web").await;
+        let r = t.link(&t.developer.1, id, project, json!({})).await;
+        assert_eq!(r.status, 200, "{}", r.raw);
+        let before = variable(&t.state, production, "DATABASE_URL").await;
+        let path = format!("/api/projects/{project}/variables/bulk?env=production");
+        let bulk = |content: String| {
+            send(
+                &t.state,
+                &t.developer.1,
+                "PUT",
+                &path,
+                Some(json!({ "content": content })),
+            )
+        };
+
+        // Citee par le contenu : laissee intacte, et signalee.
+        let r = bulk(format!("FOO=1\nDATABASE_URL={}\n", public_value())).await;
+        assert_eq!(r.status, 200, "{}", r.raw);
+        let list = r.json();
+        assert_eq!(
+            entry(&list, "DATABASE_URL")["warnings"],
+            json!(["managed_by_database"])
+        );
+        assert_eq!(entry(&list, "FOO")["value"], "1");
+        assert!(variable(&t.state, production, "DATABASE_URL").await == before);
+        let audit = t.audits("variable.bulk").await;
+        assert_eq!(
+            audit.last().unwrap().1["kept_managed"],
+            json!(["DATABASE_URL"])
+        );
+
+        // Absente du contenu : jamais supprimee.
+        let r = bulk("FOO=2\n".to_owned()).await;
+        assert_eq!(r.status, 200, "{}", r.raw);
+        assert!(variable(&t.state, production, "DATABASE_URL").await == before);
+        assert_eq!(entry(&r.json(), "DATABASE_URL")["warnings"], Value::Null);
+        assert_eq!(
+            count(&t.state, "SELECT count(*) FROM database_links").await,
+            1
+        );
+    }
+
+    /// Point de revue 5 : une globale du meme nom ne masque pas la variable
+    /// geree (la variable du projet l'emporte).
+    #[tokio::test]
+    async fn global_of_the_same_name_does_not_shadow_it() {
+        let t = &mut api().await;
+        let id = t.create("main", "postgresql", "17").await;
+        let (project, production) = t.project("web").await;
+        let r = send(
+            &t.state,
+            &t.owner.1,
+            "POST",
+            "/api/variables",
+            Some(json!({
+                "key": "DATABASE_URL",
+                "value": public_value(),
+                "secret": false,
+                "environments": ["production"],
+                "all_projects": true,
+            })),
+        )
+        .await;
+        assert_eq!(r.status, 201, "{}", r.raw);
+        let r = t.link(&t.developer.1, id, project, json!({})).await;
+        assert_eq!(r.status, 200, "{}", r.raw);
+        let url = url_of(t, id, Engine::Postgresql, "main").await;
+        let mut conn = t.state.db.acquire().await.unwrap();
+        let env = vars::resolve_env(
+            &mut conn,
+            &t.state.secrets,
+            project,
+            production,
+            "production",
+        )
+        .await
+        .unwrap();
+        let found: Vec<_> = env.iter().filter(|v| v.key == "DATABASE_URL").collect();
+        assert_eq!(found.len(), 1);
+        assert!(
+            found[0].value.expose() == url.as_str(),
+            "la globale masque la variable geree"
+        );
+        let r = variables_of(t, project, "production").await;
+        let v = entry(&r.json(), "DATABASE_URL");
+        assert_eq!(v["inherited"], false);
+        assert_eq!(v["managed_by"]["database"], "main");
+    }
+
+    /// Point de revue 5 et I11 : creer un environnement ne recopie jamais la
+    /// variable geree de la source.
+    #[tokio::test]
+    async fn new_environment_does_not_copy_a_managed_variable() {
+        let t = &mut api().await;
+        let id = t.create("main", "postgresql", "17").await;
+        let (project, _) = t.project("web").await;
+        let r = t.link(&t.developer.1, id, project, json!({})).await;
+        assert_eq!(r.status, 200, "{}", r.raw);
+        let secret = [public_value(), "-s".to_owned()].concat();
+        let r = put_var(
+            t,
+            project,
+            json!({ "key": "API_KEY", "value": secret, "secret": true }),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", r.raw);
+        let r = send(
+            &t.state,
+            &t.owner.1,
+            "POST",
+            &format!("/api/projects/{project}/environments"),
+            Some(json!({ "name": "staging", "server_id": t.a, "copy_secrets": true })),
+        )
+        .await;
+        assert_eq!(r.status, 201, "{}", r.raw);
+        let body = r.json();
+        assert_eq!(body["not_copied_managed"], json!(["DATABASE_URL"]));
+        assert_eq!(body["secrets_to_provide"], json!([]));
+        let staging = Uuid::parse_str(body["environment"]["id"].as_str().unwrap()).unwrap();
+        assert!(variable(&t.state, staging, "DATABASE_URL").await.is_none());
+        assert!(variable(&t.state, staging, "API_KEY").await.is_some());
+        assert_eq!(managed_count(t).await, 1);
+    }
+
+    #[tokio::test]
+    async fn rotation_rewrites_the_variable_and_queues_a_redeploy() {
+        let t = &mut api().await;
+        let id = t.create("main", "postgresql", "17").await;
+        let (project, production) = t.project("web").await;
+        let dev = t.developer.clone();
+        let r = t.link(&dev.1, id, project, json!({})).await;
+        assert_eq!(r.status, 200, "{}", r.raw);
+        let old = opened(&t.state, production, "DATABASE_URL").await;
+        drain(&mut t.rx_a);
+
+        let r = send(
+            &t.state,
+            &dev.1,
+            "POST",
+            &format!("/api/databases/{id}/rotate"),
+            None,
+        )
+        .await;
+        assert_eq!(r.status, 202, "{}", r.raw);
+        let op = Uuid::parse_str(r.json()["op_id"].as_str().unwrap()).unwrap();
+        // Pas encore accusee : la variable garde l'ancienne URL.
+        assert!(opened(&t.state, production, "DATABASE_URL").await == old);
+
+        on_agent_message(
+            &t.state,
+            ServerId(t.a),
+            AgentToControl::DatabaseOpResult {
+                op_id: op,
+                database_id: DatabaseId(id),
+                ok: true,
+                message: None,
+            },
+        )
+        .await;
+        let url = url_of(t, id, Engine::Postgresql, "main").await;
+        let now = opened(&t.state, production, "DATABASE_URL").await;
+        assert!(now == url, "variable geree non reecrite");
+        assert!(now != old, "variable geree inchangee");
+        let (_, managed, _, _) = variable(&t.state, production, "DATABASE_URL")
+            .await
+            .unwrap();
+        assert_eq!(managed, Some(id));
+        assert!(pending_apply(t, project, "production").await);
+        let queued: Vec<Option<Uuid>> = sqlx::query_scalar(
+            "SELECT created_by FROM deployments WHERE environment_id = $1 \
+             AND trigger = 'manual' AND status = 'queued'",
+        )
+        .bind(production)
+        .fetch_all(&t.state.db)
+        .await
+        .unwrap();
+        assert_eq!(queued, [Some(dev.0)]);
+    }
+
+    #[tokio::test]
+    async fn unlink_removes_the_variable_and_pushes_the_unlinked_spec() {
+        let t = &mut api().await;
+        let id = t.create("main", "postgresql", "17").await;
+        let (project, production) = t.project("web").await;
+        let dev = t.developer.clone();
+        let r = t.link(&dev.1, id, project, json!({})).await;
+        assert_eq!(r.status, 200, "{}", r.raw);
+        drain(&mut t.rx_a);
+        let path = format!("/api/databases/{id}/link");
+
+        let r = send(&t.state, &dev.1, "DELETE", &path, None).await;
+        assert_eq!(r.status, 204, "{}", r.raw);
+        assert!(
+            variable(&t.state, production, "DATABASE_URL")
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            count(&t.state, "SELECT count(*) FROM database_links").await,
+            0
+        );
+        let sent = drain(&mut t.rx_a);
+        assert!(
+            sent.iter().any(|m| matches!(
+                m,
+                ControlToAgent::EnsureDatabase(s) if s.database_id.0 == id && s.link.is_none()
+            )),
+            "EnsureDatabase sans lien attendu"
+        );
+        let audits = t.audits("database.unlink").await;
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].0, Some(dev.0));
+        assert_eq!(audits[0].1["variable"], "DATABASE_URL");
+        assert_eq!(audits[0].1["environment"], "production");
+        assert!(pending_apply(t, project, "production").await);
+        let r = send(
+            &t.state,
+            &dev.1,
+            "GET",
+            &format!("/api/databases/{id}"),
+            None,
+        )
+        .await;
+        assert_eq!(r.json()["link"], Value::Null);
+
+        // Deja deliee : rien ne change.
+        let r = send(&t.state, &dev.1, "DELETE", &path, None).await;
+        assert_eq!(r.status, 204, "{}", r.raw);
+        assert_eq!(t.audits("database.unlink").await.len(), 1);
+        // Base conservee (D10), de nouveau reliable.
+        assert!(t.exists(id).await);
+        let r = t.link(&dev.1, id, project, json!({})).await;
+        assert_eq!(r.status, 200, "{}", r.raw);
+    }
+
+    #[tokio::test]
+    async fn create_with_link_links_in_the_same_transaction() {
+        let t = &mut api().await;
+        let (project, production) = t.project("web").await;
+        let b = server(&t.state, "noeud-b", Some(8)).await;
+        let (shop, _) = t.project_on("shop", b).await;
+        let create = |name: &str, engine: &str, version: &str, link: Value| {
+            send(
+                &t.state,
+                &t.developer.1,
+                "POST",
+                "/api/databases",
+                Some(json!({
+                    "name": name, "engine": engine, "version": version,
+                    "server_id": t.a, "storage_gb": 10, "link": link,
+                })),
+            )
+        };
+        let r = create(
+            "main",
+            "postgresql",
+            "17",
+            json!({ "project_id": project, "environment": "production" }),
+        )
+        .await;
+        assert_eq!(r.status, 202, "{}", r.raw);
+        let id = Uuid::parse_str(r.json()["id"].as_str().unwrap()).unwrap();
+        assert_eq!(r.json()["link"]["variable"], "DATABASE_URL");
+        let url = url_of(t, id, Engine::Postgresql, "main").await;
+        assert!(opened(&t.state, production, "DATABASE_URL").await == url);
+        assert_eq!(t.audits("database.create").await.len(), 1);
+        assert_eq!(t.audits("database.link").await.len(), 1);
+
+        // Redis : `REDIS_URL` par defaut.
+        let r = create(
+            "cache",
+            "redis",
+            "8",
+            json!({ "project_id": project, "environment": "production" }),
+        )
+        .await;
+        assert_eq!(r.status, 202, "{}", r.raw);
+        assert_eq!(r.json()["link"]["variable"], "REDIS_URL");
+
+        // Lien refuse : la base n'est pas creee non plus.
+        let r = create(
+            "second",
+            "postgresql",
+            "17",
+            json!({ "project_id": shop, "environment": "production" }),
+        )
+        .await;
+        assert_eq!(r.status, 409, "{}", r.raw);
+        assert_eq!(r.code(), "database_other_server");
+        assert_eq!(count(&t.state, "SELECT count(*) FROM databases").await, 2);
+        assert_eq!(t.audits("database.create").await.len(), 2);
+        assert_eq!(t.audits("database.link").await.len(), 2);
+    }
+
+    /// M8 : ops (`Variables` lecture seulement) ne relie ni ne delie.
+    #[tokio::test]
+    async fn ops_cannot_link_or_unlink() {
+        let t = &mut api().await;
+        let id = t.create("main", "postgresql", "17").await;
+        let (project, _) = t.project("web").await;
+        let path = format!("/api/databases/{id}/link");
+        let r = t.link(&t.ops.1, id, project, json!({})).await;
+        assert_eq!(r.status, 403, "{}", r.raw);
+        assert_eq!(r.code(), "link_forbidden");
+        assert_eq!(
+            count(&t.state, "SELECT count(*) FROM database_links").await,
+            0
+        );
+        assert_eq!(managed_count(t).await, 0);
+
+        // Proprietaire, admin et developpeur : 2xx.
+        for session in [&t.owner, &t.admin, &t.developer] {
+            let r = t.link(&session.1, id, project, json!({})).await;
+            assert_eq!(r.status, 200, "{}", r.raw);
+            let r = t.link(&t.ops.1, id, project, json!({})).await;
+            assert_eq!(r.status, 403, "{}", r.raw);
+            let r = send(&t.state, &t.ops.1, "DELETE", &path, None).await;
+            assert_eq!(r.status, 403, "{}", r.raw);
+            assert_eq!(r.code(), "link_forbidden");
+            assert_eq!(
+                count(&t.state, "SELECT count(*) FROM database_links").await,
+                1
+            );
+            let r = send(&t.state, &session.1, "DELETE", &path, None).await;
+            assert_eq!(r.status, 204, "{}", r.raw);
+        }
+        assert!(
+            t.audits("database.link")
+                .await
+                .iter()
+                .all(|(a, _)| *a != Some(t.ops.0))
+        );
+        assert!(
+            t.audits("database.unlink")
+                .await
+                .iter()
+                .all(|(a, _)| *a != Some(t.ops.0))
+        );
+    }
+
+    #[tokio::test]
+    async fn ops_cannot_create_with_link() {
+        let t = &mut api().await;
+        let (project, _) = t.project("web").await;
+        let body = |name: &str, link: Option<Value>| {
+            let mut b = json!({
+                "name": name, "engine": "postgresql", "version": "17",
+                "server_id": t.a, "storage_gb": 10,
+            });
+            if let Some(l) = link {
+                b["link"] = l;
+            }
+            Some(b)
+        };
+        let link = json!({ "project_id": project, "environment": "production" });
+        let r = send(
+            &t.state,
+            &t.ops.1,
+            "POST",
+            "/api/databases",
+            body("main", Some(link.clone())),
+        )
+        .await;
+        assert_eq!(r.status, 403, "{}", r.raw);
+        assert_eq!(r.code(), "link_forbidden");
+        assert_eq!(count(&t.state, "SELECT count(*) FROM databases").await, 0);
+        assert!(t.audits("database.create").await.is_empty());
+        // Sans lien, ops cree (D1).
+        let r = send(
+            &t.state,
+            &t.ops.1,
+            "POST",
+            "/api/databases",
+            body("main", None),
+        )
+        .await;
+        assert_eq!(r.status, 202, "{}", r.raw);
+        // Proprietaire, admin et developpeur : creation reliee.
+        for (i, session) in [&t.owner, &t.admin, &t.developer].into_iter().enumerate() {
+            let name = format!("db-{i}");
+            let l = json!({ "project_id": project, "environment": "production",
+                            "variable": format!("DB_{i}_URL") });
+            let r = send(
+                &t.state,
+                &session.1,
+                "POST",
+                "/api/databases",
+                body(&name, Some(l)),
+            )
+            .await;
+            assert_eq!(r.status, 202, "{}", r.raw);
+        }
+        assert_eq!(
+            count(&t.state, "SELECT count(*) FROM database_links").await,
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn viewer_cannot_link() {
+        let t = &mut api().await;
+        let id = t.create("main", "postgresql", "17").await;
+        let (project, _) = t.project("web").await;
+        let viewer = t.viewer.1.clone();
+        let r = t.link(&viewer, id, project, json!({})).await;
+        assert_eq!(r.status, 403, "{}", r.raw);
+        assert_eq!(r.code(), "forbidden");
+        let r = send(
+            &t.state,
+            &viewer,
+            "DELETE",
+            &format!("/api/databases/{id}/link"),
+            None,
+        )
+        .await;
+        assert_eq!(r.status, 403, "{}", r.raw);
+        assert_eq!(r.code(), "forbidden");
+        let r = send(
+            &t.state,
+            &viewer,
+            "POST",
+            "/api/databases",
+            Some(json!({
+                "name": "other", "engine": "redis", "version": "8", "server_id": t.a,
+                "storage_gb": 10, "link": { "project_id": project, "environment": "production" },
+            })),
+        )
+        .await;
+        assert_eq!(r.status, 403, "{}", r.raw);
+        assert_eq!(r.code(), "forbidden");
+        assert_eq!(
+            count(&t.state, "SELECT count(*) FROM database_links").await,
+            0
+        );
+        assert_eq!(count(&t.state, "SELECT count(*) FROM databases").await, 1);
+    }
+
+    #[tokio::test]
+    async fn link_refusals_have_fixed_codes() {
+        let t = &mut api().await;
+        let id = t.create("main", "postgresql", "17").await;
+        let other = t.create("other", "redis", "8").await;
+        let (project, _) = t.project("web").await;
+        let (shop, _) = t.project("shop").await;
+        let dev = t.developer.1.clone();
+
+        let cases = [
+            (
+                id,
+                project,
+                json!({ "variable": "database-url" }),
+                422,
+                "invalid_variable",
+            ),
+            (
+                id,
+                project,
+                json!({ "environment": "nope" }),
+                404,
+                "environment_not_found",
+            ),
+            (id, Uuid::new_v4(), json!({}), 404, "not_found"),
+            (
+                Uuid::new_v4(),
+                project,
+                json!({}),
+                404,
+                "database_not_found",
+            ),
+        ];
+        for (db, p, extra, status, code) in cases {
+            let r = t.link(&dev, db, p, extra).await;
+            assert_eq!(r.status, status, "{code} : {}", r.raw);
+            assert_eq!(r.code(), code);
+        }
+
+        let r = t.link(&dev, id, project, json!({})).await;
+        assert_eq!(r.status, 200, "{}", r.raw);
+        // Deja reliee : ailleurs, ou sous une autre variable.
+        for (p, extra) in [
+            (shop, json!({})),
+            (project, json!({ "variable": "MAIN_URL" })),
+        ] {
+            let r = t.link(&dev, id, p, extra).await;
+            assert_eq!(r.status, 409, "{}", r.raw);
+            assert_eq!(r.code(), "already_linked");
+        }
+        // Variable geree par une autre base.
+        let r = t
+            .link(
+                &dev,
+                other,
+                project,
+                json!({ "variable": "DATABASE_URL", "replace": true }),
+            )
+            .await;
+        assert_eq!(r.status, 409, "{}", r.raw);
+        assert_eq!(r.code(), "variable_managed_by_database");
+        let r = t.link(&dev, other, project, json!({})).await;
+        assert_eq!(r.status, 200, "{}", r.raw);
+
+        // Operation en attente (D15) : ni lien ni delien.
+        let r = send(
+            &t.state,
+            &dev,
+            "POST",
+            &format!("/api/databases/{id}/rotate"),
+            None,
+        )
+        .await;
+        assert_eq!(r.status, 202, "{}", r.raw);
+        let op = Uuid::parse_str(r.json()["op_id"].as_str().unwrap()).unwrap();
+        let r = send(
+            &t.state,
+            &dev,
+            "DELETE",
+            &format!("/api/databases/{id}/link"),
+            None,
+        )
+        .await;
+        assert_eq!(r.status, 409, "{}", r.raw);
+        assert_eq!(r.code(), "op_pending");
+        ops::on_op_result(&t.state, t.a, op, id, false, None)
+            .await
+            .unwrap();
+        let r = send(
+            &t.state,
+            &dev,
+            "DELETE",
+            &format!("/api/databases/{id}/link"),
+            None,
+        )
+        .await;
+        assert_eq!(r.status, 204, "{}", r.raw);
+        let r = send(
+            &t.state,
+            &dev,
+            "POST",
+            &format!("/api/databases/{id}/restart"),
+            None,
+        )
+        .await;
+        assert_eq!(r.status, 202, "{}", r.raw);
+        let r = t.link(&dev, id, project, json!({})).await;
+        assert_eq!(r.status, 409, "{}", r.raw);
+        assert_eq!(r.code(), "op_pending");
+    }
+
+    /// 8 bases au plus par environnement (`MAX_DATABASE_NETWORKS`) : la
+    /// neuvieme est refusee ; les reseaux du deploiement sont sans doublon.
+    #[tokio::test]
+    async fn ninth_link_is_refused() {
+        let t = &mut api().await;
+        let (project, production) = t.project("web").await;
+        let dev = t.developer.1.clone();
+        let mut ids = Vec::new();
+        for n in 1..=9 {
+            let id = t.create(&format!("cache{n}"), "redis", "8").await;
+            let r = t
+                .link(
+                    &dev,
+                    id,
+                    project,
+                    json!({ "variable": format!("REDIS_{n}_URL") }),
+                )
+                .await;
+            if n <= link::MAX_LINKS {
+                assert_eq!(r.status, 200, "{n} : {}", r.raw);
+                ids.push(id);
+            } else {
+                assert_eq!(r.status, 409, "{}", r.raw);
+                assert_eq!(r.code(), "too_many_databases");
+            }
+        }
+        assert_eq!(
+            count(&t.state, "SELECT count(*) FROM database_links").await,
+            8
+        );
+        let mut conn = t.state.db.acquire().await.unwrap();
+        let networks = link::database_networks(&mut conn, production)
+            .await
+            .unwrap();
+        ids.sort();
+        assert_eq!(
+            networks,
+            ids.into_iter().map(DatabaseId).collect::<Vec<_>>()
+        );
+    }
+
+    /// Revue Q11, M1 : un chiffre illisible fait echouer la revelation avant
+    /// le commit ; aucun audit `reveal` n'est enregistre.
+    #[tokio::test]
+    async fn unreadable_password_reveals_nothing_and_commits_nothing() {
+        let t = &mut api().await;
+        let id = t.create("main", "postgresql", "17").await;
+        sqlx::query("UPDATE databases SET app_password_sealed = '\\x00' WHERE id = $1")
+            .bind(id)
+            .execute(&t.state.db)
+            .await
+            .unwrap();
+        let r = t.reveal(&t.developer.1, id, reveal_body(&PASSWORD)).await;
+        assert_eq!(r.status, 500, "{}", r.code());
+        assert!(t.audits("database.credentials.reveal").await.is_empty());
+        assert!(t.audits("database.credentials.failure").await.is_empty());
+    }
 }

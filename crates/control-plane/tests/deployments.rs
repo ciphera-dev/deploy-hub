@@ -3573,3 +3573,118 @@ async fn retention_spares_the_old_server_of_a_move() {
         assert!(cleaned(&env, id).await.is_some(), "{id}");
     }
 }
+
+// --- Tache 12 : reseaux des bases reliees --------------------------------
+
+/// Base PostgreSQL `main` sur le serveur local (agent v8 en base), reliee a
+/// l'environnement `production` de `project`.
+async fn linked_database(env: &Env, production: Uuid) -> Uuid {
+    use control_plane::domain::databases::{NewDatabase, link, store};
+    sqlx::query("UPDATE servers SET proto_version = 8, last_seen_at = now() WHERE id = $1")
+        .bind(env.server)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let actor: Uuid = sqlx::query_scalar("SELECT id FROM users LIMIT 1")
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let mut tx = env.state.db.begin().await.unwrap();
+    let id = store::create(
+        &mut tx,
+        &env.state.secrets,
+        NewDatabase {
+            name: "main",
+            engine: shared::databases::Engine::Postgresql,
+            version: "17",
+            server: env.server,
+            storage_gb: 10,
+            auto_created: false,
+            actor,
+        },
+    )
+    .await
+    .unwrap();
+    link::link(
+        &mut tx,
+        &env.state.secrets,
+        id,
+        production,
+        None,
+        false,
+        actor,
+        0.0,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    id
+}
+
+#[tokio::test]
+async fn deploy_spec_carries_the_database_networks() {
+    let mut env = Env::new().await;
+    let (project, production) = image_project(&env.state, "web").await;
+    let db = linked_database(&env, production).await;
+    let id = deploy(&env.state, project).await;
+    env.run_jobs().await;
+    assert_eq!(builds(&env.orders()), vec![id]);
+    env.build_ok(id).await;
+    let orders = env.orders();
+    let spec = orders
+        .iter()
+        .find_map(|o| match o {
+            ControlToAgent::Deploy(spec) => Some(spec),
+            _ => None,
+        })
+        .expect("ordre Deploy");
+    assert_eq!(spec.database_networks, vec![shared::ids::DatabaseId(db)]);
+    assert!(
+        spec.env.iter().any(|v| v.key == "DATABASE_URL"),
+        "variable geree absente du Deploy"
+    );
+}
+
+#[tokio::test]
+async fn outdated_agent_is_refused_for_a_linked_environment() {
+    let mut env = Env::new().await;
+    let (project, production) = image_project(&env.state, "web").await;
+    linked_database(&env, production).await;
+
+    // Agent v7 connecte : le geste manuel est refuse, avec sa raison.
+    env.agent = env
+        .state
+        .agents
+        .attach_channel_as(ServerId(env.server), 7, None);
+    let dev = login(&env.state, "developer").await;
+    let r = send(
+        &env.state,
+        &dev,
+        "POST",
+        &format!("/api/projects/{project}/deployments"),
+        Some(json!({ "environment": "production" })),
+    )
+    .await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.code(), "agent_outdated");
+
+    // Agent a jour a la demande, puis v7 avant l'envoi du Deploy : echec
+    // explique, jamais d'ordre envoye.
+    env.agent = env.state.agents.attach_channel(ServerId(env.server));
+    let id = deploy(&env.state, project).await;
+    env.run_jobs().await;
+    assert_eq!(builds(&env.orders()), vec![id]);
+    env.agent = env
+        .state
+        .agents
+        .attach_channel_as(ServerId(env.server), 7, None);
+    env.build_ok(id).await;
+    assert!(deploys(&env.orders()).is_empty());
+    assert_eq!(env.status(id).await, "failed");
+    let error: String = sqlx::query_scalar("SELECT error FROM deployments WHERE id = $1")
+        .bind(id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(error, orchestrator::AGENT_OUTDATED_FOR_DATABASES);
+}

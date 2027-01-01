@@ -457,6 +457,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/databases/{id}/link": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Relie la base a un environnement d'un projet (developpeur, admin,
+         *     proprietaire : droits `Databases` et `Variables` en ecriture ; ops
+         *     `403 link_forbidden`). L'URL de connexion du compte application est
+         *     ecrite dans une variable secrete geree de l'environnement, qui passe « a
+         *     appliquer » ; seuls ses conteneurs rejoignent le reseau de la base au
+         *     prochain deploiement. Meme lien deja pose : rien ne change. Audit
+         *     `database.link` (projet, environnement, nom de variable ; jamais de
+         *     valeur).
+         */
+        put: operations["link_database"];
+        post?: never;
+        /**
+         * Delie la base (memes droits que le lien) : la variable geree est
+         *     supprimee, l'environnement passe « a appliquer » et l'agent detache
+         *     aussitot ses conteneurs du reseau de la base. La base n'est pas
+         *     supprimee. Sans lien : rien ne change. Audit `database.unlink`.
+         */
+        delete: operations["unlink_database"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/databases/{id}/replicas": {
         parameters: {
             query?: never;
@@ -1633,7 +1665,9 @@ export interface paths {
         get?: never;
         /**
          * Remplace les variables de l'environnement par un contenu `.env`
-         *     (developer et plus).
+         *     (developer et plus). Une variable geree par une base reliee reste
+         *     intacte : citee par le contenu, elle porte l'avertissement
+         *     `managed_by_database` dans la reponse.
          */
         put: operations["bulk_project_variables"];
         post?: never;
@@ -3516,6 +3550,12 @@ export interface components {
         /** @description Reponse de `POST /api/projects/{id}/environments`. */
         EnvironmentCreated: {
             environment: components["schemas"]["EnvironmentView"];
+            /**
+             * @description Cles des variables gerees par une base reliee a l'environnement
+             *     source, jamais copiees (triees) : reliez une base a ce nouvel
+             *     environnement pour les obtenir.
+             */
+            not_copied_managed: string[];
             /** @description Cles des secrets non copies, a fournir (triees). Jamais de valeur. */
             secrets_to_provide: string[];
         };
@@ -3892,6 +3932,29 @@ export interface components {
         LastFailure: {
             stage?: components["schemas"]["DeploymentStage"] | null;
         };
+        /**
+         * @description Corps de `PUT /api/databases/{id}/link` (et `link` de la creation) :
+         *     environnement du projet qui recoit l'URL de connexion dans une variable
+         *     secrete geree.
+         */
+        LinkBody: {
+            /**
+             * @description Nom de l'environnement du projet (`production`…), sur le serveur de
+             *     la base.
+             */
+            environment: string;
+            project_id: string;
+            /**
+             * @description Remplacer une variable non geree du meme nom (sinon
+             *     `409 variable_exists`).
+             */
+            replace?: boolean;
+            /**
+             * @description Nom de la variable (`^[A-Z_][A-Z0-9_]{0,127}$`) ; defaut : celle du
+             *     moteur (`DATABASE_URL`, `REDIS_URL` pour Redis).
+             */
+            variable?: string | null;
+        };
         /** @description Message du flux `GET /api/ws/metrics` : une mesure recue de l'agent. */
         LiveMetrics: {
             containers: components["schemas"]["ContainerUsage"][];
@@ -3918,6 +3981,12 @@ export interface components {
             csrf_token: string;
             /** @description `true` : la session attend la double authentification (`/api/auth/mfa/*`). */
             mfa_required: boolean;
+        };
+        /** @description Base de donnees qui gere une variable. */
+        ManagedBy: {
+            /** @description Nom de la base. */
+            database: string;
+            database_id: string;
         };
         /** @description Reponse de `GET /api/me`. */
         Me: {
@@ -4111,6 +4180,7 @@ export interface components {
         NewDatabaseBody: {
             /** @description `postgresql`, `mysql`, `mariadb`, `mongodb` ou `redis`. */
             engine: string;
+            link?: components["schemas"]["LinkBody"] | null;
             /**
              * @description `^[a-z][a-z0-9-]{1,30}$`, sans `-` final ni `--`, hors noms reserves
              *     (prefixes `ciphera` et `pg-`, `postgres`, `public`, `none`,
@@ -4656,6 +4726,7 @@ export interface components {
             inherited: boolean;
             /** @description `^[A-Z_][A-Z0-9_]{0,127}$`. */
             key: string;
+            managed_by?: components["schemas"]["ManagedBy"] | null;
             /**
              * @description Modifiee apres le dernier deploiement reussi de l'environnement (ou
              *     aucun deploiement reussi) : pas encore injectee.
@@ -4671,7 +4742,8 @@ export interface components {
             /**
              * @description Reponse d'une ecriture seulement : `too_short_to_redact` pour un
              *     secret de moins de 4 caracteres (accepte, mais jamais masque dans
-             *     les journaux).
+             *     les journaux) ; `managed_by_database` pour une variable geree
+             *     laissee intacte par un import `.env`.
              */
             warnings?: string[];
         };
@@ -6731,21 +6803,28 @@ export interface operations {
                     "application/json": components["schemas"]["DatabaseView"];
                 };
             };
-            /** @description Role insuffisant, ou jeton CSRF absent ou invalide */
+            /** @description Role insuffisant, `link_forbidden` (`link` sans le droit d'ecrire les variables), ou jeton CSRF absent ou invalide */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
             };
-            /** @description `name_taken`, `server_draining`, `server_revoked`, `agent_outdated` (agent jamais connecte ou protocole inferieur a 8) */
+            /** @description `not_found` (projet de `link`), `environment_not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `name_taken`, `server_draining`, `server_revoked`, `agent_outdated` (agent jamais connecte ou protocole inferieur a 8) ; avec `link`, ceux de `PUT /api/databases/{id}/link` */
             409: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
             };
-            /** @description `invalid_name`, `unknown_engine`, `unknown_version`, `invalid_storage`, `unknown_server`, `validation_failed` (corps invalide) */
+            /** @description `invalid_name`, `unknown_engine`, `unknown_version`, `invalid_storage`, `unknown_server`, `invalid_variable`, `validation_failed` (corps invalide) */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -7025,6 +7104,109 @@ export interface operations {
             };
             /** @description Trop de tentatives de mot de passe */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    link_database: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Jeton CSRF de la session (obligatoire) */
+                "X-CSRF-Token"?: string | null;
+            };
+            path: {
+                /** @description Identifiant de la base */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LinkBody"];
+            };
+        };
+        responses: {
+            /** @description Base reliee */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatabaseView"];
+                };
+            };
+            /** @description Role insuffisant, `link_forbidden`, ou jeton CSRF absent ou invalide */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `database_not_found`, `not_found` (projet), `environment_not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `database_other_server`, `move_in_progress`, `op_pending`, `already_linked` (deja reliee ailleurs : deliez d'abord), `variable_exists` (sans `replace`), `variable_managed_by_database`, `too_many_databases` (8 bases au plus par environnement) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `invalid_variable`, `variables_too_large`, `validation_failed` (corps invalide) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    unlink_database: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Jeton CSRF de la session (obligatoire) */
+                "X-CSRF-Token"?: string | null;
+            };
+            path: {
+                /** @description Identifiant de la base */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Base deliee */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Role insuffisant, `link_forbidden`, ou jeton CSRF absent ou invalide */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `database_not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `op_pending` (une operation attend l'agent) */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -7447,7 +7629,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description `not_rollbackable` : deploiement non reussi ou image supprimee ; `rollback_other_server` : image restee sur un autre serveur que celui de l'environnement ; `server_offline` : serveur de l'environnement hors ligne ; `server_revoked` : serveur de l'environnement revoque ; `no_server` : aucun serveur attribue a l'environnement */
+            /** @description `not_rollbackable` : deploiement non reussi ou image supprimee ; `rollback_other_server` : image restee sur un autre serveur que celui de l'environnement ; `server_offline` : serveur de l'environnement hors ligne ; `server_revoked` : serveur de l'environnement revoque ; `no_server` : aucun serveur attribue a l'environnement ; `agent_outdated` : environnement relie a une base et agent en protocole inferieur a 8 */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -9868,7 +10050,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description `server_offline` : serveur de l'environnement hors ligne ; `server_revoked` : serveur de l'environnement revoque ; `no_server` : aucun serveur attribue a l'environnement */
+            /** @description `server_offline` : serveur de l'environnement hors ligne ; `server_revoked` : serveur de l'environnement revoque ; `no_server` : aucun serveur attribue a l'environnement ; `agent_outdated` : environnement relie a une base et agent en protocole inferieur a 8 */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -10579,7 +10761,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description `deployment_in_progress` : un deploiement est deja en file ou en cours ; `server_offline` : serveur de l'environnement hors ligne ; `server_revoked` : serveur de l'environnement revoque ; `no_server` : aucun serveur attribue a l'environnement */
+            /** @description `deployment_in_progress` : un deploiement est deja en file ou en cours ; `server_offline` : serveur de l'environnement hors ligne ; `server_revoked` : serveur de l'environnement revoque ; `no_server` : aucun serveur attribue a l'environnement ; `agent_outdated` : environnement relie a une base et agent en protocole inferieur a 8 */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -10935,6 +11117,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description `variable_managed_by_database` : variable (ou variable renommee) geree par une base reliee */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Cle ou valeur invalide */
             422: {
                 headers: {
@@ -11121,6 +11310,13 @@ export interface operations {
             };
             /** @description Projet, environnement ou variable introuvable */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `variable_managed_by_database` : deliez la base pour retirer sa variable */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

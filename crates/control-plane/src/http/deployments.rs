@@ -91,6 +91,11 @@ pub(super) fn request_error(context: &str, e: RequestError) -> ApiError {
             "rollback_other_server",
             "Cette version est restée sur l'ancien serveur de l'environnement : retour arrière impossible.",
         ),
+        RequestError::AgentOutdated => ApiError::new(
+            409,
+            "agent_outdated",
+            "L'agent de ce serveur est trop ancien pour les bases de données reliées à cet environnement : mettez-le à jour.",
+        ),
         RequestError::Db(e) => internal(context, e),
     }
 }

@@ -92,6 +92,10 @@ pub struct EnvironmentCreated {
     pub environment: EnvironmentView,
     /// Cles des secrets non copies, a fournir (triees). Jamais de valeur.
     pub secrets_to_provide: Vec<String>,
+    /// Cles des variables gerees par une base reliee a l'environnement
+    /// source, jamais copiees (triees) : reliez une base a ce nouvel
+    /// environnement pour les obtenir.
+    pub not_copied_managed: Vec<String>,
 }
 
 /// Corps de `PATCH /api/projects/{id}/environments/{env}`.

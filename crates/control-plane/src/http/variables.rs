@@ -89,6 +89,9 @@ fn var_error(e: VarError) -> ApiError {
         VarError::Invalid(m) => unprocessable(m),
         VarError::Overlap => ApiError::new(422, "variable_scope_overlap", vars::OVERLAP_MESSAGE),
         VarError::NotFound => variable_not_found(),
+        VarError::Managed => {
+            ApiError::new(409, "variable_managed_by_database", vars::MANAGED_MESSAGE)
+        }
         VarError::Seal => internal("variables", "chiffrement impossible"),
         VarError::Db(e) => internal("variables", e),
     }
@@ -367,6 +370,7 @@ async fn bulk_project(
         changed,
         removed,
         short_secrets,
+        kept_managed,
     } = vars::replace_all(
         &mut tx,
         &state.secrets,
@@ -395,11 +399,24 @@ async fn bulk_project(
             auth.user.id,
             "variable.bulk",
             "project_variable",
-            json!({ "project_id": project, "environment": env, "changed": changed, "removed": removed }),
+            json!({ "project_id": project, "environment": env, "changed": changed,
+                    "removed": removed, "kept_managed": kept_managed }),
         )
         .await?;
     }
-    let res = project_list_warned(&mut tx, project, environment, &env, &short_secrets).await?;
+    let mut list = vars::list_project(&mut tx, project, environment, &env)
+        .await
+        .map_err(db("liste des variables"))?;
+    for v in &mut list {
+        if !v.inherited && short_secrets.contains(&v.key) {
+            v.warnings.push(TOO_SHORT_TO_REDACT.to_string());
+        }
+        // Variable geree citee par le contenu : laissee intacte.
+        if kept_managed.contains(&v.key) {
+            v.warnings.push(vars::MANAGED_KEPT.to_string());
+        }
+    }
+    let res = no_store(Json(list).into_response());
     tx.commit().await.map_err(db("transaction des variables"))?;
     if touched {
         state.logs.invalidate(project);
@@ -427,12 +444,9 @@ async fn delete_project(
     vars::lock_environment(&mut tx, environment)
         .await
         .map_err(db("verrou de l'environnement"))?;
-    if !vars::delete(&mut tx, environment, &key)
+    vars::delete_checked(&mut tx, environment, &key)
         .await
-        .map_err(db("suppression de la variable"))?
-    {
-        return Err(variable_not_found());
-    }
+        .map_err(var_error)?;
     // Suppression : le conteneur garde la variable jusqu'au prochain
     // deploiement.
     vars::touch(&mut tx, environment, state.clock.unix_secs())

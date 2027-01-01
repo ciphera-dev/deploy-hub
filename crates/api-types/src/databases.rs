@@ -127,6 +127,31 @@ pub struct NewDatabaseBody {
     pub server_id: String,
     /// 10, 20, 50, 100 ou 200.
     pub storage_gb: u32,
+    /// Relier la base a un environnement dans la meme transaction (droit
+    /// `Variables` ecriture en plus, sinon `403 link_forbidden` et rien
+    /// n'est cree).
+    #[serde(default)]
+    pub link: Option<LinkBody>,
+}
+
+/// Corps de `PUT /api/databases/{id}/link` (et `link` de la creation) :
+/// environnement du projet qui recoit l'URL de connexion dans une variable
+/// secrete geree.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LinkBody {
+    pub project_id: String,
+    /// Nom de l'environnement du projet (`production`…), sur le serveur de
+    /// la base.
+    pub environment: String,
+    /// Nom de la variable (`^[A-Z_][A-Z0-9_]{0,127}$`) ; defaut : celle du
+    /// moteur (`DATABASE_URL`, `REDIS_URL` pour Redis).
+    #[serde(default)]
+    pub variable: Option<String>,
+    /// Remplacer une variable non geree du meme nom (sinon
+    /// `409 variable_exists`).
+    #[serde(default)]
+    pub replace: bool,
 }
 
 /// Corps de `PATCH /api/databases/{id}`.
@@ -314,13 +339,64 @@ pub fn get_database() {}
     ),
     responses(
         (status = 202, description = "Base en creation", body = DatabaseView),
-        (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
-        (status = 409, description = "`name_taken`, `server_draining`, `server_revoked`, `agent_outdated` (agent jamais connecte ou protocole inferieur a 8)"),
-        (status = 422, description = "`invalid_name`, `unknown_engine`, `unknown_version`, `invalid_storage`, `unknown_server`, `validation_failed` (corps invalide)"),
+        (status = 403, description = "Role insuffisant, `link_forbidden` (`link` sans le droit d'ecrire les variables), ou jeton CSRF absent ou invalide"),
+        (status = 404, description = "`not_found` (projet de `link`), `environment_not_found`"),
+        (status = 409, description = "`name_taken`, `server_draining`, `server_revoked`, `agent_outdated` (agent jamais connecte ou protocole inferieur a 8) ; avec `link`, ceux de `PUT /api/databases/{id}/link`"),
+        (status = 422, description = "`invalid_name`, `unknown_engine`, `unknown_version`, `invalid_storage`, `unknown_server`, `invalid_variable`, `validation_failed` (corps invalide)"),
     )
 )]
 #[allow(dead_code)]
 pub fn create_database() {}
+
+/// Relie la base a un environnement d'un projet (developpeur, admin,
+/// proprietaire : droits `Databases` et `Variables` en ecriture ; ops
+/// `403 link_forbidden`). L'URL de connexion du compte application est
+/// ecrite dans une variable secrete geree de l'environnement, qui passe « a
+/// appliquer » ; seuls ses conteneurs rejoignent le reseau de la base au
+/// prochain deploiement. Meme lien deja pose : rien ne change. Audit
+/// `database.link` (projet, environnement, nom de variable ; jamais de
+/// valeur).
+#[utoipa::path(
+    put,
+    path = "/api/databases/{id}/link",
+    tag = "databases",
+    request_body = LinkBody,
+    params(
+        ("id" = String, Path, description = "Identifiant de la base"),
+        ("X-CSRF-Token" = Option<String>, Header, description = "Jeton CSRF de la session (obligatoire)"),
+    ),
+    responses(
+        (status = 200, description = "Base reliee", body = DatabaseView),
+        (status = 403, description = "Role insuffisant, `link_forbidden`, ou jeton CSRF absent ou invalide"),
+        (status = 404, description = "`database_not_found`, `not_found` (projet), `environment_not_found`"),
+        (status = 409, description = "`database_other_server`, `move_in_progress`, `op_pending`, `already_linked` (deja reliee ailleurs : deliez d'abord), `variable_exists` (sans `replace`), `variable_managed_by_database`, `too_many_databases` (8 bases au plus par environnement)"),
+        (status = 422, description = "`invalid_variable`, `variables_too_large`, `validation_failed` (corps invalide)"),
+    )
+)]
+#[allow(dead_code)]
+pub fn link_database() {}
+
+/// Delie la base (memes droits que le lien) : la variable geree est
+/// supprimee, l'environnement passe « a appliquer » et l'agent detache
+/// aussitot ses conteneurs du reseau de la base. La base n'est pas
+/// supprimee. Sans lien : rien ne change. Audit `database.unlink`.
+#[utoipa::path(
+    delete,
+    path = "/api/databases/{id}/link",
+    tag = "databases",
+    params(
+        ("id" = String, Path, description = "Identifiant de la base"),
+        ("X-CSRF-Token" = Option<String>, Header, description = "Jeton CSRF de la session (obligatoire)"),
+    ),
+    responses(
+        (status = 204, description = "Base deliee"),
+        (status = 403, description = "Role insuffisant, `link_forbidden`, ou jeton CSRF absent ou invalide"),
+        (status = 404, description = "`database_not_found`"),
+        (status = 409, description = "`op_pending` (une operation attend l'agent)"),
+    )
+)]
+#[allow(dead_code)]
+pub fn unlink_database() {}
 
 /// Augmente le stockage indicatif (developpeur et plus). Audit
 /// `database.update` (ancienne et nouvelle taille).

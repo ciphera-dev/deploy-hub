@@ -44,11 +44,25 @@ pub struct ProjectVariable {
     pub updated_at: String,
     /// Nom de l'auteur de la derniere modification.
     pub updated_by: Option<String>,
+    /// Variable geree par une base de donnees reliee (URL de connexion,
+    /// toujours secrete) : ni modifiable ni supprimable tant que le lien
+    /// existe (`409 variable_managed_by_database`). Absente sinon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_by: Option<ManagedBy>,
     /// Reponse d'une ecriture seulement : `too_short_to_redact` pour un
     /// secret de moins de 4 caracteres (accepte, mais jamais masque dans
-    /// les journaux).
+    /// les journaux) ; `managed_by_database` pour une variable geree
+    /// laissee intacte par un import `.env`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+}
+
+/// Base de donnees qui gere une variable.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
+pub struct ManagedBy {
+    pub database_id: String,
+    /// Nom de la base.
+    pub database: String,
 }
 
 /// Corps de `PUT /api/projects/{id}/variables` : cree ou remplace une
@@ -259,6 +273,7 @@ pub fn project_global_variables_reach() {}
         (status = 200, description = "Variables de l'environnement apres l'ecriture", body = Vec<ProjectVariable>),
         (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
         (status = 404, description = "Projet, environnement ou variable renommee introuvable"),
+        (status = 409, description = "`variable_managed_by_database` : variable (ou variable renommee) geree par une base reliee"),
         (status = 422, description = "Cle ou valeur invalide"),
     )
 )]
@@ -266,7 +281,9 @@ pub fn project_global_variables_reach() {}
 pub fn put_project_variable() {}
 
 /// Remplace les variables de l'environnement par un contenu `.env`
-/// (developer et plus).
+/// (developer et plus). Une variable geree par une base reliee reste
+/// intacte : citee par le contenu, elle porte l'avertissement
+/// `managed_by_database` dans la reponse.
 #[utoipa::path(
     put,
     path = "/api/projects/{id}/variables/bulk",
@@ -302,6 +319,7 @@ pub fn bulk_project_variables() {}
         (status = 204, description = "Supprimee"),
         (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
         (status = 404, description = "Projet, environnement ou variable introuvable"),
+        (status = 409, description = "`variable_managed_by_database` : deliez la base pour retirer sa variable"),
     )
 )]
 #[allow(dead_code)]

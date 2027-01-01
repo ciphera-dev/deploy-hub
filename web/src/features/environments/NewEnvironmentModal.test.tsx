@@ -19,6 +19,7 @@ let reachAsked: string[] = [];
 const CREATED = {
   environment: { ...WEB_ENVIRONMENTS[1]!, id: "00000000-0000-4000-8000-0000000000e9", name: "preview", branch: "feature/x", status: "none", domains: 1, last_deployment_at: null },
   secrets_to_provide: ["DATABASE_URL", "STRIPE_KEY"],
+  not_copied_managed: [],
 };
 
 const server = setupServer(

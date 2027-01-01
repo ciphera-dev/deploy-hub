@@ -961,13 +961,16 @@
             }
           },
           "403": {
-            "description": "Role insuffisant, ou jeton CSRF absent ou invalide"
+            "description": "Role insuffisant, `link_forbidden` (`link` sans le droit d'ecrire les variables), ou jeton CSRF absent ou invalide"
+          },
+          "404": {
+            "description": "`not_found` (projet de `link`), `environment_not_found`"
           },
           "409": {
-            "description": "`name_taken`, `server_draining`, `server_revoked`, `agent_outdated` (agent jamais connecte ou protocole inferieur a 8)"
+            "description": "`name_taken`, `server_draining`, `server_revoked`, `agent_outdated` (agent jamais connecte ou protocole inferieur a 8) ; avec `link`, ceux de `PUT /api/databases/{id}/link`"
           },
           "422": {
-            "description": "`invalid_name`, `unknown_engine`, `unknown_version`, `invalid_storage`, `unknown_server`, `validation_failed` (corps invalide)"
+            "description": "`invalid_name`, `unknown_engine`, `unknown_version`, `invalid_storage`, `unknown_server`, `invalid_variable`, `validation_failed` (corps invalide)"
           }
         },
         "security": [
@@ -1266,6 +1269,128 @@
           },
           "429": {
             "description": "Trop de tentatives de mot de passe"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/api/databases/{id}/link": {
+      "put": {
+        "tags": [
+          "databases"
+        ],
+        "summary": "Relie la base a un environnement d'un projet (developpeur, admin,\nproprietaire : droits `Databases` et `Variables` en ecriture ; ops\n`403 link_forbidden`). L'URL de connexion du compte application est\necrite dans une variable secrete geree de l'environnement, qui passe « a\nappliquer » ; seuls ses conteneurs rejoignent le reseau de la base au\nprochain deploiement. Meme lien deja pose : rien ne change. Audit\n`database.link` (projet, environnement, nom de variable ; jamais de\nvaleur).",
+        "operationId": "link_database",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant de la base",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Jeton CSRF de la session (obligatoire)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Base reliee",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role insuffisant, `link_forbidden`, ou jeton CSRF absent ou invalide"
+          },
+          "404": {
+            "description": "`database_not_found`, `not_found` (projet), `environment_not_found`"
+          },
+          "409": {
+            "description": "`database_other_server`, `move_in_progress`, `op_pending`, `already_linked` (deja reliee ailleurs : deliez d'abord), `variable_exists` (sans `replace`), `variable_managed_by_database`, `too_many_databases` (8 bases au plus par environnement)"
+          },
+          "422": {
+            "description": "`invalid_variable`, `variables_too_large`, `validation_failed` (corps invalide)"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "databases"
+        ],
+        "summary": "Delie la base (memes droits que le lien) : la variable geree est\nsupprimee, l'environnement passe « a appliquer » et l'agent detache\naussitot ses conteneurs du reseau de la base. La base n'est pas\nsupprimee. Sans lien : rien ne change. Audit `database.unlink`.",
+        "operationId": "unlink_database",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant de la base",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Jeton CSRF de la session (obligatoire)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Base deliee"
+          },
+          "403": {
+            "description": "Role insuffisant, `link_forbidden`, ou jeton CSRF absent ou invalide"
+          },
+          "404": {
+            "description": "`database_not_found`"
+          },
+          "409": {
+            "description": "`op_pending` (une operation attend l'agent)"
           }
         },
         "security": [
@@ -1799,7 +1924,7 @@
             "description": "Deploiement introuvable"
           },
           "409": {
-            "description": "`not_rollbackable` : deploiement non reussi ou image supprimee ; `rollback_other_server` : image restee sur un autre serveur que celui de l'environnement ; `server_offline` : serveur de l'environnement hors ligne ; `server_revoked` : serveur de l'environnement revoque ; `no_server` : aucun serveur attribue a l'environnement"
+            "description": "`not_rollbackable` : deploiement non reussi ou image supprimee ; `rollback_other_server` : image restee sur un autre serveur que celui de l'environnement ; `server_offline` : serveur de l'environnement hors ligne ; `server_revoked` : serveur de l'environnement revoque ; `no_server` : aucun serveur attribue a l'environnement ; `agent_outdated` : environnement relie a une base et agent en protocole inferieur a 8"
           },
           "429": {
             "description": "`too_many_queued` : 10 deploiements deja en file sur l'environnement"
@@ -4581,7 +4706,7 @@
             "description": "Projet ou environnement introuvable"
           },
           "409": {
-            "description": "`server_offline` : serveur de l'environnement hors ligne ; `server_revoked` : serveur de l'environnement revoque ; `no_server` : aucun serveur attribue a l'environnement"
+            "description": "`server_offline` : serveur de l'environnement hors ligne ; `server_revoked` : serveur de l'environnement revoque ; `no_server` : aucun serveur attribue a l'environnement ; `agent_outdated` : environnement relie a une base et agent en protocole inferieur a 8"
           },
           "422": {
             "description": "Corps invalide"
@@ -5402,7 +5527,7 @@
             "description": "`not_found` : projet introuvable ; `environment_not_found` : environnement inconnu dans ce projet"
           },
           "409": {
-            "description": "`deployment_in_progress` : un deploiement est deja en file ou en cours ; `server_offline` : serveur de l'environnement hors ligne ; `server_revoked` : serveur de l'environnement revoque ; `no_server` : aucun serveur attribue a l'environnement"
+            "description": "`deployment_in_progress` : un deploiement est deja en file ou en cours ; `server_offline` : serveur de l'environnement hors ligne ; `server_revoked` : serveur de l'environnement revoque ; `no_server` : aucun serveur attribue a l'environnement ; `agent_outdated` : environnement relie a une base et agent en protocole inferieur a 8"
           }
         },
         "security": [
@@ -5881,6 +6006,9 @@
           "404": {
             "description": "Projet, environnement ou variable renommee introuvable"
           },
+          "409": {
+            "description": "`variable_managed_by_database` : variable (ou variable renommee) geree par une base reliee"
+          },
           "422": {
             "description": "Cle ou valeur invalide"
           }
@@ -5898,7 +6026,7 @@
         "tags": [
           "variables"
         ],
-        "summary": "Remplace les variables de l'environnement par un contenu `.env`\n(developer et plus).",
+        "summary": "Remplace les variables de l'environnement par un contenu `.env`\n(developer et plus). Une variable geree par une base reliee reste\nintacte : citee par le contenu, elle porte l'avertissement\n`managed_by_database` dans la reponse.",
         "operationId": "bulk_project_variables",
         "parameters": [
           {
@@ -6138,6 +6266,9 @@
           },
           "404": {
             "description": "Projet, environnement ou variable introuvable"
+          },
+          "409": {
+            "description": "`variable_managed_by_database` : deliez la base pour retirer sa variable"
           }
         },
         "security": [
@@ -11307,11 +11438,19 @@
         "description": "Reponse de `POST /api/projects/{id}/environments`.",
         "required": [
           "environment",
-          "secrets_to_provide"
+          "secrets_to_provide",
+          "not_copied_managed"
         ],
         "properties": {
           "environment": {
             "$ref": "#/components/schemas/EnvironmentView"
+          },
+          "not_copied_managed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Cles des variables gerees par une base reliee a l'environnement\nsource, jamais copiees (triees) : reliez une base a ce nouvel\nenvironnement pour les obtenir."
           },
           "secrets_to_provide": {
             "type": "array",
@@ -12128,6 +12267,35 @@
           }
         }
       },
+      "LinkBody": {
+        "type": "object",
+        "description": "Corps de `PUT /api/databases/{id}/link` (et `link` de la creation) :\nenvironnement du projet qui recoit l'URL de connexion dans une variable\nsecrete geree.",
+        "required": [
+          "project_id",
+          "environment"
+        ],
+        "properties": {
+          "environment": {
+            "type": "string",
+            "description": "Nom de l'environnement du projet (`production`…), sur le serveur de\nla base."
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "replace": {
+            "type": "boolean",
+            "description": "Remplacer une variable non geree du meme nom (sinon\n`409 variable_exists`)."
+          },
+          "variable": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Nom de la variable (`^[A-Z_][A-Z0-9_]{0,127}$`) ; defaut : celle du\nmoteur (`DATABASE_URL`, `REDIS_URL` pour Redis)."
+          }
+        },
+        "additionalProperties": false
+      },
       "LiveMetrics": {
         "type": "object",
         "description": "Message du flux `GET /api/ws/metrics` : une mesure recue de l'agent.",
@@ -12189,6 +12357,23 @@
           "mfa_required": {
             "type": "boolean",
             "description": "`true` : la session attend la double authentification (`/api/auth/mfa/*`)."
+          }
+        }
+      },
+      "ManagedBy": {
+        "type": "object",
+        "description": "Base de donnees qui gere une variable.",
+        "required": [
+          "database_id",
+          "database"
+        ],
+        "properties": {
+          "database": {
+            "type": "string",
+            "description": "Nom de la base."
+          },
+          "database_id": {
+            "type": "string"
           }
         }
       },
@@ -12598,6 +12783,17 @@
           "engine": {
             "type": "string",
             "description": "`postgresql`, `mysql`, `mariadb`, `mongodb` ou `redis`."
+          },
+          "link": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LinkBody",
+                "description": "Relier la base a un environnement dans la meme transaction (droit\n`Variables` ecriture en plus, sinon `403 link_forbidden` et rien\nn'est cree)."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "name": {
             "type": "string",
@@ -13797,6 +13993,17 @@
             "type": "string",
             "description": "`^[A-Z_][A-Z0-9_]{0,127}$`."
           },
+          "managed_by": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ManagedBy",
+                "description": "Variable geree par une base de donnees reliee (URL de connexion,\ntoujours secrete) : ni modifiable ni supprimable tant que le lien\nexiste (`409 variable_managed_by_database`). Absente sinon."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "pending_apply": {
             "type": "boolean",
             "description": "Modifiee apres le dernier deploiement reussi de l'environnement (ou\naucun deploiement reussi) : pas encore injectee."
@@ -13827,7 +14034,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Reponse d'une ecriture seulement : `too_short_to_redact` pour un\nsecret de moins de 4 caracteres (accepte, mais jamais masque dans\nles journaux)."
+            "description": "Reponse d'une ecriture seulement : `too_short_to_redact` pour un\nsecret de moins de 4 caracteres (accepte, mais jamais masque dans\nles journaux) ; `managed_by_database` pour une variable geree\nlaissee intacte par un import `.env`."
           }
         }
       },

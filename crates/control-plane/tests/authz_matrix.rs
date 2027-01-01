@@ -49,9 +49,12 @@ enum Guard {
     Role(Resource, Level),
     /// `Require<Settings, Admin>` puis `owner_only` : proprietaire seulement.
     Owner,
+    /// Lien d'une base (D1) : `Require<Databases, Write>` puis `Variables`,
+    /// `Write` (sinon `403 link_forbidden`).
+    Link,
 }
 
-use Guard::{Owner, Public, Role as R, Session};
+use Guard::{Link, Owner, Public, Role as R, Session};
 use Level::{Admin as A, Read as Rd, Write as W};
 use Resource::*;
 
@@ -293,6 +296,10 @@ const MATRIX: &[(&str, &str, Guard)] = &[
     ("POST", "/api/databases/{id}/credentials", R(Databases, W)),
     ("POST", "/api/databases/{id}/rotate", R(Databases, W)),
     ("PUT", "/api/databases/{id}/replicas", R(Databases, W)),
+    // Lien a un environnement : `Variables` ecriture en plus, verifie par
+    // la route (`403 link_forbidden`, tests croises de databases_api).
+    ("PUT", "/api/databases/{id}/link", Link),
+    ("DELETE", "/api/databases/{id}/link", Link),
     // Domaines.
     ("GET", "/api/domains", R(Domains, Rd)),
     ("POST", "/api/domains", R(Domains, W)),
@@ -443,6 +450,7 @@ fn expected_allowed(guard: Guard, role: Role) -> bool {
         Public(_) | Session => true,
         R(resource, level) => authz::allowed(role, resource, level),
         Owner => authz::allowed(role, Settings, A) && role == Role::Owner,
+        Link => authz::allowed(role, Databases, W) && authz::allowed(role, Variables, W),
     }
 }
 
@@ -575,7 +583,9 @@ async fn every_endpoint_enforces_its_guard() {
             let ok = if allowed {
                 r.status != 401 && r.status != 403 && r.status < 500
             } else {
-                r.status == 403 && r.code() == "forbidden"
+                r.status == 403
+                    && (r.code() == "forbidden"
+                        || (matches!(guard, Link) && r.code() == "link_forbidden"))
             };
             if !ok {
                 failures.push(format!(

@@ -17,9 +17,6 @@
 //! Aucun mot de passe n'est journalise : les journaux ne portent que des
 //! identifiants et des textes fixes (jamais le texte de sqlx ni un ordre).
 
-use std::future::Future;
-use std::pin::Pin;
-
 use proto::{
     ControlToAgent, DatabaseLink, DatabaseOpKind, DatabaseSpec, DatabaseState, DatabaseStatus,
     EnvValue, ImageRef, MAX_DATABASE_MESSAGE,
@@ -31,7 +28,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::{Database, DbError, Link, MIN_AGENT_PROTO, OpKind, Secrets, store};
+use super::{Database, DbError, Link, MIN_AGENT_PROTO, OpKind, Secrets, link, store};
 use crate::agents::registry::SendError;
 use crate::domain::deployments::{self, orchestrator};
 use crate::domain::variables;
@@ -51,33 +48,6 @@ const OP_FAILED: &str = "L'agent n'a pas pu appliquer l'opération.";
 /// Issue d'une rotation dont le nouveau mot de passe est illisible (accusee,
 /// ou a renvoyer).
 const OP_UNREADABLE: &str = "Nouveau mot de passe illisible : rotation abandonnée.";
-
-/// Futur d'un point d'appel ([`RewriteHook`]).
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
-/// Reecriture de la variable geree de l'environnement lie apres une
-/// rotation adoptee : `(connexion, coffre, base, auteur de la rotation)`,
-/// dans la transaction de l'accuse. Sans lien, ne fait rien. Point d'appel
-/// pose ici, branche a la tache 12 (`link::rewrite_variable`). L'auteur est
-/// `None` si son compte a ete supprime depuis la demande.
-pub type RewriteHook = for<'a> fn(
-    &'a mut PgConnection,
-    &'a SecretBox,
-    Uuid,
-    Option<Uuid>,
-) -> BoxFuture<'a, Result<(), DbError>>;
-
-fn no_rewrite<'a>(
-    _: &'a mut PgConnection,
-    _: &'a SecretBox,
-    _: Uuid,
-    _: Option<Uuid>,
-) -> BoxFuture<'a, Result<(), DbError>> {
-    Box::pin(async { Ok(()) })
-}
-
-/// Point de reecriture appele par [`on_op_result`].
-pub const REWRITE_VARIABLE: RewriteHook = no_rewrite;
 
 // --- Etat voulu -------------------------------------------------------------
 
@@ -580,7 +550,7 @@ async fn queue_redeploy(
 /// Issue `DatabaseOpResult` de l'agent `server`, dans une seule
 /// transaction :
 /// - rotation `ok` : le mot de passe de l'operation devient celui de la
-///   base, la variable geree est reecrite ([`REWRITE_VARIABLE`]) et
+///   base, la variable geree est reecrite ([`link::rewrite_variable`]) et
 ///   l'environnement lie redeploye ;
 /// - `!ok` : l'ancien mot de passe reste, l'operation est close en echec
 ///   (message de l'agent, d'une liste fixe ; sinon un texte fixe).
@@ -614,6 +584,9 @@ pub async fn on_op_result(
     let rotate = OpKind::parse(&kind) == Some(OpKind::Rotate);
     let mut done = ok;
     let mut outcome_message = message.as_deref().map_or(OP_FAILED, bounded).to_string();
+    // Projet lie dont la variable geree a ete reecrite : masquage de ses
+    // journaux a relire apres le commit (nouvelle valeur secrete).
+    let mut rewritten = None;
     if ok && rotate {
         let adopted = match sealed.as_deref() {
             Some(sealed) => adopt(&mut tx, &state.secrets, op, id, sealed).await,
@@ -621,11 +594,26 @@ pub async fn on_op_result(
         };
         match adopted {
             Ok(()) => {
-                if let Err(e) = REWRITE_VARIABLE(&mut tx, &state.secrets, id, requested_by).await {
-                    // Rien n'est adopte : l'operation reste en attente,
-                    // renvoyee et rejouee par l'agent, puis accusee de nouveau.
-                    tracing::error!(database = %id, op = %op, "variable geree non reecrite ({e}) : rotation laissee en attente");
-                    return Ok(());
+                // Base (deja verrouillee), puis environnement : meme ordre
+                // que le lien et la suppression.
+                match link::rewrite_variable(
+                    &mut tx,
+                    &state.secrets,
+                    id,
+                    requested_by,
+                    orchestrator::now(state),
+                )
+                .await
+                {
+                    Ok(project) => rewritten = project,
+                    Err(DbError::Db(e)) => return Err(e),
+                    Err(e) => {
+                        // Rien n'est adopte : l'operation reste en attente,
+                        // renvoyee et rejouee par l'agent, puis accusee de
+                        // nouveau.
+                        tracing::error!(database = %id, op = %op, "variable geree non reecrite ({e}) : rotation laissee en attente");
+                        return Ok(());
+                    }
                 }
                 let link = store::get(&mut tx, id).await?.and_then(|d| d.link);
                 match (link, requested_by) {
@@ -663,6 +651,9 @@ pub async fn on_op_result(
         .await?;
     }
     tx.commit().await?;
+    if let Some(project) = rewritten {
+        state.logs.invalidate(project);
+    }
     // Le nouveau mot de passe est celui de la base : l'etat voulu repart, un
     // `EnsureDatabase` rejoue avec l'ancien ne peut plus le defaire (revue
     // Q09, I2). Au mieux : il repart aussi au prochain `State`.

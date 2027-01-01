@@ -570,6 +570,7 @@ async fn create(
         Json(EnvironmentCreated {
             environment,
             secrets_to_provide: created.secrets_to_provide,
+            not_copied_managed: created.not_copied_managed,
         }),
     )
         .into_response())

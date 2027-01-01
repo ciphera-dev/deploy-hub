@@ -339,7 +339,7 @@ pub fn restart_project() {}
         (status = 201, description = "Deploiement mis en file (`queued`)", body = Deployment),
         (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
         (status = 404, description = "`not_found` : projet introuvable ; `environment_not_found` : environnement inconnu dans ce projet"),
-        (status = 409, description = "`deployment_in_progress` : un deploiement est deja en file ou en cours ; `server_offline` : serveur de l'environnement hors ligne ; `server_revoked` : serveur de l'environnement revoque ; `no_server` : aucun serveur attribue a l'environnement"),
+        (status = 409, description = "`deployment_in_progress` : un deploiement est deja en file ou en cours ; `server_offline` : serveur de l'environnement hors ligne ; `server_revoked` : serveur de l'environnement revoque ; `no_server` : aucun serveur attribue a l'environnement ; `agent_outdated` : environnement relie a une base et agent en protocole inferieur a 8"),
     )
 )]
 #[allow(dead_code)]

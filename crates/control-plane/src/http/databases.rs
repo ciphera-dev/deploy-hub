@@ -27,8 +27,8 @@ use std::collections::HashMap;
 
 use api_types::databases::{
     DatabaseCredentials, DatabaseLinkView, DatabaseServer, DatabaseView, DeleteDatabaseBody,
-    EngineView, NewDatabaseBody, ReplicaCredentials, ReplicaView, ReplicasBody, RevealBody,
-    RotationStarted, UpdateDatabaseBody,
+    EngineView, LinkBody, NewDatabaseBody, ReplicaCredentials, ReplicaView, ReplicasBody,
+    RevealBody, RotationStarted, UpdateDatabaseBody,
 };
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, State};
@@ -50,8 +50,9 @@ use super::client_ip::ClientIp;
 use super::environments::server_refusal;
 use crate::auth::internal;
 use crate::auth::step_up::{self, StepUp};
-use crate::authz::{Require, lvl, res};
-use crate::domain::databases::{Database, DbError, NewDatabase, ops, store};
+use crate::authz::{Level, Require, Resource, Role, allowed, lvl, res};
+use crate::domain::databases::{Database, DbError, NewDatabase, link, ops, store};
+use crate::domain::variables as vars;
 use crate::state::AppState;
 
 const MAX_BODY: usize = 4 * 1024;
@@ -69,6 +70,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/databases/{id}/credentials", post(reveal))
         .route("/api/databases/{id}/rotate", post(rotate))
         .route("/api/databases/{id}/replicas", put(replicas))
+        .route("/api/databases/{id}/link", put(link).delete(unlink))
         .layer(DefaultBodyLimit::max(MAX_BODY))
 }
 
@@ -146,6 +148,27 @@ fn db_error(context: &str, e: DbError) -> ApiError {
         DbError::EnvironmentHasDatabase => conflict(
             "environment_has_database",
             "Cet environnement est relié à une base de données.",
+        ),
+        DbError::EnvironmentNotFound => ApiError::new(
+            404,
+            "environment_not_found",
+            "Environnement introuvable dans ce projet.",
+        ),
+        DbError::InvalidVariable => unprocessable(
+            "invalid_variable",
+            "Nom de variable invalide : majuscules, chiffres et _ (128 au plus), sans chiffre en tête.",
+        ),
+        DbError::AlreadyLinked => conflict(
+            "already_linked",
+            "Cette base est déjà reliée à un environnement : déliez-la d'abord.",
+        ),
+        DbError::TooManyLinks => conflict(
+            "too_many_databases",
+            "8 bases au plus peuvent être reliées à un même environnement.",
+        ),
+        DbError::VariablesTooLarge => unprocessable(
+            "variables_too_large",
+            "Les variables de ce projet dépasseraient leurs plafonds avec cette base.",
         ),
         e @ (DbError::Seal | DbError::Rng | DbError::Db(_)) => internal(context, e),
     }
@@ -329,6 +352,11 @@ async fn create(
             "Moteur inconnu : postgresql, mysql, mariadb, mongodb ou redis.",
         )
     })?;
+    // Relier ecrit une variable : droit `Variables` ecriture en plus, verifie
+    // avant tout (rien n'est cree sans lui).
+    if input.link.is_some() && !may_link(auth.role) {
+        return Err(link_forbidden());
+    }
     let server = super::environments::parse_server(&input.server_id)?;
     let mut tx = state
         .db
@@ -365,14 +393,186 @@ async fn create(
         }),
     )
     .await?;
+    // Lien dans la meme transaction : un refus annule aussi la creation.
+    let linked = match &input.link {
+        Some(body) => Some(link_in(&state, &mut tx, auth.user.id, id, &input.name, body).await?),
+        None => None,
+    };
     let view = read_view(&state, &mut tx, id).await?;
     tx.commit().await.map_err(sql("transaction des bases"))?;
+    if let Some(linked) = linked {
+        state.logs.invalidate(linked.project_id);
+    }
     // Base creee : l'etat voulu part a l'agent, au mieux (sinon au prochain
     // `State`).
-    if let Err(e) = ops::push(&state, id).await {
+    push_after(&state, id).await;
+    Ok((StatusCode::ACCEPTED, Json(view)).into_response())
+}
+
+/// Apres le commit : l'etat voulu part a l'agent, au mieux (sinon au
+/// prochain `State`).
+async fn push_after(state: &AppState, id: Uuid) {
+    if let Err(e) = ops::push(state, id).await {
         tracing::warn!(database = %id, "etat voulu non envoye ({e}) : renvoye au prochain etat de l'agent");
     }
-    Ok((StatusCode::ACCEPTED, Json(view)).into_response())
+}
+
+fn link_forbidden() -> ApiError {
+    ApiError::new(
+        403,
+        "link_forbidden",
+        "Relier ou délier une base écrit une variable de l'environnement : il faut aussi le droit de modifier les variables.",
+    )
+}
+
+/// Relier ou delier ecrit une variable : `Variables` ecriture en plus de
+/// `Databases` ecriture (D1 ; ops n'a que la lecture des variables).
+fn may_link(role: Role) -> bool {
+    allowed(role, Resource::Variables, Level::Write)
+}
+
+/// Environnement vise par un lien : projet (`404 not_found`), puis
+/// environnement de ce projet (`404 environment_not_found`).
+async fn link_target(conn: &mut PgConnection, body: &LinkBody) -> Result<Uuid, ApiError> {
+    let project_not_found = || ApiError::new(404, "not_found", "Projet introuvable.");
+    let project = Uuid::parse_str(&body.project_id).map_err(|_| project_not_found())?;
+    let exists: Option<bool> = sqlx::query_scalar("SELECT true FROM projects WHERE id = $1")
+        .bind(project)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(sql("lecture du projet"))?;
+    if exists.is_none() {
+        return Err(project_not_found());
+    }
+    vars::environment(conn, project, &body.environment)
+        .await
+        .map_err(sql("lecture de l'environnement"))?
+        .ok_or_else(|| db_error("lien d'une base", DbError::EnvironmentNotFound))
+}
+
+/// Lien de la base `id` (nom `name`) selon `body`, et son audit
+/// `database.link` (projet, environnement, nom de variable, remplacement ;
+/// jamais de valeur), dans la transaction de l'appelant.
+async fn link_in(
+    state: &AppState,
+    conn: &mut PgConnection,
+    actor: Uuid,
+    id: Uuid,
+    name: &str,
+    body: &LinkBody,
+) -> Result<link::Linked, ApiError> {
+    let environment = link_target(conn, body).await?;
+    let linked = link::link(
+        conn,
+        &state.secrets,
+        id,
+        environment,
+        body.variable.as_deref(),
+        body.replace,
+        actor,
+        state.clock.unix_secs(),
+    )
+    .await
+    .map_err(|e| db_error("lien d'une base", e))?;
+    if linked.changed {
+        audit(
+            conn,
+            actor,
+            "database.link",
+            json!({
+                "database_id": id,
+                "name": name,
+                "project_id": linked.project_id,
+                "environment_id": environment,
+                "environment": linked.environment,
+                "variable": linked.variable,
+                "replaced": linked.replaced,
+            }),
+        )
+        .await?;
+    }
+    Ok(linked)
+}
+
+/// `PUT /api/databases/{id}/link`
+async fn link(
+    State(state): State<AppState>,
+    auth: Require<res::Databases, lvl::Write>,
+    Path(id): Path<String>,
+    body: Result<Json<LinkBody>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let id = parse_id(&id)?;
+    if !may_link(auth.role) {
+        return Err(link_forbidden());
+    }
+    let Json(input) = body.map_err(|_| invalid("Requête invalide."))?;
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(sql("transaction des bases"))?;
+    let name = store::get(&mut tx, id)
+        .await
+        .map_err(sql("lecture d'une base"))?
+        .ok_or_else(not_found)?
+        .name;
+    let linked = link_in(&state, &mut tx, auth.user.id, id, &name, &input).await?;
+    let view = read_view(&state, &mut tx, id).await?;
+    tx.commit().await.map_err(sql("transaction des bases"))?;
+    if linked.changed {
+        state.logs.invalidate(linked.project_id);
+        // La base rattache l'environnement (et detache tout autre).
+        push_after(&state, id).await;
+    }
+    Ok(Json(view).into_response())
+}
+
+/// `DELETE /api/databases/{id}/link`
+async fn unlink(
+    State(state): State<AppState>,
+    auth: Require<res::Databases, lvl::Write>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let id = parse_id(&id)?;
+    if !may_link(auth.role) {
+        return Err(link_forbidden());
+    }
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(sql("transaction des bases"))?;
+    let unlinked = link::unlink(&mut tx, id, state.clock.unix_secs())
+        .await
+        .map_err(|e| db_error("delien d'une base", e))?;
+    if let Some(u) = &unlinked {
+        let name = store::get(&mut tx, id)
+            .await
+            .map_err(sql("lecture d'une base"))?
+            .map(|d| d.name);
+        audit(
+            &mut tx,
+            auth.user.id,
+            "database.unlink",
+            json!({
+                "database_id": id,
+                "name": name,
+                "project_id": u.project_id,
+                "environment_id": u.environment_id,
+                "environment": u.environment,
+                "variable": u.variable,
+            }),
+        )
+        .await?;
+    }
+    tx.commit().await.map_err(sql("transaction des bases"))?;
+    if let Some(u) = unlinked {
+        state.logs.invalidate(u.project_id);
+        // Etat voulu sans lien : l'agent detache aussitot les conteneurs de
+        // l'environnement (D9).
+        push_after(&state, id).await;
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// `PATCH /api/databases/{id}`
@@ -534,10 +734,11 @@ fn credentials(db: &Database, password: Zeroizing<String>) -> DatabaseCredential
 /// Ordre : base introuvable (404) et mot de passe absent (422) avant la
 /// confirmation (aucun essai consomme) ; puis `step_up::verify` (essais
 /// comptes, 429, echec audite `database.credentials.failure`) ; puis, dans
-/// une transaction, la preuve, la lecture du chiffre et l'audit
-/// `database.credentials.reveal` (jamais la valeur) ; enfin, apres le
-/// commit, le descellement et la reponse `no-store`. Aucun journal ne
-/// porte le mot de passe ni l'URL.
+/// une transaction, la preuve, la lecture et le descellement du chiffre et
+/// l'audit `database.credentials.reveal` (jamais la valeur) ; enfin, apres
+/// le commit, la reponse `no-store`. Un chiffre illisible annule tout : ni
+/// audit de revelation ni code du second facteur consomme (revue Q11, M1).
+/// Aucun journal ne porte le mot de passe ni l'URL.
 async fn reveal(
     State(state): State<AppState>,
     auth: Require<res::Databases, lvl::Write>,
@@ -588,6 +789,12 @@ async fn reveal(
         .await
         .map_err(sql("lecture d'une base"))?
         .ok_or_else(not_found)?;
+    // Descellement avant le commit (revue Q11, M1) : s'il echoue, la
+    // transaction est annulee, ni l'audit `reveal` ni la preuve (code du
+    // second facteur) ne sont enregistres. Le clair ne vit que dans des
+    // `Zeroizing`, effaces avec la reponse.
+    let password = store::open_app_password(&state.secrets, id, &sealed)
+        .map_err(|e| db_error("identifiants d'une base", e))?;
     audit(
         &mut tx,
         auth.user.id,
@@ -605,10 +812,6 @@ async fn reveal(
     tx.commit()
         .await
         .map_err(sql("transaction de confirmation"))?;
-    // Descellement au dernier moment : le clair ne vit que dans des
-    // `Zeroizing`, effaces avec la reponse.
-    let password = store::open_app_password(&state.secrets, id, &sealed)
-        .map_err(|e| db_error("identifiants d'une base", e))?;
     let mut res = Json(credentials(&db, password)).into_response();
     let headers = res.headers_mut();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));

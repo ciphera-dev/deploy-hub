@@ -235,7 +235,7 @@ pub struct NewDeployment {
         (status = 201, description = "Deploiement mis en file (`queued`)", body = Deployment),
         (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
         (status = 404, description = "Projet ou environnement introuvable"),
-        (status = 409, description = "`server_offline` : serveur de l'environnement hors ligne ; `server_revoked` : serveur de l'environnement revoque ; `no_server` : aucun serveur attribue a l'environnement"),
+        (status = 409, description = "`server_offline` : serveur de l'environnement hors ligne ; `server_revoked` : serveur de l'environnement revoque ; `no_server` : aucun serveur attribue a l'environnement ; `agent_outdated` : environnement relie a une base et agent en protocole inferieur a 8"),
         (status = 422, description = "Corps invalide"),
         (status = 429, description = "`too_many_queued` : 10 deploiements deja en file sur l'environnement"),
     )
@@ -315,7 +315,7 @@ pub fn cancel_deployment() {}
         (status = 201, description = "Rollback mis en file (`queued`)", body = Deployment),
         (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
         (status = 404, description = "Deploiement introuvable"),
-        (status = 409, description = "`not_rollbackable` : deploiement non reussi ou image supprimee ; `rollback_other_server` : image restee sur un autre serveur que celui de l'environnement ; `server_offline` : serveur de l'environnement hors ligne ; `server_revoked` : serveur de l'environnement revoque ; `no_server` : aucun serveur attribue a l'environnement"),
+        (status = 409, description = "`not_rollbackable` : deploiement non reussi ou image supprimee ; `rollback_other_server` : image restee sur un autre serveur que celui de l'environnement ; `server_offline` : serveur de l'environnement hors ligne ; `server_revoked` : serveur de l'environnement revoque ; `no_server` : aucun serveur attribue a l'environnement ; `agent_outdated` : environnement relie a une base et agent en protocole inferieur a 8"),
         (status = 429, description = "`too_many_queued` : 10 deploiements deja en file sur l'environnement"),
     )
 )]

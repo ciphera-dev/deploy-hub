@@ -279,7 +279,7 @@ export const handlers: AnyHandler[] = [
     if (server.draining) return HttpResponse.json({ error: { code: "server_draining", message: "Ce serveur est en drainage : il ne reçoit plus de nouvel environnement." } }, { status: 409 });
     const created: EnvironmentView = { id: crypto.randomUUID(), name: body.name, server: environmentServer(server.id), branch: body.branch ?? null, moving: null, domains: 1, status: "none", last_deployment_at: null, volumes_left_on: [] };
     list.push(created);
-    return HttpResponse.json({ environment: created, secrets_to_provide: body.copy_secrets ? [] : ["DATABASE_URL", "STRIPE_SECRET_KEY"] }, { status: 201 });
+    return HttpResponse.json({ environment: created, secrets_to_provide: body.copy_secrets ? [] : ["DATABASE_URL", "STRIPE_SECRET_KEY"], not_copied_managed: [] }, { status: 201 });
   }),
   // Réglages, déplacement et suppression d'un environnement (démonstration, sans confirmation réelle).
   http.patch("*/api/projects/:id/environments/:env", async ({ params, request }) => {

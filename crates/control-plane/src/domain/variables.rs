@@ -22,7 +22,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use api_types::variables::{GlobalVariable, ProjectVariable};
+use api_types::variables::{GlobalVariable, ManagedBy, ProjectVariable};
 use proto::{BuildVar, EnvValue, EnvVar};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -75,6 +75,9 @@ pub enum VarError {
     Overlap,
     /// 404 (variable renommee, ou globale, introuvable).
     NotFound,
+    /// 409 `variable_managed_by_database` : variable geree par une base
+    /// reliee, ni modifiable ni supprimable a la main.
+    Managed,
     Seal,
     Db(sqlx::Error),
 }
@@ -85,6 +88,7 @@ impl fmt::Display for VarError {
             Self::Invalid(m) => f.write_str(m),
             Self::Overlap => f.write_str(OVERLAP_MESSAGE),
             Self::NotFound => f.write_str("variable introuvable"),
+            Self::Managed => f.write_str(MANAGED_MESSAGE),
             Self::Seal => f.write_str("chiffrement impossible"),
             Self::Db(e) => write!(f, "{e}"),
         }
@@ -96,6 +100,12 @@ impl From<sqlx::Error> for VarError {
         Self::Db(e)
     }
 }
+
+/// Message de `VarError::Managed`.
+pub const MANAGED_MESSAGE: &str = "Cette variable est gérée par une base de données reliée : déliez la base pour la modifier ou la supprimer.";
+
+/// Avertissement d'une variable geree laissee intacte par un import `.env`.
+pub const MANAGED_KEPT: &str = "managed_by_database";
 
 /// Message de `VarError::Overlap`.
 pub const OVERLAP_MESSAGE: &str = "Une autre variable globale de même clé couvre déjà un projet et un environnement de cette portée.";
@@ -423,6 +433,10 @@ struct Row {
     updated_at: String,
     updated_by: Option<String>,
     pending_apply: bool,
+    /// Base qui gere la variable (projet seulement ; `NULL` pour une
+    /// globale) et son nom.
+    database_id: Option<Uuid>,
+    database_name: Option<String>,
 }
 
 /// Variables lues par le deploiement servi de l'environnement `$1`
@@ -516,8 +530,10 @@ async fn own_rows(conn: &mut PgConnection, environment: Uuid) -> sqlx::Result<Ve
         "SELECT v.environment_id AS owner, v.key, v.secret, v.value, v.value_sealed, \
                 to_char(v.updated_at AT TIME ZONE 'UTC', {TS}) AS updated_at, \
                 u.name AS updated_by, \
-                COALESCE(v.updated_at > {LAST_APPLIED}, true) AS pending_apply \
+                COALESCE(v.updated_at > {LAST_APPLIED}, true) AS pending_apply, \
+                v.database_id, db.name AS database_name \
          FROM project_variables v LEFT JOIN users u ON u.id = v.updated_by \
+         LEFT JOIN databases db ON db.id = v.database_id \
          WHERE v.environment_id = $1 ORDER BY v.key",
         LAST_APPLIED = last_applied()
     )))
@@ -562,7 +578,8 @@ async fn global_rows(
         "SELECT g.id AS owner, g.key, g.secret, g.value, g.value_sealed, \
                 to_char(g.updated_at AT TIME ZONE 'UTC', {TS}) AS updated_at, \
                 u.name AS updated_by, \
-                COALESCE(g.updated_at > {LAST_APPLIED}, true) AS pending_apply \
+                COALESCE(g.updated_at > {LAST_APPLIED}, true) AS pending_apply, \
+                NULL::uuid AS database_id, NULL::text AS database_name \
          FROM global_variables g LEFT JOIN users u ON u.id = g.updated_by \
          WHERE $3 = ANY (g.environments) \
            AND (g.all_projects OR EXISTS (SELECT 1 FROM global_variable_projects p \
@@ -608,11 +625,32 @@ pub async fn list_project(
                 pending_apply: r.pending_apply,
                 updated_at: r.updated_at,
                 updated_by: r.updated_by,
+                managed_by: match (r.database_id, r.database_name) {
+                    (Some(id), Some(name)) => Some(ManagedBy {
+                        database_id: id.to_string(),
+                        database: name,
+                    }),
+                    _ => None,
+                },
                 warnings: Vec::new(),
             },
         );
     }
     Ok(out.into_values().collect())
+}
+
+/// Cles des variables de l'environnement gerees par une base reliee.
+pub async fn managed_keys(
+    conn: &mut PgConnection,
+    environment: Uuid,
+) -> sqlx::Result<HashSet<String>> {
+    let keys: Vec<String> = sqlx::query_scalar(
+        "SELECT key FROM project_variables WHERE environment_id = $1 AND database_id IS NOT NULL",
+    )
+    .bind(environment)
+    .fetch_all(conn)
+    .await?;
+    Ok(keys.into_iter().collect())
 }
 
 // --- ecriture (projet) ----------------------------------------------------------
@@ -663,7 +701,8 @@ pub async fn upsert(
          ON CONFLICT (environment_id, key) DO UPDATE SET \
            secret = EXCLUDED.secret, value = EXCLUDED.value, \
            value_sealed = EXCLUDED.value_sealed, updated_by = EXCLUDED.updated_by, \
-           updated_at = EXCLUDED.updated_at",
+           updated_at = EXCLUDED.updated_at \
+         WHERE project_variables.database_id IS NULL",
     )
     .bind(Uuid::new_v4())
     .bind(environment)
@@ -678,15 +717,37 @@ pub async fn upsert(
     Ok(())
 }
 
-/// `true` si la variable existait.
+/// `true` si la variable existait. Une variable geree par une base n'est
+/// jamais supprimee ici (voir [`delete_checked`]).
 pub async fn delete(conn: &mut PgConnection, environment: Uuid, key: &str) -> sqlx::Result<bool> {
-    let n = sqlx::query("DELETE FROM project_variables WHERE environment_id = $1 AND key = $2")
-        .bind(environment)
-        .bind(key)
-        .execute(conn)
-        .await?
-        .rows_affected();
+    let n = sqlx::query(
+        "DELETE FROM project_variables \
+         WHERE environment_id = $1 AND key = $2 AND database_id IS NULL",
+    )
+    .bind(environment)
+    .bind(key)
+    .execute(conn)
+    .await?
+    .rows_affected();
     Ok(n > 0)
+}
+
+/// Suppression a la main (environnement verrouille par l'appelant) :
+/// [`VarError::Managed`] pour une variable geree, [`VarError::NotFound`] si
+/// elle n'existe pas.
+pub async fn delete_checked(
+    conn: &mut PgConnection,
+    environment: Uuid,
+    key: &str,
+) -> Result<(), VarError> {
+    if managed_keys(conn, environment).await?.contains(key) {
+        return Err(VarError::Managed);
+    }
+    if delete(conn, environment, key).await? {
+        Ok(())
+    } else {
+        Err(VarError::NotFound)
+    }
 }
 
 /// Issue d'une ecriture.
@@ -713,6 +774,11 @@ pub async fn put(
 ) -> Result<Written, VarError> {
     if !valid_key(key) {
         return Err(invalid_key(key));
+    }
+    // Variable geree par une base (ecrite, renommee ou remplacee) : refus.
+    let managed = managed_keys(conn, environment).await?;
+    if managed.contains(key) || previous_key.is_some_and(|p| managed.contains(p)) {
+        return Err(VarError::Managed);
     }
     let existing = current(conn, environment).await?;
     let renamed = previous_key.filter(|p| *p != key);
@@ -774,11 +840,15 @@ pub struct Replaced {
     pub removed: Vec<String>,
     /// Cles ecrites comme secrets trop courts pour etre masques.
     pub short_secrets: Vec<String>,
+    /// Cles du contenu gerees par une base reliee : laissees intactes.
+    pub kept_managed: Vec<String>,
 }
 
 /// Remplace les variables de l'environnement par `lines`. Une cle deja
 /// secrete le reste ; `# secret` rend secrete une cle nouvelle ou publique.
-/// Environnement verrouille par l'appelant.
+/// Une variable geree par une base n'est ni ecrite ni supprimee : citee par
+/// le contenu, elle est signalee dans `kept_managed`. Environnement
+/// verrouille par l'appelant.
 pub async fn replace_all(
     conn: &mut PgConnection,
     secrets: &SecretBox,
@@ -787,13 +857,23 @@ pub async fn replace_all(
     actor: Uuid,
     now: f64,
 ) -> Result<Replaced, VarError> {
-    let existing = current(conn, environment).await?;
+    let managed = managed_keys(conn, environment).await?;
+    let mut existing = current(conn, environment).await?;
+    existing.retain(|k, _| !managed.contains(k));
     let mut wanted: BTreeMap<&str, &DotenvLine> = BTreeMap::new();
+    let mut kept_managed = Vec::new();
     for l in lines {
+        if managed.contains(&l.key) {
+            if !kept_managed.contains(&l.key) {
+                kept_managed.push(l.key.clone());
+            }
+            continue;
+        }
         // La derniere occurrence d'une cle l'emporte.
         wanted.insert(&l.key, l);
     }
-    if wanted.len() > MAX_VARIABLES {
+    kept_managed.sort();
+    if wanted.len() + managed.len() > MAX_VARIABLES {
         return Err(invalid("500 variables au plus par environnement."));
     }
     let mut writes = Vec::new();
@@ -838,6 +918,7 @@ pub async fn replace_all(
         changed,
         removed,
         short_secrets,
+        kept_managed,
     })
 }
 

@@ -7,6 +7,7 @@
 //! (valeurs effacees a leur liberation, `Debug` masque) : jamais dans un
 //! journal, une erreur ou un audit.
 
+pub mod link;
 pub mod ops;
 pub mod store;
 
@@ -156,6 +157,19 @@ pub enum DbError {
     VariableManaged,
     /// 409 `environment_has_database`.
     EnvironmentHasDatabase,
+    /// 404 `environment_not_found` : environnement du lien introuvable.
+    EnvironmentNotFound,
+    /// 422 `invalid_variable` : nom refuse par `variables::valid_key`.
+    InvalidVariable,
+    /// 409 `already_linked` : base deja reliee a un autre environnement (ou
+    /// sous une autre variable) ; la delier d'abord.
+    AlreadyLinked,
+    /// 409 `too_many_databases` : `link::MAX_LINKS` bases deja reliees a
+    /// l'environnement.
+    TooManyLinks,
+    /// 422 `variables_too_large` : plafonds des variables du projet
+    /// (`variables::check_caps`) depasses par la variable geree.
+    VariablesTooLarge,
     /// Chiffre illisible (coffre, etiquette) ou mot de passe non UTF-8.
     Seal,
     /// Generateur du systeme indisponible.
@@ -190,6 +204,11 @@ impl fmt::Display for DbError {
             DbError::VariableExists => f.write_str("variable deja presente"),
             DbError::VariableManaged => f.write_str("variable geree par une base"),
             DbError::EnvironmentHasDatabase => f.write_str("environnement relie a une base"),
+            DbError::EnvironmentNotFound => f.write_str("environnement introuvable"),
+            DbError::InvalidVariable => f.write_str("nom de variable invalide"),
+            DbError::AlreadyLinked => f.write_str("base deja reliee"),
+            DbError::TooManyLinks => f.write_str("trop de bases reliees a l'environnement"),
+            DbError::VariablesTooLarge => f.write_str("variables du projet trop volumineuses"),
             DbError::Seal => f.write_str("secret de la base illisible"),
             DbError::Rng => f.write_str("generateur aleatoire indisponible"),
             // Jamais le texte de sqlx (requete, detail de la ligne refusee).

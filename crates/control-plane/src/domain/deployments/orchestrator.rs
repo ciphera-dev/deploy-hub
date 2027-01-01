@@ -48,6 +48,9 @@ const LOG_TOUCH_EVERY: Duration = Duration::from_secs(30);
 /// Intervalle minimal entre deux demandes d'etat complet (`RequestState`)
 /// apres une perte de messages d'agents.
 pub const RESYNC_MIN_INTERVAL: Duration = Duration::from_secs(10);
+/// Echec d'un deploiement vers un agent < 8 alors que l'environnement est
+/// relie a une base (reseaux de bases de la v8).
+pub const AGENT_OUTDATED_FOR_DATABASES: &str = "L'agent de ce serveur est trop ancien pour les bases de données reliées à cet environnement : mettez-le à jour.";
 
 /// Gestionnaires des taches `deploy` et `cleanup`.
 pub fn register(handlers: Handlers, state: AppState) -> Handlers {
@@ -269,6 +272,9 @@ pub enum RequestError {
     /// Rollback vers une image restee sur un autre serveur que celui de
     /// l'environnement : 409 `rollback_other_server`.
     OtherServer,
+    /// Geste manuel sur un environnement relie a une base alors que l'agent
+    /// connecte parle un protocole < 8 : 409 `agent_outdated`.
+    AgentOutdated,
     Db(sqlx::Error),
 }
 
@@ -532,6 +538,20 @@ async fn check_server(
     }
     if online && !state.agents.is_connected(ServerId(server)) {
         return Err(RequestError::ServerOffline);
+    }
+    // Environnement relie a une base : l'agent doit savoir joindre son
+    // reseau (v8). Un geste manuel est refuse ; l'automatisation echoue a
+    // l'envoi, avec la raison.
+    if online
+        && state
+            .agents
+            .version(ServerId(server))
+            .is_some_and(|v| i32::from(v) < databases::MIN_AGENT_PROTO)
+        && !databases::link::database_networks(conn, environment)
+            .await?
+            .is_empty()
+    {
+        return Err(RequestError::AgentOutdated);
     }
     Ok(())
 }
@@ -1778,7 +1798,9 @@ async fn send_deploy(
         environment_id: Some(EnvironmentId(info.environment_id)),
         run_as: info.run_as.clone(),
         read_only_rootfs: info.read_only_rootfs.unwrap_or(false),
-        database_networks: Vec::new(),
+        // Reseaux des bases reliees a l'environnement (D9) : seuls ses
+        // conteneurs les rejoignent.
+        database_networks: databases::link::database_networks(conn, info.environment_id).await?,
     };
     // Ordre verifie comme a la reception (revue Q03, I3) : hors limites
     // (reseaux de bases en trop ou en double), l'agent l'ignorerait et le
@@ -1825,11 +1847,23 @@ async fn send_deploy(
             tracing::warn!(deployment = %info.id, %server, "agent absent : deploiement en attente");
             return Ok(DeploySent::Waiting);
         }
-        // N'arrive pas aujourd'hui (ordres de la v6, toujours parlee) ; meme
-        // suite que l'agent absent, mais cause distincte au journal.
+        // `Deploy` avec des reseaux de bases (v8) vers un agent plus ancien :
+        // il ne saurait pas joindre la base, echec explique (un geste manuel
+        // est refuse avant, `RequestError::AgentOutdated`).
         Err(SendError::Unsupported) => {
-            tracing::error!(deployment = %info.id, %server, "agent a mettre a jour (version du protocole trop ancienne) : deploiement en attente");
-            return Ok(DeploySent::Waiting);
+            tracing::error!(deployment = %info.id, %server, "agent a mettre a jour (version du protocole trop ancienne) : deploiement en echec");
+            finish(
+                conn,
+                state,
+                info.id,
+                info.environment_id,
+                Finish::Failed {
+                    message: AGENT_OUTDATED_FOR_DATABASES.into(),
+                    presumed: false,
+                },
+            )
+            .await?;
+            return Ok(DeploySent::Done);
         }
         Err(SendError::Busy) => {
             tracing::warn!(deployment = %info.id, %server, "file d'envoi de l'agent pleine : Deploy remis en file");

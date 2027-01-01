@@ -168,6 +168,9 @@ pub struct Created {
     pub copied_variables: u32,
     /// Cles des secrets non copies, triees : a fournir.
     pub secrets_to_provide: Vec<String>,
+    /// Cles des variables gerees par une base de la source, jamais copiees
+    /// (triees, I11).
+    pub not_copied_managed: Vec<String>,
 }
 
 /// Colonnes de [`Row`] ; debut du deplacement en microsecondes Unix.
@@ -437,10 +440,21 @@ pub async fn create_with(
 
     let (copied, secrets_to_provide) =
         copy_variables(conn, secrets, source, id, new.copy_secrets, new.actor).await?;
+    // Variables gerees par une base de la source : jamais copiees (elles
+    // donneraient a ce nouvel environnement l'URL d'une base qui n'est pas
+    // la sienne, et dont il ne rejoint pas le reseau).
+    let not_copied_managed: Vec<String> = sqlx::query_scalar(
+        "SELECT key FROM project_variables WHERE environment_id = $1 \
+         AND database_id IS NOT NULL ORDER BY key",
+    )
+    .bind(source)
+    .fetch_all(&mut *conn)
+    .await?;
     Ok(Created {
         id,
         copied_variables: copied,
         secrets_to_provide,
+        not_copied_managed,
     })
 }
 
@@ -493,8 +507,9 @@ async fn fresh_id(
 type VariableRow = (String, bool, Option<String>, Option<Vec<u8>>);
 
 /// Copie les variables de `source` dans `target` : publiques toujours,
-/// secrets si `with_secrets` (rechiffres pour leur nouvelle ligne). Rend le
-/// nombre de variables copiees et les cles des secrets non copies (triees).
+/// secrets si `with_secrets` (rechiffres pour leur nouvelle ligne), jamais
+/// une variable geree par une base (I11). Rend le nombre de variables
+/// copiees et les cles des secrets non copies (triees).
 async fn copy_variables(
     conn: &mut PgConnection,
     secrets: &SecretBox,
@@ -505,7 +520,7 @@ async fn copy_variables(
 ) -> Result<(u32, Vec<String>), EnvError> {
     let rows: Vec<VariableRow> = sqlx::query_as(
         "SELECT key, secret, value, value_sealed FROM project_variables \
-         WHERE environment_id = $1 ORDER BY key",
+         WHERE environment_id = $1 AND database_id IS NULL ORDER BY key",
     )
     .bind(source)
     .fetch_all(&mut *conn)
