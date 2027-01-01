@@ -1691,3 +1691,10 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 ## 2027-01-01 — `aws-lc-rs` dépendance directe de l'agent (Q04)
 - Même version et mêmes features que `shared` et `control-plane`, déjà dans `Cargo.lock` : aucune crate nouvelle. Sert à PBKDF2/HMAC du vérificateur SCRAM et au tirage du sel (`aws_lc_rs::rand::generate`, choisi à la place de `SysRng` après une alerte CodeQL « hard-coded salt » sur un tableau initialisé à zéro).
 - Mesure des connexions PostgreSQL passée par `psql -c` (requête fixe) ; `exec_stdin` reste réservé aux rotations (tâche 7), pour qu'aucun secret ne passe par l'argv.
+
+## 2027-01-01 — Moteurs de Q05 : écarts au plan constatés sur les images épinglées
+- MySQL 8.4.13 : l'entrypoint laisse `MYSQL_*PASSWORD` en clair dans `/proc/1/environ` ; donc `MYSQL_ALLOW_EMPTY_PASSWORD` sur le serveur temporaire d'initialisation (`--skip-networking`) et un script déposé qui lit les fichiers, `ALTER USER root` en premier. Garde « prête » : `@@skip_networking = 0` et un seul compte `%`, lus en socket authentifiée.
+- MariaDB : `*_PASSWORD_HASH_FILE` en `mysql_native_password` (D6) ; `parsec` n'existe qu'à partir de 11.6, `ed25519` mal géré par des clients courants.
+- MongoDB : script fixe en `--eval`, restriction de `ciphera_admin` à 127.0.0.1 posée en premier et vérifiée par la garde ; `/etc/mongosh.conf` (télémétrie et journaux coupés).
+- Redis : ACL `#sha256`, `default` désactivé, `redis-cli -e --askpass` (mot de passe sur stdin seulement).
+- Capacités : MySQL/MariaDB `CHOWN, DAC_READ_SEARCH, SETGID, SETUID` ; Redis `CHOWN, SETGID, SETPCAP, SETUID` ; MongoDB avec `DAC_READ_SEARCH`.

@@ -467,3 +467,9 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - N2 (T7) : un `DatabaseOp` rejoué doit passer par le même verrou par base que `ensure`, dans l'ordre d'arrivée.
 - Ordre des verrous à garder (T12, T13) : base d'abord, puis environnement.
 - Supprimer l'organisation supprime aussi les bases d'un projet resté faute d'agent joignable ; une réécriture de variable en erreur permanente ferait boucler la rotation.
+
+## 2027-01-01 — Suivis de v0.2 T3 Q05, non bloquants
+- M6 : MariaDB en `mysql_native_password` (empreinte sans sel, rejouable avec un échange capturé) ; à réévaluer avec `parsec` quand la 11.8 LTS sera épinglée.
+- M4 : `/data/configdb` de MongoDB partage le volume des données.
+- M8 (T18) : aucun test IT des droits limités du compte application ; `-@dangerous` retire aussi `INFO` chez Redis (gênant pour certains clients, BullMQ par exemple), à documenter.
+- T18 : PostgreSQL (Q04) garde `DAC_OVERRIDE` et `FOWNER`, et sa garde « prête » n'exige pas une initialisation complète (même limite que M3 de Q05).
