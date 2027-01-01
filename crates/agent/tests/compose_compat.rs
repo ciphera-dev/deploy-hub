@@ -1159,8 +1159,10 @@ fn compose_service_named_like_a_database_alias_is_refused() {
 }
 
 /// Le refus s'applique au build (fichier du depot et forme normalisee, par
-/// `compose_policy::check`), au service construit comme au service d'image,
-/// et de nouveau au deploiement d'un ensemble enregistre.
+/// `compose_policy::check`), au service construit comme au service d'image.
+/// Un ensemble deja enregistre reste deployable sans base
+/// (`check_bundle`) ; lie a une base, `ComposePlan::join_databases` le
+/// refuse (test `deploy`).
 #[test]
 fn dotted_service_name_is_refused_at_build() {
     let text = "services:\n  web.app:\n    build: .\n  cache.v1:\n    image: redis:7\n";
@@ -1184,8 +1186,8 @@ fn dotted_service_name_is_refused_at_build() {
         "name": PROJECT,
         "services": {"cache.v1": {"image": "redis:7", "networks": {"default": null}}}
     });
-    let err = compose_policy::check_bundle(&normalized(&saved), DeploymentId::new()).unwrap_err();
-    assert_eq!(err.paths(), ["services.cache.v1"]);
+    compose_policy::check_bundle(&normalized(&saved), DeploymentId::new())
+        .unwrap_or_else(|e| panic!("{e}"));
 }
 
 /// Un fichier qui declare ou rejoint lui-meme un reseau `ciphera-db-*` (par
@@ -1222,6 +1224,24 @@ fn compose_file_cannot_declare_a_database_network() {
         "name": PROJECT,
         "services": {"api": {"image": "nginx", "networks": {"data": null}}},
         "networks": {"data": {"name": format!("{PROJECT}_{db}")}}
+    });
+    let err = compose_policy::check(&normalized(&norm)).unwrap_err();
+    assert_eq!(err.paths(), ["networks.data"]);
+
+    // Conteneur de la base vise par `network_mode` : refuse quelle que soit
+    // la valeur.
+    let text = format!("services:\n  api:\n    image: nginx\n    network_mode: container:{db}\n");
+    let err = compose_policy::check(&repo(&text)).unwrap_err();
+    assert_eq!(err.paths(), ["services.api.network_mode"]);
+
+    // Nom interpole : accepte dans le fichier du depot (texte brut),
+    // refuse dans la forme normalisee, ou la variable est resolue.
+    let text = "services:\n  api:\n    image: nginx\n    networks: [data]\nnetworks:\n  data:\n    name: ${NET}\n    external: true\n";
+    compose_policy::check(&repo(text)).unwrap_or_else(|e| panic!("{e}"));
+    let norm = json!({
+        "name": PROJECT,
+        "services": {"api": {"image": "nginx", "networks": {"data": null}}},
+        "networks": {"data": {"name": db, "external": true}}
     });
     let err = compose_policy::check(&normalized(&norm)).unwrap_err();
     assert_eq!(err.paths(), ["networks.data"]);

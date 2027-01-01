@@ -1755,6 +1755,27 @@ async fn other_environment_cannot_reach_the_database() {
     let (result, stages) = bench.deploy(&other).await;
     result.unwrap_or_else(|e| panic!("staging : {e} ({stages:?})"));
     assert_eq!(networks_of(&name).await, [docker::project_network(project)]);
+    // Temoin : `getent` et `nc` marchent dans l'image (son propre alias et
+    // son port 80 repondent) ; l'echec suivant vient donc du reseau.
+    let ok = |args: &[&str]| {
+        std::process::Command::new("docker")
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(ok(&["exec", &name, "getent", "hosts", "web.internal"]));
+    assert!(ok(&[
+        "exec",
+        &name,
+        "nc",
+        "-z",
+        "-w",
+        "3",
+        "web.internal",
+        "80"
+    ]));
     assert_eq!(reaches(&name, &host), (false, false));
     remove_database(&dbs, &db).await;
 }
@@ -1802,4 +1823,28 @@ async fn unlink_disconnects_app_containers() {
     let info = api.inspect_container(&name, None).await.unwrap();
     assert_eq!(info.state.and_then(|s| s.running), Some(true));
     remove_database(&dbs, &db).await;
+}
+
+/// Branchement au reseau d'une base impossible (base supprimee entre la
+/// verification et la creation) : `run` echoue et retire le conteneur cree.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "Docker reel : job agent-docker de la CI"]
+async fn failed_database_join_removes_the_created_container() {
+    pull(APP_IMAGE).await;
+    let mut bench = Bench::new();
+    let project = ProjectId::new();
+    let network = docker::project_network(project);
+    bench.networks.push(network.clone());
+    bench.docker.ensure_network(&network).await.unwrap();
+    let deployment = DeploymentId::new();
+    let name = format!("ciphera-d-{deployment}");
+    bench.containers.push(name.clone());
+    let spec = docker::ContainerSpec::app(deployment, project, &ImageRef(APP_IMAGE.into()), vec![])
+        .with_database_networks(&[shared::ids::DatabaseId::new()]);
+    assert!(bench.docker.run(&spec).await.is_err());
+    let api = Docker::connect_with_socket_defaults().unwrap();
+    assert!(
+        api.inspect_container(&name, None).await.is_err(),
+        "conteneur retire"
+    );
 }

@@ -209,6 +209,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         db.clone(),
         deployer.ops().clone(),
     ));
+    // Restauration Compose qui a rebranche des conteneurs au reseau d'une
+    // base : invariant de lien reapplique (D9).
+    {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        deployer.notify_restored_databases(tx);
+        let databases = databases.clone();
+        tokio::spawn(async move {
+            while let Some(ids) = rx.recv().await {
+                databases.reenforce(&ids).await;
+            }
+        });
+    }
     let (metrics_slot, latest_metrics) = metrics::slot();
     let state_fn = reconcile::state_fn(docker.clone(), db.clone(), deployer.ops().clone());
     let agent = Agent::new(&cfg, &identity, state_fn.clone())?.with_metrics(latest_metrics);

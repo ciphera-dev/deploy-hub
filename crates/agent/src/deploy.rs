@@ -124,7 +124,7 @@ use crate::build::{self, BuildBackend, BuildConfig, BuildError, ProgressSink};
 use crate::docker::{
     ContainerId, ContainerSnapshot, ContainerSpec, DEPLOYMENT_LABEL, DockerError, DockerOps,
     PREPARE_ROLE, ROLE_LABEL, compose_project_name, database_network, image_deployment,
-    network_project, project_network,
+    network_database, network_project, project_network,
 };
 use crate::ops::{Busy, Cancel, OpKind, Operations, Ticket};
 use crate::routes::{RouteError, RouteSink, Router};
@@ -249,6 +249,10 @@ struct ComposeRun {
     updated: Vec<Updated>,
     /// Deploiement en cours (faux : en echec, restauration a reprendre).
     active: bool,
+    /// Bases de l'environnement lie pour ce deploiement
+    /// (`DeploySpec.database_networks`) : seuls leurs reseaux sont
+    /// rebranches a une restauration.
+    databases: Vec<DatabaseId>,
 }
 
 /// Service deja en place relance par un deploiement Compose, et ses
@@ -347,6 +351,10 @@ pub struct Deployer<D, P, C, S: RouteSink> {
     /// (marque posee sous le verrou de `removed`, comme l'inscription d'une
     /// operation).
     removing: Mutex<HashMap<(ProjectId, EnvironmentId), Removal>>,
+    /// Bases dont une restauration Compose a rebranche un conteneur :
+    /// signalees pour que l'invariant de lien (D9) soit reapplique avec leur
+    /// dernier lien connu (`Databases::reenforce`).
+    restored_databases: Mutex<Option<mpsc::UnboundedSender<Vec<DatabaseId>>>>,
 }
 
 /// Retrait d'un environnement en cours : ordres en cours ou en attente, et
@@ -403,7 +411,17 @@ where
             compose_runs: Mutex::new(HashMap::new()),
             stable_locks: Mutex::new(HashMap::new()),
             removing: Mutex::new(HashMap::new()),
+            restored_databases: Mutex::new(None),
         }
+    }
+
+    /// Canal des bases a reverifier apres une restauration Compose (voir
+    /// `restored_databases`).
+    pub fn notify_restored_databases(&self, tx: mpsc::UnboundedSender<Vec<DatabaseId>>) {
+        *self
+            .restored_databases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(tx);
     }
 
     /// Verrou du projet Compose stable `stable`.
@@ -929,6 +947,7 @@ where
                 created: Vec::new(),
                 updated: Vec::new(),
                 active: true,
+                databases: spec.database_networks.clone(),
             },
         );
         for svc in &now {
@@ -1226,6 +1245,8 @@ where
         project: ProjectId,
         stable: &str,
         u: &mut Updated,
+        databases: &[DatabaseId],
+        touched: &mut Vec<DatabaseId>,
     ) -> bool {
         let current = match self
             .compose_service_containers(stable, project, Some(&u.service))
@@ -1263,10 +1284,24 @@ where
                 Some(c) if snap.running && c.stopped => self.docker.restart(&c.id).await,
                 Some(c) if !snap.running && !c.stopped => self.docker.stop(&c.id).await,
                 Some(_) => Ok(()),
-                None => self.docker.recreate(snap).await.map(|new| {
-                    // Recree : une reprise ne le recree pas une seconde fois.
-                    snap.id = new;
-                }),
+                None => {
+                    // Reseaux de base : seulement ceux des bases encore liees
+                    // a ce deploiement (D9), jamais celui d'une base deliee.
+                    snap.networks.retain(|(net, _)| {
+                        network_database(net).is_none_or(|d| databases.contains(&d))
+                    });
+                    for (net, _) in &snap.networks {
+                        if let Some(d) = network_database(net)
+                            && !touched.contains(&d)
+                        {
+                            touched.push(d);
+                        }
+                    }
+                    self.docker.recreate(snap).await.map(|new| {
+                        // Recree : une reprise ne le recree pas une seconde fois.
+                        snap.id = new;
+                    })
+                }
             };
             if let Err(e) = done {
                 tracing::warn!(
@@ -1320,6 +1355,7 @@ where
         let mut restored = Vec::new();
         let mut skipped = Vec::new();
         let mut pending = Vec::new();
+        let mut touched: Vec<DatabaseId> = Vec::new();
         let lock = self.stable_lock(run.stable.as_str());
         for mut u in std::mem::take(&mut run.updated) {
             let outcome = {
@@ -1328,7 +1364,14 @@ where
                     Ok(Some(reason)) => Restore::Skipped(reason),
                     Ok(None) => {
                         if self
-                            .restore_service(id, run.project, run.stable.as_str(), &mut u)
+                            .restore_service(
+                                id,
+                                run.project,
+                                run.stable.as_str(),
+                                &mut u,
+                                &run.databases,
+                                &mut touched,
+                            )
                             .await
                         {
                             Restore::Done
@@ -1355,6 +1398,18 @@ where
                         _ => restored.push(u.service),
                     }
                 }
+            }
+        }
+        if !touched.is_empty() {
+            // Lien retire pendant le deploiement : l'invariant de la base
+            // detache aussitot ce que la restauration a rebranche.
+            let tx = self
+                .restored_databases
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(tx) = tx {
+                let _ = tx.send(touched);
             }
         }
         if !skipped.is_empty() {

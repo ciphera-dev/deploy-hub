@@ -106,6 +106,9 @@ pub struct FakeDocker {
     pub fail_upload: AtomicBool,
     /// `network_endpoints` echoue tant que vrai.
     pub fail_endpoints: AtomicBool,
+    /// Vrai : un reseau de base verifie (`database_network_exists`)
+    /// disparait aussitot apres (base supprimee pendant le deploiement).
+    pub vanish_checked_networks: AtomicBool,
 }
 
 /// Fichier depose dans un conteneur simule.
@@ -409,7 +412,12 @@ impl DockerOps for FakeDocker {
         if network_database(name).is_none() {
             return Err(DockerError::InvalidName(name.to_string()));
         }
-        Ok(self.networks.lock().unwrap().contains(name))
+        let mut networks = self.networks.lock().unwrap();
+        let exists = networks.contains(name);
+        if self.vanish_checked_networks.load(Ordering::SeqCst) {
+            networks.remove(name);
+        }
+        Ok(exists)
     }
 
     async fn ensure_network(&self, name: &str) -> Result<(), DockerError> {
@@ -661,7 +669,16 @@ impl DockerOps for FakeDocker {
                     labels: Some(c.labels.clone()),
                     ..Default::default()
                 },
-                networks: Vec::new(),
+                // Rattachements explicites (reseaux de base) : rebranches
+                // par `recreate`.
+                networks: self
+                    .attached
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(a, _)| *a == id.0)
+                    .map(|(_, n)| (n.clone(), Default::default()))
+                    .collect(),
             }))
     }
 
@@ -687,8 +704,26 @@ impl DockerOps for FakeDocker {
         if containers.contains_key(&snap.id.0) {
             return Ok(snap.id.clone());
         }
+        let gone: HashSet<String> = containers
+            .iter()
+            .filter(|(_, c)| c.name == snap.name)
+            .map(|(i, _)| i.clone())
+            .collect();
         containers.retain(|_, c| c.name != snap.name);
         let id = format!("restored-{}-{n}", snap.name);
+        {
+            // Comme Docker (404 ignore sur un reseau de base supprime) ;
+            // les rattachements de l'ancien conteneur partent avec lui.
+            let networks = self.networks.lock().unwrap();
+            let mut attached = self.attached.lock().unwrap();
+            attached.retain(|(a, _)| !gone.contains(a));
+            for (net, _) in &snap.networks {
+                if network_database(net).is_some() && !networks.contains(net) {
+                    continue;
+                }
+                attached.push((id.clone(), net.clone()));
+            }
+        }
         containers.insert(
             id.clone(),
             FakeContainer {

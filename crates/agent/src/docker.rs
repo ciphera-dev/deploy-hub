@@ -1838,9 +1838,6 @@ impl BollardDocker {
             .map_err(failed)
     }
 
-    /// Suppression forcee ; si Docker n'a pas vu le conteneur sortir apres
-    /// son SIGKILL (PID 1 zombie le temps que l'espace de noms des processus
-    /// se vide), nouvel essai, `REMOVE_ATTEMPTS` au plus.
     /// Branche le conteneur cree `id` sur les reseaux de base de `spec`
     /// (deja valides), sans alias.
     async fn connect_extra_networks(
@@ -1861,6 +1858,9 @@ impl BollardDocker {
         Ok(())
     }
 
+    /// Suppression forcee ; si Docker n'a pas vu le conteneur sortir apres
+    /// son SIGKILL (PID 1 zombie le temps que l'espace de noms des processus
+    /// se vide), nouvel essai, `REMOVE_ATTEMPTS` au plus.
     async fn force_remove(&self, id: &str) -> Result<(), DockerError> {
         self.force_remove_opts(id, false).await
     }
@@ -2238,10 +2238,14 @@ impl DockerOps for BollardDocker {
                 container: created.id.clone(),
                 endpoint_config: Some(endpoint.clone()),
             };
-            self.docker
-                .connect_network(net, request)
-                .await
-                .map_err(api)?;
+            match self.docker.connect_network(net, request).await {
+                Ok(()) => {}
+                // Base supprimee depuis : le service est restaure sans elle.
+                Err(e) if network_database(net).is_some() && is_status(&e, 404) => {
+                    tracing::warn!("{} : reseau {net} absent, restaure sans lui", snap.name);
+                }
+                Err(e) => return Err(api(e)),
+            }
         }
         if snap.running {
             self.docker

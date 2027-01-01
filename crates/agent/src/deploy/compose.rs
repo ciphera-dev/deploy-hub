@@ -68,6 +68,13 @@ use crate::docker::{
     MANAGED_LABEL, SPEC_LABEL, database_network, internal_alias, project_network, scope_labels,
 };
 
+/// Priorite du reseau du projet (`default`) quand un service rejoint aussi
+/// le reseau d'une base.
+pub const DEFAULT_NETWORK_PRIORITY: u32 = 1000;
+
+/// Refus d'un service a point dans un environnement lie a une base.
+pub const DOTTED_SERVICE_LINKED: &str = "nom avec un point, refuse dans un environnement lie a une base : renommez-le puis refaites le build";
+
 /// Etiquettes posees par Compose sur ses conteneurs.
 pub const COMPOSE_PROJECT_LABEL: &str = "com.docker.compose.project";
 pub const COMPOSE_SERVICE_LABEL: &str = "com.docker.compose.service";
@@ -749,6 +756,20 @@ impl ComposePlan {
         if databases.is_empty() {
             return Ok(());
         }
+        // Ensemble construit avant D18 : un service a point prendrait, sur
+        // le reseau de la base, l'alias de celle-ci. Refus avant toute
+        // creation ; sans base, il se redeploie tel quel.
+        if let Some(name) = self
+            .file
+            .get("services")
+            .and_then(Value::as_object)
+            .and_then(|s| {
+                s.keys()
+                    .find(|n| !shared::compose_rules::valid_service_name(n))
+            })
+        {
+            return Err(format!("service {name} : {DOTTED_SERVICE_LINKED}"));
+        }
         let doc = self
             .file
             .as_object_mut()
@@ -783,6 +804,16 @@ impl ComposePlan {
             let nets = nets
                 .as_object_mut()
                 .ok_or_else(|| format!("service {name} : reseaux invalides"))?;
+            // `default` en tete (Compose trie par priorite, puis par nom :
+            // `db-…` passerait avant `default`) : le reseau du projet reste
+            // le reseau principal, relu tel quel par une restauration.
+            let default = nets.entry("default").or_insert(Value::Null);
+            if default.is_null() {
+                *default = json!({});
+            }
+            if let Some(d) = default.as_object_mut() {
+                d.insert("priority".into(), json!(DEFAULT_NETWORK_PRIORITY));
+            }
             for key in &keys {
                 nets.insert(key.clone(), Value::Null);
             }

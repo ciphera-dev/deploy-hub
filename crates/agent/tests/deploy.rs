@@ -5325,8 +5325,13 @@ fn linked_spec(
     s
 }
 
+/// Reseaux verifies avant `run`, puis branches par `run`. L'ordre creation,
+/// branchement, demarrage est celui de `BollardDocker::run` (le faux Docker
+/// n'a pas de demarrage distinct) ; le retrait du conteneur quand le
+/// branchement echoue est prouve sur vrai Docker
+/// (`deploy_it::failed_database_join_removes_the_created_container`).
 #[tokio::test(start_paused = true)]
-async fn linked_simple_app_joins_the_database_network_before_start() {
+async fn linked_simple_app_is_checked_then_joined_by_run() {
     let bench = Bench::new();
     bench.sync_routes().await;
     let (project, web, env) = (ProjectId::new(), ServiceId::new(), EnvironmentId::new());
@@ -5352,8 +5357,7 @@ async fn linked_simple_app_joins_the_database_network_before_start() {
         endpoints.keys().collect::<Vec<_>>(),
         [&project_network(project)]
     );
-    // Reseaux verifies avant la creation, branches avant le demarrage (le
-    // faux Docker les branche dans `run`, avant d'y rendre le conteneur).
+    // Reseaux verifies avant la creation, branches par `run`.
     let calls = bench.docker.calls();
     let pos = |c: &str| calls.iter().position(|x| x == c).unwrap();
     let run = pos(&format!("run:{name}"));
@@ -5426,7 +5430,7 @@ fn compose_services_get_the_database_network() {
         assert_eq!(
             svc["networks"],
             json!({
-                "default": {"aliases": [format!("{name}.internal")]},
+                "default": {"aliases": [format!("{name}.internal")], "priority": 1000},
                 (key.clone()): null
             }),
             "{name}"
@@ -5447,7 +5451,7 @@ fn compose_services_get_the_database_network() {
     plan.join_databases(&[db]).unwrap();
     assert_eq!(
         plan.file["services"]["Cache_1"]["networks"],
-        json!({"default": null, (key): null})
+        json!({"default": {"priority": 1000}, (key): null})
     );
 }
 
@@ -5555,4 +5559,185 @@ async fn unlink_disconnects_the_linked_app_without_redeploy() {
     deploy_ok(&bench, &next).await;
     let fresh = format!("id-ciphera-d-{}", next.deployment_id);
     assert!(!bench.docker.attached_to(&network).contains(&fresh));
+}
+
+/// D18 au deploiement (I1) : un ensemble enregistre avant D18, avec un
+/// service a point, se redeploie (et se restaure) sans base ; lie a une
+/// base, il est refuse avant tout `docker compose up`.
+#[tokio::test(start_paused = true)]
+async fn dotted_bundle_redeploys_without_a_database_and_is_refused_with_one() {
+    let bench = Bench::new();
+    bench.sync_routes().await;
+    let (project, web, env) = (ProjectId::new(), ServiceId::new(), EnvironmentId::new());
+    let mut old = compose_bundle();
+    let services = old["services"].as_object_mut().unwrap();
+    let mut api = services.remove("api").unwrap();
+    // Image publique : une image construite porte le nom de son service.
+    api["image"] = json!("docker.io/library/redis:7-alpine");
+    services.insert("web.api".into(), api);
+    old["services"]["web"]["depends_on"] =
+        json!({"web.api": {"condition": "service_started", "required": true}});
+    for n in 100..110 {
+        bench.probe.answer(format!("172.18.1.{n}").parse().unwrap());
+    }
+    let plain = compose_spec_with(&bench, project, web, &old);
+    let (result, stages) = bench.deploy(&plain).await;
+    result.unwrap_or_else(|e| panic!("sans base : {e} ({stages:?})"));
+
+    let db = DatabaseId::new();
+    bench.docker.add_network(&database_network(db));
+    let ups = bench.compose.ups.lock().unwrap().len();
+    let mut linked = compose_spec_with(&bench, project, web, &old);
+    linked.environment_id = Some(env);
+    linked.database_networks = vec![db];
+    let (result, _) = bench.deploy(&linked).await;
+    let err = result.unwrap_err();
+    assert!(
+        err.contains("web.api")
+            && err.contains(ciphera_agent::deploy::compose::DOTTED_SERVICE_LINKED),
+        "{err}"
+    );
+    assert_eq!(bench.compose.ups.lock().unwrap().len(), ups, "aucun up");
+}
+
+/// Dependance `api` du projet servi, rattachee au reseau de la base `db`
+/// (environnement lie) ; renvoie son identifiant.
+fn api_on_database(bench: &Bench, db: DatabaseId) -> String {
+    let api = named(bench, "shop-production-api-1")[0].0.clone();
+    bench.docker.add_network(&database_network(db));
+    bench.docker.attach(&api, &database_network(db));
+    api
+}
+
+/// I2 : lien retire avant un deploiement qui echoue (ordre sans la base) :
+/// la dependance restauree ne rejoint pas le reseau de la base deliee.
+#[tokio::test(start_paused = true)]
+async fn restore_does_not_rejoin_an_unlinked_database() {
+    let bench = Bench::new();
+    let (project, web) = (ProjectId::new(), ServiceId::new());
+    let bundle = recreating_stack(&bench, project, web).await;
+    let db = DatabaseId::new();
+    api_on_database(&bench, db);
+    let before = dependencies_before(&bench);
+
+    *bench.probe.fail_first.lock().unwrap() = 1000;
+    let second = compose_spec_with(&bench, project, web, &bundle);
+    assert!(bench.deploy(&second).await.0.is_err());
+    assert_restored(&bench, &before);
+    let api = named(&bench, "shop-production-api-1")[0].0.clone();
+    assert!(
+        !bench
+            .docker
+            .attached_to(&database_network(db))
+            .contains(&api)
+    );
+}
+
+/// I2 : base supprimee pendant le deploiement : la dependance est quand
+/// meme restauree (sans le reseau disparu), rien ne reste en attente.
+#[tokio::test(start_paused = true)]
+async fn restore_survives_a_removed_database() {
+    let bench = Bench::new();
+    let (project, web) = (ProjectId::new(), ServiceId::new());
+    let bundle = recreating_stack(&bench, project, web).await;
+    let db = DatabaseId::new();
+    api_on_database(&bench, db);
+    let before = dependencies_before(&bench);
+
+    *bench.probe.fail_first.lock().unwrap() = 1000;
+    bench
+        .docker
+        .vanish_checked_networks
+        .store(true, Ordering::SeqCst);
+    let mut second = compose_spec_with(&bench, project, web, &bundle);
+    second.environment_id = Some(EnvironmentId::new());
+    second.database_networks = vec![db];
+    let (result, messages) = bench.deploy(&second).await;
+    assert!(result.is_err());
+    assert_restored(&bench, &before);
+    let api = named(&bench, "shop-production-api-1")[0].0.clone();
+    assert!(
+        !bench
+            .docker
+            .attached_to(&database_network(db))
+            .contains(&api)
+    );
+    assert!(bench.db.compose_updated().unwrap().is_empty());
+    assert!(
+        log_lines(&messages).iter().any(|l| l.contains(RESTORED)),
+        "{:?}",
+        log_lines(&messages)
+    );
+}
+
+/// I2 : lien retire pendant le deploiement (l'ordre porte encore la base) :
+/// la restauration rebranche la dependance, puis l'invariant de la base,
+/// reapplique avec son dernier lien connu, la detache aussitot.
+#[tokio::test(start_paused = true)]
+async fn restore_reapplies_the_database_link() {
+    use ciphera_agent::database::{DatabaseConfig, Databases};
+    use proto::DatabaseSpec;
+    use shared::databases::{Engine, image_for};
+
+    let bench = Bench::new();
+    let (project, web) = (ProjectId::new(), ServiceId::new());
+    let bundle = recreating_stack(&bench, project, web).await;
+    let dbs = Databases::new(
+        bench.docker.clone(),
+        bench.db.clone(),
+        bench.deployer.ops().clone(),
+    )
+    .with_config(DatabaseConfig {
+        ready_timeout: Duration::from_secs(180),
+        ready_poll: Duration::from_secs(2),
+        exec_timeout: Duration::from_secs(30),
+    });
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    bench.deployer.notify_restored_databases(tx);
+    // Mots de passe d'essai assembles a l'execution (aucun litteral).
+    let pass = |p: &str| EnvValue::new([p, "Essai", "Base"].concat().repeat(3));
+    let db = DatabaseSpec {
+        database_id: DatabaseId::new(),
+        engine: Engine::Postgresql,
+        image: ImageRef(image_for(Engine::Postgresql, "17").unwrap().to_string()),
+        name: "prod-main".into(),
+        // Deja deliee : dernier lien connu de l'agent.
+        link: None,
+        replicas: Vec::new(),
+        app_password: pass("Appli"),
+        admin_password: pass("Admin"),
+        replication_password: Some(pass("Repli")),
+    };
+    let id = db.database_id;
+    let (otx, mut orx) = mpsc::channel(64);
+    dbs.ensure(db, &otx).await;
+    drop(otx);
+    while orx.recv().await.is_some() {}
+    api_on_database(&bench, id);
+    let before = dependencies_before(&bench);
+
+    *bench.probe.fail_first.lock().unwrap() = 1000;
+    let mut second = compose_spec_with(&bench, project, web, &bundle);
+    second.environment_id = Some(EnvironmentId::new());
+    second.database_networks = vec![id];
+    assert!(bench.deploy(&second).await.0.is_err());
+    assert_restored(&bench, &before);
+    let api = named(&bench, "shop-production-api-1")[0].0.clone();
+    // Rebranchee par la restauration (le deploiement portait la base)...
+    assert!(
+        bench
+            .docker
+            .attached_to(&database_network(id))
+            .contains(&api)
+    );
+    // ...signalee, puis detachee par l'invariant.
+    let ids = rx.try_recv().expect("bases signalees");
+    assert_eq!(ids, [id]);
+    dbs.reenforce(&ids).await;
+    assert!(
+        !bench
+            .docker
+            .attached_to(&database_network(id))
+            .contains(&api)
+    );
 }

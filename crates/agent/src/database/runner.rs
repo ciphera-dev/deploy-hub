@@ -504,6 +504,29 @@ impl<D: DockerOps> Databases<D> {
         Ok(())
     }
 
+    /// Reapplique l'invariant de lien (D9) des bases `ids` avec leur derniere
+    /// spec connue : apres une restauration Compose qui a rebranche des
+    /// conteneurs a leur reseau (lien retire pendant le deploiement). Base
+    /// sans spec connue (agent redemarre) : rien, le prochain
+    /// `EnsureDatabase` s'en charge.
+    pub async fn reenforce(&self, ids: &[DatabaseId]) {
+        for &id in ids {
+            let lock = match self.entries().get(&id) {
+                Some(e) if e.spec.is_some() => e.lock.clone(),
+                _ => continue,
+            };
+            let _one = lock.lock().await;
+            let link = self
+                .entries()
+                .get(&id)
+                .and_then(|e| e.spec.as_ref().map(|s| s.link));
+            let Some(link) = link else { continue };
+            if let Err(e) = self.enforce_link(id, link.as_ref()).await {
+                tracing::warn!("base {id} : reseau, detachement apres restauration : {e}");
+            }
+        }
+    }
+
     /// `ControlToAgent::RemoveDatabase` : detache tout conteneur du reseau
     /// de la base (applications comprises, sans quoi Docker refuse de
     /// supprimer le reseau), supprime conteneurs, volumes et reseau, puis

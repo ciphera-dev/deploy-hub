@@ -11,8 +11,9 @@
 //! volumes externes ou avec pilote, montage d'un chemin de l'hote, montage
 //! du depot en ecriture, `include`, `extends` vers un autre fichier,
 //! `env_file` et contexte ou Dockerfile de build hors du depot,
-//! entitlements et reseau du build, nom de service avec un point (il
-//! deviendrait un alias sur le reseau d'une base, D18), reseau declare ou
+//! entitlements et reseau du build, nom de service avec un point au build
+//! (il deviendrait un alias sur le reseau d'une base, D18 ; un ensemble
+//! deja enregistre reste deployable sans base), reseau declare ou
 //! rejoint `ciphera-db-*` (reseaux des bases managees).
 //!
 //! Acceptes sous condition :
@@ -381,7 +382,10 @@ impl Policy<'_> {
         };
         for (name, svc) in services {
             let at = format!("services.{name}");
-            if !valid_service_name(name) {
+            // Au build seulement (D18) : un ensemble deja enregistre se
+            // redeploie tel quel ; il ne rejoint jamais une base
+            // (`ComposePlan::join_databases` le refuse).
+            if !matches!(self.mode, Mode::Bundle(_)) && !valid_service_name(name) {
                 self.deny(&at, DOTTED_SERVICE);
             }
             let Some(svc) = self.table(svc, &at) else {
