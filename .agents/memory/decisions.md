@@ -1739,3 +1739,7 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 - Chaque envoi verrouille la ligne de l'ordre (`FOR UPDATE`, ordre encore ouvert) et enregistre l'envoi dans la même transaction : un ordre clos n'est jamais renvoyé après un plus récent.
 - `POST /api/databases/{id}/ops/retry` : 202 = parti ; 409 `no_pending_op`, `agent_offline`, `agent_outdated` (protocole < 8), `op_abandoned` (ordre clos en échec) ; 429 `retry_too_soon` sous 30 s (UPDATE conditionnel atomique). Le bouton « Relancer » apparaît 3 min après la demande.
 - Les messages d'état des bases viennent d'une liste fixe (`proto::database_messages`) ; tout autre texte devient « Cause inconnue. ».
+
+## 2027-01-01 — Revue de sécurité finale de la tranche 3 (Q18c)
+- S1 : une variable gérée par une base ne devient jamais un argument de build : `PUT /api/projects/{id}/build-args/{arg}/{variable}` rend `409 variable_managed_by_database` (après le contrôle Compose), et `resolve_build_vars` ne la déchiffre jamais, même confirmée avant le lien (elle part sans valeur, l'agent refuse l'argument).
+- S2 : les noms de base en `-r<chiffres>` (forme de l'alias d'un réplica, `<nom>-r<n>.db.internal`) sont réservés dans `shared::databases::valid_name` (création manuelle, `unique_name`) et dans la règle du panneau ; `derived_name` retire les chiffres finaux pour ne jamais produire un tel nom. `valid_name_shape` (contrôle sur le fil, Q03 I1) est inchangé : une base déjà nommée ainsi reste servie par l'agent.
