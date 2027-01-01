@@ -21,4 +21,21 @@ pub mod labels {
     pub fn totp_seed(user_id: Uuid) -> Vec<u8> {
         format!("user_totp|secret_sealed|{user_id}").into_bytes()
     }
+
+    /// Mot de passe d'un compte d'une base managee (`databases`, colonnes
+    /// `app_password_sealed`, `admin_password_sealed`,
+    /// `replication_password_sealed`) : `databases|<id>|app|admin|replication`.
+    pub fn database_password(database_id: Uuid, account: shared::databases::Account) -> Vec<u8> {
+        let account = match account {
+            shared::databases::Account::App => "app",
+            shared::databases::Account::Admin => "admin",
+            shared::databases::Account::Replication => "replication",
+        };
+        format!("databases|{database_id}|{account}").into_bytes()
+    }
+
+    /// Nouveau mot de passe d'une rotation en attente (`database_ops`).
+    pub fn database_op_password(op_id: Uuid) -> Vec<u8> {
+        format!("database_ops|{op_id}|password").into_bytes()
+    }
 }

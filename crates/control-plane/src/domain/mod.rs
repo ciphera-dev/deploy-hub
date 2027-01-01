@@ -1,6 +1,7 @@
 //! Domaine metier du plan de controle (hors HTTP).
 
 pub mod build_args;
+pub mod databases;
 pub mod deployments;
 pub mod domains;
 pub mod environments;
