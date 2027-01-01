@@ -36,7 +36,7 @@ use super::{
 use crate::agents::registry::SendError;
 use crate::connectors::github;
 use crate::domain::notifications::{self, Event};
-use crate::domain::{build_args, domains, environments, variables};
+use crate::domain::{build_args, databases, domains, environments, variables};
 use crate::jobs::worker::{HandlerError, Handlers};
 use crate::jobs::{self, Job, JobKind};
 use crate::secrets::labels;
@@ -1780,6 +1780,27 @@ async fn send_deploy(
         read_only_rootfs: info.read_only_rootfs.unwrap_or(false),
         database_networks: Vec::new(),
     };
+    // Ordre verifie comme a la reception (revue Q03, I3) : hors limites
+    // (reseaux de bases en trop ou en double), l'agent l'ignorerait et le
+    // deploiement resterait en cours jusqu'a son delai de garde.
+    let order = ControlToAgent::Deploy(spec);
+    if order.validate().is_err() {
+        finish(
+            conn,
+            state,
+            info.id,
+            info.environment_id,
+            Finish::Failed {
+                message: format!(
+                    "Trop de bases reliées à cet environnement ({} au plus).",
+                    proto::MAX_DATABASE_NETWORKS
+                ),
+                presumed: false,
+            },
+        )
+        .await?;
+        return Ok(DeploySent::Done);
+    }
     // Annulation relue juste avant l'envoi (ligne verrouillee par
     // l'appelant) : une annulation arrivee entre la fin du build et cet envoi
     // (file de l'agent pleine, `Deploy` remis en file) l'emporte.
@@ -1797,11 +1818,7 @@ async fn send_deploy(
     let routes = state
         .agents
         .send(ServerId(server), ControlToAgent::ApplyRoutes(table));
-    let sent = routes.and_then(|()| {
-        state
-            .agents
-            .send(ServerId(server), ControlToAgent::Deploy(spec))
-    });
+    let sent = routes.and_then(|()| state.agents.send(ServerId(server), order));
     match sent {
         Ok(()) => {}
         Err(SendError::NotConnected) => {
@@ -1871,6 +1888,41 @@ pub async fn on_agent_message(state: &AppState, server: ServerId, msg: AgentToCo
         }
         AgentToControl::EnvironmentRemoved { environment_id } => {
             environments::removed(state, server.0, environment_id.0).await
+        }
+        // Rapports des bases : erreur journalisee sans le texte de sqlx
+        // (detail d'une ligne refusee).
+        AgentToControl::DatabaseStatus(status) => {
+            let id = status.database_id;
+            if databases::ops::on_status(state, server.0, status)
+                .await
+                .is_err()
+            {
+                tracing::error!(%server, database = %id.0, "etat de base non enregistre");
+            }
+            Ok(())
+        }
+        AgentToControl::DatabaseRemoved { database_id } => {
+            if databases::ops::on_removed(state, server.0, database_id.0)
+                .await
+                .is_err()
+            {
+                tracing::error!(%server, database = %database_id.0, "accuse de retrait de base non enregistre");
+            }
+            Ok(())
+        }
+        AgentToControl::DatabaseOpResult {
+            op_id,
+            database_id,
+            ok,
+            message,
+        } => {
+            if databases::ops::on_op_result(state, server.0, op_id, database_id.0, ok, message)
+                .await
+                .is_err()
+            {
+                tracing::error!(%server, database = %database_id.0, op = %op_id, "issue d'operation de base non enregistree");
+            }
+            Ok(())
         }
         _ => Ok(()),
     };
@@ -2174,6 +2226,11 @@ pub async fn reconcile(state: &AppState, server: Uuid, agent: &AgentState) -> sq
     let removals = resend_project_removals(state, server).await;
     // Retraits d'environnement sans accuse : de meme.
     let env_removals = environments::send_removals(state, server).await;
+    // Bases : operations en attente, etat voulu, retraits (tache 9). Erreur
+    // journalisee sans le texte de sqlx ; tout repart au prochain `State`.
+    if databases::ops::send_all(state, server).await.is_err() {
+        tracing::error!(%server, "etat voulu des bases non envoye : renvoye au prochain etat de l'agent");
+    }
     pending
         .and(strays)
         .and(routes)

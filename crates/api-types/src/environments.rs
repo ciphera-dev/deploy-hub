@@ -267,7 +267,7 @@ impl fmt::Debug for CancelMoveBody {
         (status = 401, description = "`invalid_credentials`, `second_factor_required` ou `invalid_code`"),
         (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
         (status = 404, description = "Projet ou environnement introuvable"),
-        (status = 409, description = "`move_in_progress`, `same_server`, `deployment_in_progress`, `removal_pending` (retrait de l'environnement pas encore confirme par ce serveur), `server_offline`, `server_draining`, `server_revoked`, `second_factor_unavailable`"),
+        (status = 409, description = "`move_in_progress`, `same_server`, `deployment_in_progress`, `removal_pending` (retrait de l'environnement pas encore confirme par ce serveur), `server_offline`, `server_draining`, `server_revoked`, `environment_has_database` (environnement relie a une base, a delier d'abord), `second_factor_unavailable`"),
         (status = 422, description = "`unknown_server`, mot de passe absent ou corps invalide"),
         (status = 429, description = "Trop de tentatives de mot de passe"),
     )
@@ -350,7 +350,7 @@ pub fn cancel_environment_move() {}
         (status = 401, description = "`invalid_credentials`, `second_factor_required` ou `invalid_code`"),
         (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
         (status = 404, description = "Projet ou environnement introuvable"),
-        (status = 409, description = "`production_environment`, `deployment_in_progress`, `second_factor_unavailable`"),
+        (status = 409, description = "`production_environment`, `deployment_in_progress`, `op_pending` (operation en cours sur une base reliee), `second_factor_unavailable`"),
         (status = 422, description = "Mot de passe absent ou corps invalide"),
         (status = 429, description = "Trop de tentatives de mot de passe"),
     )

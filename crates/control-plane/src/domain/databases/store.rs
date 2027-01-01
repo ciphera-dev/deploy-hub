@@ -238,7 +238,8 @@ pub async fn check_agent(conn: &mut PgConnection, server: Uuid) -> Result<(), Db
     }
 }
 
-fn generate() -> Result<Zeroizing<String>, DbError> {
+/// Mot de passe neuf (`PASSWORD_LEN` caracteres `[A-Za-z0-9]`, OsRng).
+pub(super) fn generate() -> Result<Zeroizing<String>, DbError> {
     secret_gen::generate(GenerateSpec {
         kind: SecretFormat::Alnum,
         length: PASSWORD_LEN,
@@ -246,7 +247,7 @@ fn generate() -> Result<Zeroizing<String>, DbError> {
     .map_err(|_| DbError::Rng)
 }
 
-fn seal(secrets: &SecretBox, label: &[u8], password: &str) -> Result<Vec<u8>, DbError> {
+pub(super) fn seal(secrets: &SecretBox, label: &[u8], password: &str) -> Result<Vec<u8>, DbError> {
     secrets
         .seal_bound(label, password.as_bytes())
         .map_err(|_| DbError::Seal)
@@ -328,7 +329,11 @@ pub async fn create(
     }
 }
 
-fn open(secrets: &SecretBox, label: &[u8], sealed: &[u8]) -> Result<Zeroizing<String>, DbError> {
+pub(super) fn open(
+    secrets: &SecretBox,
+    label: &[u8],
+    sealed: &[u8],
+) -> Result<Zeroizing<String>, DbError> {
     let clear = secrets
         .open_bound(label, sealed)
         .map_err(|_| DbError::Seal)?;

@@ -941,7 +941,8 @@ export interface paths {
         post?: never;
         /**
          * Supprime l'organisation : projets (conteneurs, routes, certificats),
-         *     variables globales, membres (sauf le proprietaire qui la demande) et
+         *     bases de donnees managees (volumes effaces, sans sauvegarde), variables
+         *     globales, membres (sauf le proprietaire qui la demande) et
          *     GitHub App locale ; toutes les sessions sont revoquees. L'instance, ses
          *     serveurs, son SMTP et le journal d'audit restent.
          */
@@ -8944,7 +8945,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description `production_environment`, `deployment_in_progress`, `second_factor_unavailable` */
+            /** @description `production_environment`, `deployment_in_progress`, `op_pending` (operation en cours sur une base reliee), `second_factor_unavailable` */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -9131,7 +9132,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description `move_in_progress`, `same_server`, `deployment_in_progress`, `removal_pending` (retrait de l'environnement pas encore confirme par ce serveur), `server_offline`, `server_draining`, `server_revoked`, `second_factor_unavailable` */
+            /** @description `move_in_progress`, `same_server`, `deployment_in_progress`, `removal_pending` (retrait de l'environnement pas encore confirme par ce serveur), `server_offline`, `server_draining`, `server_revoked`, `environment_has_database` (environnement relie a une base, a delier d'abord), `second_factor_unavailable` */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -10252,7 +10253,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description `local_server` (le serveur local ne se revoque pas), `server_revoked` (deja revoque), `server_has_environments` (environnements a deplacer ou supprimer d'abord, nommes dans le message), `second_factor_unavailable` */
+            /** @description `local_server` (le serveur local ne se revoque pas), `server_revoked` (deja revoque), `server_has_environments` (environnements a deplacer ou supprimer d'abord, nommes dans le message), `server_has_databases` (bases a supprimer d'abord, nommees dans le message), `second_factor_unavailable` */
             409: {
                 headers: {
                     [name: string]: unknown;

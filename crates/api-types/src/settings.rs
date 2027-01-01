@@ -284,7 +284,8 @@ pub fn get_danger_zone() {}
 pub fn export_organization() {}
 
 /// Supprime l'organisation : projets (conteneurs, routes, certificats),
-/// variables globales, membres (sauf le proprietaire qui la demande) et
+/// bases de donnees managees (volumes effaces, sans sauvegarde), variables
+/// globales, membres (sauf le proprietaire qui la demande) et
 /// GitHub App locale ; toutes les sessions sont revoquees. L'instance, ses
 /// serveurs, son SMTP et le journal d'audit restent.
 #[utoipa::path(

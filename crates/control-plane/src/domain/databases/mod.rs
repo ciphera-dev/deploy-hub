@@ -7,6 +7,7 @@
 //! (valeurs effacees a leur liberation, `Debug` masque) : jamais dans un
 //! journal, une erreur ou un audit.
 
+pub mod ops;
 pub mod store;
 
 use std::fmt;
@@ -119,7 +120,8 @@ impl DbState {
     }
 }
 
-/// Refus et pannes du domaine. Aucune variante ne porte de valeur secrete.
+/// Refus et pannes du domaine. Aucune variante ne porte de valeur secrete,
+/// et `Display` ne rend que des textes fixes (jamais celui de sqlx).
 #[derive(Debug)]
 pub enum DbError {
     /// 404 `database_not_found`.
@@ -176,7 +178,9 @@ impl fmt::Display for DbError {
             DbError::UnknownVersion => f.write_str("version inconnue pour ce moteur"),
             DbError::InvalidStorage => f.write_str("taille de stockage non proposee"),
             DbError::StorageShrink => f.write_str("le stockage ne peut qu'augmenter"),
-            DbError::Server(r) => write!(f, "serveur refuse : {r:?}"),
+            DbError::Server(ServerRefusal::Unknown) => f.write_str("serveur inconnu"),
+            DbError::Server(ServerRefusal::Revoked) => f.write_str("serveur revoque"),
+            DbError::Server(ServerRefusal::Draining) => f.write_str("serveur en drainage"),
             DbError::AgentOutdated => f.write_str("agent trop ancien"),
             DbError::ReplicasUnsupported => f.write_str("replicas non pris en charge"),
             DbError::TooManyReplicas => f.write_str("trop de replicas"),
@@ -188,7 +192,8 @@ impl fmt::Display for DbError {
             DbError::EnvironmentHasDatabase => f.write_str("environnement relie a une base"),
             DbError::Seal => f.write_str("secret de la base illisible"),
             DbError::Rng => f.write_str("generateur aleatoire indisponible"),
-            DbError::Db(e) => write!(f, "base du plan de controle : {e}"),
+            // Jamais le texte de sqlx (requete, detail de la ligne refusee).
+            DbError::Db(_) => f.write_str("base du plan de controle indisponible"),
         }
     }
 }
@@ -225,5 +230,53 @@ impl fmt::Debug for Secrets {
                 &self.replication.as_ref().map(|_| "<masque>"),
             )
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proto::{ControlToAgent, DatabaseOpKind, DatabaseSpec, EnvValue, ImageRef};
+    use shared::ids::DatabaseId;
+
+    use super::*;
+
+    /// `MIN_AGENT_PROTO` suit `proto::min_version` des trois ordres des bases
+    /// (revue Q02, M4) : passer ces ordres en v9 fait echouer ce test.
+    #[test]
+    fn min_agent_proto_follows_the_protocol() {
+        let id = DatabaseId(Uuid::nil());
+        let password = || EnvValue::new("x".repeat(32));
+        let orders = [
+            ControlToAgent::EnsureDatabase(DatabaseSpec {
+                database_id: id,
+                engine: Engine::Redis,
+                image: ImageRef(String::new()),
+                name: "main".into(),
+                link: None,
+                replicas: Vec::new(),
+                app_password: password(),
+                admin_password: password(),
+                replication_password: None,
+            }),
+            ControlToAgent::RemoveDatabase { database_id: id },
+            ControlToAgent::DatabaseOp {
+                op_id: Uuid::nil(),
+                database_id: id,
+                op: DatabaseOpKind::Restart,
+            },
+        ];
+        for order in &orders {
+            assert_eq!(
+                i32::from(proto::min_version(order)),
+                MIN_AGENT_PROTO,
+                "{order:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn display_never_shows_sqlx_text() {
+        let e = DbError::Db(sqlx::Error::Protocol("detail interne".into()));
+        assert!(!e.to_string().contains("detail interne"));
     }
 }

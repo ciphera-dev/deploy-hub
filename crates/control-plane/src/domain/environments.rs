@@ -40,6 +40,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::agents::registry::SendError;
+use crate::domain::databases;
 use crate::domain::deployments::{orchestrator, retention};
 use crate::domain::domains;
 use crate::domain::projects::store::PRODUCTION;
@@ -103,6 +104,11 @@ pub enum EnvError {
     ServerOffline,
     /// 409 `not_moving` : aucun deplacement en cours.
     NotMoving,
+    /// 409 `environment_has_database` : environnement relie a une base
+    /// managee, qui ne se deplace pas avec lui (D10).
+    EnvironmentHasDatabase,
+    /// 409 `op_pending` : une base reliee a une operation en attente (D15).
+    OpPending,
     /// Secret illisible ou impossible a rechiffrer.
     Seal,
     Db(sqlx::Error),
@@ -126,6 +132,8 @@ impl fmt::Display for EnvError {
             Self::SameServer => f.write_str("deja sur ce serveur"),
             Self::ServerOffline => f.write_str("serveur hors ligne"),
             Self::NotMoving => f.write_str("aucun deplacement en cours"),
+            Self::EnvironmentHasDatabase => f.write_str("environnement relie a une base"),
+            Self::OpPending => f.write_str("operation en attente sur une base reliee"),
             Self::Seal => f.write_str("chiffrement impossible"),
             Self::Db(e) => write!(f, "{e}"),
         }
@@ -914,6 +922,10 @@ async fn validate(
             if env.server_id == Some(to) {
                 return Err(EnvError::SameServer);
             }
+            // D10 : la base reste sur son serveur ; delier d'abord.
+            if !databases::ops::linked_to(conn, &[env.id]).await?.is_empty() {
+                return Err(EnvError::EnvironmentHasDatabase);
+            }
             check_placeable(conn, to).await?.map_err(EnvError::Server)?;
             if busy(conn, env.id).await? {
                 return Err(EnvError::Busy);
@@ -950,6 +962,10 @@ async fn validate(
             }
             if busy(conn, env.id).await? {
                 return Err(EnvError::Busy);
+            }
+            // D15 : le lien ne tombe pas pendant une rotation.
+            if databases::ops::linked_op_pending(conn, env.id).await? {
+                return Err(EnvError::OpPending);
             }
         }
     }
@@ -1213,6 +1229,9 @@ pub async fn delete(
         .await?;
     }
     let hosts = hosts_of(&mut tx, environment).await?;
+    // Bases liees, relevees avant la cascade qui emporte le lien : leur
+    // etat voulu, sans lien, part apres la validation (C1, D9).
+    let linked = databases::ops::linked_to(&mut tx, &[environment]).await?;
     // Deploy hooks de l'environnement : supprimes avec lui (la cle etrangere
     // le ferait en cascade), mais explicitement, pour que l'audit les nomme
     // (identifiant et nom, jamais le secret ; revue P13a, I4).
@@ -1240,10 +1259,12 @@ pub async fn delete(
             "purge_volumes": purge_volumes,
             "servers": servers,
             "deploy_hooks": hooks,
+            "databases": linked,
         }),
     )
     .await?;
     tx.commit().await?;
+    databases::ops::push_unlinked(state, &linked).await;
     for server in &servers {
         if let Err(e) = send_removals(state, *server).await {
             tracing::error!(error = %e, %server, "retraits d'environnement non envoyes : renvoyes a la reconnexion");

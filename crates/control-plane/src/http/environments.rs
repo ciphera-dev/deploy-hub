@@ -700,6 +700,15 @@ fn gesture_error(context: &str, e: EnvError) -> ApiError {
             "not_moving",
             "Aucun déplacement de cet environnement n'est en cours.",
         ),
+        EnvError::EnvironmentHasDatabase => conflict(
+            "environment_has_database",
+            "Cet environnement est relié à une base de données, qui reste sur son serveur : \
+             déliez-la avant de déplacer l'environnement.",
+        ),
+        EnvError::OpPending => conflict(
+            "op_pending",
+            "Une opération est en cours sur une base reliée à cet environnement : attendez sa fin.",
+        ),
         other => env_error(context, other),
     }
 }

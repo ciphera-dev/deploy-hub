@@ -150,6 +150,7 @@ fn manage_error(e: ManageError) -> ApiError {
             enroll::CreateRefusal::NameTaken.explanation(),
         ),
         ManageError::HasEnvironments(names) => has_environments(&names),
+        ManageError::HasDatabases(names) => has_databases(&names),
         ManageError::Db(e) => internal("serveurs", e),
     }
 }
@@ -541,6 +542,12 @@ async fn revoke(
         if !hosted.is_empty() {
             return Err(has_environments(&hosted));
         }
+        let databases = crate::domain::databases::ops::names_on(&mut conn, id)
+            .await
+            .map_err(|e| internal("bases du serveur", e))?;
+        if !databases.is_empty() {
+            return Err(has_databases(&databases));
+        }
     }
     let proof = match step_up::verify(
         &state,
@@ -582,9 +589,8 @@ async fn revoke(
     }
 }
 
-/// 409 `server_has_environments` : noms `projet/environnement` (10 au
-/// plus, puis leur nombre).
-fn has_environments(names: &[String]) -> ApiError {
+/// Noms separes par des virgules : 10 au plus, puis leur nombre.
+fn shown_names(names: &[String]) -> String {
     const SHOWN: usize = 10;
     let mut list = names
         .iter()
@@ -595,6 +601,27 @@ fn has_environments(names: &[String]) -> ApiError {
     if names.len() > SHOWN {
         list.push_str(&format!(" et {} autre(s)", names.len() - SHOWN));
     }
+    list
+}
+
+/// 409 `server_has_databases` : noms des bases placees sur le serveur (10
+/// au plus, puis leur nombre ; D10).
+fn has_databases(names: &[String]) -> ApiError {
+    let list = shown_names(names);
+    ApiError::new(
+        409,
+        "server_has_databases",
+        format!(
+            "Ce serveur porte encore des bases de données : {list}. Supprimez-les avant de le \
+             révoquer."
+        ),
+    )
+}
+
+/// 409 `server_has_environments` : noms `projet/environnement` (10 au
+/// plus, puis leur nombre).
+fn has_environments(names: &[String]) -> ApiError {
+    let list = shown_names(names);
     ApiError::new(
         409,
         "server_has_environments",

@@ -1,0 +1,837 @@
+//! Envoi de l'etat voulu des bases aux agents, accuses, rotation en deux
+//! temps et cycle de vie (v0.2, tranche 3, tache 9).
+//!
+//! - L'etat voulu complet d'une base (`EnsureDatabase`) part apres chaque
+//!   changement ([`push`]) et repart a chaque `State` de l'agent
+//!   ([`send_all`]), comme les retraits d'environnement : un serveur hors
+//!   ligne le recoit a sa reconnexion.
+//! - Chaque ordre est verifie par `ControlToAgent::validate` avant l'envoi :
+//!   un ordre hors limites ne part pas, la base (ou l'operation) passe en
+//!   echec avec un message fixe.
+//! - Un rapport (`DatabaseStatus`, `DatabaseOpResult`, `DatabaseRemoved`)
+//!   n'est pris que du serveur de la base ; venu d'un autre, il est ignore.
+//! - Rotation (D7) : le nouveau mot de passe est scelle sur la ligne
+//!   `database_ops`, envoye et renvoye avec le meme `op_id` tant qu'il n'est
+//!   pas accuse ; il n'est adopte qu'a l'accuse `ok: true`.
+//!
+//! Aucun mot de passe n'est journalise : les journaux ne portent que des
+//! identifiants et des textes fixes (jamais le texte de sqlx ni un ordre).
+
+use std::future::Future;
+use std::pin::Pin;
+
+use proto::{
+    ControlToAgent, DatabaseLink, DatabaseOpKind, DatabaseSpec, DatabaseState, DatabaseStatus,
+    EnvValue, ImageRef, MAX_DATABASE_MESSAGE,
+};
+use serde_json::json;
+use shared::databases::{Account, MAX_REPLICAS, image_for};
+use shared::ids::{DatabaseId, EnvironmentId, ProjectId, ServerId};
+use sqlx::PgConnection;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use super::{Database, DbError, Link, MIN_AGENT_PROTO, OpKind, Secrets, store};
+use crate::agents::registry::SendError;
+use crate::domain::deployments::{self, orchestrator};
+use crate::domain::variables;
+use crate::secrets::{SecretBox, labels};
+use crate::state::AppState;
+
+/// Etat d'une base dont l'agent parle un protocole < 8 (D12).
+pub const AGENT_OUTDATED: &str = "Agent trop ancien : mettez à jour ce serveur.";
+/// Etat d'une base dont l'etat voulu sort des limites du protocole : il
+/// n'est pas envoye.
+pub const INVALID_SPEC: &str =
+    "État voulu de la base refusé avant l'envoi (hors des limites du protocole).";
+/// Issue d'une operation dont l'ordre sort des limites du protocole.
+const INVALID_OP: &str = "Opération refusée avant l'envoi (hors des limites du protocole).";
+/// Issue d'un `ok: false` sans message de l'agent.
+const OP_FAILED: &str = "L'agent n'a pas pu appliquer l'opération.";
+/// Issue d'une rotation accusee dont le nouveau mot de passe est illisible.
+const OP_UNREADABLE: &str = "Nouveau mot de passe illisible : rotation abandonnée.";
+
+/// Futur d'un point d'appel ([`RewriteHook`]).
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Reecriture de la variable geree de l'environnement lie apres une
+/// rotation adoptee : `(connexion, coffre, base, auteur de la rotation)`,
+/// dans la transaction de l'accuse. Sans lien, ne fait rien. Point d'appel
+/// pose ici, branche a la tache 12 (`link::rewrite_variable`). L'auteur est
+/// `None` si son compte a ete supprime depuis la demande.
+pub type RewriteHook = for<'a> fn(
+    &'a mut PgConnection,
+    &'a SecretBox,
+    Uuid,
+    Option<Uuid>,
+) -> BoxFuture<'a, Result<(), DbError>>;
+
+fn no_rewrite<'a>(
+    _: &'a mut PgConnection,
+    _: &'a SecretBox,
+    _: Uuid,
+    _: Option<Uuid>,
+) -> BoxFuture<'a, Result<(), DbError>> {
+    Box::pin(async { Ok(()) })
+}
+
+/// Point de reecriture appele par [`on_op_result`].
+pub const REWRITE_VARIABLE: RewriteHook = no_rewrite;
+
+// --- Etat voulu -------------------------------------------------------------
+
+fn env_value(mut secret: Zeroizing<String>) -> EnvValue {
+    // Deplace le clair sans copie ; la chaine videe est effacee.
+    EnvValue::new(std::mem::take(&mut *secret))
+}
+
+fn build_spec(db: &Database, secrets: Secrets) -> DatabaseSpec {
+    let Secrets {
+        app,
+        admin,
+        replication,
+    } = secrets;
+    DatabaseSpec {
+        database_id: DatabaseId(db.id),
+        engine: db.engine,
+        image: ImageRef(db.image.clone()),
+        name: db.name.clone(),
+        link: db.link.as_ref().map(|l| DatabaseLink {
+            project_id: ProjectId(l.project_id),
+            environment_id: EnvironmentId(l.environment_id),
+        }),
+        replicas: db.replicas.iter().map(|r| r.index).collect(),
+        app_password: env_value(app),
+        admin_password: env_value(admin),
+        replication_password: replication.map(env_value),
+    }
+}
+
+/// Etat voulu complet de la base `id` : mots de passe descelles ici
+/// seulement, portes par des `EnvValue` (effaces a leur liberation, masques
+/// par `Debug`).
+pub async fn spec(
+    conn: &mut PgConnection,
+    secrets: &SecretBox,
+    id: Uuid,
+) -> Result<DatabaseSpec, DbError> {
+    let db = store::get(conn, id).await?.ok_or(DbError::NotFound)?;
+    let opened = store::open_secrets(conn, secrets, id).await?;
+    Ok(build_spec(&db, opened))
+}
+
+async fn set_failed(conn: &mut PgConnection, id: Uuid, message: &str) -> sqlx::Result<()> {
+    sqlx::query("UPDATE databases SET state = 'failed', state_message = $2 WHERE id = $1")
+        .bind(id)
+        .bind(message)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Agent de `server` en protocole < 8 : ses bases `creating` ou `running`
+/// passent en echec (D12). L'etat voulu est garde, renvoye a l'agent mis a
+/// jour.
+async fn fail_outdated(conn: &mut PgConnection, server: Uuid) -> sqlx::Result<()> {
+    let failed = sqlx::query(
+        "UPDATE databases SET state = 'failed', state_message = $2 \
+         WHERE server_id = $1 AND state IN ('creating', 'running')",
+    )
+    .bind(server)
+    .bind(AGENT_OUTDATED)
+    .execute(conn)
+    .await?
+    .rows_affected();
+    if failed > 0 {
+        tracing::warn!(%server, failed, "agent trop ancien pour les bases : bases en echec");
+    }
+    Ok(())
+}
+
+/// Envoie `order` (un `EnsureDatabase` de la base `id`) a `server`, apres
+/// l'avoir verifie. Agent absent ou file pleine : renvoye au prochain
+/// `State`.
+async fn send_ensure(
+    state: &AppState,
+    conn: &mut PgConnection,
+    server: Uuid,
+    id: Uuid,
+    order: ControlToAgent,
+) -> sqlx::Result<()> {
+    if order.validate().is_err() {
+        tracing::error!(database = %id, %server, "etat voulu de la base hors limites : non envoye");
+        return set_failed(conn, id, INVALID_SPEC).await;
+    }
+    match state.agents.send(ServerId(server), order) {
+        Ok(()) => Ok(()),
+        Err(SendError::Unsupported) => fail_outdated(conn, server).await,
+        Err(e) => {
+            tracing::warn!(database = %id, %server, "etat voulu de la base non envoye : {e}");
+            Ok(())
+        }
+    }
+}
+
+/// Envoie l'etat voulu de la base `id` a l'agent de son serveur, s'il est
+/// connecte (sinon, il part a la reconnexion). Agent < 8 : la base passe en
+/// echec ([`AGENT_OUTDATED`]).
+pub async fn push(state: &AppState, id: Uuid) -> Result<(), DbError> {
+    let mut conn = state.db.acquire().await?;
+    let db = store::get(&mut conn, id).await?.ok_or(DbError::NotFound)?;
+    let opened = store::open_secrets(&mut conn, &state.secrets, id).await?;
+    let order = ControlToAgent::EnsureDatabase(build_spec(&db, opened));
+    send_ensure(state, &mut conn, db.server_id, id, order).await?;
+    Ok(())
+}
+
+/// Apres le commit d'une suppression d'environnement ou de projet : l'etat
+/// voulu, desormais sans lien, part a chaque base qui y etait liee, pour que
+/// l'agent detache tout de suite les conteneurs de son reseau (C1, D9). Au
+/// mieux : une erreur est journalisee, l'etat repart au prochain `State`.
+pub async fn push_unlinked(state: &AppState, ids: &[Uuid]) {
+    for id in ids {
+        if let Err(e) = push(state, *id).await {
+            tracing::warn!(database = %id, "etat voulu sans lien non envoye ({e}) : renvoye au prochain etat de l'agent");
+        }
+    }
+}
+
+// --- Renvoi a chaque `State` ------------------------------------------------
+
+/// Ligne `database_ops` en attente.
+#[derive(sqlx::FromRow)]
+struct PendingRow {
+    id: Uuid,
+    database_id: Uuid,
+    kind: String,
+    password_sealed: Option<Vec<u8>>,
+}
+
+fn op_order(secrets: &SecretBox, row: PendingRow) -> Result<(Uuid, Uuid, ControlToAgent), DbError> {
+    let op = match (OpKind::parse(&row.kind), row.password_sealed) {
+        (Some(OpKind::Rotate), Some(sealed)) => DatabaseOpKind::RotatePassword {
+            password: env_value(store::open(
+                secrets,
+                &labels::database_op_password(row.id),
+                &sealed,
+            )?),
+        },
+        (Some(OpKind::Restart), _) => DatabaseOpKind::Restart,
+        _ => return Err(DbError::Seal),
+    };
+    Ok((
+        row.id,
+        row.database_id,
+        ControlToAgent::DatabaseOp {
+            op_id: row.id,
+            database_id: DatabaseId(row.database_id),
+            op,
+        },
+    ))
+}
+
+/// Envoie l'operation `op` de la base `id` a `server`, apres l'avoir
+/// verifiee (hors limites : close en echec, jamais envoyee).
+async fn send_op(
+    state: &AppState,
+    conn: &mut PgConnection,
+    server: Uuid,
+    (op, id, order): (Uuid, Uuid, ControlToAgent),
+) -> sqlx::Result<()> {
+    if order.validate().is_err() {
+        tracing::error!(database = %id, op = %op, %server, "operation de base hors limites : non envoyee");
+        return finish_op(conn, op, false, INVALID_OP).await;
+    }
+    match state.agents.send(ServerId(server), order) {
+        Ok(()) => Ok(()),
+        Err(SendError::Unsupported) => fail_outdated(conn, server).await,
+        Err(e) => {
+            tracing::warn!(database = %id, op = %op, %server, "operation de base non envoyee : {e}");
+            Ok(())
+        }
+    }
+}
+
+/// A chaque `State` de l'agent `server` (reconnexion comprise) : ses
+/// operations en attente, PUIS l'etat voulu de chacune de ses bases, puis
+/// les retraits pas encore accuses. Agent < 8 : ses bases passent en echec
+/// et rien n'est envoye (D12).
+pub async fn send_all(state: &AppState, server: Uuid) -> sqlx::Result<()> {
+    let Some(version) = state.agents.version(ServerId(server)) else {
+        return Ok(());
+    };
+    let mut conn = state.db.acquire().await?;
+    if i32::from(version) < MIN_AGENT_PROTO {
+        return fail_outdated(&mut conn, server).await;
+    }
+
+    // 1. Operations en attente, avec leur `op_id` (point de revue 2).
+    let pending: Vec<PendingRow> = sqlx::query_as(
+        "SELECT o.id, o.database_id, o.kind, o.password_sealed FROM database_ops o \
+         JOIN databases d ON d.id = o.database_id \
+         WHERE d.server_id = $1 AND o.finished_at IS NULL ORDER BY o.requested_at, o.id",
+    )
+    .bind(server)
+    .fetch_all(&mut *conn)
+    .await?;
+    for row in pending {
+        let (op, id) = (row.id, row.database_id);
+        match op_order(&state.secrets, row) {
+            Ok(order) => send_op(state, &mut conn, server, order).await?,
+            Err(e) => {
+                tracing::error!(database = %id, op = %op, "operation de base non envoyee ({e})");
+            }
+        }
+    }
+
+    // 2. Etat voulu de chaque base du serveur.
+    let ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM databases WHERE server_id = $1 ORDER BY created_at, id")
+            .bind(server)
+            .fetch_all(&mut *conn)
+            .await?;
+    for id in ids {
+        match spec(&mut conn, &state.secrets, id).await {
+            Ok(spec) => {
+                send_ensure(
+                    state,
+                    &mut conn,
+                    server,
+                    id,
+                    ControlToAgent::EnsureDatabase(spec),
+                )
+                .await?
+            }
+            // Supprimee entre-temps.
+            Err(DbError::NotFound) => {}
+            Err(DbError::Db(e)) => return Err(e),
+            Err(e) => tracing::error!(database = %id, "etat voulu de la base non envoye ({e})"),
+        }
+    }
+
+    // 3. Retraits pas encore accuses.
+    send_removals(state, &mut conn, server).await
+}
+
+async fn send_removals(
+    state: &AppState,
+    conn: &mut PgConnection,
+    server: Uuid,
+) -> sqlx::Result<()> {
+    let removals: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT database_id FROM database_removals WHERE server_id = $1 \
+         ORDER BY requested_at, database_id",
+    )
+    .bind(server)
+    .fetch_all(&mut *conn)
+    .await?;
+    for id in removals {
+        let order = ControlToAgent::RemoveDatabase {
+            database_id: DatabaseId(id),
+        };
+        match state.agents.send(ServerId(server), order) {
+            Ok(()) => {}
+            Err(SendError::Unsupported) => return fail_outdated(conn, server).await,
+            Err(e) => {
+                tracing::warn!(database = %id, %server, "retrait de base non envoye : {e}");
+            }
+        }
+    }
+    Ok(())
+}
+
+// --- Rapports de l'agent ----------------------------------------------------
+
+/// Vrai si la base `id` est placee sur `server` (ligne verrouillee, `FOR
+/// UPDATE`) ; faux si elle est inconnue ou si le rapport vient d'un autre
+/// serveur (ignore, M12).
+async fn owned_by(
+    conn: &mut PgConnection,
+    id: Uuid,
+    server: Uuid,
+    what: &'static str,
+) -> sqlx::Result<bool> {
+    let owner: Option<Uuid> =
+        sqlx::query_scalar("SELECT server_id FROM databases WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(conn)
+            .await?;
+    match owner {
+        Some(s) if s == server => Ok(true),
+        Some(_) => {
+            tracing::warn!(database = %id, %server, "{what} d'une base d'un autre serveur : ignore");
+            Ok(false)
+        }
+        None => {
+            tracing::debug!(database = %id, %server, "{what} d'une base inconnue : ignore");
+            Ok(false)
+        }
+    }
+}
+
+/// Message d'etat coupe a `MAX_DATABASE_MESSAGE` octets (deja verifie a la
+/// reception ; defense en profondeur, contrainte de la colonne).
+fn bounded(message: &str) -> &str {
+    if message.len() <= MAX_DATABASE_MESSAGE {
+        return message;
+    }
+    let mut end = MAX_DATABASE_MESSAGE;
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    &message[..end]
+}
+
+fn split_state(state: &DatabaseState) -> (&'static str, Option<&str>) {
+    match state {
+        DatabaseState::Creating => ("creating", None),
+        DatabaseState::Running => ("running", None),
+        DatabaseState::Failed { message } => ("failed", Some(bounded(message))),
+    }
+}
+
+/// Rapport `DatabaseStatus` de l'agent `server` : etat, mesures (gardees
+/// quand elles ne sont pas mesurees), etat des replicas. Un replica dont le
+/// rang n'est pas dans l'etat voulu est ignore (revue Q03, M3).
+pub async fn on_status(state: &AppState, server: Uuid, status: DatabaseStatus) -> sqlx::Result<()> {
+    let id = status.database_id.0;
+    let mut tx = state.db.begin().await?;
+    if !owned_by(&mut tx, id, server, "etat").await? {
+        return Ok(());
+    }
+    let (db_state, message) = split_state(&status.state);
+    let used = status
+        .used_bytes
+        .map(|b| i64::try_from(b).unwrap_or(i64::MAX));
+    let connections = status
+        .connections
+        .map(|c| i32::try_from(c).unwrap_or(i32::MAX));
+    sqlx::query(
+        "UPDATE databases SET state = $2, state_message = $3, \
+             used_bytes = COALESCE($4, used_bytes), connections = COALESCE($5, connections), \
+             measured_at = CASE WHEN $4::int8 IS NULL AND $5::int4 IS NULL THEN measured_at \
+                                ELSE now() END \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(db_state)
+    .bind(message)
+    .bind(used)
+    .bind(connections)
+    .execute(&mut *tx)
+    .await?;
+    let wanted: Vec<i16> =
+        sqlx::query_scalar("SELECT replica_index FROM database_replicas WHERE database_id = $1")
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await?;
+    for replica in &status.replicas {
+        let index = i16::from(replica.index);
+        if !wanted.contains(&index) {
+            tracing::debug!(database = %id, "replica hors de l'etat voulu : ignore");
+            continue;
+        }
+        let (replica_state, message) = split_state(&replica.state);
+        sqlx::query(
+            "UPDATE database_replicas SET state = $3, state_message = $4 \
+             WHERE database_id = $1 AND replica_index = $2",
+        )
+        .bind(id)
+        .bind(index)
+        .bind(replica_state)
+        .bind(message)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await
+}
+
+/// Accuse `DatabaseRemoved` de l'agent `server` : le retrait de ce serveur
+/// est clos. Un accuse sans retrait en attente (autre serveur, accuse
+/// rejoue) est ignore.
+pub async fn on_removed(state: &AppState, server: Uuid, id: Uuid) -> sqlx::Result<()> {
+    let closed =
+        sqlx::query("DELETE FROM database_removals WHERE database_id = $1 AND server_id = $2")
+            .bind(id)
+            .bind(server)
+            .execute(&state.db)
+            .await?
+            .rows_affected();
+    if closed == 0 {
+        tracing::warn!(database = %id, %server, "accuse de retrait sans retrait en attente sur ce serveur : ignore");
+    }
+    Ok(())
+}
+
+async fn finish_op(conn: &mut PgConnection, op: Uuid, ok: bool, message: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE database_ops SET finished_at = now(), outcome = $2, message = $3 \
+         WHERE id = $1 AND finished_at IS NULL",
+    )
+    .bind(op)
+    .bind(if ok { "done" } else { "failed" })
+    .bind((!ok).then_some(message))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Adopte le mot de passe de la rotation `op` : ouvert avec l'etiquette de
+/// l'operation, rescelle avec celle de la base.
+async fn adopt(
+    conn: &mut PgConnection,
+    secrets: &SecretBox,
+    op: Uuid,
+    id: Uuid,
+    sealed: &[u8],
+) -> Result<(), DbError> {
+    let password = store::open(secrets, &labels::database_op_password(op), sealed)?;
+    let resealed = store::seal(
+        secrets,
+        &labels::database_password(id, Account::App),
+        &password,
+    )?;
+    sqlx::query("UPDATE databases SET app_password_sealed = $2 WHERE id = $1")
+        .bind(id)
+        .bind(resealed)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Redeploiement de l'environnement lie apres une rotation (declencheur
+/// `manual`, auteur de la rotation), sauf si un deploiement manuel ou hook
+/// y attend deja (il lira la nouvelle valeur a son envoi).
+async fn queue_redeploy(
+    state: &AppState,
+    conn: &mut PgConnection,
+    link: &Link,
+    actor: Uuid,
+) -> sqlx::Result<()> {
+    deployments::lock_environment(conn, link.environment_id).await?;
+    let queued: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM deployments WHERE environment_id = $1 \
+         AND status = 'queued' AND trigger IN ('manual', 'hook'))",
+    )
+    .bind(link.environment_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !queued {
+        orchestrator::queue_manual(
+            conn,
+            link.project_id,
+            link.environment_id,
+            actor,
+            orchestrator::now(state),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Issue `DatabaseOpResult` de l'agent `server`, dans une seule
+/// transaction :
+/// - rotation `ok` : le mot de passe de l'operation devient celui de la
+///   base, la variable geree est reecrite ([`REWRITE_VARIABLE`]) et
+///   l'environnement lie redeploye ;
+/// - `!ok` : l'ancien mot de passe reste, l'operation est close en echec
+///   (message de l'agent, d'une liste fixe ; sinon un texte fixe).
+///
+/// Rapport d'un autre serveur, operation inconnue ou deja close : ignore.
+/// Audit `database.rotate.result` (`ok`, jamais de valeur).
+pub async fn on_op_result(
+    state: &AppState,
+    server: Uuid,
+    op: Uuid,
+    id: Uuid,
+    ok: bool,
+    message: Option<String>,
+) -> sqlx::Result<()> {
+    let mut tx = state.db.begin().await?;
+    if !owned_by(&mut tx, id, server, "issue d'operation").await? {
+        return Ok(());
+    }
+    let row: Option<(String, Option<Vec<u8>>, Option<Uuid>)> = sqlx::query_as(
+        "SELECT kind, password_sealed, requested_by FROM database_ops \
+         WHERE id = $1 AND database_id = $2 AND finished_at IS NULL FOR UPDATE",
+    )
+    .bind(op)
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((kind, sealed, requested_by)) = row else {
+        tracing::debug!(database = %id, op = %op, "issue d'une operation inconnue ou close : ignoree");
+        return Ok(());
+    };
+    let rotate = OpKind::parse(&kind) == Some(OpKind::Rotate);
+    let mut done = ok;
+    let mut outcome_message = message.as_deref().map_or(OP_FAILED, bounded).to_string();
+    if ok && rotate {
+        let adopted = match sealed.as_deref() {
+            Some(sealed) => adopt(&mut tx, &state.secrets, op, id, sealed).await,
+            None => Err(DbError::Seal),
+        };
+        match adopted {
+            Ok(()) => {
+                if let Err(e) = REWRITE_VARIABLE(&mut tx, &state.secrets, id, requested_by).await {
+                    // Rien n'est adopte : l'operation reste en attente,
+                    // renvoyee et rejouee par l'agent, puis accusee de nouveau.
+                    tracing::error!(database = %id, op = %op, "variable geree non reecrite ({e}) : rotation laissee en attente");
+                    return Ok(());
+                }
+                let link = store::get(&mut tx, id).await?.and_then(|d| d.link);
+                match (link, requested_by) {
+                    (Some(link), Some(actor)) => {
+                        queue_redeploy(state, &mut tx, &link, actor).await?;
+                    }
+                    (Some(_), None) => {
+                        tracing::warn!(database = %id, "auteur de la rotation supprime : environnement lie a redeployer a la main");
+                    }
+                    (None, _) => {}
+                }
+            }
+            Err(DbError::Db(e)) => return Err(e),
+            Err(e) => {
+                tracing::error!(database = %id, op = %op, "rotation accusee mais non adoptee ({e})");
+                done = false;
+                outcome_message = OP_UNREADABLE.to_string();
+            }
+        }
+    }
+    finish_op(&mut tx, op, done, &outcome_message).await?;
+    if rotate {
+        audit(
+            &mut tx,
+            None,
+            "database.rotate.result",
+            json!({
+                "database_id": id,
+                "op_id": op,
+                "ok": done,
+                "requested_by": requested_by,
+            }),
+        )
+        .await?;
+    }
+    tx.commit().await
+}
+
+async fn audit(
+    conn: &mut PgConnection,
+    actor: Option<Uuid>,
+    action: &str,
+    detail: serde_json::Value,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO audit_events (id, actor_id, action, target, detail) \
+         VALUES ($1, $2, $3, 'database', $4)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(actor)
+    .bind(action)
+    .bind(detail)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+// --- Gestes -----------------------------------------------------------------
+
+/// Nouvelle operation `kind` sur la base `id` (une seule en attente :
+/// [`DbError::OpPending`]), scellee et inscrite dans une transaction, puis
+/// envoyee a l'agent s'il est connecte (sinon au prochain `State`).
+async fn request(state: &AppState, id: Uuid, actor: Uuid, kind: OpKind) -> Result<Uuid, DbError> {
+    let mut tx = state.db.begin().await?;
+    let db = store::lock(&mut tx, id).await?.ok_or(DbError::NotFound)?;
+    store::ensure_no_pending_op(&mut tx, id).await?;
+    let op = Uuid::new_v4();
+    let (sealed, order) = match kind {
+        OpKind::Rotate => {
+            let password = store::generate()?;
+            let sealed = store::seal(&state.secrets, &labels::database_op_password(op), &password)?;
+            (
+                Some(sealed),
+                DatabaseOpKind::RotatePassword {
+                    password: env_value(password),
+                },
+            )
+        }
+        OpKind::Restart => (None, DatabaseOpKind::Restart),
+    };
+    let inserted = sqlx::query(
+        "INSERT INTO database_ops (id, database_id, kind, password_sealed, requested_by) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(op)
+    .bind(id)
+    .bind(kind.as_str())
+    .bind(sealed)
+    .bind(actor)
+    .execute(&mut *tx)
+    .await;
+    match inserted {
+        Ok(_) => {}
+        Err(e)
+            if e.as_database_error().is_some_and(|d| {
+                d.code().as_deref() == Some("23505")
+                    && d.constraint() == Some("database_ops_one_pending")
+            }) =>
+        {
+            return Err(DbError::OpPending);
+        }
+        Err(e) => return Err(DbError::Db(e)),
+    }
+    tx.commit().await?;
+    let order = ControlToAgent::DatabaseOp {
+        op_id: op,
+        database_id: DatabaseId(id),
+        op: order,
+    };
+    let mut conn = state.db.acquire().await?;
+    send_op(state, &mut conn, db.server_id, (op, id, order)).await?;
+    Ok(op)
+}
+
+/// Rotation du mot de passe du compte application (D7) ; rend l'`op_id`.
+pub async fn request_rotation(state: &AppState, id: Uuid, actor: Uuid) -> Result<Uuid, DbError> {
+    request(state, id, actor, OpKind::Rotate).await
+}
+
+/// Redemarrage de la base et de ses replicas ; rend l'`op_id`.
+pub async fn request_restart(state: &AppState, id: Uuid, actor: Uuid) -> Result<Uuid, DbError> {
+    request(state, id, actor, OpKind::Restart).await
+}
+
+/// Supprime la base (D10) : la cascade emporte le lien, la variable geree,
+/// les replicas et les operations ; l'environnement lie passe « a
+/// appliquer » ; un retrait est inscrit pour son serveur et renvoye jusqu'a
+/// l'accuse ([`on_removed`]). L'agent detache les conteneurs lies avant de
+/// supprimer le reseau, puis efface le volume. Audit `database.delete`.
+pub async fn delete(state: &AppState, id: Uuid, actor: Uuid) -> Result<(), DbError> {
+    let mut tx = state.db.begin().await?;
+    let db = store::lock(&mut tx, id).await?.ok_or(DbError::NotFound)?;
+    // Avant la suppression : la ligne de l'environnement d'abord, comme sa
+    // propre suppression (aucune attente croisee sur le lien).
+    if let Some(link) = &db.link {
+        variables::touch(&mut tx, link.environment_id, orchestrator::now(state)).await?;
+    }
+    sqlx::query("DELETE FROM databases WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO database_removals (database_id, server_id) \
+         SELECT $1, s.id FROM servers s WHERE s.id = $2 AND s.revoked_at IS NULL \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(id)
+    .bind(db.server_id)
+    .execute(&mut *tx)
+    .await?;
+    audit(
+        &mut tx,
+        Some(actor),
+        "database.delete",
+        json!({
+            "database_id": id,
+            "name": db.name,
+            "engine": db.engine.as_str(),
+            "version": db.version,
+            "server_id": db.server_id,
+            "project_id": db.link.as_ref().map(|l| l.project_id),
+            "environment_id": db.link.as_ref().map(|l| l.environment_id),
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+    let mut conn = state.db.acquire().await?;
+    send_removals(state, &mut conn, db.server_id).await?;
+    Ok(())
+}
+
+/// Nombre de replicas voulus (PostgreSQL, `MAX_REPLICAS` au plus), refuse
+/// pendant une operation (D15) ; l'etat voulu repart ensuite.
+pub async fn set_replicas(
+    state: &AppState,
+    id: Uuid,
+    count: u8,
+    _actor: Uuid,
+) -> Result<(), DbError> {
+    let mut tx = state.db.begin().await?;
+    let db = store::lock(&mut tx, id).await?.ok_or(DbError::NotFound)?;
+    if !db.engine.supports_replicas() {
+        return Err(DbError::ReplicasUnsupported);
+    }
+    if count > MAX_REPLICAS {
+        return Err(DbError::TooManyReplicas);
+    }
+    store::ensure_no_pending_op(&mut tx, id).await?;
+    let count = i16::from(count);
+    sqlx::query("DELETE FROM database_replicas WHERE database_id = $1 AND replica_index > $2")
+        .bind(id)
+        .bind(count)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO database_replicas (database_id, replica_index) \
+         SELECT $1, n::int2 FROM generate_series(1, $2::int4) AS n ON CONFLICT DO NOTHING",
+    )
+    .bind(id)
+    .bind(i32::from(count))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    push(state, id).await
+}
+
+/// Passe la base sur l'image du catalogue de sa version (« Mise a jour
+/// disponible », D4), refuse pendant une operation (D15) ; meme image :
+/// rien a faire.
+pub async fn update_image(state: &AppState, id: Uuid, _actor: Uuid) -> Result<(), DbError> {
+    let mut tx = state.db.begin().await?;
+    let db = store::lock(&mut tx, id).await?.ok_or(DbError::NotFound)?;
+    store::ensure_no_pending_op(&mut tx, id).await?;
+    let image = image_for(db.engine, &db.version).ok_or(DbError::UnknownVersion)?;
+    if image == db.image {
+        return Ok(());
+    }
+    sqlx::query("UPDATE databases SET image = $2 WHERE id = $1")
+        .bind(id)
+        .bind(image)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    push(state, id).await
+}
+
+/// Bases liees aux environnements `environments`, sans doublon, par
+/// identifiant (relevees avant une suppression, pour [`push_unlinked`]).
+pub async fn linked_to(conn: &mut PgConnection, environments: &[Uuid]) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT database_id FROM database_links WHERE environment_id = ANY($1) \
+         ORDER BY database_id",
+    )
+    .bind(environments)
+    .fetch_all(conn)
+    .await
+}
+
+/// Une des bases liees a `environment` a une operation en attente (D15).
+pub async fn linked_op_pending(conn: &mut PgConnection, environment: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM database_links l \
+         JOIN database_ops o ON o.database_id = l.database_id AND o.finished_at IS NULL \
+         WHERE l.environment_id = $1)",
+    )
+    .bind(environment)
+    .fetch_one(conn)
+    .await
+}
+
+/// Noms des bases placees sur `server`, par nom (refus de revocation).
+pub async fn names_on(conn: &mut PgConnection, server: Uuid) -> sqlx::Result<Vec<String>> {
+    sqlx::query_scalar("SELECT name FROM databases WHERE server_id = $1 ORDER BY name")
+        .bind(server)
+        .fetch_all(conn)
+        .await
+}

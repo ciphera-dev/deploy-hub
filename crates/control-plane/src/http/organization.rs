@@ -10,7 +10,8 @@
 //!   consomme avant toute suppression, sous le verrou des proprietaires),
 //!   puis suppression de chaque projet comme
 //!   `DELETE /api/projects/{id}` (conteneurs et images retires des agents,
-//!   routes et certificats), des variables globales, des taches et metriques
+//!   routes et certificats), de chaque base managee (volume efface par son
+//!   agent, sans sauvegarde), des variables globales, des taches et metriques
 //!   orphelines, des invitations, de tous les autres comptes (aucun n'est
 //!   proprietaire) et de la GitHub App locale (a supprimer a la main sur
 //!   GitHub). Toutes les sessions sont revoquees, la sienne comprise.
@@ -308,7 +309,24 @@ async fn remove(
         }
     }
 
-    // 2. Le reste de l'organisation, en une transaction.
+    // 2. Toutes les bases managees (I14), chacune comme
+    // `DELETE /api/databases/{id}` : ligne supprimee, retrait inscrit et
+    // envoye a son serveur jusqu'a l'accuse (volume efface). Une base en
+    // echec est gardee et journalisee ; une nouvelle demande la reprend.
+    let databases: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM databases ORDER BY name")
+        .fetch_all(&state.db)
+        .await
+        .map_err(db("liste des bases"))?;
+    let mut databases_deleted = 0_i64;
+    for id in &databases {
+        match crate::domain::databases::ops::delete(&state, *id, actor).await {
+            Ok(()) => databases_deleted += 1,
+            Err(crate::domain::databases::DbError::NotFound) => {}
+            Err(e) => tracing::error!(database = %id, "base gardee : suppression en echec ({e})"),
+        }
+    }
+
+    // 3. Le reste de l'organisation, en une transaction.
     let mut tx = state.db.begin().await.map_err(db("transaction"))?;
     // Proprietaire nomme entre-temps : aucun compte n'est supprime.
     lock_sole_owner(&mut tx, actor).await?;
@@ -372,6 +390,7 @@ async fn remove(
         json!({
             "ip": ip,
             "projects_deleted": deleted,
+            "databases_deleted": databases_deleted,
             "remaining_projects": remaining.iter().map(|(_, n)| n).collect::<Vec<_>>(),
             "users_deleted": users,
             "github_app": github.as_ref().map(|(name, _)| name),

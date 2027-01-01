@@ -628,6 +628,18 @@ pub(crate) async fn delete_project(
         .fetch_all(&mut *tx)
         .await
         .map_err(|e| internal("domaines du projet", e))?;
+    // Bases liees aux environnements du projet, relevees avant la cascade
+    // qui emporte les liens : elles restent (« non liees », D10) et leur etat
+    // voulu, sans lien, part apres la validation (C1, D9).
+    let environments: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM environments WHERE project_id = $1")
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| internal("environnements du projet", e))?;
+    let linked = crate::domain::databases::ops::linked_to(&mut tx, &environments)
+        .await
+        .map_err(|e| internal("bases liees au projet", e))?;
     store::delete(&mut tx, id)
         .await
         .map_err(|e| store_error("suppression du projet", e))?;
@@ -639,5 +651,6 @@ pub(crate) async fn delete_project(
         .await
         .map_err(|e| internal("transaction des projets", e))?;
     orchestrator::send_project_removals(state, id).await;
+    crate::domain::databases::ops::push_unlinked(state, &linked).await;
     Ok(Removal::Deleted(hosts))
 }

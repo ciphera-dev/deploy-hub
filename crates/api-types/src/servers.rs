@@ -292,7 +292,7 @@ pub fn update_server() {}
         (status = 401, description = "`invalid_credentials`, `second_factor_required` ou `invalid_code`"),
         (status = 403, description = "Pas proprietaire, ou jeton CSRF absent ou invalide"),
         (status = 404, description = "Serveur introuvable"),
-        (status = 409, description = "`local_server` (le serveur local ne se revoque pas), `server_revoked` (deja revoque), `server_has_environments` (environnements a deplacer ou supprimer d'abord, nommes dans le message), `second_factor_unavailable`"),
+        (status = 409, description = "`local_server` (le serveur local ne se revoque pas), `server_revoked` (deja revoque), `server_has_environments` (environnements a deplacer ou supprimer d'abord, nommes dans le message), `server_has_databases` (bases a supprimer d'abord, nommees dans le message), `second_factor_unavailable`"),
         (status = 422, description = "Mot de passe absent ou corps invalide"),
         (status = 429, description = "Trop de tentatives de mot de passe"),
     )

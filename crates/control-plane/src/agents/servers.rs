@@ -72,6 +72,9 @@ pub enum ManageError {
     /// Revocation refusee : environnements places sur le serveur ou qui le
     /// quittent (`projet/environnement`, par projet puis par nom).
     HasEnvironments(Vec<String>),
+    /// Revocation refusee : bases managees placees sur le serveur (noms, par
+    /// nom ; D10).
+    HasDatabases(Vec<String>),
     Db(sqlx::Error),
 }
 
@@ -94,6 +97,12 @@ impl fmt::Display for ManageError {
                 f,
                 "le serveur heberge encore des environnements ({}) : deplacez-les ou \
                  supprimez-les avant de le revoquer",
+                names.join(", ")
+            ),
+            Self::HasDatabases(names) => write!(
+                f,
+                "le serveur porte encore des bases de donnees ({}) : supprimez-les avant de \
+                 le revoquer",
                 names.join(", ")
             ),
             Self::Db(e) => write!(f, "base de donnees : {e}"),
@@ -153,6 +162,12 @@ pub async fn revoke(
     let hosted = hosted_names(&mut tx, id).await?;
     if !hosted.is_empty() {
         return Err(ManageError::HasEnvironments(hosted));
+    }
+    // Sous le meme verrou : une creation de base (`check_placeable`, `FOR
+    // SHARE`) attend ou a deja ete vue ici.
+    let databases = crate::domain::databases::ops::names_on(&mut tx, id.0).await?;
+    if !databases.is_empty() {
+        return Err(ManageError::HasDatabases(databases));
     }
     sqlx::query("UPDATE servers SET revoked_at = now() WHERE id = $1")
         .bind(id)

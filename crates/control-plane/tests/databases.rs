@@ -537,3 +537,945 @@ fn secrets_debug_is_masked() {
         );
     }
 }
+
+// --- Envoi aux agents, accuses, rotation, cycle de vie (tache 9) ----------
+
+mod live {
+    use std::sync::LazyLock;
+
+    use control_plane::auth::password;
+    use control_plane::domain::databases::{DbError, DbState, NewDatabase, ops, store};
+    use control_plane::domain::deployments::orchestrator::on_agent_message;
+    use control_plane::domain::environments::{self as envs, EnvError};
+    use control_plane::state::AppState;
+    use proto::{
+        AgentState, AgentToControl, ControlToAgent, DatabaseOpKind, DatabaseSpec, DatabaseState,
+        DatabaseStatus, ReplicaStatus,
+    };
+    use serde_json::{Value, json};
+    use shared::databases::{Engine, valid_password};
+    use shared::ids::{DatabaseId, ServerId};
+    use tokio::sync::mpsc::Receiver;
+    use uuid::Uuid;
+
+    use crate::common::{self, api::Req, api::call};
+
+    /// Mot de passe des comptes du panneau, tire a l'execution.
+    static PASSWORD: LazyLock<String> =
+        LazyLock::new(|| ["essai-", &Uuid::new_v4().simple().to_string()].concat());
+
+    async fn server(state: &AppState, name: &str) -> Uuid {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO servers (id, name, kind, role, cert_fingerprint, public_ipv4, \
+                                  proto_version, last_seen_at) \
+             VALUES ($1, $2, 'remote', 'node', $1::text, '198.51.100.9'::inet, 8, now())",
+        )
+        .bind(id)
+        .bind(name)
+        .execute(&state.db)
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn login(state: &AppState, role: &str) -> (Uuid, (String, String)) {
+        let id = Uuid::new_v4();
+        let email = format!("{role}-{}@example.com", id.simple());
+        sqlx::query(
+            "INSERT INTO users (id, email, password_hash, role, name, email_verified_at) \
+             VALUES ($1, $2, $3, $4, 'Test', now())",
+        )
+        .bind(id)
+        .bind(&email)
+        .bind(password::hash(&PASSWORD).unwrap())
+        .bind(role)
+        .execute(&state.db)
+        .await
+        .unwrap();
+        let r = call(
+            state,
+            "POST",
+            "/api/auth/login",
+            Req {
+                body: Some(json!({ "email": email, "password": PASSWORD.as_str() })),
+                ..Req::default()
+            },
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", r.raw);
+        (id, (r.token(), r.csrf()))
+    }
+
+    async fn send(
+        state: &AppState,
+        session: &(String, String),
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> common::api::Reply {
+        call(
+            state,
+            method,
+            path,
+            Req {
+                cookie: Some(&session.0),
+                csrf: Some(&session.1),
+                body,
+                ..Req::default()
+            },
+        )
+        .await
+    }
+
+    /// Deux serveurs v8 connectes (A et B), un proprietaire connecte, un
+    /// projet image `web` dont la production et `staging` sont sur A.
+    struct Live {
+        state: AppState,
+        _pg: common::TestDb,
+        owner: Uuid,
+        session: (String, String),
+        project: Uuid,
+        production: Uuid,
+        staging: Uuid,
+        a: Uuid,
+        b: Uuid,
+        rx_a: Receiver<ControlToAgent>,
+        rx_b: Receiver<ControlToAgent>,
+    }
+
+    async fn live() -> Live {
+        let (state, pg) = common::state().await;
+        let a = server(&state, "noeud-a").await;
+        let b = server(&state, "noeud-b").await;
+        let rx_a = state.agents.attach_channel(ServerId(a));
+        let rx_b = state.agents.attach_channel(ServerId(b));
+        let (owner, session) = login(&state, "owner").await;
+        let r = send(
+            &state,
+            &session,
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "web",
+                "source": { "type": "image", "image": "ghcr.io/acme/app:1" },
+                "internal_port": 8080,
+                "server_id": a,
+            })),
+        )
+        .await;
+        assert_eq!(r.status, 201, "{}", r.raw);
+        let project = Uuid::parse_str(r.json()["id"].as_str().unwrap()).unwrap();
+        let r = send(
+            &state,
+            &session,
+            "POST",
+            &format!("/api/projects/{project}/environments"),
+            Some(json!({ "name": "staging", "server_id": a })),
+        )
+        .await;
+        assert_eq!(r.status, 201, "{}", r.raw);
+        let staging = Uuid::parse_str(r.json()["environment"]["id"].as_str().unwrap()).unwrap();
+        let production: Uuid = sqlx::query_scalar(
+            "SELECT id FROM environments WHERE project_id = $1 AND name = 'production'",
+        )
+        .bind(project)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        let mut l = Live {
+            state,
+            _pg: pg,
+            owner,
+            session,
+            project,
+            production,
+            staging,
+            a,
+            b,
+            rx_a,
+            rx_b,
+        };
+        drain(&mut l.rx_a);
+        drain(&mut l.rx_b);
+        l
+    }
+
+    impl Live {
+        /// Base creee sur `server` (transaction, comme l'API), sans envoi.
+        async fn create_on(&self, server: Uuid, name: &str, engine: Engine, version: &str) -> Uuid {
+            let mut tx = self.state.db.begin().await.unwrap();
+            let id = store::create(
+                &mut tx,
+                &self.state.secrets,
+                NewDatabase {
+                    name,
+                    engine,
+                    version,
+                    server,
+                    storage_gb: 10,
+                    auto_created: false,
+                    actor: self.owner,
+                },
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            id
+        }
+
+        async fn create(&self, name: &str) -> Uuid {
+            self.create_on(self.a, name, Engine::Postgresql, "17").await
+        }
+
+        /// Lien pose directement (l'API du lien vient avec la tache 12),
+        /// avec sa variable geree.
+        async fn link(&self, id: Uuid, environment: Uuid) {
+            sqlx::query(
+                "INSERT INTO database_links (database_id, environment_id, variable) \
+                 VALUES ($1, $2, 'DATABASE_URL')",
+            )
+            .bind(id)
+            .bind(environment)
+            .execute(&self.state.db)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO project_variables (id, environment_id, key, secret, value_sealed, \
+                                                updated_at, database_id) \
+                 VALUES ($1, $2, 'DATABASE_URL', true, '\\x01', now(), $3)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(environment)
+            .bind(id)
+            .execute(&self.state.db)
+            .await
+            .unwrap();
+        }
+
+        async fn app_password(&self, id: Uuid) -> String {
+            let mut conn = self.state.db.acquire().await.unwrap();
+            let secrets = store::open_secrets(&mut conn, &self.state.secrets, id)
+                .await
+                .unwrap();
+            secrets.app.to_string()
+        }
+
+        async fn state_of(&self, id: Uuid) -> (String, Option<String>) {
+            sqlx::query_as("SELECT state, state_message FROM databases WHERE id = $1")
+                .bind(id)
+                .fetch_one(&self.state.db)
+                .await
+                .unwrap()
+        }
+
+        async fn says(&self, server: Uuid, msg: AgentToControl) {
+            on_agent_message(&self.state, ServerId(server), msg).await;
+        }
+
+        async fn op_row(&self, op: Uuid) -> (Option<String>, Option<String>, bool) {
+            sqlx::query_as(
+                "SELECT outcome, message, finished_at IS NOT NULL FROM database_ops WHERE id = $1",
+            )
+            .bind(op)
+            .fetch_one(&self.state.db)
+            .await
+            .unwrap()
+        }
+
+        async fn removals(&self, id: Uuid) -> Vec<Uuid> {
+            sqlx::query_scalar("SELECT server_id FROM database_removals WHERE database_id = $1")
+                .bind(id)
+                .fetch_all(&self.state.db)
+                .await
+                .unwrap()
+        }
+
+        async fn audits(&self, action: &str) -> Vec<Value> {
+            sqlx::query_scalar("SELECT detail FROM audit_events WHERE action = $1 ORDER BY at")
+                .bind(action)
+                .fetch_all(&self.state.db)
+                .await
+                .unwrap()
+        }
+
+        async fn count(&self, sql: &'static str) -> i64 {
+            sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                .fetch_one(&self.state.db)
+                .await
+                .unwrap()
+        }
+    }
+
+    fn drain(rx: &mut Receiver<ControlToAgent>) -> Vec<ControlToAgent> {
+        let mut out = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            if !matches!(m, ControlToAgent::RequestState) {
+                out.push(m);
+            }
+        }
+        out
+    }
+
+    fn ensures(orders: &[ControlToAgent]) -> Vec<&DatabaseSpec> {
+        orders
+            .iter()
+            .filter_map(|o| match o {
+                ControlToAgent::EnsureDatabase(spec) => Some(spec),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `DatabaseOp` recus : (operation, base, nouveau mot de passe).
+    fn db_ops(orders: &[ControlToAgent]) -> Vec<(Uuid, Uuid, Option<String>)> {
+        orders
+            .iter()
+            .filter_map(|o| match o {
+                ControlToAgent::DatabaseOp {
+                    op_id,
+                    database_id,
+                    op,
+                } => Some((
+                    *op_id,
+                    database_id.0,
+                    match op {
+                        DatabaseOpKind::RotatePassword { password } => {
+                            Some(password.expose().to_string())
+                        }
+                        DatabaseOpKind::Restart => None,
+                    },
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn db_removals(orders: &[ControlToAgent]) -> Vec<Uuid> {
+        orders
+            .iter()
+            .filter_map(|o| match o {
+                ControlToAgent::RemoveDatabase { database_id } => Some(database_id.0),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn status(id: Uuid, state: DatabaseState, replicas: Vec<ReplicaStatus>) -> AgentToControl {
+        AgentToControl::DatabaseStatus(DatabaseStatus {
+            database_id: DatabaseId(id),
+            state,
+            replicas,
+            used_bytes: Some(4096),
+            connections: Some(3),
+        })
+    }
+
+    fn result(op: Uuid, id: Uuid, ok: bool) -> AgentToControl {
+        AgentToControl::DatabaseOpResult {
+            op_id: op,
+            database_id: DatabaseId(id),
+            ok,
+            message: (!ok).then(|| "Mot de passe refuse par l'agent.".to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn create_sends_ensure_to_the_database_server_only() {
+        let mut l = live().await;
+        let id = l.create("main").await;
+        ops::push(&l.state, id).await.unwrap();
+        let to_a = drain(&mut l.rx_a);
+        let specs = ensures(&to_a);
+        assert_eq!(specs.len(), 1, "{to_a:?}");
+        let spec = specs[0];
+        assert_eq!(spec.database_id, DatabaseId(id));
+        assert_eq!(spec.engine, Engine::Postgresql);
+        assert_eq!(spec.name, "main");
+        assert!(spec.link.is_none() && spec.replicas.is_empty());
+        assert!(valid_password(spec.app_password.expose()));
+        assert!(valid_password(spec.admin_password.expose()));
+        assert!(spec.app_password.expose() != spec.admin_password.expose());
+        assert!(spec.replication_password.is_some());
+        assert!(spec.app_password.expose() == l.app_password(id).await);
+        assert!(
+            ControlToAgent::EnsureDatabase(spec.clone())
+                .validate()
+                .is_ok()
+        );
+        assert!(ensures(&drain(&mut l.rx_b)).is_empty());
+
+        // Lien et replicas dans l'etat voulu.
+        l.link(id, l.production).await;
+        ops::set_replicas(&l.state, id, 2, l.owner).await.unwrap();
+        let to_a = drain(&mut l.rx_a);
+        let spec = *ensures(&to_a).last().expect("etat voulu renvoye");
+        let link = spec.link.expect("lien");
+        assert_eq!(link.environment_id.0, l.production);
+        assert_eq!(link.project_id.0, l.project);
+        assert_eq!(spec.replicas, [1, 2]);
+        ops::set_replicas(&l.state, id, 1, l.owner).await.unwrap();
+        let to_a = drain(&mut l.rx_a);
+        assert_eq!(ensures(&to_a).last().unwrap().replicas, [1]);
+        let redis = l.create_on(l.a, "cache", Engine::Redis, "8").await;
+        assert!(matches!(
+            ops::set_replicas(&l.state, redis, 1, l.owner).await,
+            Err(DbError::ReplicasUnsupported)
+        ));
+        assert!(matches!(
+            ops::set_replicas(&l.state, id, 4, l.owner).await,
+            Err(DbError::TooManyReplicas)
+        ));
+
+        // Base inconnue.
+        assert!(matches!(
+            ops::push(&l.state, Uuid::new_v4()).await,
+            Err(DbError::NotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn state_resends_pending_ops_before_ensures_and_removals() {
+        let mut l = live().await;
+        let gone = l.create("gone").await;
+        ops::delete(&l.state, gone, l.owner).await.unwrap();
+        let rotating = l.create("rotating").await;
+        let op = ops::request_rotation(&l.state, rotating, l.owner)
+            .await
+            .unwrap();
+        let other = l.create_on(l.a, "other", Engine::Redis, "8").await;
+        let elsewhere = l.create_on(l.b, "elsewhere", Engine::Redis, "8").await;
+        drain(&mut l.rx_a);
+        drain(&mut l.rx_b);
+
+        // Comme a chaque `State` de l'agent.
+        l.says(l.a, AgentToControl::State(AgentState::default()))
+            .await;
+        let to_a = drain(&mut l.rx_a);
+        let kinds: Vec<u8> = to_a
+            .iter()
+            .filter_map(|o| match o {
+                ControlToAgent::DatabaseOp { .. } => Some(0),
+                ControlToAgent::EnsureDatabase(_) => Some(1),
+                ControlToAgent::RemoveDatabase { .. } => Some(2),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kinds, [0, 1, 1, 2], "{to_a:?}");
+        assert_eq!(db_ops(&to_a)[0].0, op);
+        let mut sent: Vec<Uuid> = ensures(&to_a).iter().map(|s| s.database_id.0).collect();
+        sent.sort();
+        let mut expected = vec![rotating, other];
+        expected.sort();
+        assert_eq!(sent, expected);
+        assert_eq!(db_removals(&to_a), [gone]);
+        assert!(!sent.contains(&elsewhere));
+        assert!(drain(&mut l.rx_b).is_empty());
+    }
+
+    #[tokio::test]
+    async fn status_or_result_from_another_server_is_ignored() {
+        let mut l = live().await;
+        let id = l.create("main").await;
+        ops::set_replicas(&l.state, id, 1, l.owner).await.unwrap();
+        let op = ops::request_rotation(&l.state, id, l.owner).await.unwrap();
+        let old = l.app_password(id).await;
+
+        // Venus de B : ignores.
+        l.says(l.b, status(id, DatabaseState::Running, Vec::new()))
+            .await;
+        assert_eq!(l.state_of(id).await.0, "creating");
+        l.says(l.b, result(op, id, true)).await;
+        assert_eq!(l.op_row(op).await, (None, None, false));
+        assert!(l.app_password(id).await == old);
+
+        // Venu de A : pris ; un replica hors de l'etat voulu est ignore.
+        l.says(
+            l.a,
+            status(
+                id,
+                DatabaseState::Running,
+                vec![
+                    ReplicaStatus {
+                        index: 1,
+                        state: DatabaseState::Running,
+                    },
+                    ReplicaStatus {
+                        index: 7,
+                        state: DatabaseState::Running,
+                    },
+                    ReplicaStatus {
+                        index: 0,
+                        state: DatabaseState::Running,
+                    },
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(l.state_of(id).await, ("running".into(), None));
+        let mut conn = l.state.db.acquire().await.unwrap();
+        let found = store::get(&mut conn, id).await.unwrap().unwrap();
+        assert_eq!(found.state, DbState::Running);
+        assert_eq!((found.used_bytes, found.connections), (Some(4096), Some(3)));
+        assert_eq!(found.replicas.len(), 1);
+        assert_eq!(found.replicas[0].state, DbState::Running);
+        l.says(
+            l.a,
+            status(
+                id,
+                DatabaseState::Failed {
+                    message: "Processeur sans AVX.".into(),
+                },
+                Vec::new(),
+            ),
+        )
+        .await;
+        assert_eq!(
+            l.state_of(id).await,
+            ("failed".into(), Some("Processeur sans AVX.".into()))
+        );
+
+        // Retrait accuse par B : la ligne de A reste.
+        ops::delete(&l.state, id, l.owner).await.unwrap();
+        l.says(
+            l.b,
+            AgentToControl::DatabaseRemoved {
+                database_id: DatabaseId(id),
+            },
+        )
+        .await;
+        assert_eq!(l.removals(id).await, [l.a]);
+        // Rapport d'une base inconnue : ignore.
+        l.says(
+            l.a,
+            status(Uuid::new_v4(), DatabaseState::Running, Vec::new()),
+        )
+        .await;
+        drain(&mut l.rx_b);
+        assert!(drain(&mut l.rx_b).is_empty());
+    }
+
+    #[tokio::test]
+    async fn rotation_is_adopted_only_on_ack() {
+        let mut l = live().await;
+        let id = l.create("main").await;
+        let old = l.app_password(id).await;
+        let op = ops::request_rotation(&l.state, id, l.owner).await.unwrap();
+        let sent = db_ops(&drain(&mut l.rx_a));
+        assert_eq!(sent.len(), 1);
+        let (sent_op, sent_db, new) = sent.into_iter().next().unwrap();
+        assert_eq!((sent_op, sent_db), (op, id));
+        let new = new.expect("nouveau mot de passe");
+        assert!(valid_password(&new) && new != old);
+        // Pas encore accuse : l'ancien reste.
+        assert!(l.app_password(id).await == old);
+        let mut conn = l.state.db.acquire().await.unwrap();
+        let found = store::get(&mut conn, id).await.unwrap().unwrap();
+        assert_eq!(found.pending_op.map(|p| p.id), Some(op));
+        drop(conn);
+
+        l.says(l.a, result(op, id, true)).await;
+        assert!(l.app_password(id).await == new);
+        assert_eq!(l.op_row(op).await, (Some("done".into()), None, true));
+        // Accuse rejoue : rien ne change.
+        l.says(l.a, result(op, id, true)).await;
+        assert!(l.app_password(id).await == new);
+        let audit = l.audits("database.rotate.result").await;
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0]["ok"], true);
+        assert_eq!(audit[0]["database_id"], id.to_string());
+        let shown = audit[0].to_string();
+        assert!(!shown.contains(&new) && !shown.contains(&old));
+        // Plus rien en attente : aucune operation renvoyee.
+        ops::send_all(&l.state, l.a).await.unwrap();
+        assert!(db_ops(&drain(&mut l.rx_a)).is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_rotation_keeps_the_old_password() {
+        let mut l = live().await;
+        let id = l.create("main").await;
+        let old = l.app_password(id).await;
+        let op = ops::request_rotation(&l.state, id, l.owner).await.unwrap();
+        drain(&mut l.rx_a);
+        l.says(l.a, result(op, id, false)).await;
+        assert!(l.app_password(id).await == old);
+        let (outcome, message, finished) = l.op_row(op).await;
+        assert_eq!(outcome.as_deref(), Some("failed"));
+        assert!(finished);
+        assert!(message.is_some());
+        let audit = l.audits("database.rotate.result").await;
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0]["ok"], false);
+        // Une nouvelle rotation est de nouveau possible.
+        ops::request_rotation(&l.state, id, l.owner).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_rotation_is_resent_with_the_same_op_id() {
+        let mut l = live().await;
+        let id = l.create("main").await;
+        let op = ops::request_rotation(&l.state, id, l.owner).await.unwrap();
+        let first = db_ops(&drain(&mut l.rx_a));
+        for _ in 0..2 {
+            ops::send_all(&l.state, l.a).await.unwrap();
+            let again = db_ops(&drain(&mut l.rx_a));
+            assert_eq!(again.len(), 1);
+            assert_eq!((again[0].0, again[0].1), (op, id));
+            assert!(again[0].2 == first[0].2, "meme mot de passe renvoye");
+        }
+        // Agent absent : l'operation attend, puis part a la reconnexion.
+        l.state.agents.disconnect(ServerId(l.a));
+        ops::send_all(&l.state, l.a).await.unwrap();
+        let mut rx = l.state.agents.attach_channel(ServerId(l.a));
+        l.says(l.a, AgentToControl::State(AgentState::default()))
+            .await;
+        let again = db_ops(&drain(&mut rx));
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].0, op);
+    }
+
+    #[tokio::test]
+    async fn second_rotation_while_pending_is_refused() {
+        let l = live().await;
+        let id = l.create("main").await;
+        ops::request_rotation(&l.state, id, l.owner).await.unwrap();
+        assert!(matches!(
+            ops::request_rotation(&l.state, id, l.owner).await,
+            Err(DbError::OpPending)
+        ));
+        assert!(matches!(
+            ops::request_restart(&l.state, id, l.owner).await,
+            Err(DbError::OpPending)
+        ));
+        assert!(matches!(
+            ops::request_rotation(&l.state, Uuid::new_v4(), l.owner).await,
+            Err(DbError::NotFound)
+        ));
+        assert_eq!(
+            l.count("SELECT count(*) FROM database_ops WHERE finished_at IS NULL")
+                .await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_is_sent_and_closed_on_ack() {
+        let mut l = live().await;
+        let id = l.create("main").await;
+        let op = ops::request_restart(&l.state, id, l.owner).await.unwrap();
+        let sent = db_ops(&drain(&mut l.rx_a));
+        assert_eq!(sent, [(op, id, None)]);
+        l.says(l.a, result(op, id, true)).await;
+        assert_eq!(l.op_row(op).await, (Some("done".into()), None, true));
+    }
+
+    #[tokio::test]
+    async fn spec_change_is_refused_while_rotation_pending() {
+        let l = live().await;
+        let id = l.create("main").await;
+        l.link(id, l.staging).await;
+        ops::request_rotation(&l.state, id, l.owner).await.unwrap();
+        assert!(matches!(
+            ops::set_replicas(&l.state, id, 1, l.owner).await,
+            Err(DbError::OpPending)
+        ));
+        assert!(matches!(
+            ops::update_image(&l.state, id, l.owner).await,
+            Err(DbError::OpPending)
+        ));
+        let mut tx = l.state.db.begin().await.unwrap();
+        store::lock(&mut tx, id).await.unwrap().unwrap();
+        assert!(matches!(
+            store::set_storage(&mut tx, id, 20).await,
+            Err(DbError::OpPending)
+        ));
+        tx.rollback().await.unwrap();
+        // Suppression de l'environnement lie : refusee, precontrole compris.
+        assert!(matches!(
+            envs::check(&l.state, l.staging, envs::Op::Delete).await,
+            Err(EnvError::OpPending)
+        ));
+        assert!(matches!(
+            envs::delete(&l.state, l.staging, false, l.owner).await,
+            Err(EnvError::OpPending)
+        ));
+        let r = send(
+            &l.state,
+            &l.session,
+            "DELETE",
+            &format!("/api/projects/{}/environments/staging", l.project),
+            Some(json!({ "password": PASSWORD.as_str() })),
+        )
+        .await;
+        assert_eq!(r.status, 409, "{}", r.raw);
+        assert_eq!(r.code(), "op_pending");
+    }
+
+    #[tokio::test]
+    async fn update_image_pushes_the_catalog_image() {
+        let mut l = live().await;
+        let id = l.create("main").await;
+        sqlx::query("UPDATE databases SET image = $2 WHERE id = $1")
+            .bind(id)
+            .bind(format!("postgres:17.0@sha256:{}", "ab".repeat(32)))
+            .execute(&l.state.db)
+            .await
+            .unwrap();
+        ops::update_image(&l.state, id, l.owner).await.unwrap();
+        let to_a = drain(&mut l.rx_a);
+        let spec = ensures(&to_a).pop().expect("etat voulu");
+        assert_eq!(
+            Some(spec.image.0.as_str()),
+            shared::databases::image_for(Engine::Postgresql, "17")
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_is_resent_until_acknowledged() {
+        let mut l = live().await;
+        let id = l.create("main").await;
+        ops::delete(&l.state, id, l.owner).await.unwrap();
+        assert_eq!(db_removals(&drain(&mut l.rx_a)), [id]);
+        assert_eq!(
+            l.count("SELECT count(*) FROM databases").await,
+            0,
+            "ligne supprimee"
+        );
+        assert_eq!(l.removals(id).await, [l.a]);
+        let audit = l.audits("database.delete").await;
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0]["name"], "main");
+        for _ in 0..2 {
+            ops::send_all(&l.state, l.a).await.unwrap();
+            assert_eq!(db_removals(&drain(&mut l.rx_a)), [id]);
+        }
+        l.says(
+            l.a,
+            AgentToControl::DatabaseRemoved {
+                database_id: DatabaseId(id),
+            },
+        )
+        .await;
+        assert!(l.removals(id).await.is_empty());
+        ops::send_all(&l.state, l.a).await.unwrap();
+        assert!(db_removals(&drain(&mut l.rx_a)).is_empty());
+        assert!(matches!(
+            ops::delete(&l.state, id, l.owner).await,
+            Err(DbError::NotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn delete_marks_the_linked_environment_pending() {
+        let l = live().await;
+        let id = l.create("main").await;
+        l.link(id, l.staging).await;
+        sqlx::query("UPDATE environments SET variables_changed_at = NULL WHERE id = $1")
+            .bind(l.staging)
+            .execute(&l.state.db)
+            .await
+            .unwrap();
+        ops::delete(&l.state, id, l.owner).await.unwrap();
+        let changed: bool = sqlx::query_scalar(
+            "SELECT variables_changed_at IS NOT NULL FROM environments WHERE id = $1",
+        )
+        .bind(l.staging)
+        .fetch_one(&l.state.db)
+        .await
+        .unwrap();
+        assert!(changed, "environnement lie a appliquer");
+        assert_eq!(
+            l.count("SELECT count(*) FROM project_variables WHERE key = 'DATABASE_URL'")
+                .await,
+            0
+        );
+        let audit = l.audits("database.delete").await;
+        assert_eq!(audit[0]["environment_id"], l.staging.to_string());
+    }
+
+    #[tokio::test]
+    async fn deleting_the_environment_pushes_the_unlinked_spec() {
+        let mut l = live().await;
+        let id = l.create("main").await;
+        l.link(id, l.staging).await;
+        drain(&mut l.rx_a);
+        envs::delete(&l.state, l.staging, false, l.owner)
+            .await
+            .unwrap();
+        let to_a = drain(&mut l.rx_a);
+        let specs = ensures(&to_a);
+        assert_eq!(specs.len(), 1, "{to_a:?}");
+        assert_eq!(specs[0].database_id.0, id);
+        assert!(specs[0].link.is_none(), "etat voulu sans lien");
+        let mut conn = l.state.db.acquire().await.unwrap();
+        let kept = store::get(&mut conn, id)
+            .await
+            .unwrap()
+            .expect("base gardee");
+        assert!(kept.link.is_none());
+    }
+
+    #[tokio::test]
+    async fn deleting_the_project_pushes_the_unlinked_spec() {
+        let mut l = live().await;
+        let id = l.create("main").await;
+        let other = l.create("other").await;
+        l.link(id, l.production).await;
+        l.link(other, l.staging).await;
+        drain(&mut l.rx_a);
+        let r = send(
+            &l.state,
+            &l.session,
+            "DELETE",
+            &format!("/api/projects/{}", l.project),
+            None,
+        )
+        .await;
+        assert_eq!(r.status, 204, "{}", r.raw);
+        let to_a = drain(&mut l.rx_a);
+        let mut sent: Vec<Uuid> = ensures(&to_a)
+            .iter()
+            .inspect(|s| assert!(s.link.is_none()))
+            .map(|s| s.database_id.0)
+            .collect();
+        sent.sort();
+        let mut expected = vec![id, other];
+        expected.sort();
+        assert_eq!(sent, expected);
+        assert_eq!(l.count("SELECT count(*) FROM databases").await, 2);
+        assert_eq!(l.count("SELECT count(*) FROM database_links").await, 0);
+    }
+
+    #[tokio::test]
+    async fn agent_downgraded_below_v8_fails_its_databases() {
+        let mut l = live().await;
+        let id = l.create("main").await;
+        let running = l.create("running").await;
+        sqlx::query("UPDATE databases SET state = 'running' WHERE id = $1")
+            .bind(running)
+            .execute(&l.state.db)
+            .await
+            .unwrap();
+        let mut rx = l.state.agents.attach_channel_as(ServerId(l.a), 7, None);
+        drain(&mut l.rx_a);
+        l.says(l.a, AgentToControl::State(AgentState::default()))
+            .await;
+        for db in [id, running] {
+            assert_eq!(
+                l.state_of(db).await,
+                ("failed".into(), Some(ops::AGENT_OUTDATED.into()))
+            );
+        }
+        assert!(ops::AGENT_OUTDATED.starts_with("Agent trop ancien"));
+        let orders = drain(&mut rx);
+        assert!(ensures(&orders).is_empty() && db_ops(&orders).is_empty());
+        // Un envoi direct echoue de meme, sans rien envoyer.
+        sqlx::query("UPDATE databases SET state = 'creating', state_message = NULL")
+            .execute(&l.state.db)
+            .await
+            .unwrap();
+        ops::push(&l.state, id).await.unwrap();
+        assert_eq!(l.state_of(id).await.0, "failed");
+        assert!(ensures(&drain(&mut rx)).is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_spec_is_not_sent_and_fails_the_database() {
+        let mut l = live().await;
+        let id = l.create("main").await;
+        // Forme refusee sur le fil (`--`), acceptee par la contrainte SQL.
+        sqlx::query("UPDATE databases SET name = 'ma--in' WHERE id = $1")
+            .bind(id)
+            .execute(&l.state.db)
+            .await
+            .unwrap();
+        ops::push(&l.state, id).await.unwrap();
+        assert!(ensures(&drain(&mut l.rx_a)).is_empty());
+        assert_eq!(
+            l.state_of(id).await,
+            ("failed".into(), Some(ops::INVALID_SPEC.into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn revoke_is_refused_while_databases_are_placed() {
+        let l = live().await;
+        // B ne porte aucun environnement, seulement une base.
+        l.create_on(l.b, "cache", Engine::Redis, "8").await;
+        let r = send(
+            &l.state,
+            &l.session,
+            "DELETE",
+            &format!("/api/servers/{}", l.b),
+            Some(json!({ "password": PASSWORD.as_str() })),
+        )
+        .await;
+        assert_eq!(r.status, 409, "{}", r.raw);
+        assert_eq!(r.code(), "server_has_databases");
+        assert!(r.raw.contains("cache"), "{}", r.raw);
+        let err = control_plane::cli::admin::revoke_agent(&l.state.db, ServerId(l.b))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cache"), "{err}");
+        assert_eq!(
+            l.count("SELECT count(*) FROM servers WHERE revoked_at IS NOT NULL")
+                .await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn move_of_a_linked_environment_is_refused() {
+        let l = live().await;
+        let id = l.create("main").await;
+        l.link(id, l.staging).await;
+        assert!(matches!(
+            envs::start_move(&l.state, l.staging, l.b, l.owner).await,
+            Err(EnvError::EnvironmentHasDatabase)
+        ));
+        let r = send(
+            &l.state,
+            &l.session,
+            "POST",
+            &format!("/api/projects/{}/environments/staging/move", l.project),
+            Some(json!({ "server_id": l.b, "password": PASSWORD.as_str() })),
+        )
+        .await;
+        assert_eq!(r.status, 409, "{}", r.raw);
+        assert_eq!(r.code(), "environment_has_database");
+    }
+
+    #[tokio::test]
+    async fn organization_deletion_removes_databases() {
+        let mut l = live().await;
+        sqlx::query(
+            "INSERT INTO instance (id, name, slug, timezone, language) \
+             VALUES ($1, 'Acme', 'acme', 'Europe/Zurich', 'fr')",
+        )
+        .bind(Uuid::new_v4())
+        .execute(&l.state.db)
+        .await
+        .unwrap();
+        let linked = l.create("main").await;
+        l.link(linked, l.production).await;
+        let alone = l.create_on(l.b, "cache", Engine::Redis, "8").await;
+        drain(&mut l.rx_a);
+        drain(&mut l.rx_b);
+        let r = send(
+            &l.state,
+            &l.session,
+            "DELETE",
+            "/api/organization",
+            Some(json!({ "password": PASSWORD.as_str(), "confirm": "SUPPRIMER" })),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", r.raw);
+        assert_eq!(l.count("SELECT count(*) FROM databases").await, 0);
+        assert!(db_removals(&drain(&mut l.rx_a)).contains(&linked));
+        assert_eq!(db_removals(&drain(&mut l.rx_b)), [alone]);
+        assert_eq!(l.removals(linked).await, [l.a]);
+        assert_eq!(l.removals(alone).await, [l.b]);
+        assert_eq!(l.audits("database.delete").await.len(), 2);
+    }
+}
