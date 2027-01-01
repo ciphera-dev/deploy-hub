@@ -525,14 +525,15 @@ async fn unique_name_adds_a_suffix_within_31_chars() {
 #[test]
 fn secrets_debug_is_masked() {
     let secrets = Secrets {
-        app: Zeroizing::new("AppPasswordNeverPrinted123456789".to_owned()),
-        admin: Zeroizing::new("AdminPasswordNeverPrinted1234567".to_owned()),
-        replication: Some(Zeroizing::new(
-            "ReplPasswordNeverPrinted12345678".to_owned(),
-        )),
+        app: Zeroizing::new(format!("{}{}", "App", "q".repeat(29))),
+        admin: Zeroizing::new(format!("{}{}", "Adm", "w".repeat(29))),
+        replication: Some(Zeroizing::new(format!("{}{}", "Rep", "z".repeat(29)))),
     };
     let shown = format!("{secrets:?} {secrets:#?}");
-    for p in ["AppPassword", "AdminPassword", "ReplPassword"] {
-        assert!(!shown.contains(p), "{shown}");
+    for p in ["Appqqqq", "Admwwww", "Repzzzz"] {
+        assert!(
+            !shown.contains(p),
+            "Debug de Secrets laisse passer une valeur"
+        );
     }
 }
