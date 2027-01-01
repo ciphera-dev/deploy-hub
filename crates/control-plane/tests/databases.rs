@@ -1025,16 +1025,58 @@ mod live {
             status(
                 id,
                 DatabaseState::Failed {
-                    message: "Processeur sans AVX.".into(),
+                    message: proto::database_messages::START_FAILED.into(),
                 },
                 Vec::new(),
             ),
         )
         .await;
+        let start_failed = Some(proto::database_messages::START_FAILED.to_owned());
         assert_eq!(
             l.state_of(id).await,
-            ("failed".into(), Some("Processeur sans AVX.".into()))
+            ("failed".into(), start_failed.clone())
         );
+        // Texte libre de l'agent : jamais garde (revue Q18a, M3).
+        l.says(
+            l.a,
+            status(
+                id,
+                DatabaseState::Failed {
+                    message: "Processeur sans AVX.".into(),
+                },
+                vec![ReplicaStatus {
+                    index: 1,
+                    state: DatabaseState::Failed {
+                        message: "FATAL: role \"replicator\"".into(),
+                    },
+                }],
+            ),
+        )
+        .await;
+        assert_eq!(
+            l.state_of(id).await,
+            ("failed".into(), Some(ops::UNKNOWN_FAILURE.into()))
+        );
+        let replica: Option<String> = sqlx::query_scalar(
+            "SELECT state_message FROM database_replicas WHERE database_id = $1",
+        )
+        .bind(id)
+        .fetch_one(&l.state.db)
+        .await
+        .unwrap();
+        assert_eq!(replica.as_deref(), Some(ops::UNKNOWN_FAILURE));
+        l.says(
+            l.a,
+            status(
+                id,
+                DatabaseState::Failed {
+                    message: proto::database_messages::START_FAILED.into(),
+                },
+                Vec::new(),
+            ),
+        )
+        .await;
+        assert_eq!(l.state_of(id).await, ("failed".into(), start_failed));
         // Rapport d'une base inconnue : ignore, rien ne change ni ne part.
         l.says(
             l.a,
@@ -1043,7 +1085,10 @@ mod live {
         .await;
         assert_eq!(
             l.state_of(id).await,
-            ("failed".into(), Some("Processeur sans AVX.".into()))
+            (
+                "failed".into(),
+                Some(proto::database_messages::START_FAILED.into())
+            )
         );
         assert_eq!(l.count("SELECT count(*) FROM databases").await, 1);
         assert!(drain(&mut l.rx_b).is_empty());
@@ -1395,7 +1440,11 @@ mod live {
         assert_eq!(r.resent, 0, "une operation close ne repart pas");
         assert_eq!(
             l.op_row(op).await,
-            (Some("failed".into()), Some(ops::OP_EXPIRED.into()), true)
+            (
+                Some("failed".into()),
+                Some(ops::OP_EXPIRED_ROTATION.into()),
+                true
+            )
         );
         let audit = l.audits("database.rotate.result").await;
         assert_eq!(audit.len(), 1);
@@ -1421,6 +1470,10 @@ mod live {
             .unwrap();
         requested_ago(&l, restart, 25).await;
         assert_eq!(ops::sweep_ops(&l.state).await.unwrap().expired, 1);
+        assert_eq!(
+            l.op_row(restart).await,
+            (Some("failed".into()), Some(ops::OP_EXPIRED.into()), true)
+        );
         let audit = l.audits("database.restart.result").await;
         assert_eq!(audit.len(), 1);
         assert_eq!(audit[0]["ok"], false);
@@ -1462,10 +1515,121 @@ mod live {
             ops::retry_op(&l.state, id, l.owner).await,
             Err(DbError::AgentOffline)
         ));
+        // Revue Q18a, M7 : refuse, rien n'est audite ni compte.
+        assert_eq!(l.audits("database.op.retry").await.len(), 1);
+        assert_eq!(sends(&l, op).await.0, 2);
+        // Revue Q18a, M6 : agent connecte mais trop ancien.
+        let _old_agent = l.state.agents.attach_channel_as(ServerId(l.a), 7, None);
+        assert!(matches!(
+            ops::retry_op(&l.state, id, l.owner).await,
+            Err(DbError::AgentOutdated)
+        ));
+        assert_eq!(l.audits("database.op.retry").await.len(), 1);
         assert!(matches!(
             ops::retry_op(&l.state, Uuid::new_v4(), l.owner).await,
             Err(DbError::NotFound)
         ));
+    }
+
+    /// Revue Q18a, M1 : deux relances simultanees, une seule part (borne de
+    /// 30 s posee dans la transaction de la relance).
+    #[tokio::test]
+    async fn concurrent_retries_send_once() {
+        let mut l = live().await;
+        let id = l.create("main").await;
+        let op = ops::request_restart(&l.state, id, l.owner).await.unwrap();
+        drain(&mut l.rx_a);
+        sqlx::query("UPDATE database_ops SET last_sent_at = last_sent_at - interval '1 minute'")
+            .execute(&l.state.db)
+            .await
+            .unwrap();
+        let (a, b) = tokio::join!(
+            ops::retry_op(&l.state, id, l.owner),
+            ops::retry_op(&l.state, id, l.owner)
+        );
+        let ok = [&a, &b].iter().filter(|r| r.is_ok()).count();
+        assert_eq!(ok, 1, "{a:?} {b:?}");
+        assert!(
+            [&a, &b]
+                .iter()
+                .any(|r| matches!(r, Err(DbError::RetryTooSoon)))
+        );
+        assert_eq!(db_ops(&drain(&mut l.rx_a)), [(op, id, None)]);
+        assert_eq!(sends(&l, op).await.0, 2);
+        assert_eq!(l.audits("database.op.retry").await.len(), 1);
+    }
+
+    /// Revue Q18a, I1 : une operation lue par le balayage, puis accusee et
+    /// suivie d'une rotation plus recente, ne repart pas (l'agent
+    /// remettrait l'ancien mot de passe).
+    #[tokio::test]
+    async fn closed_op_is_not_resent_after_a_newer_one() {
+        let mut l = live().await;
+        let id = l.create("main").await;
+        let first = ops::request_rotation(&l.state, id, l.owner).await.unwrap();
+        drain(&mut l.rx_a);
+        due_now(&l, first).await;
+        let due = ops::due_ops(&l.state).await.unwrap();
+        assert_eq!(
+            due.iter().map(ops::DueOp::op_id).collect::<Vec<_>>(),
+            [first]
+        );
+
+        // Entre la lecture et l'envoi : accuse, puis nouvelle rotation.
+        l.says(l.a, result(first, id, true)).await;
+        let second = ops::request_rotation(&l.state, id, l.owner).await.unwrap();
+        let sent = db_ops(&drain(&mut l.rx_a));
+        assert_eq!(sent.iter().map(|o| o.0).collect::<Vec<_>>(), [second]);
+
+        for d in due {
+            assert!(!ops::resend_due(&l.state, d).await.unwrap());
+        }
+        assert!(
+            db_ops(&drain(&mut l.rx_a)).is_empty(),
+            "l'ancienne rotation ne repart pas"
+        );
+        assert_eq!(sends(&l, first).await.0, 1);
+        assert_eq!(sends(&l, second).await.0, 1);
+        assert_eq!(l.op_row(second).await, (None, None, false));
+    }
+
+    /// Revue Q18a, M7 : une relance qui ne peut pas repartir (ordre hors
+    /// limites) clot l'operation en echec et le dit ([`DbError::OpAbandoned`]).
+    #[tokio::test]
+    async fn retry_of_an_invalid_op_closes_it() {
+        let mut l = live().await;
+        let id = l.create("main").await;
+        let op = Uuid::new_v4();
+        let bad = format!("{}!", Uuid::new_v4().simple());
+        let sealed = l
+            .state
+            .secrets
+            .seal_bound(
+                &control_plane::secrets::labels::database_op_password(op),
+                bad.as_bytes(),
+            )
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO database_ops (id, database_id, kind, password_sealed, requested_by) \
+             VALUES ($1, $2, 'rotate', $3, $4)",
+        )
+        .bind(op)
+        .bind(id)
+        .bind(sealed)
+        .bind(l.owner)
+        .execute(&l.state.db)
+        .await
+        .unwrap();
+        assert!(matches!(
+            ops::retry_op(&l.state, id, l.owner).await,
+            Err(DbError::OpAbandoned)
+        ));
+        assert!(db_ops(&drain(&mut l.rx_a)).is_empty());
+        assert_eq!(l.op_row(op).await.0.as_deref(), Some("failed"));
+        assert!(l.audits("database.op.retry").await.is_empty());
+        let audit = l.audits("database.rotate.result").await;
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0]["reason"], "invalid_op");
     }
 
     /// Revue Q11, M4 : une operation hors des limites du protocole n'est

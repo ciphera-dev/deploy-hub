@@ -3038,6 +3038,13 @@ async fn retry_resends_the_pending_op() {
     assert_eq!(r.status, 409, "{}", r.raw);
     assert_eq!(r.code(), "agent_offline");
 
+    // Agent connecte mais trop ancien (revue Q18a, M6).
+    let _old_agent = t.state.agents.attach_channel_as(ServerId(t.a), 7, None);
+    let r = send(&t.state, &dev, "POST", &path, None).await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.code(), "agent_outdated");
+    assert_eq!(t.audits("database.op.retry").await.len(), 1);
+
     // Base inconnue.
     let r = send(
         &t.state,

@@ -445,10 +445,10 @@ pub fn update_database() {}
         ("X-CSRF-Token" = Option<String>, Header, description = "Jeton CSRF de la session (obligatoire)"),
     ),
     responses(
-        (status = 202, description = "Operation renvoyee a l'agent", body = DatabaseView),
+        (status = 202, description = "Operation partie vers l'agent (envoi fait avant la reponse)", body = DatabaseView),
         (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
         (status = 404, description = "`database_not_found`"),
-        (status = 409, description = "`no_pending_op` (rien a relancer), `agent_offline` (l'operation repartira a la reconnexion de l'agent)"),
+        (status = 409, description = "Rien n'est envoye ni audite : `no_pending_op` (rien a relancer), `agent_offline` (agent hors ligne ou file d'envoi pleine : l'operation repartira d'elle-meme), `agent_outdated` (agent a mettre a jour). `op_abandoned` : l'operation ne pouvait pas repartir (ordre hors limites, mot de passe illisible) et vient d'etre close en echec"),
         (status = 429, description = "`retry_too_soon` (operation envoyee il y a moins de 30 s)"),
     )
 )]

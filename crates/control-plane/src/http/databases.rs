@@ -141,6 +141,10 @@ fn db_error(context: &str, e: DbError) -> ApiError {
             "agent_offline",
             "L'agent de ce serveur est hors ligne : l'opération repartira à sa reconnexion.",
         ),
+        DbError::OpAbandoned => conflict(
+            "op_abandoned",
+            "L'opération ne pouvait pas être renvoyée : elle est close en échec.",
+        ),
         DbError::RetryTooSoon => ApiError::new(
             429,
             "retry_too_soon",

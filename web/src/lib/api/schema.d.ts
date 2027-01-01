@@ -7302,7 +7302,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Operation renvoyee a l'agent */
+            /** @description Operation partie vers l'agent (envoi fait avant la reponse) */
             202: {
                 headers: {
                     [name: string]: unknown;
@@ -7325,7 +7325,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description `no_pending_op` (rien a relancer), `agent_offline` (l'operation repartira a la reconnexion de l'agent) */
+            /** @description Rien n'est envoye ni audite : `no_pending_op` (rien a relancer), `agent_offline` (agent hors ligne ou file d'envoi pleine : l'operation repartira d'elle-meme), `agent_outdated` (agent a mettre a jour). `op_abandoned` : l'operation ne pouvait pas repartir (ordre hors limites, mot de passe illisible) et vient d'etre close en echec */
             409: {
                 headers: {
                     [name: string]: unknown;

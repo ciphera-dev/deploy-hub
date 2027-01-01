@@ -152,8 +152,12 @@ pub enum DbError {
     OpPending,
     /// 409 `no_pending_op` : aucune operation en attente a relancer.
     NoPendingOp,
-    /// 409 `agent_offline` : agent du serveur de la base hors ligne.
+    /// 409 `agent_offline` : agent du serveur de la base hors ligne (ou file
+    /// d'envoi pleine) : rien n'est envoye ni audite.
     AgentOffline,
+    /// 409 `op_abandoned` : l'operation ne pouvait pas repartir (ordre hors
+    /// limites ou mot de passe illisible) ; elle est close en echec.
+    OpAbandoned,
     /// 429 `retry_too_soon` : operation envoyee il y a moins de
     /// `ops::OP_RETRY_MIN_SECS`.
     RetryTooSoon,
@@ -211,6 +215,7 @@ impl fmt::Display for DbError {
             DbError::OpPending => f.write_str("une operation est en attente"),
             DbError::NoPendingOp => f.write_str("aucune operation en attente"),
             DbError::AgentOffline => f.write_str("agent hors ligne"),
+            DbError::OpAbandoned => f.write_str("operation close en echec"),
             DbError::RetryTooSoon => f.write_str("operation envoyee a l'instant"),
             DbError::OtherServer => f.write_str("environnement sur un autre serveur"),
             DbError::MoveInProgress => f.write_str("deplacement en cours"),
