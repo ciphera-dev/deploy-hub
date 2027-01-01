@@ -22,8 +22,9 @@
 # telecharge les outils de build) :
 #   - API GitHub : http://127.0.0.1:9480 (CIPHERA_GITHUB_API_URL du plan de
 #     controle) ; le navigateur du test y detourne https://github.com/ ;
-#   - depot Git : github.com -> 127.0.0.2 (/etc/hosts), servi en HTTPS sur
-#     127.0.0.2:443 avec un certificat signe par une AC jetable ajoutee au
+#   - depot Git : github.com -> 127.0.0.2, ou la premiere adresse de boucle
+#     libre (/etc/hosts), servi en HTTPS sur
+#     le port 443 de cette adresse avec un certificat signe par une AC jetable ajoutee au
 #     magasin du systeme (git lance par l'agent) ; le proxy Ciphera n'ecoute
 #     donc que sur 127.0.0.1 (CIPHERA_PROXY_HTTP / CIPHERA_PROXY_HTTPS) ;
 #   - domaine du projet : golden.ciphera-e2e.org -> 127.0.0.1 (/etc/hosts,
@@ -73,7 +74,6 @@ chmod 0755 "$work"
 
 domain=golden.ciphera-e2e.org
 api_addr=127.0.0.1:9480
-git_ip=127.0.0.2
 panel=https://127.0.0.1:8443
 pebble_challtestsrv=ghcr.io/letsencrypt/pebble-challtestsrv@sha256:0152c8cb506e2ecba2900ed47d23932e27e3e6575a7d2c8ef93c7719ee3dea4c
 pebble_image=ghcr.io/letsencrypt/pebble@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef
@@ -183,9 +183,25 @@ wait_for 60 "ss -Hltn 'sport = :443' | grep -q '127.0.0.1:443'" || {
 	diagnose
 	die "proxy non lie a 127.0.0.1:443"
 }
-if ss -Hltn 'sport = :443' | grep -qv '127.0.0.1:443'; then
-	ss -Hltn 'sport = :443'
-	die "une autre ecoute occupe le port 443"
+# Le proxy ne doit ecouter ni sur toutes les adresses ni ailleurs que sur
+# 127.0.0.1 ; une ecoute etrangere au parcours (service de la machine de CI)
+# peut occuper une autre adresse de boucle : le GitHub simule en prend alors
+# une libre.
+if ss -Hltn 'sport = :443' | awk '{print $4}' | grep -qE '^(0\.0\.0\.0|\*|\[::\]):443$'; then
+	ss -Hltnp 'sport = :443' || ss -Hltn 'sport = :443'
+	die "une ecoute sur toutes les adresses occupe le port 443"
+fi
+git_ip=
+for n in $(seq 2 30); do
+	if ! ss -Hltn "sport = :443" | awk '{print $4}' | grep -qx "127\.0\.0\.$n:443"; then
+		git_ip=127.0.0.$n
+		break
+	fi
+done
+[ -n "$git_ip" ] || die "aucune adresse de boucle libre pour le GitHub simule"
+if [ "$git_ip" != 127.0.0.2 ]; then
+	printf '127.0.0.2:443 deja pris, GitHub simule sur %s :\n' "$git_ip"
+	ss -Hltnp 'sport = :443' || ss -Hltn 'sport = :443'
 fi
 wait_for 120 "curl -fsk $panel/api/health" || {
 	diagnose
