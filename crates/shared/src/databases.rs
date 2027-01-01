@@ -239,9 +239,11 @@ fn is_reserved(name: &str) -> bool {
     RESERVED_PREFIXES.iter().any(|p| name.starts_with(p)) || RESERVED_NAMES.contains(&name)
 }
 
-/// `^[a-z][a-z0-9-]{1,30}$`, sans `-` final ni `--`, hors prefixes et noms
-/// reserves.
-pub fn valid_name(name: &str) -> bool {
+/// Forme d'un nom de base : `^[a-z][a-z0-9-]{1,30}$`, sans `-` final ni
+/// `--`. C'est ce qui protege les instructions du moteur ; verifiee a la
+/// reception des ordres (`proto`), sans la liste des noms reserves, qui
+/// evolue et reste une regle de creation ([`valid_name`]).
+pub fn valid_name_shape(name: &str) -> bool {
     let bytes = name.as_bytes();
     (2..=MAX_NAME_LEN).contains(&bytes.len())
         && bytes[0].is_ascii_lowercase()
@@ -250,7 +252,12 @@ pub fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
         && !name.ends_with('-')
         && !name.contains("--")
-        && !is_reserved(name)
+}
+
+/// Nom acceptable a la creation : [`valid_name_shape`], hors prefixes et
+/// noms reserves (D17).
+pub fn valid_name(name: &str) -> bool {
+    valid_name_shape(name) && !is_reserved(name)
 }
 
 /// Nom automatique d'une base creee pour un projet, toujours accepte par
@@ -510,6 +517,28 @@ mod tests {
             assert!(!valid_name(bad), "{bad:?} accepte");
         }
         assert!(!valid_name(&"a".repeat(32)));
+    }
+
+    #[test]
+    fn name_shape_ignores_reserved_names() {
+        for ok in [
+            "prod-main",
+            "ab",
+            "postgres",
+            "public",
+            "ciphera-admin",
+            "pg-x",
+        ] {
+            assert!(valid_name_shape(ok), "{ok:?} refuse");
+        }
+        assert!(valid_name_shape(&"a".repeat(MAX_NAME_LEN)));
+        for bad in [
+            "1db", "a", "db-", "a--b", "Prod", "", "-ab", "a_b", "a.b", "a b", "é-db",
+        ] {
+            assert!(!valid_name_shape(bad), "{bad:?} accepte");
+        }
+        assert!(!valid_name_shape(&"a".repeat(32)));
+        assert!(!valid_name("postgres") && !valid_name("public"));
     }
 
     #[test]

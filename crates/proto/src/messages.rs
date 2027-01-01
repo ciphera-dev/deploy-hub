@@ -1273,7 +1273,9 @@ pub struct DatabaseSpec {
     /// Image du catalogue (`shared::databases::in_catalog`), verifiee par
     /// l'agent.
     pub image: ImageRef,
-    /// Nom de la base (`shared::databases::valid_name`).
+    /// Nom de la base : forme verifiee a la reception
+    /// (`shared::databases::valid_name_shape`) ; les noms reserves sont une
+    /// regle de creation de l'API (`valid_name`), pas du fil.
     pub name: String,
     pub link: Option<DatabaseLink>,
     /// Replicas voulus (PostgreSQL), par rang croissant dans
@@ -1341,12 +1343,14 @@ impl DatabaseState {
 }
 
 impl DatabaseSpec {
-    /// Limites a la reception : nom valide, mots de passe conformes a
+    /// Limites a la reception : forme du nom (pas la liste des noms
+    /// reserves, qui evolue : une base deja creee doit rester
+    /// reconciliable), mots de passe conformes a
     /// `valid_password` (ils entrent dans des instructions du moteur),
     /// replicas par rang strictement croissant dans `1..=MAX_REPLICAS`.
     fn validate(&self) -> Result<(), Invalid> {
-        use shared::databases::{MAX_REPLICAS, valid_name, valid_password};
-        if !valid_name(&self.name) {
+        use shared::databases::{MAX_REPLICAS, valid_name_shape, valid_password};
+        if !valid_name_shape(&self.name) {
             return Err(Invalid("nom de base invalide"));
         }
         if [&self.app_password, &self.admin_password]
@@ -1695,7 +1699,13 @@ pub enum ControlToAgent {
     },
     /// Etat voulu complet d'une base managee (creation, mise a jour, lien ou
     /// delien, replicas), envoye a chaque changement et renvoye a chaque
-    /// `State` ; l'agent repond par `AgentToControl::DatabaseStatus`. Jamais
+    /// `State` ; l'agent repond par `AgentToControl::DatabaseStatus`.
+    /// Exception, pour l'instant : un ordre hors limites (`validate`) est
+    /// ignore par le transport de l'agent, sans reponse. L'agent des bases
+    /// doit le laisser passer (comme `ServerOp`) et y repondre par un
+    /// `DatabaseStatus` `Failed` a message fixe (`DatabaseOp` : par un
+    /// `DatabaseOpResult` `ok: false`).
+    /// Jamais
     /// envoye a un agent v6 ou v7 (`min_version`). Ajoute apres
     /// `RemoveEnvironment`, en dernier (v8).
     EnsureDatabase(DatabaseSpec),

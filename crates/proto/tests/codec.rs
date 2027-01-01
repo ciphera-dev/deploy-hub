@@ -1906,15 +1906,21 @@ static REPLICATION_PASSWORD: LazyLock<String> =
 static ROTATED_PASSWORD: LazyLock<String> =
     LazyLock::new(|| ["Tourne", "Essai", "Proto"].concat().repeat(3));
 
-fn catalog_image(engine: Engine) -> ImageRef {
-    ImageRef(engine.versions()[0].image.to_string())
+/// Image fixe propre aux essais (hors catalogue : `proto` ne verifie pas
+/// `in_catalog`), pour que les graines du fuzz ne changent pas avec les
+/// digests du catalogue.
+fn test_image(repository: &str) -> ImageRef {
+    ImageRef(format!(
+        "docker.io/library/{repository}:essai@sha256:{}",
+        "ab".repeat(32)
+    ))
 }
 
 fn database_spec(database_id: DatabaseId) -> DatabaseSpec {
     DatabaseSpec {
         database_id,
         engine: Engine::Postgresql,
-        image: catalog_image(Engine::Postgresql),
+        image: test_image("postgres"),
         name: "prod-main".into(),
         link: Some(DatabaseLink {
             project_id: ProjectId(Uuid::from_u128(2)),
@@ -1934,7 +1940,7 @@ fn database_control_messages() -> Vec<ControlToAgent> {
         ControlToAgent::EnsureDatabase(database_spec(database_id)),
         ControlToAgent::EnsureDatabase(DatabaseSpec {
             engine: Engine::Redis,
-            image: catalog_image(Engine::Redis),
+            image: test_image("redis"),
             link: None,
             replicas: Vec::new(),
             replication_password: None,
@@ -2251,7 +2257,7 @@ fn database_orders_out_of_bounds_are_rejected() {
     };
     assert_eq!(ensure(&|_| {}).validate(), Ok(()));
     let short = APP_PASSWORD[..31].to_string();
-    let bad: [&dyn Fn(&mut DatabaseSpec); 8] = [
+    let bad: [&dyn Fn(&mut DatabaseSpec); 13] = [
         &|s| s.name = "Prod".into(),
         &|s| s.name = "x".repeat(40),
         &|s| s.app_password = EnvValue::new(short.clone()),
@@ -2260,9 +2266,23 @@ fn database_orders_out_of_bounds_are_rejected() {
         &|s| s.replicas = vec![1, 2, 3, 3],
         &|s| s.replicas = vec![0],
         &|s| s.replicas = vec![2, 2],
+        &|s| s.replicas = vec![4],
+        &|s| s.replicas = vec![2, 1],
+        &|s| s.name = "db-".into(),
+        &|s| s.name = "a--b".into(),
+        &|s| s.name = "1db".into(),
     ];
     for (i, f) in bad.iter().enumerate() {
         assert!(ensure(f).validate().is_err(), "cas {i}");
+    }
+    // Sur le fil, seule la forme du nom compte : un nom reserve (D17, regle
+    // de creation de l'API, dont la liste evolue) passe.
+    for reserved in ["postgres", "public", "admin", "ciphera-admin", "pg-x"] {
+        assert_eq!(
+            ensure(&|s| s.name = reserved.into()).validate(),
+            Ok(()),
+            "{reserved}"
+        );
     }
     let rotate = |password: String| ControlToAgent::DatabaseOp {
         op_id: Uuid::new_v4(),
