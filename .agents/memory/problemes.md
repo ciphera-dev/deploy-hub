@@ -530,3 +530,9 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - M4 : doc de `Project` (`api-types/src/projects.rs`) encore « Reponse de GET|POST|PATCH ».
 - M5 : pas de test d'annulation après une première base créée (plafond dépassé au lien de la 2e base) ; `first_deploy_…` ne vérifie pas l'envoi d'`EnsureDatabase`.
 - M1 : `databases_forbidden` inatteignable et non testé (le test ops ne vérifie que 403).
+
+## 2027-01-01 — Suivis de v0.2 T3 Q18a
+- Q08 M8 : réécriture de `pg_hba.conf` non atomique (toujours ouvert).
+- Q13 M3 : comparaisons d'horloges entre nœud et plan de contrôle (toujours ouvert).
+- M5 : à la mise à jour, tout ordre de plus de 24 h est clos dès le premier balayage (à documenter).
+- Texte `op_abandoned` du panneau « Relancez-la » trompeur (corrigé dans Q18b) ; `retry_op` tient le verrou de la base pendant l'envoi local (sans attente).

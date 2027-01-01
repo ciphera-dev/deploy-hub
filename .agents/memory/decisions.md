@@ -1733,3 +1733,9 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 - Le bloc « Base de données » prend la variable de la base et ses variables liées, retirées des variables envoyées (jamais de `database_variable_conflict`) ; « J'utilise ma propre base » rend l'adresse obligatoire ; les variables liées ne bloquent jamais quand Ciphera crée la base (M14).
 - `env-analysis` : sans `path` pour `Dockerfile` (cache partagé avec Railpack, quota payé une fois), après 500 ms sans frappe ou à la sortie du champ.
 - Le panneau ne demande plus les variables pour le rôle lecteur (message dans l'onglet).
+
+## 2027-01-01 — Renvoi des ordres de base et relance (Q18a)
+- Écart à D7 : un ordre non accusé est renvoyé par le balayage de 60 s (attente 1/2/5/10/30 min) ; après 24 h sans accusé, il est clos en échec (`OP_EXPIRED`, ou `OP_EXPIRED_ROTATION` qui invite à relancer une rotation) avec audit `ok:false reason:no_ack`.
+- Chaque envoi verrouille la ligne de l'ordre (`FOR UPDATE`, ordre encore ouvert) et enregistre l'envoi dans la même transaction : un ordre clos n'est jamais renvoyé après un plus récent.
+- `POST /api/databases/{id}/ops/retry` : 202 = parti ; 409 `no_pending_op`, `agent_offline`, `agent_outdated` (protocole < 8), `op_abandoned` (ordre clos en échec) ; 429 `retry_too_soon` sous 30 s (UPDATE conditionnel atomique). Le bouton « Relancer » apparaît 3 min après la demande.
+- Les messages d'état des bases viennent d'une liste fixe (`proto::database_messages`) ; tout autre texte devient « Cause inconnue. ».
