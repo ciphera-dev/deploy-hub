@@ -507,3 +507,8 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - M2 (à corriger en Q13) : le masquage des journaux ne couvre que l'URL entière (`variables.rs` `project_secret_values`) ; ajouter le mot de passe application seul de chaque base liée.
 - M3 (à corriger en Q13) : `rewrite_variable` (`link.rs`) ne signale pas un upsert sans effet ; vérifier `rows_affected() == 1`, sinon `tracing::error!` sans valeur.
 - Observation (T18) : un développeur peut lier une base non liée à son environnement et obtenir l'URL sans step-up (contournement de D13, cohérent avec les rôles globaux) ; à documenter.
+
+## 2027-01-01 — Suivis de v0.2 T3 Q08 (pour T18)
+- M4 : la règle `samenet` laisse les applications liées tenter une connexion de réplication (seul le mot de passe les arrête) ; restreindre aux réplicas ou réseau de réplication dédié.
+- M8 : `pg_hba.conf` réécrit en place par `COPY` (pas de renommage possible en PG17 sans adminpack) ; écrire via un exec shell (temporaire puis `mv`).
+- Reconstruction d'un réplica : l'ensemble `synced` vit en mémoire ; après un redémarrage de l'agent, un réplica cassé s'affiche `Creating`. Le volume d'un réplica n'est pas mesuré.

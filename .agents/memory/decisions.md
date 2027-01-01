@@ -1708,3 +1708,9 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 - Un service Redis (ou Valkey, KeyDB, Dragonfly) ne supprime pas la base générique `DATABASE_URL` ; seul un service de rôle base la supprime (un moteur inconnu retire toutes les familles sauf Redis).
 - `env-analysis` lit les modèles d'environnement à côté du Dockerfile et à la racine (6 fichiers au plus, jamais `.env`) ; un `path` donné mais absent d'un arbre complet → 404 `file_not_found`.
 - Variables uniques par base : celle que la base lit, puis `DATABASE_URL` pour le premier groupe, puis un nom par moteur (`POSTGRES_URL`, `MYSQL_URL`, `MARIADB_URL`, `MONGODB_URL`), puis `_N`. MySQL et MariaDB ne donnent qu'une base.
+
+## 2027-01-01 — Réplicas PostgreSQL (Q08)
+- Un slot physique `ciphera_r<n>` par réplica, `max_slot_wal_keep_size=1GB` ; un slot n'existe que pour un rang dont le conteneur existe ; l'entretien du primaire (un exec `psql` par ordre, instructions sur stdin) supprime les slots non voulus et recrée un slot `lost`.
+- Un réplica sans conteneur est toujours recréé sur un volume neuf (copie initiale complète).
+- Réplica en 999:999 sans capacité, script d'entrée fixe, mot de passe de réplication en `.pgpass` 0400 ; `pg_hba` : `host all ciphera_replication all reject`, flux limité par `samenet`.
+- Le mot de passe de réplication ne tourne pas (D7) ; l'état du primaire est rapporté avant l'attente des réplicas.
