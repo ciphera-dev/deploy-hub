@@ -11,9 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use bollard::models::ContainerCreateBody;
 use ciphera_agent::docker::{
     COMPOSE_PROJECT_KEY, ContainerId, ContainerLog, ContainerSnapshot, ContainerSpec,
-    DEPLOYMENT_LABEL, DockerError, DockerOps, Health, LogStart, MANAGED_LABEL, ManagedContainer,
-    PREPARE_ROLE, PROJECT_LABEL, ROLE_LABEL, compose_project_prefix, is_environment_volume,
-    is_prepare_volume, is_project_volume, network_project,
+    DEPLOYMENT_LABEL, DockerError, DockerOps, EndpointOwner, ExecOutput, Health, LogStart,
+    MANAGED_LABEL, ManagedContainer, PREPARE_ROLE, PROJECT_LABEL, ROLE_LABEL, SPEC_LABEL,
+    SecretFile, compose_project_prefix, is_environment_volume, is_prepare_volume,
+    is_project_volume, network_database, network_project,
 };
 use futures_util::stream::{self, BoxStream, StreamExt};
 use proto::NodeMetrics;
@@ -87,6 +88,42 @@ pub struct FakeDocker {
     /// simultane.
     pub removing_now: std::sync::atomic::AtomicUsize,
     pub max_removing: std::sync::atomic::AtomicUsize,
+    /// Conteneurs crees sans demarrage (`create_container`).
+    pub created: Mutex<Vec<ContainerSpec>>,
+    /// Depots de fichiers : conteneur, puis (chemin, uid, gid, contenu).
+    pub uploads: Mutex<Vec<(String, Vec<UploadedFile>)>>,
+    /// Execs : conteneur, compte, argv, entree.
+    pub execs: Mutex<Vec<ExecCall>>,
+    /// Code de sortie des execs `exec_stdin` (0 par defaut).
+    pub exec_exit: Mutex<i64>,
+    /// Sortie de `exec_read` par premier argument (`psql`, `du`).
+    pub exec_output: Mutex<HashMap<String, Vec<u8>>>,
+    /// `pull_image` echoue tant que vrai.
+    pub fail_pull: AtomicBool,
+    /// Duree de `pull_image` (telechargement lent).
+    pub pull_delay: Mutex<std::time::Duration>,
+    /// `upload_files` echoue tant que vrai.
+    pub fail_upload: AtomicBool,
+    /// `network_endpoints` echoue tant que vrai.
+    pub fail_endpoints: AtomicBool,
+}
+
+/// Fichier depose dans un conteneur simule.
+#[derive(Clone, Debug)]
+pub struct UploadedFile {
+    pub path: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub content: Vec<u8>,
+}
+
+/// Exec simule.
+#[derive(Clone, Debug)]
+pub struct ExecCall {
+    pub container: String,
+    pub user: String,
+    pub argv: Vec<String>,
+    pub stdin: Vec<u8>,
 }
 
 impl FakeDocker {
@@ -364,6 +401,7 @@ impl DockerOps for FakeDocker {
         }
         self.containers.lock().unwrap().remove(&id.0);
         self.health.lock().unwrap().remove(&id.0);
+        self.attached.lock().unwrap().retain(|(a, _)| *a != id.0);
         Ok(())
     }
 
@@ -378,6 +416,7 @@ impl DockerOps for FakeDocker {
         }
         self.containers.lock().unwrap().remove(&id.0);
         self.health.lock().unwrap().remove(&id.0);
+        self.attached.lock().unwrap().retain(|(a, _)| *a != id.0);
         Ok(())
     }
 
@@ -431,6 +470,20 @@ impl DockerOps for FakeDocker {
                 .values()
                 .any(|c| c.labels.get(PROJECT_LABEL) == Some(&project));
             if attached {
+                return Err(DockerError::Api(format!("reseau {name} encore utilise")));
+            }
+        }
+        // Comme Docker : refuse tant qu'un conteneur est rattache au reseau
+        // d'une base.
+        if network_database(name).is_some() {
+            let containers = self.containers.lock().unwrap();
+            let used = self
+                .attached
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(id, n)| n == name && containers.contains_key(id));
+            if used {
                 return Err(DockerError::Api(format!("reseau {name} encore utilise")));
             }
         }
@@ -622,6 +675,240 @@ impl DockerOps for FakeDocker {
             },
         );
         Ok(ContainerId(id))
+    }
+
+    async fn pull_image(&self, image: &str) -> Result<(), DockerError> {
+        self.pull_image_impl(image).await
+    }
+
+    /// Conteneur `id-<nom>`, arrete, rattache a son reseau.
+    async fn create_container(&self, spec: &ContainerSpec) -> Result<ContainerId, DockerError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("create:{}", spec.name()));
+        self.created.lock().unwrap().push(spec.clone());
+        let mut containers = self.containers.lock().unwrap();
+        if containers.values().any(|c| c.name == spec.name()) {
+            return Err(DockerError::Api(format!("{} existe deja", spec.name())));
+        }
+        let id = format!("id-{}", spec.name());
+        let mut labels: HashMap<String, String> = spec.labels().iter().cloned().collect();
+        labels.insert(MANAGED_LABEL.to_string(), "true".to_string());
+        labels.insert(SPEC_LABEL.to_string(), spec.fingerprint());
+        containers.insert(
+            id.clone(),
+            FakeContainer {
+                name: spec.name().to_string(),
+                image: spec.image().to_string(),
+                labels,
+                ip: None,
+                running: false,
+            },
+        );
+        self.attached
+            .lock()
+            .unwrap()
+            .push((id.clone(), spec.network().to_string()));
+        Ok(ContainerId(id))
+    }
+
+    async fn start_container(&self, id: &ContainerId) -> Result<(), DockerError> {
+        self.calls.lock().unwrap().push(format!("start:{}", id.0));
+        self.managed_id(id)?;
+        self.set_running(&id.0, true);
+        Ok(())
+    }
+
+    async fn upload_files(
+        &self,
+        id: &ContainerId,
+        files: &[SecretFile],
+    ) -> Result<(), DockerError> {
+        self.calls.lock().unwrap().push(format!("upload:{}", id.0));
+        self.managed_id(id)?;
+        if self.fail_upload.load(Ordering::SeqCst) {
+            return Err(DockerError::Api("depot refuse".into()));
+        }
+        self.uploads.lock().unwrap().push((
+            id.0.clone(),
+            files
+                .iter()
+                .map(|f| UploadedFile {
+                    path: f.path.to_string(),
+                    uid: f.uid,
+                    gid: f.gid,
+                    content: f.content.to_vec(),
+                })
+                .collect(),
+        ));
+        Ok(())
+    }
+
+    async fn exec_stdin(
+        &self,
+        id: &ContainerId,
+        user: &'static str,
+        argv: &'static [&'static str],
+        stdin: &[u8],
+        _timeout: std::time::Duration,
+    ) -> Result<ExecOutput, DockerError> {
+        self.record_exec(id, user, argv, stdin);
+        self.managed_id(id)?;
+        Ok(ExecOutput {
+            exit_code: *self.exec_exit.lock().unwrap(),
+        })
+    }
+
+    async fn exec_read(
+        &self,
+        id: &ContainerId,
+        user: &'static str,
+        argv: &'static [&'static str],
+        stdin: &[u8],
+        _timeout: std::time::Duration,
+        max: usize,
+    ) -> Result<Vec<u8>, DockerError> {
+        self.record_exec(id, user, argv, stdin);
+        self.managed_id(id)?;
+        let mut out = self
+            .exec_output
+            .lock()
+            .unwrap()
+            .get(argv.first().copied().unwrap_or_default())
+            .cloned()
+            .ok_or_else(|| DockerError::Api("exec : code de sortie 1".into()))?;
+        out.truncate(max);
+        Ok(out)
+    }
+
+    async fn network_endpoints(&self, network: &str) -> Result<Vec<EndpointOwner>, DockerError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("endpoints:{network}"));
+        if self.fail_endpoints.load(Ordering::SeqCst) {
+            return Err(DockerError::Api("reseau illisible".into()));
+        }
+        let containers = self.containers.lock().unwrap();
+        let mut out: Vec<EndpointOwner> = self
+            .attached
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, n)| n == network)
+            .map(|(id, _)| match containers.get(id) {
+                Some(c) => EndpointOwner {
+                    id: ContainerId(id.clone()),
+                    name: c.name.clone(),
+                    labels: c.labels.clone(),
+                },
+                None => EndpointOwner {
+                    id: ContainerId(id.clone()),
+                    name: id.clone(),
+                    labels: HashMap::new(),
+                },
+            })
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    async fn disconnect_network(&self, network: &str, id: &ContainerId) -> Result<(), DockerError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("disconnect:{network}:{}", id.0));
+        self.attached
+            .lock()
+            .unwrap()
+            .retain(|(a, n)| !(*a == id.0 && n == network));
+        Ok(())
+    }
+
+    async fn ensure_volume(&self, name: &str, labels: &[(&str, &str)]) -> Result<(), DockerError> {
+        self.calls.lock().unwrap().push(format!("volume:{name}"));
+        let mut volumes = self.volumes.lock().unwrap();
+        if let Some(existing) = volumes.get(name) {
+            return if existing.get(MANAGED_LABEL).is_some_and(|v| v == "true") {
+                Ok(())
+            } else {
+                Err(DockerError::NotManaged(name.to_string()))
+            };
+        }
+        let mut all: HashMap<String, String> = labels
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        all.insert(MANAGED_LABEL.to_string(), "true".to_string());
+        volumes.insert(name.to_string(), all);
+        Ok(())
+    }
+
+    async fn remove_volume(&self, name: &str) -> Result<(), DockerError> {
+        let mut volumes = self.volumes.lock().unwrap();
+        match volumes.get(name) {
+            None => Ok(()),
+            Some(l) if l.get(MANAGED_LABEL).is_some_and(|v| v == "true") => {
+                self.calls.lock().unwrap().push(format!("rmvolume:{name}"));
+                volumes.remove(name);
+                Ok(())
+            }
+            Some(_) => Err(DockerError::NotManaged(name.to_string())),
+        }
+    }
+}
+
+impl FakeDocker {
+    fn managed_id(&self, id: &ContainerId) -> Result<(), DockerError> {
+        if self.containers.lock().unwrap().contains_key(&id.0) {
+            Ok(())
+        } else {
+            Err(DockerError::Api(format!("conteneur {} absent", id.0)))
+        }
+    }
+
+    fn record_exec(&self, id: &ContainerId, user: &str, argv: &[&str], stdin: &[u8]) {
+        self.calls.lock().unwrap().push(format!(
+            "exec:{}:{}",
+            id.0,
+            argv.first().copied().unwrap_or_default()
+        ));
+        self.execs.lock().unwrap().push(ExecCall {
+            container: id.0.clone(),
+            user: user.to_string(),
+            argv: argv.iter().map(|a| a.to_string()).collect(),
+            stdin: stdin.to_vec(),
+        });
+    }
+
+    /// Conteneurs rattaches au reseau `network`.
+    pub fn attached_to(&self, network: &str) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .attached
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, n)| n == network)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+}
+
+/// Operations des bases managees (`database`).
+impl FakeDocker {
+    pub async fn pull_image_impl(&self, image: &str) -> Result<(), DockerError> {
+        self.calls.lock().unwrap().push(format!("pull:{image}"));
+        let delay = *self.pull_delay.lock().unwrap();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        if self.fail_pull.load(Ordering::SeqCst) {
+            return Err(DockerError::Pull(image.to_string()));
+        }
+        Ok(())
     }
 }
 

@@ -24,8 +24,8 @@ use ciphera_agent::deploy::compose::{
 use ciphera_agent::deploy::probe::HttpProbe;
 use ciphera_agent::deploy::{DRAIN, DeployConfig, Deployer};
 use ciphera_agent::docker::{
-    DEPLOYMENT_LABEL, MANAGED_LABEL, PREPARE_ROLE, ROLE_LABEL, compose_project_name,
-    project_network,
+    DATABASE_LABEL, DATABASE_ROLE, DEPLOYMENT_LABEL, MANAGED_LABEL, PREPARE_ROLE, ROLE_LABEL,
+    compose_project_name, database_container, database_network, database_volume, project_network,
 };
 use ciphera_agent::ops::OpKind;
 use ciphera_agent::routes::RouteSink;
@@ -36,7 +36,7 @@ use proto::{
     DeploymentOutcome, EnvValue, EnvVar, Healthcheck, ImageRef, Route, Stage, StageStatus, TlsMode,
 };
 use serde_json::{Value, json};
-use shared::ids::{DeploymentId, EnvironmentId, ProjectId, ServiceId};
+use shared::ids::{DatabaseId, DeploymentId, EnvironmentId, ProjectId, ServiceId};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
@@ -5183,4 +5183,129 @@ async fn compose_repo_files_follow_the_bundle_lifecycle() {
     assert!(bench.deployer.remove(build).await);
     assert!(bench.db.bundle(build).unwrap().is_none());
     assert!(!files.join(build.to_string()).exists());
+}
+
+// --- bases managees : jamais touchees par les balayages des deploiements -------
+
+/// Base managee telle que l'agent la cree (etiquettes de `create_body` :
+/// ni projet ni deploiement), arretee, avec son volume et son reseau.
+fn add_database(bench: &Bench) -> (DatabaseId, String) {
+    let id = DatabaseId::new();
+    let name = database_container(id, None);
+    let cid = format!("id-{name}");
+    let label = id.to_string();
+    bench.docker.add_container(
+        &cid,
+        &name,
+        &[
+            (ROLE_LABEL, DATABASE_ROLE),
+            (DATABASE_LABEL, label.as_str()),
+            (PROJECT_LABEL, ""),
+            (DEPLOYMENT_LABEL, ""),
+            (COMPOSE_LABEL, ""),
+        ],
+        None,
+    );
+    bench.docker.set_running(&cid, false);
+    bench.docker.volumes.lock().unwrap().insert(
+        database_volume(id, None),
+        HashMap::from([
+            (MANAGED_LABEL.to_string(), "true".to_string()),
+            (DATABASE_LABEL.to_string(), label),
+        ]),
+    );
+    bench.docker.add_network(&database_network(id));
+    bench.docker.attach(&cid, &database_network(id));
+    (id, cid)
+}
+
+fn assert_database_intact(bench: &Bench, id: DatabaseId, cid: &str) {
+    assert!(
+        bench.docker.container(cid).is_some(),
+        "conteneur de la base"
+    );
+    assert!(
+        bench
+            .docker
+            .volume_names()
+            .contains(&database_volume(id, None)),
+        "volume de la base"
+    );
+    assert!(bench.docker.has_network(&database_network(id)), "reseau");
+    let calls = bench.docker.calls();
+    assert!(!calls.iter().any(|c| c.ends_with(cid)), "base touchee");
+}
+
+#[tokio::test(start_paused = true)]
+async fn sweep_orphans_keeps_databases() {
+    let bench = Bench::new();
+    bench.sync_routes().await;
+    // Un deploiement enregistre : le balayage des restes tourne.
+    let v1 = spec(ProjectId::new(), ServiceId::new(), "ciphera.invalid/web:v1");
+    deploy_ok(&bench, &v1).await;
+    let (id, cid) = add_database(&bench);
+    bench.deployer.sweep_orphans().await;
+    bench.deployer.sweep_orphans_of_project(v1.project_id).await;
+    assert_database_intact(&bench, id, &cid);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sweep_networks_keeps_database_networks() {
+    let bench = Bench::new();
+    let (id, cid) = add_database(&bench);
+    // Reseau de projet oublie, a cote : lui est balaye.
+    let gone = project_network(ProjectId::new());
+    bench.docker.add_network(&gone);
+    assert_eq!(bench.deployer.sweep_networks().await, 1);
+    assert!(!bench.docker.has_network(&gone));
+    assert_database_intact(&bench, id, &cid);
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_sweep_keeps_databases() {
+    let bench = Bench::new();
+    let (id, cid) = add_database(&bench);
+    bench.deployer.sweep().await;
+    assert_database_intact(&bench, id, &cid);
+}
+
+#[tokio::test(start_paused = true)]
+async fn remove_project_with_linked_database_is_acknowledged() {
+    let bench = Bench::new();
+    bench.sync_routes().await;
+    let project = ProjectId::new();
+    let v1 = spec(project, ServiceId::new(), "ciphera.invalid/web:v1");
+    deploy_ok(&bench, &v1).await;
+    let (id, cid) = add_database(&bench);
+    // Application liee : rattachee au reseau de la base.
+    let app = format!("id-ciphera-d-{}", v1.deployment_id);
+    bench.docker.attach(&app, &database_network(id));
+    bench.deployer.remove_project(project, true).await.unwrap();
+    assert!(bench.docker.container(&app).is_none());
+    assert_database_intact(&bench, id, &cid);
+    assert_eq!(bench.docker.attached_to(&database_network(id)), [cid]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn remove_environment_keeps_linked_database() {
+    let bench = Bench::new();
+    bench.sync_routes().await;
+    let (project, env) = (ProjectId::new(), EnvironmentId::new());
+    let mut v1 = spec(project, ServiceId::new(), "ciphera.invalid/web:v1");
+    v1.environment_id = Some(env);
+    deploy_ok(&bench, &v1).await;
+    let (id, cid) = add_database(&bench);
+    let app = format!("id-ciphera-d-{}", v1.deployment_id);
+    bench.docker.attach(&app, &database_network(id));
+    let (tx, mut rx) = mpsc::channel(8);
+    bench
+        .deployer
+        .remove_environment_acked(project, env, true, &[v1.deployment_id], &tx)
+        .await;
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(AgentToControl::EnvironmentRemoved { environment_id }) if environment_id == env
+    ));
+    assert!(bench.docker.container(&app).is_none());
+    assert_database_intact(&bench, id, &cid);
 }

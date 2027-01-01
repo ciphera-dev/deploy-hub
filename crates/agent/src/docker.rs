@@ -36,7 +36,7 @@ use bollard::query_parameters::{
 use futures_util::stream::{self, BoxStream, StreamExt};
 use proto::{ImageRef, LogStream, LogTarget, NodeMetrics};
 use sha2::{Digest, Sha256};
-use shared::ids::{DeploymentId, EnvironmentId, ProjectId};
+use shared::ids::{DatabaseId, DeploymentId, EnvironmentId, ProjectId};
 
 /// Etiquette posee sur tout ce que Ciphera cree (conteneurs, reseaux).
 pub const MANAGED_LABEL: &str = "dev.ciphera.managed";
@@ -67,6 +67,15 @@ pub const PROJECT_NETWORK_PREFIX: &str = "ciphera-p-";
 /// Prefixe du pont d'un reseau de projet (`project_bridge_name`) : le
 /// filtrage de sortie des applications (`egress`) vise `iifname "cphp*"`.
 pub const PROJECT_BRIDGE_PREFIX: &str = "cphp";
+/// Role (`ROLE_LABEL`) du conteneur d'une base managee et de ses replicas.
+pub const DATABASE_ROLE: &str = "database";
+/// Base managee d'un conteneur, d'un volume ou d'un reseau (uuid).
+pub const DATABASE_LABEL: &str = "dev.ciphera.database";
+/// Prefixe du pont du reseau interne d'une base (`database_bridge_name`) :
+/// la chaine `input` du filtrage (`egress`) vise `iifname "cphd*"`.
+pub const DATABASE_BRIDGE_PREFIX: &str = "cphd";
+/// Prefixe des conteneurs, volumes et reseaux des bases managees.
+pub const DATABASE_PREFIX: &str = "ciphera-db-";
 /// Longueur maximale d'une ligne de journal transmise (le reste est coupe).
 pub const MAX_LOG_LINE: usize = 16 * 1024;
 const STOP_TIMEOUT_SECS: i32 = 10;
@@ -586,6 +595,165 @@ pub fn network_project(name: &str) -> Option<ProjectId> {
     (project_network(project) == name).then_some(project)
 }
 
+/// Conteneur d'une base (`replica` : `None` pour le primaire) :
+/// `ciphera-db-<uuid sans tirets>[-r<n>]`.
+pub fn database_container(id: DatabaseId, replica: Option<u8>) -> String {
+    match replica {
+        Some(n) => format!("{DATABASE_PREFIX}{}-r{n}", id.0.simple()),
+        None => format!("{DATABASE_PREFIX}{}", id.0.simple()),
+    }
+}
+
+/// Volume nomme des donnees d'une base : `<conteneur>-data`.
+pub fn database_volume(id: DatabaseId, replica: Option<u8>) -> String {
+    format!("{}-data", database_container(id, replica))
+}
+
+/// Reseau interne (`internal: true`) d'une base et de ses replicas :
+/// `ciphera-db-<uuid sans tirets>`.
+pub fn database_network(id: DatabaseId) -> String {
+    database_container(id, None)
+}
+
+/// Interface du pont du reseau d'une base : `cphd<10 premiers hex>`
+/// (14 caracteres, sous la limite de 15 des noms d'interface).
+pub fn database_bridge_name(id: DatabaseId) -> String {
+    let hex = id.0.simple().to_string();
+    format!("{DATABASE_BRIDGE_PREFIX}{}", &hex[..10])
+}
+
+/// Base d'un reseau `ciphera-db-<uuid sans tirets>` (nom exact, sinon
+/// aucune).
+pub fn network_database(name: &str) -> Option<DatabaseId> {
+    let hex = name.strip_prefix(DATABASE_PREFIX)?;
+    if hex.len() != 32
+        || !hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let id: DatabaseId = hex.parse().ok()?;
+    (database_network(id) == name).then_some(id)
+}
+
+/// Fichier secret depose dans un conteneur cree, avant son premier
+/// demarrage (`DockerOps::upload_files`) : chemin relatif a la racine,
+/// proprietaire numerique, mode 0400. Contenu efface a la liberation ;
+/// `Debug` n'en montre que le chemin.
+pub struct SecretFile {
+    pub path: &'static str,
+    pub uid: u32,
+    pub gid: u32,
+    pub content: zeroize::Zeroizing<Vec<u8>>,
+}
+
+impl fmt::Debug for SecretFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecretFile")
+            .field("path", &self.path)
+            .field("uid", &self.uid)
+            .field("gid", &self.gid)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Mode des fichiers secrets deposes.
+pub const SECRET_FILE_MODE: u32 = 0o400;
+/// Mode des dossiers crees pour eux (traversee et lecture par leur compte).
+pub const SECRET_DIR_MODE: u32 = 0o500;
+
+/// Archive tar en memoire des fichiers `files` (et de leurs dossiers
+/// parents, sauf ceux deja presents dans l'image : voir `keep_dirs`),
+/// construite a la taille exacte : aucune reallocation ne laisse de copie
+/// d'un secret, et le tampon est efface a sa liberation.
+pub fn secret_archive(files: &[SecretFile]) -> zeroize::Zeroizing<Vec<u8>> {
+    const BLOCK: usize = 512;
+    // Dossiers a creer : parents des fichiers, hors dossiers de l'image.
+    let mut dirs: Vec<(String, u32, u32)> = Vec::new();
+    for f in files {
+        if let Some((parent, _)) = f.path.rsplit_once('/')
+            && !keep_dirs(parent)
+            && !dirs.iter().any(|(d, _, _)| d == parent)
+        {
+            dirs.push((parent.to_string(), f.uid, f.gid));
+        }
+    }
+    let padded = |n: usize| n.div_ceil(BLOCK) * BLOCK;
+    let size = dirs.len() * BLOCK
+        + files
+            .iter()
+            .map(|f| BLOCK + padded(f.content.len()))
+            .sum::<usize>()
+        + 2 * BLOCK;
+    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(size));
+    let header = |path: &str, kind: tar::EntryType, mode: u32, uid: u32, gid: u32, len: usize| {
+        let mut h = tar::Header::new_ustar();
+        h.set_entry_type(kind);
+        // Chemins constants, courts et ASCII : `set_path` ne peut pas echouer.
+        let _ = h.set_path(path);
+        h.set_mode(mode);
+        h.set_uid(u64::from(uid));
+        h.set_gid(u64::from(gid));
+        h.set_size(len as u64);
+        h.set_mtime(0);
+        h.set_cksum();
+        h
+    };
+    for (dir, uid, gid) in &dirs {
+        let h = header(
+            &format!("{dir}/"),
+            tar::EntryType::Directory,
+            SECRET_DIR_MODE,
+            *uid,
+            *gid,
+            0,
+        );
+        out.extend_from_slice(h.as_bytes());
+    }
+    for f in files {
+        let h = header(
+            f.path,
+            tar::EntryType::Regular,
+            SECRET_FILE_MODE,
+            f.uid,
+            f.gid,
+            f.content.len(),
+        );
+        out.extend_from_slice(h.as_bytes());
+        out.extend_from_slice(&f.content);
+        let end = out.len() + padded(f.content.len()) - f.content.len();
+        out.resize(end, 0);
+    }
+    let end = out.len() + 2 * BLOCK;
+    out.resize(end, 0);
+    debug_assert_eq!(out.len(), size);
+    out
+}
+
+/// Dossiers deja presents dans les images des moteurs : jamais recrees
+/// (leur proprietaire et leurs droits restent ceux de l'image).
+fn keep_dirs(dir: &str) -> bool {
+    dir == "docker-entrypoint-initdb.d"
+}
+
+/// Issue d'un exec : son code de sortie seulement. La sortie n'est jamais
+/// rendue ni journalisee (elle pourrait citer un secret).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecOutput {
+    pub exit_code: i64,
+}
+
+/// Conteneur rattache a un reseau (`DockerOps::network_endpoints`), gere
+/// ou non par Ciphera, arrete compris.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EndpointOwner {
+    pub id: ContainerId,
+    /// Nom sans le `/` de tete.
+    pub name: String,
+    pub labels: HashMap<String, String>,
+}
+
 /// Etiquette posee par Compose sur ses conteneurs et ses volumes.
 pub const COMPOSE_PROJECT_KEY: &str = "com.docker.compose.project";
 /// Prefixe des projets Compose d'un environnement (`compose_project_name`).
@@ -1095,7 +1263,7 @@ pub fn network_create_request(name: &str) -> NetworkCreateRequest {
     NetworkCreateRequest {
         name: name.to_string(),
         driver: Some("bridge".to_string()),
-        internal: Some(name == INFRA_NETWORK),
+        internal: Some(is_internal_network(name)),
         attachable: Some(false),
         labels: Some(HashMap::from([(
             MANAGED_LABEL.to_string(),
@@ -1105,6 +1273,12 @@ pub fn network_create_request(name: &str) -> NetworkCreateRequest {
             .map(|bridge| HashMap::from([(BRIDGE_NAME_OPTION.to_string(), bridge)])),
         ..Default::default()
     }
+}
+
+/// Reseau sans sortie (`internal: true`) : `ciphera-internal` et le reseau
+/// de chaque base managee (`database_network`).
+pub fn is_internal_network(name: &str) -> bool {
+    name == INFRA_NETWORK || network_database(name).is_some()
 }
 
 /// Nom d'interface d'un reseau existant (`BRIDGE_NAME_OPTION`), s'il en a un.
@@ -1117,12 +1291,15 @@ pub fn bridge_name_of(network: &bollard::models::NetworkInspect) -> Option<&str>
 }
 
 /// Nom impose a l'interface du pont de `network` (filtrage de sortie) :
-/// `ciphera-build`, et `cphp<hex>` pour un reseau de projet.
+/// `ciphera-build`, `cphp<hex>` pour un reseau de projet et `cphd<hex>` pour
+/// celui d'une base.
 fn bridge_name(network: &str) -> Option<String> {
     if network == BUILD_NETWORK {
         return Some(BUILD_NETWORK.to_string());
     }
-    network_project(network).map(project_bridge_name)
+    network_project(network)
+        .map(project_bridge_name)
+        .or_else(|| network_database(network).map(database_bridge_name))
 }
 
 /// Operations Docker de l'agent. Implementees par `BollardDocker`, simulees
@@ -1254,6 +1431,77 @@ pub trait DockerOps: Send + Sync + 'static {
         &self,
         snap: &ContainerSnapshot,
     ) -> impl Future<Output = Result<ContainerId, DockerError>> + Send;
+    /// Telecharge `image` si elle manque (`PULL_TIMEOUT`, `MAX_PULL_BYTES`) ;
+    /// jamais une image interne. Echec : `DockerError::Pull`.
+    fn pull_image(&self, image: &str) -> impl Future<Output = Result<(), DockerError>> + Send;
+    /// Cree le conteneur `spec` sans le demarrer (bases managees : les
+    /// secrets sont deposes avant le premier demarrage). Un conteneur du
+    /// meme nom existe deja : erreur (l'appelant le retire d'abord).
+    fn create_container(
+        &self,
+        spec: &ContainerSpec,
+    ) -> impl Future<Output = Result<ContainerId, DockerError>> + Send;
+    /// Demarre un conteneur gere (`NotManaged` sinon) ; deja en marche :
+    /// rien a faire.
+    fn start_container(
+        &self,
+        id: &ContainerId,
+    ) -> impl Future<Output = Result<(), DockerError>> + Send;
+    /// Depose `files` dans le conteneur gere `id` par l'API d'archive
+    /// (`secret_archive`, proprietaires conserves) : jamais un fichier de
+    /// l'hote, une variable d'environnement ni un argument.
+    fn upload_files(
+        &self,
+        id: &ContainerId,
+        files: &[SecretFile],
+    ) -> impl Future<Output = Result<(), DockerError>> + Send;
+    /// Lance `argv` (fixe, jamais un shell) dans le conteneur gere `id`, en
+    /// tant que `user`, `stdin` donne sur son entree puis ferme ; attend sa
+    /// fin (`timeout` au plus, sinon erreur). La sortie est jetee.
+    fn exec_stdin(
+        &self,
+        id: &ContainerId,
+        user: &'static str,
+        argv: &'static [&'static str],
+        stdin: &[u8],
+        timeout: std::time::Duration,
+    ) -> impl Future<Output = Result<ExecOutput, DockerError>> + Send;
+    /// Comme `exec_stdin`, pour les mesures : sortie standard rendue,
+    /// `max` octets au plus (le reste est jete), jamais journalisee ; code
+    /// de sortie non nul : erreur.
+    fn exec_read(
+        &self,
+        id: &ContainerId,
+        user: &'static str,
+        argv: &'static [&'static str],
+        stdin: &[u8],
+        timeout: std::time::Duration,
+        max: usize,
+    ) -> impl Future<Output = Result<Vec<u8>, DockerError>> + Send;
+    /// Conteneurs rattaches au reseau `network`, geres ou non, arretes
+    /// compris ; reseau absent : aucun.
+    fn network_endpoints(
+        &self,
+        network: &str,
+    ) -> impl Future<Output = Result<Vec<EndpointOwner>, DockerError>> + Send;
+    /// Detache (de force) le conteneur `id` du reseau `network` ; deja
+    /// detache ou absent : rien a faire.
+    fn disconnect_network(
+        &self,
+        network: &str,
+        id: &ContainerId,
+    ) -> impl Future<Output = Result<(), DockerError>> + Send;
+    /// Cree le volume nomme `name` s'il manque, avec `MANAGED_LABEL` et
+    /// `labels` ; existant sans `MANAGED_LABEL` : `NotManaged`, laisse tel
+    /// quel.
+    fn ensure_volume(
+        &self,
+        name: &str,
+        labels: &[(&str, &str)],
+    ) -> impl Future<Output = Result<(), DockerError>> + Send;
+    /// Supprime le volume gere `name` ; absent : rien a faire ; non gere :
+    /// `NotManaged`, laisse tel quel.
+    fn remove_volume(&self, name: &str) -> impl Future<Output = Result<(), DockerError>> + Send;
 }
 
 /// Adresse sur l'unique reseau de projet parmi `networks` (nom -> adresse).
@@ -1808,7 +2056,7 @@ impl DockerOps for BollardDocker {
 
     async fn ensure_network(&self, name: &str) -> Result<(), DockerError> {
         check_name(name)?;
-        let internal = name == INFRA_NETWORK;
+        let internal = is_internal_network(name);
         let bridge = bridge_name(name);
         let check = |existing: bollard::models::NetworkInspect| {
             check_managed(name, existing.labels.as_ref())?;
@@ -2094,6 +2342,274 @@ impl DockerOps for BollardDocker {
         out.sort_unstable();
         out.dedup();
         Ok(out)
+    }
+
+    async fn pull_image(&self, image: &str) -> Result<(), DockerError> {
+        if !valid_image(image) {
+            return Err(DockerError::InvalidName(image.to_string()));
+        }
+        self.pull_if_missing(image).await
+    }
+
+    async fn create_container(&self, spec: &ContainerSpec) -> Result<ContainerId, DockerError> {
+        spec.validate()?;
+        let options = CreateContainerOptions {
+            name: Some(spec.name.clone()),
+            ..Default::default()
+        };
+        let created = self
+            .docker
+            .create_container(Some(options), create_body(spec))
+            .await
+            .map_err(api)?;
+        Ok(ContainerId(created.id))
+    }
+
+    async fn start_container(&self, id: &ContainerId) -> Result<(), DockerError> {
+        check_name(&id.0)?;
+        let Some(info) = self.inspect_managed(&id.0).await? else {
+            return Err(DockerError::Api(format!("conteneur {} absent", id.0)));
+        };
+        let target = info.id.unwrap_or_else(|| id.0.clone());
+        match self.docker.start_container(&target, None).await {
+            Ok(()) => Ok(()),
+            // 304 : deja demarre.
+            Err(e) if is_status(&e, 304) => Ok(()),
+            Err(e) => Err(api(e)),
+        }
+    }
+
+    async fn upload_files(
+        &self,
+        id: &ContainerId,
+        files: &[SecretFile],
+    ) -> Result<(), DockerError> {
+        check_name(&id.0)?;
+        let Some(info) = self.inspect_managed(&id.0).await? else {
+            return Err(DockerError::Api(format!("conteneur {} absent", id.0)));
+        };
+        let target = info.id.unwrap_or_else(|| id.0.clone());
+        let options = bollard::query_parameters::UploadToContainerOptions {
+            path: "/".to_string(),
+            no_overwrite_dir_non_dir: Some("true".to_string()),
+            // Proprietaires de l'archive conserves (compte du moteur).
+            copy_uidgid: Some("true".to_string()),
+        };
+        // Tampon partage sans copie avec hyper, efface a sa liberation.
+        let body = bytes::Bytes::from_owner(secret_archive(files));
+        self.docker
+            .upload_to_container(&target, Some(options), bollard::body_full(body))
+            .await
+            // Message de Docker seulement : jamais le contenu des fichiers.
+            .map_err(api)
+    }
+
+    async fn exec_stdin(
+        &self,
+        id: &ContainerId,
+        user: &'static str,
+        argv: &'static [&'static str],
+        stdin: &[u8],
+        timeout: std::time::Duration,
+    ) -> Result<ExecOutput, DockerError> {
+        let (exit_code, _) = self.exec_impl(id, user, argv, stdin, timeout, 0).await?;
+        Ok(ExecOutput { exit_code })
+    }
+
+    async fn exec_read(
+        &self,
+        id: &ContainerId,
+        user: &'static str,
+        argv: &'static [&'static str],
+        stdin: &[u8],
+        timeout: std::time::Duration,
+        max: usize,
+    ) -> Result<Vec<u8>, DockerError> {
+        let (exit_code, out) = self.exec_impl(id, user, argv, stdin, timeout, max).await?;
+        if exit_code != 0 {
+            return Err(DockerError::Api(format!(
+                "exec {} : code de sortie {exit_code}",
+                argv.first().copied().unwrap_or_default()
+            )));
+        }
+        Ok(out)
+    }
+
+    async fn network_endpoints(&self, network: &str) -> Result<Vec<EndpointOwner>, DockerError> {
+        check_name(network)?;
+        // Liste des conteneurs (arretes compris) plutot que l'inspection du
+        // reseau, qui ne cite que ceux en marche.
+        let options = ListContainersOptions {
+            all: true,
+            filters: Some(HashMap::from([(
+                "network".to_string(),
+                vec![network.to_string()],
+            )])),
+            ..Default::default()
+        };
+        let list = match self.docker.list_containers(Some(options)).await {
+            Ok(list) => list,
+            Err(e) if is_status(&e, 404) => return Ok(Vec::new()),
+            Err(e) => return Err(api(e)),
+        };
+        Ok(list
+            .into_iter()
+            .filter_map(|c| {
+                Some(EndpointOwner {
+                    id: ContainerId(c.id?),
+                    name: c
+                        .names
+                        .unwrap_or_default()
+                        .first()
+                        .map(|n| n.trim_start_matches('/').to_string())
+                        .unwrap_or_default(),
+                    labels: c.labels.unwrap_or_default(),
+                })
+            })
+            .collect())
+    }
+
+    async fn disconnect_network(&self, network: &str, id: &ContainerId) -> Result<(), DockerError> {
+        check_name(network)?;
+        check_name(&id.0)?;
+        let request = bollard::models::NetworkDisconnectRequest {
+            container: id.0.clone(),
+            force: Some(true),
+        };
+        match self.docker.disconnect_network(network, request).await {
+            Ok(()) => Ok(()),
+            // 404 : reseau ou conteneur absent ; 403 : plus rattache.
+            Err(e) if is_status(&e, 404) || is_status(&e, 403) => Ok(()),
+            Err(e) => Err(api(e)),
+        }
+    }
+
+    async fn ensure_volume(&self, name: &str, labels: &[(&str, &str)]) -> Result<(), DockerError> {
+        check_name(name)?;
+        match self.docker.inspect_volume(name).await {
+            Ok(v) => return check_managed(name, Some(&v.labels)),
+            Err(e) if is_status(&e, 404) => {}
+            Err(e) => return Err(api(e)),
+        }
+        let mut all: HashMap<String, String> = labels
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        all.insert(MANAGED_LABEL.to_string(), "true".to_string());
+        let request = bollard::models::VolumeCreateRequest {
+            name: Some(name.to_string()),
+            driver: Some("local".to_string()),
+            labels: Some(all),
+            ..Default::default()
+        };
+        self.docker
+            .create_volume(request)
+            .await
+            .map(|_| ())
+            .map_err(api)
+    }
+
+    async fn remove_volume(&self, name: &str) -> Result<(), DockerError> {
+        check_name(name)?;
+        match self.docker.inspect_volume(name).await {
+            Ok(v) => check_managed(name, Some(&v.labels))?,
+            Err(e) if is_status(&e, 404) => return Ok(()),
+            Err(e) => return Err(api(e)),
+        }
+        match self
+            .docker
+            .remove_volume(name, Some(RemoveVolumeOptions { force: false }))
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(e) if is_status(&e, 404) => Ok(()),
+            Err(e) => Err(api(e)),
+        }
+    }
+}
+
+impl BollardDocker {
+    /// Exec de `argv` en tant que `user` : `stdin` ecrit puis ferme ;
+    /// sortie standard gardee jusqu'a `max` octets (0 : jetee), sortie
+    /// d'erreur toujours jetee ; code de sortie lu a la fin. Le tout en
+    /// `timeout` au plus.
+    async fn exec_impl(
+        &self,
+        id: &ContainerId,
+        user: &'static str,
+        argv: &'static [&'static str],
+        stdin: &[u8],
+        timeout: std::time::Duration,
+        max: usize,
+    ) -> Result<(i64, Vec<u8>), DockerError> {
+        use bollard::exec::{StartExecOptions, StartExecResults};
+        use tokio::io::AsyncWriteExt;
+        check_name(&id.0)?;
+        let Some(info) = self.inspect_managed(&id.0).await? else {
+            return Err(DockerError::Api(format!("conteneur {} absent", id.0)));
+        };
+        let target = info.id.unwrap_or_else(|| id.0.clone());
+        let run = async {
+            let config = bollard::models::ExecConfig {
+                attach_stdin: Some(true),
+                attach_stdout: Some(true),
+                attach_stderr: Some(true),
+                tty: Some(false),
+                cmd: Some(argv.iter().map(|a| (*a).to_string()).collect()),
+                user: Some(user.to_string()),
+                // Aucune variable : rien de secret dans l'environnement.
+                env: Some(Vec::new()),
+                ..Default::default()
+            };
+            let exec = self
+                .docker
+                .create_exec(&target, config)
+                .await
+                .map_err(api)?;
+            let started = self
+                .docker
+                .start_exec(&exec.id, Some(StartExecOptions::default()))
+                .await
+                .map_err(api)?;
+            let StartExecResults::Attached {
+                mut output,
+                mut input,
+            } = started
+            else {
+                return Err(DockerError::Api("exec detache".into()));
+            };
+            input
+                .write_all(stdin)
+                .await
+                .map_err(|e| DockerError::Api(format!("entree de l'exec : {e}")))?;
+            input
+                .shutdown()
+                .await
+                .map_err(|e| DockerError::Api(format!("entree de l'exec : {e}")))?;
+            drop(input);
+            let mut out = Vec::new();
+            while let Some(chunk) = output.next().await {
+                match chunk {
+                    Ok(bollard::container::LogOutput::StdOut { message }) => {
+                        let room = max.saturating_sub(out.len());
+                        out.extend_from_slice(&message[..message.len().min(room)]);
+                    }
+                    Ok(_) => {}
+                    Err(e) => return Err(api(e)),
+                }
+            }
+            // Fin du flux : le processus est sorti (ou va l'etre).
+            loop {
+                let inspect = self.docker.inspect_exec(&exec.id).await.map_err(api)?;
+                if inspect.running != Some(true) {
+                    return Ok((inspect.exit_code.unwrap_or(-1), out));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(timeout, run)
+            .await
+            .unwrap_or_else(|_| Err(DockerError::Api("exec : delai depasse".into())))
     }
 }
 

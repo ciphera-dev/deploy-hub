@@ -367,16 +367,13 @@ impl Agent {
                         let _ = renewed_tx.try_send(IdentityUpdate::Cas(ca_pem));
                     }
                     Ok(Some(msg)) => {
-                        // Hors limites (v7) : jamais execute. Une action
-                        // serveur passe quand meme, pour recevoir son refus
-                        // (`server_op::reply`) ; tout autre ordre est ignore.
+                        // Hors limites : jamais execute. Les ordres qui
+                        // attendent une reponse passent quand meme, pour
+                        // recevoir leur refus (`answered_when_invalid`) ;
+                        // tout autre ordre est ignore.
                         if let Err(e) = msg.validate() {
                             tracing::warn!("ordre hors limites : {e}");
-                            if !matches!(
-                                msg,
-                                ControlToAgent::ServerOp { .. }
-                                    | ControlToAgent::SignedServerOp { .. }
-                            ) {
+                            if !answered_when_invalid(&msg) {
                                 continue;
                             }
                         }
@@ -544,6 +541,21 @@ async fn next_metrics(rx: &mut Option<watch::Receiver<Option<NodeMetrics>>>) -> 
             return m;
         }
     }
+}
+
+/// Ordre transmis meme hors limites, pour que l'agent y reponde par un refus
+/// (jamais execute) : sans reponse, le plan de controle l'attendrait ou le
+/// renverrait sans fin. Actions serveur (`server_op::reply`), et ordres des
+/// bases (`database::refusal`) : `EnsureDatabase` (base sinon `creating`
+/// pour toujours) et `DatabaseOp` (operation rejouee sans fin).
+pub fn answered_when_invalid(msg: &ControlToAgent) -> bool {
+    matches!(
+        msg,
+        ControlToAgent::ServerOp { .. }
+            | ControlToAgent::SignedServerOp { .. }
+            | ControlToAgent::EnsureDatabase(_)
+            | ControlToAgent::DatabaseOp { .. }
+    )
 }
 
 /// Version de la reponse `Hello` du plan de controle que l'agent sait

@@ -1,0 +1,577 @@
+//! Cycle de vie des bases sur le noeud : `ensure` (creation, mise a jour
+//! d'image, invariant de lien), `remove`, mesures et rapports.
+//!
+//! Un verrou par base fait passer `ensure`, `remove` et les mesures une a
+//! une ; un `ensure` identique a celui qui tourne (ou attend) est fusionne
+//! (I5). Les mots de passe ne restent qu'en memoire (`EnvValue`, efface a la
+//! liberation), le temps des mesures et des operations, et reviennent a
+//! chaque `EnsureDatabase`.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use proto::{
+    AgentToControl, DatabaseLink, DatabaseSpec, DatabaseState, DatabaseStatus, ReplicaStatus,
+};
+use shared::databases::{Engine, MAX_REPLICAS};
+use shared::ids::{DatabaseId, DeploymentId};
+use tokio::sync::mpsc;
+
+use super::engines;
+use super::messages;
+use crate::docker::{
+    COMPOSE_LABEL, COMPOSE_PROJECT_KEY, ContainerId, DATABASE_LABEL, DATABASE_ROLE,
+    DEPLOYMENT_LABEL, DockerError, DockerOps, EndpointOwner, MANAGED_LABEL, ManagedContainer,
+    PROJECT_LABEL, ROLE_LABEL, SPEC_LABEL, compose_project_name, database_container,
+    database_network, database_volume,
+};
+use crate::ops::Operations;
+use crate::state::{DatabaseRecord, StateDb};
+
+/// Delais du cycle de vie d'une base.
+#[derive(Clone, Copy, Debug)]
+pub struct DatabaseConfig {
+    /// Attente de `engines::ready` apres un demarrage (3 min).
+    pub ready_timeout: Duration,
+    /// Pause entre deux essais de `engines::ready`.
+    pub ready_poll: Duration,
+    /// Duree maximale d'un exec (pret, mesure).
+    pub exec_timeout: Duration,
+}
+
+impl Default for DatabaseConfig {
+    fn default() -> Self {
+        Self {
+            ready_timeout: Duration::from_secs(180),
+            ready_poll: Duration::from_secs(2),
+            exec_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Sortie d'une mesure gardee au plus (un entier et un chemin).
+const MAX_MEASURE_OUTPUT: usize = 256;
+
+#[derive(Default)]
+struct Entry {
+    /// Verrou de la base : `ensure`, `remove` et mesures passent un a un.
+    lock: Arc<tokio::sync::Mutex<()>>,
+    /// Spec d'un `ensure` en cours ou en attente (fusion des doublons).
+    pending: Option<DatabaseSpec>,
+    /// Derniere spec appliquee (mots de passe en memoire seulement).
+    spec: Option<DatabaseSpec>,
+    state: Option<DatabaseState>,
+    used_bytes: Option<u64>,
+    connections: Option<u32>,
+}
+
+/// Bases managees du noeud.
+pub struct Databases<D> {
+    docker: Arc<D>,
+    state: StateDb,
+    ops: Operations,
+    cfg: DatabaseConfig,
+    entries: Mutex<HashMap<DatabaseId, Entry>>,
+}
+
+impl<D> std::fmt::Debug for Databases<D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Databases").finish_non_exhaustive()
+    }
+}
+
+/// Envoie un rapport s'il passe les limites du protocole (I4) : un rapport
+/// hors limites fermerait le lien cote plan de controle. Jamais le cas avec
+/// les messages fixes ; journalise sans son contenu sinon.
+pub async fn report(outbox: &mpsc::Sender<AgentToControl>, msg: AgentToControl) {
+    if let Err(e) = msg.validate() {
+        tracing::error!("rapport de base hors limites, non envoye : {e}");
+        return;
+    }
+    let _ = outbox.send(msg).await;
+}
+
+fn failed(message: &str) -> DatabaseState {
+    DatabaseState::Failed {
+        message: message.to_string(),
+    }
+}
+
+fn label<'a>(labels: &'a HashMap<String, String>, key: &str) -> &'a str {
+    labels.get(key).map_or("", String::as_str)
+}
+
+/// Le conteneur est la base `id` ou un de ses replicas : nom attendu,
+/// etiquettes posees par l'agent.
+fn is_member(id: DatabaseId, name: &str, labels: &HashMap<String, String>) -> bool {
+    label(labels, MANAGED_LABEL) == "true"
+        && label(labels, ROLE_LABEL) == DATABASE_ROLE
+        && label(labels, DATABASE_LABEL) == id.to_string()
+        && std::iter::once(None)
+            .chain((1..=MAX_REPLICAS).map(Some))
+            .any(|r| database_container(id, r) == name)
+}
+
+/// Le conteneur appartient a l'environnement lie : conteneur gere du projet
+/// dont le deploiement est enregistre pour cet environnement ou en cours
+/// pour lui, ou service de son projet Compose stable.
+fn is_linked(
+    ep: &EndpointOwner,
+    link: &DatabaseLink,
+    in_progress: &HashSet<DeploymentId>,
+    recorded: &HashSet<DeploymentId>,
+) -> bool {
+    let labels = &ep.labels;
+    if label(labels, MANAGED_LABEL) != "true"
+        || label(labels, PROJECT_LABEL) != link.project_id.to_string()
+    {
+        return false;
+    }
+    let deployment = labels
+        .get(DEPLOYMENT_LABEL)
+        .and_then(|d| d.parse::<DeploymentId>().ok());
+    if deployment.is_some_and(|d| in_progress.contains(&d) || recorded.contains(&d)) {
+        return true;
+    }
+    let stable = compose_project_name(link.project_id, link.environment_id);
+    label(labels, COMPOSE_LABEL) == stable || label(labels, COMPOSE_PROJECT_KEY) == stable
+}
+
+impl<D: DockerOps> Databases<D> {
+    /// Partage l'etat local et le registre des operations du `Deployer`
+    /// (poignees `Clone` sur un `Arc`, jamais une copie du registre).
+    pub fn new(docker: Arc<D>, state: StateDb, ops: Operations) -> Self {
+        Self {
+            docker,
+            state,
+            ops,
+            cfg: DatabaseConfig::default(),
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn with_config(mut self, cfg: DatabaseConfig) -> Self {
+        self.cfg = cfg;
+        self
+    }
+
+    fn entries(&self) -> MutexGuard<'_, HashMap<DatabaseId, Entry>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn set_state(&self, id: DatabaseId, state: DatabaseState) {
+        self.entries().entry(id).or_default().state = Some(state);
+    }
+
+    /// Rapport de la base `id` (etat connu), replicas de sa spec seulement.
+    fn status_of(id: DatabaseId, e: &Entry) -> Option<DatabaseStatus> {
+        let state = e.state.clone()?;
+        let replicas = e
+            .spec
+            .as_ref()
+            .map(|s| {
+                s.replicas
+                    .iter()
+                    .take(usize::from(MAX_REPLICAS))
+                    .map(|&index| ReplicaStatus {
+                        index,
+                        state: failed(messages::REPLICAS_UNSUPPORTED),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(DatabaseStatus {
+            database_id: id,
+            state,
+            replicas,
+            used_bytes: e.used_bytes,
+            connections: e.connections,
+        })
+    }
+
+    async fn report_status(&self, id: DatabaseId, outbox: &mpsc::Sender<AgentToControl>) {
+        let status = self.entries().get(&id).and_then(|e| Self::status_of(id, e));
+        if let Some(status) = status {
+            report(outbox, AgentToControl::DatabaseStatus(status)).await;
+        }
+    }
+
+    /// Rapports de toutes les bases connues en memoire.
+    pub async fn statuses(&self) -> Vec<DatabaseStatus> {
+        let entries = self.entries();
+        let mut out: Vec<DatabaseStatus> = entries
+            .iter()
+            .filter_map(|(id, e)| Self::status_of(*id, e))
+            .collect();
+        out.sort_by_key(|s| s.database_id.0);
+        out
+    }
+
+    /// `ControlToAgent::EnsureDatabase` : cree ou met a jour la base, puis
+    /// rapporte son etat (`DatabaseStatus`, a chaque ordre).
+    pub async fn ensure(&self, spec: DatabaseSpec, outbox: &mpsc::Sender<AgentToControl>) {
+        let id = spec.database_id;
+        let lock = {
+            let mut map = self.entries();
+            let e = map.entry(id).or_default();
+            if e.pending.as_ref() == Some(&spec) {
+                tracing::debug!("base {id} : ordre identique deja en cours, fusionne");
+                return;
+            }
+            e.pending = Some(spec.clone());
+            e.lock.clone()
+        };
+        let _one = lock.lock().await;
+        let state = self.ensure_locked(&spec, outbox).await;
+        {
+            let mut map = self.entries();
+            let e = map.entry(id).or_default();
+            if e.pending.as_ref() == Some(&spec) {
+                e.pending = None;
+            }
+            if state != DatabaseState::Running {
+                e.connections = None;
+            }
+            e.state = Some(state);
+            e.spec = Some(spec);
+        }
+        self.report_status(id, outbox).await;
+    }
+
+    async fn ensure_locked(
+        &self,
+        spec: &DatabaseSpec,
+        outbox: &mpsc::Sender<AgentToControl>,
+    ) -> DatabaseState {
+        let id = spec.database_id;
+        if !engines::supported(spec.engine) {
+            return failed(messages::UNSUPPORTED_ENGINE);
+        }
+        let image = spec.image.0.as_str();
+        if !spec.engine.versions().iter().any(|v| v.image == image) {
+            tracing::warn!("base {id} : image hors catalogue refusee");
+            return failed(messages::IMAGE_OUTSIDE_CATALOG);
+        }
+        let network = database_network(id);
+        if let Err(e) = self.docker.ensure_network(&network).await {
+            tracing::warn!("base {id} : reseau : {e}");
+            return failed(messages::NETWORK_FAILED);
+        }
+        if let Err(e) = self.enforce_link(id, spec.link.as_ref()).await {
+            tracing::warn!("base {id} : reseau, detachement : {e}");
+            return failed(messages::NETWORK_FAILED);
+        }
+        let desired = engines::container_spec(spec, None);
+        let fingerprint = desired.fingerprint();
+        let existing = match self.find_container(id, None).await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("base {id} : conteneur illisible : {e}");
+                return failed(messages::START_FAILED);
+            }
+        };
+        let container = match existing {
+            Some(c) if c.labels.get(SPEC_LABEL) == Some(&fingerprint) => {
+                if c.stopped {
+                    // Secrets redeposes : un arret entre la creation et le
+                    // depot ne laisse jamais un conteneur sans eux.
+                    let Some(files) = engines::secret_files(spec) else {
+                        return failed(messages::NO_RANDOM);
+                    };
+                    if let Err(e) = self.docker.upload_files(&c.id, &files).await {
+                        tracing::warn!("base {id} : depot des secrets : {e}");
+                        return failed(messages::START_FAILED);
+                    }
+                    if let Err(e) = self.docker.start_container(&c.id).await {
+                        tracing::warn!("base {id} : demarrage : {e}");
+                        return failed(messages::START_FAILED);
+                    }
+                }
+                c.id
+            }
+            other => {
+                self.set_state(id, DatabaseState::Creating);
+                self.report_status(id, outbox).await;
+                match self.create(spec, &desired, other).await {
+                    Ok(cid) => cid,
+                    Err(state) => return state,
+                }
+            }
+        };
+        if !self.wait_ready(spec.engine, &container).await {
+            tracing::warn!("base {id} : pas prete apres {:?}", self.cfg.ready_timeout);
+            return failed(messages::NOT_READY);
+        }
+        let record = DatabaseRecord {
+            database_id: id,
+            engine: spec.engine,
+            image: image.to_string(),
+            spec_hash: fingerprint,
+        };
+        if let Err(e) = self.state.put_database(&record) {
+            tracing::warn!("base {id} : etat local : {e}");
+        }
+        DatabaseState::Running
+    }
+
+    /// Image, puis (ancien conteneur retire) volume, creation, depot des
+    /// secrets et demarrage. Image introuvable : l'ancien conteneur reste.
+    async fn create(
+        &self,
+        spec: &DatabaseSpec,
+        desired: &crate::docker::ContainerSpec,
+        old: Option<ManagedContainer>,
+    ) -> Result<ContainerId, DatabaseState> {
+        let id = spec.database_id;
+        if let Err(e) = self.docker.pull_image(&spec.image.0).await {
+            tracing::warn!("base {id} : image : {e}");
+            return Err(failed(messages::IMAGE_NOT_FOUND));
+        }
+        let start_failed = |what: &str, e: DockerError| {
+            tracing::warn!("base {id} : {what} : {e}");
+            failed(messages::START_FAILED)
+        };
+        if let Some(old) = old {
+            tracing::info!("base {id} : spec modifiee, conteneur recree sur le meme volume");
+            self.docker
+                .remove(&old.id)
+                .await
+                .map_err(|e| start_failed("retrait de l'ancien conteneur", e))?;
+        }
+        let id_label = id.to_string();
+        self.docker
+            .ensure_volume(
+                &database_volume(id, None),
+                &[(DATABASE_LABEL, id_label.as_str())],
+            )
+            .await
+            .map_err(|e| start_failed("volume", e))?;
+        let Some(files) = engines::secret_files(spec) else {
+            return Err(failed(messages::NO_RANDOM));
+        };
+        let cid = self
+            .docker
+            .create_container(desired)
+            .await
+            .map_err(|e| start_failed("creation", e))?;
+        if let Err(e) = self.docker.upload_files(&cid, &files).await {
+            // Jamais un conteneur sans ses secrets : il est retire.
+            let _ = self.docker.remove(&cid).await;
+            return Err(start_failed("depot des secrets", e));
+        }
+        drop(files);
+        self.docker
+            .start_container(&cid)
+            .await
+            .map_err(|e| start_failed("demarrage", e))?;
+        tracing::info!("base {id} : conteneur cree et demarre");
+        Ok(cid)
+    }
+
+    /// `engines::ready` reussit avant `ready_timeout`.
+    async fn wait_ready(&self, engine: Engine, container: &ContainerId) -> bool {
+        let Some(plan) = engines::ready(engine) else {
+            return false;
+        };
+        let deadline = tokio::time::Instant::now() + self.cfg.ready_timeout;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            let ran = self
+                .docker
+                .exec_stdin(
+                    container,
+                    plan.user,
+                    plan.argv,
+                    &plan.stdin,
+                    self.cfg.exec_timeout.min(left),
+                )
+                .await;
+            if matches!(ran, Ok(out) if out.exit_code == 0) {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::time::sleep(self.cfg.ready_poll.min(left)).await;
+        }
+    }
+
+    /// Conteneur de la base (`replica` : `None` pour le primaire), reconnu
+    /// par son nom et les etiquettes posees par l'agent.
+    async fn find_container(
+        &self,
+        id: DatabaseId,
+        replica: Option<u8>,
+    ) -> Result<Option<ManagedContainer>, DockerError> {
+        let label = id.to_string();
+        let name = database_container(id, replica);
+        Ok(self
+            .docker
+            .list_managed(&[
+                (DATABASE_LABEL, label.as_str()),
+                (ROLE_LABEL, DATABASE_ROLE),
+            ])
+            .await?
+            .into_iter()
+            .find(|c| c.name == name))
+    }
+
+    /// Invariant de lien (D9) : detache du reseau de la base tout conteneur
+    /// qui n'est ni la base, ni un replica, ni (lien present) un conteneur
+    /// de l'environnement lie. Operations en cours lues avant la liste des
+    /// points d'acces (un conteneur cree avant son enregistrement reste),
+    /// etat local apres (une operation finie entre-temps l'a deja ecrit).
+    async fn enforce_link(
+        &self,
+        id: DatabaseId,
+        link: Option<&DatabaseLink>,
+    ) -> Result<(), DockerError> {
+        let network = database_network(id);
+        let in_progress: HashSet<DeploymentId> = link
+            .map(|l| {
+                self.ops
+                    .of_environment(l.project_id, l.environment_id)
+                    .into_iter()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let endpoints = self.docker.network_endpoints(&network).await?;
+        let recorded: HashSet<DeploymentId> = match link {
+            Some(l) => self
+                .state
+                .deployments()
+                .map_err(|e| DockerError::Api(format!("etat local : {e}")))?
+                .into_iter()
+                .filter(|r| {
+                    r.project == Some(l.project_id) && r.environment == Some(l.environment_id)
+                })
+                .map(|r| r.deployment.deployment_id)
+                .collect(),
+            None => HashSet::new(),
+        };
+        for ep in endpoints {
+            if is_member(id, &ep.name, &ep.labels)
+                || link.is_some_and(|l| is_linked(&ep, l, &in_progress, &recorded))
+            {
+                continue;
+            }
+            tracing::info!("base {id} : conteneur {} detache de son reseau", ep.name);
+            self.docker.disconnect_network(&network, &ep.id).await?;
+        }
+        Ok(())
+    }
+
+    /// `ControlToAgent::RemoveDatabase` : detache tout conteneur du reseau
+    /// de la base (applications comprises, sans quoi Docker refuse de
+    /// supprimer le reseau), supprime conteneurs, volumes et reseau, puis
+    /// accuse `DatabaseRemoved`, aussi quand il n'y avait rien. Sur un
+    /// echec, pas d'accuse : le plan de controle renvoie l'ordre.
+    pub async fn remove(&self, id: DatabaseId, outbox: &mpsc::Sender<AgentToControl>) {
+        let lock = self.entries().entry(id).or_default().lock.clone();
+        let _one = lock.lock().await;
+        if let Err(e) = self.remove_locked(id).await {
+            tracing::warn!("base {id} : suppression incomplete : {e}");
+            return;
+        }
+        if let Err(e) = self.state.remove_database(id) {
+            tracing::warn!("base {id} : etat local : {e}");
+            return;
+        }
+        // Mots de passe oublies (effaces de la memoire).
+        self.entries().remove(&id);
+        tracing::info!("base {id} supprimee de ce serveur");
+        report(outbox, AgentToControl::DatabaseRemoved { database_id: id }).await;
+    }
+
+    async fn remove_locked(&self, id: DatabaseId) -> Result<(), DockerError> {
+        let network = database_network(id);
+        for ep in self.docker.network_endpoints(&network).await? {
+            if !is_member(id, &ep.name, &ep.labels) {
+                tracing::info!("base {id} : conteneur {} detache avant retrait", ep.name);
+                self.docker.disconnect_network(&network, &ep.id).await?;
+            }
+        }
+        let label = id.to_string();
+        for c in self
+            .docker
+            .list_managed(&[(DATABASE_LABEL, label.as_str())])
+            .await?
+        {
+            if is_member(id, &c.name, &c.labels) {
+                self.docker.remove_with_volumes(&c.id).await?;
+            }
+        }
+        for replica in std::iter::once(None).chain((1..=MAX_REPLICAS).map(Some)) {
+            self.docker
+                .remove_volume(&database_volume(id, replica))
+                .await?;
+        }
+        self.docker.remove_network(&network).await
+    }
+
+    /// Mesures des bases pretes : connexions actives, et taille des donnees
+    /// si `with_size` ; puis rapport de chacune. Une base occupee (ordre en
+    /// cours) est sautee. Sortie des execs bornee, jamais journalisee.
+    pub async fn measure(&self, with_size: bool, outbox: &mpsc::Sender<AgentToControl>) {
+        let targets: Vec<(DatabaseId, Engine, Arc<tokio::sync::Mutex<()>>)> = self
+            .entries()
+            .iter()
+            .filter(|(_, e)| e.state == Some(DatabaseState::Running))
+            .filter_map(|(id, e)| Some((*id, e.spec.as_ref()?.engine, e.lock.clone())))
+            .collect();
+        for (id, engine, lock) in targets {
+            let Ok(_one) = lock.try_lock() else {
+                continue;
+            };
+            let Ok(Some(c)) = self.find_container(id, None).await else {
+                continue;
+            };
+            let connections = match engines::connections(engine) {
+                Some(plan) => self
+                    .read(&c.id, &plan)
+                    .await
+                    .map(|n| u32::try_from(n.saturating_sub(1)).unwrap_or(u32::MAX)),
+                None => None,
+            };
+            let used = if with_size {
+                match engines::size(engine) {
+                    Some(plan) => self.read(&c.id, &plan).await,
+                    None => None,
+                }
+            } else {
+                None
+            };
+            {
+                let mut map = self.entries();
+                let Some(e) = map.get_mut(&id) else {
+                    continue;
+                };
+                e.connections = connections;
+                if used.is_some() {
+                    e.used_bytes = used;
+                }
+            }
+            self.report_status(id, outbox).await;
+        }
+    }
+
+    async fn read(&self, container: &ContainerId, plan: &engines::ExecPlan) -> Option<u64> {
+        let out = self
+            .docker
+            .exec_read(
+                container,
+                plan.user,
+                plan.argv,
+                &plan.stdin,
+                self.cfg.exec_timeout,
+                MAX_MEASURE_OUTPUT,
+            )
+            .await
+            .ok()?;
+        engines::parse_count(&out)
+    }
+}

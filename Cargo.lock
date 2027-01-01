@@ -889,6 +889,7 @@ dependencies = [
 name = "ciphera-agent"
 version = "0.1.4"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.23.1",
  "bollard",
  "bytes",

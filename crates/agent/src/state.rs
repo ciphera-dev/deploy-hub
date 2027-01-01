@@ -13,11 +13,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use proto::{AgentState, DeploymentOutcome, ImageRef, RunningDeployment, Stage, StageStatus};
 use rusqlite::{Connection, params};
-use shared::ids::{DeploymentId, EnvironmentId, ProjectId, ServiceId};
+use shared::databases::Engine;
+use shared::ids::{DatabaseId, DeploymentId, EnvironmentId, ProjectId, ServiceId};
 
 use crate::docker::ContainerId;
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 /// Tables de la version 1 (Task 19).
 const SCHEMA_V1: &str = "
@@ -111,6 +112,29 @@ CREATE TABLE IF NOT EXISTS compose_updated (
 const MIGRATE_V8: &str = "
 ALTER TABLE deployments ADD COLUMN environment_id TEXT;
 ";
+
+/// Version 9 : bases managees de ce noeud (moteur, image, empreinte de la
+/// spec du conteneur). Jamais un mot de passe : ils ne vivent qu'en memoire
+/// et reviennent a chaque `EnsureDatabase`.
+const MIGRATE_V9: &str = "
+CREATE TABLE IF NOT EXISTS databases (
+    database_id TEXT PRIMARY KEY,
+    engine      TEXT NOT NULL,
+    image       TEXT NOT NULL,
+    spec_hash   TEXT NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
+";
+
+/// Base managee enregistree (sans aucun secret).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DatabaseRecord {
+    pub database_id: DatabaseId,
+    pub engine: Engine,
+    pub image: String,
+    /// Empreinte de la spec du conteneur (`ContainerSpec::fingerprint`).
+    pub spec_hash: String,
+}
 
 #[derive(Debug)]
 pub enum StateError {
@@ -219,6 +243,9 @@ impl StateDb {
         if version < 8 {
             tx.execute_batch(MIGRATE_V8)?;
         }
+        if version < 9 {
+            tx.execute_batch(MIGRATE_V9)?;
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(Self {
@@ -232,6 +259,61 @@ impl StateDb {
         self.conn
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Enregistre (ou remplace) une base managee.
+    pub fn put_database(&self, r: &DatabaseRecord) -> Result<(), StateError> {
+        self.conn().execute(
+            "INSERT INTO databases (database_id, engine, image, spec_hash, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (database_id) DO UPDATE SET
+               engine = excluded.engine, image = excluded.image,
+               spec_hash = excluded.spec_hash, updated_at = excluded.updated_at",
+            params![
+                r.database_id.to_string(),
+                r.engine.as_str(),
+                r.image,
+                r.spec_hash,
+                now_secs()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Oublie une base ; `true` si elle etait enregistree.
+    pub fn remove_database(&self, id: DatabaseId) -> Result<bool, StateError> {
+        let n = self.conn().execute(
+            "DELETE FROM databases WHERE database_id = ?1",
+            params![id.to_string()],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Bases managees enregistrees.
+    pub fn databases(&self) -> Result<Vec<DatabaseRecord>, StateError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT database_id, engine, image, spec_hash FROM databases ORDER BY database_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, engine, image, spec_hash) = row?;
+            out.push(DatabaseRecord {
+                database_id: id.parse().map_err(|_| StateError::Corrupt("base"))?,
+                engine: Engine::parse(&engine).ok_or(StateError::Corrupt("moteur de base"))?,
+                image,
+                spec_hash,
+            });
+        }
+        Ok(out)
     }
 
     /// Enregistre (ou remplace) un deploiement en cours, sans port.

@@ -5,6 +5,7 @@
 pub mod build;
 pub mod buildkit;
 pub mod config;
+pub mod database;
 pub mod deploy;
 pub mod docker;
 pub mod egress;

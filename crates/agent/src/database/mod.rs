@@ -1,0 +1,115 @@
+//! Bases de donnees managees sur ce noeud (v8 de `proto`).
+//!
+//! Chaque base tourne dans un conteneur non publie (`engines`), seul avec
+//! ses replicas sur son reseau interne `ciphera-db-<uuid>` (`internal:
+//! true`, pont `cphd<hex>` refuse vers l'hote par `egress`), avec son volume
+//! nomme. Les mots de passe sont deposes dans le conteneur par l'API
+//! d'archive avant son premier demarrage (`docker::SecretFile`) : jamais en
+//! variable d'environnement, en argument, en etiquette, dans un fichier de
+//! l'hote ni dans l'etat local. Les comptes initiaux de PostgreSQL sont
+//! crees a partir de verificateurs SCRAM (`scram`).
+//!
+//! A chaque `EnsureDatabase`, tout conteneur du reseau de la base qui n'est
+//! ni la base, ni un de ses replicas, ni un conteneur de l'environnement lie
+//! est detache (D9) ; `RemoveDatabase` detache tout, puis supprime
+//! conteneurs, volumes et reseau (`runner`).
+//!
+//! Rapports bornes (I4) : `DatabaseStatus` ne cite que les replicas de la
+//! spec, les messages viennent de la liste fixe `messages`, et tout rapport
+//! est verifie par `AgentToControl::validate` avant l'envoi. La sortie des
+//! execs n'est jamais journalisee ni remontee.
+
+pub mod engines;
+pub mod runner;
+pub mod scram;
+
+use proto::{AgentToControl, ControlToAgent, DatabaseState, DatabaseStatus};
+use shared::ids::DatabaseId;
+use uuid::Uuid;
+
+pub use runner::{DatabaseConfig, Databases};
+
+/// Intervalle des mesures (connexions actives), et rapport periodique.
+pub const MEASURE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+/// La taille (`du -sb`) est relevee une mesure sur `SIZE_EVERY` (5 min).
+pub const SIZE_EVERY: u32 = 5;
+
+/// Messages des rapports des bases : liste fixe, jamais la sortie d'un exec
+/// ni d'un moteur (`proto::MAX_DATABASE_MESSAGE` octets au plus chacun).
+pub mod messages {
+    pub const INVALID_ORDER: &str = "Ordre refusé par l'agent : valeurs hors limites.";
+    pub const UNSUPPORTED_ENGINE: &str = "Moteur pas encore pris en charge par cet agent.";
+    pub const IMAGE_OUTSIDE_CATALOG: &str = "Image hors catalogue.";
+    pub const IMAGE_NOT_FOUND: &str = "Image introuvable.";
+    pub const NETWORK_FAILED: &str = "Réseau de la base indisponible.";
+    pub const START_FAILED: &str = "Démarrage de la base impossible.";
+    pub const NOT_READY: &str = "La base n'a pas démarré à temps.";
+    pub const NO_RANDOM: &str = "Aléatoire du système indisponible.";
+    pub const REPLICAS_UNSUPPORTED: &str = "Réplicas pas encore pris en charge par cet agent.";
+    /// `DatabaseOp` dont le mot de passe est refuse (`valid_password`) :
+    /// certainement pas applique.
+    pub const PASSWORD_REFUSED: &str = "Mot de passe refusé par l'agent.";
+    /// `DatabaseOp` valide que cet agent ne sait pas encore faire :
+    /// certainement pas appliquee.
+    pub const OP_UNSUPPORTED: &str = "Opération pas encore prise en charge par cet agent.";
+
+    /// Tous les messages (verifies par les tests).
+    pub const ALL: [&str; 11] = [
+        INVALID_ORDER,
+        UNSUPPORTED_ENGINE,
+        IMAGE_OUTSIDE_CATALOG,
+        IMAGE_NOT_FOUND,
+        NETWORK_FAILED,
+        START_FAILED,
+        NOT_READY,
+        NO_RANDOM,
+        REPLICAS_UNSUPPORTED,
+        PASSWORD_REFUSED,
+        OP_UNSUPPORTED,
+    ];
+}
+
+/// Reponse a un ordre de base hors limites (I2), pour que le plan de
+/// controle ne l'attende pas sans fin : `EnsureDatabase` => `DatabaseStatus`
+/// `Failed` ; `DatabaseOp` => `DatabaseOpResult { ok: false }` (mot de passe
+/// certainement pas applique). `None` pour un ordre valide ou un autre
+/// ordre. Aucune valeur de l'ordre n'est reprise, hors ses identifiants.
+pub fn refusal(msg: &ControlToAgent) -> Option<AgentToControl> {
+    if msg.validate().is_ok() {
+        return None;
+    }
+    match msg {
+        ControlToAgent::EnsureDatabase(spec) => {
+            Some(AgentToControl::DatabaseStatus(DatabaseStatus {
+                database_id: spec.database_id,
+                state: DatabaseState::Failed {
+                    message: messages::INVALID_ORDER.to_string(),
+                },
+                replicas: Vec::new(),
+                used_bytes: None,
+                connections: None,
+            }))
+        }
+        ControlToAgent::DatabaseOp {
+            op_id, database_id, ..
+        } => Some(AgentToControl::DatabaseOpResult {
+            op_id: *op_id,
+            database_id: *database_id,
+            ok: false,
+            message: Some(messages::PASSWORD_REFUSED.to_string()),
+        }),
+        _ => None,
+    }
+}
+
+/// Reponse a une operation valide que cet agent ne sait pas encore faire
+/// (rotation et redemarrage : tache suivante) : `ok: false`, certainement
+/// pas appliquee.
+pub fn unsupported_op(op_id: Uuid, database_id: DatabaseId) -> AgentToControl {
+    AgentToControl::DatabaseOpResult {
+        op_id,
+        database_id,
+        ok: false,
+        message: Some(messages::OP_UNSUPPORTED.to_string()),
+    }
+}

@@ -13,7 +13,10 @@
 //!   ni l'hote (sauf le trafic etabli et les ports 80 et 443 du proxy, pour
 //!   joindre un domaine servi par ce meme noeud ; jamais sur une adresse de
 //!   metadonnees), ni les metadonnees des clouds ; plages privees permises,
-//!   sauf `CIPHERA_APP_EGRESS_DENY_PRIVATE=1`.
+//!   sauf `CIPHERA_APP_EGRESS_DENY_PRIVATE=1` ;
+//! - bases managees : ponts `cphd<10 hex>` (`docker::database_bridge_name`)
+//!   de leurs reseaux internes (aucune sortie par Docker) : jamais l'hote
+//!   (chaine `input`), seulement la decouverte de voisins IPv6.
 //!
 //! DNS : le port 53 ne s'ouvre qu'aux resolveurs de l'hote, lus au chargement
 //! dans `/etc/resolv.conf` (ou `/run/systemd/resolve/resolv.conf` quand le
@@ -32,7 +35,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use crate::build::sandbox::PREPARE_NETWORK;
-use crate::docker::{BUILD_NETWORK, PROJECT_BRIDGE_PREFIX};
+use crate::docker::{BUILD_NETWORK, DATABASE_BRIDGE_PREFIX, PROJECT_BRIDGE_PREFIX};
 
 /// Table nftables du filtrage.
 pub const TABLE: &str = "inet ciphera_egress";
@@ -246,6 +249,7 @@ pub fn ruleset(cfg: &EgressConfig) -> String {
         .collect();
     let builds = format!("{{ \"{BUILD_NETWORK}\", \"{PREPARE_NETWORK}\" }}");
     let apps = format!("\"{PROJECT_BRIDGE_PREFIX}*\"");
+    let databases = format!("\"{DATABASE_BRIDGE_PREFIX}*\"");
     let ports = APP_HOST_PORTS
         .iter()
         .map(u16::to_string)
@@ -299,7 +303,8 @@ pub fn ruleset(cfg: &EgressConfig) -> String {
     s.push_str(&format!(
         "\tchain input {{\n\t\ttype filter hook input priority -10; policy accept;\n\
          \t\tiifname {builds} jump build_input\n\
-         \t\tiifname {apps} jump app_input\n\t}}\n"
+         \t\tiifname {apps} jump app_input\n\
+         \t\tiifname {databases} jump database_input\n\t}}\n"
     ));
     s.push_str(&format!(
         "\tchain forward {{\n\t\ttype filter hook forward priority -10; policy accept;\n\
@@ -334,6 +339,13 @@ pub fn ruleset(cfg: &EgressConfig) -> String {
          \t\tip daddr @app_metadata4 {reject}\n\
          \t\tip6 daddr @app_metadata6 {reject}\n\
          \t\ttcp dport {{ {ports} }} accept\n\
+         \t\t{reject}\n\t}}\n"
+    ));
+    // Bases : rien vers l'hote (ni DNS, ni proxy), hormis la decouverte de
+    // voisins IPv6 ; leur reseau interne n'a aucune sortie (Docker).
+    s.push_str(&format!(
+        "\tchain database_input {{\n\
+         \t\t{nd}\n\
          \t\t{reject}\n\t}}\n"
     ));
     // Vers un autre pont de projet : laisse a l'isolation des reseaux de
@@ -541,8 +553,32 @@ mod tests {
                 format!("iifname {{ \"ciphera-build\", \"ciphera-prepare\" }} jump build_{hook}")
             );
             assert_eq!(rules[2], format!("iifname \"cphp*\" jump app_{hook}"));
-            assert_eq!(rules.len(), 3);
         }
+        assert_eq!(
+            chain(&s, "input")[3],
+            "iifname \"cphd*\" jump database_input"
+        );
+        assert_eq!(chain(&s, "input").len(), 4);
+        assert_eq!(chain(&s, "forward").len(), 3);
+    }
+
+    #[test]
+    fn egress_input_chain_rejects_database_bridges() {
+        let s = ruleset(&cfg(false, &["10.0.0.2", "2001:db8::53"]));
+        assert!(chain(&s, "input").contains(&"iifname \"cphd*\" jump database_input"));
+        let rules = chain(&s, "database_input");
+        // Aucune ouverture vers l'hote : ni DNS, ni ports du proxy.
+        assert_eq!(rules.len(), 2, "{rules:?}");
+        assert!(rules[0].starts_with("icmpv6 type"));
+        assert_eq!(rules[1], "reject with icmpx admin-prohibited");
+        assert!(
+            !rules
+                .iter()
+                .any(|r| r.contains("accept") && r.contains("dport"))
+        );
+        // Le pont d'une base suit bien ce prefixe.
+        let id = shared::ids::DatabaseId::new();
+        assert!(crate::docker::database_bridge_name(id).starts_with(DATABASE_BRIDGE_PREFIX));
     }
 
     #[test]

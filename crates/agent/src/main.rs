@@ -201,6 +201,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
+    // Bases managees : meme etat local et meme registre des operations que
+    // le Deployer (invariant de lien, D9). Mesures chaque minute, taille
+    // toutes les 5 min.
+    let databases = Arc::new(ciphera_agent::database::Databases::new(
+        docker.clone(),
+        db.clone(),
+        deployer.ops().clone(),
+    ));
     let (metrics_slot, latest_metrics) = metrics::slot();
     let state_fn = reconcile::state_fn(docker.clone(), db.clone(), deployer.ops().clone());
     let agent = Agent::new(&cfg, &identity, state_fn.clone())?.with_metrics(latest_metrics);
@@ -241,6 +249,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         db.clone(),
         metrics_slot.clone(),
     ));
+    {
+        let databases = databases.clone();
+        let outbox = outbox_tx.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(ciphera_agent::database::MEASURE_EVERY);
+            let mut n: u32 = 0;
+            loop {
+                every.tick().await;
+                let with_size = n.is_multiple_of(ciphera_agent::database::SIZE_EVERY);
+                databases.measure(with_size, &outbox).await;
+                n = n.wrapping_add(1);
+            }
+        });
+    }
     // Serveur distant : resultats de l'assistant root (ciphera-nodeop)
     // renvoyes au plan de controle, y compris ceux ecrits pendant un
     // redemarrage de l'agent (mise a jour de l'agent).
@@ -464,6 +486,40 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         let _ = outbox_tx.try_send(answer);
                     }
+                }
+                // Ordre de base hors limites : refus explicite (jamais
+                // execute), pour que le plan de controle ne l'attende pas.
+                msg @ (ControlToAgent::EnsureDatabase(_) | ControlToAgent::DatabaseOp { .. })
+                    if msg.validate().is_err() =>
+                {
+                    if let Some(answer) = ciphera_agent::database::refusal(&msg) {
+                        tracing::warn!("ordre {} hors limites : refuse", kind(&msg));
+                        let outbox = outbox_tx.clone();
+                        tokio::spawn(async move {
+                            ciphera_agent::database::runner::report(&outbox, answer).await;
+                        });
+                    }
+                }
+                ControlToAgent::EnsureDatabase(spec) => {
+                    let databases = databases.clone();
+                    let outbox = outbox_tx.clone();
+                    tokio::spawn(async move { databases.ensure(spec, &outbox).await });
+                }
+                ControlToAgent::RemoveDatabase { database_id } => {
+                    let databases = databases.clone();
+                    let outbox = outbox_tx.clone();
+                    tokio::spawn(async move { databases.remove(database_id, &outbox).await });
+                }
+                // Rotation et redemarrage : pas encore pris en charge ici,
+                // refus explicite (certainement pas applique).
+                ControlToAgent::DatabaseOp {
+                    op_id, database_id, ..
+                } => {
+                    let outbox = outbox_tx.clone();
+                    tokio::spawn(async move {
+                        let answer = ciphera_agent::database::unsupported_op(op_id, database_id);
+                        ciphera_agent::database::runner::report(&outbox, answer).await;
+                    });
                 }
                 other => {
                     tracing::info!("ordre recu : {} (pas encore pris en charge)", kind(&other))
