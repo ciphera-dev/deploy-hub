@@ -70,6 +70,8 @@ pub struct PendingOp {
     pub id: Uuid,
     pub kind: OpKind,
     pub requested_at: Timestamp,
+    /// Dernier envoi a l'agent (`None` : jamais partie, agent hors ligne).
+    pub sent_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +150,13 @@ pub enum DbError {
     TooManyReplicas,
     /// 409 `op_pending` (D15).
     OpPending,
+    /// 409 `no_pending_op` : aucune operation en attente a relancer.
+    NoPendingOp,
+    /// 409 `agent_offline` : agent du serveur de la base hors ligne.
+    AgentOffline,
+    /// 429 `retry_too_soon` : operation envoyee il y a moins de
+    /// `ops::OP_RETRY_MIN_SECS`.
+    RetryTooSoon,
     /// 409 `database_other_server`.
     OtherServer,
     /// 409 `move_in_progress`.
@@ -200,6 +209,9 @@ impl fmt::Display for DbError {
             DbError::ReplicasUnsupported => f.write_str("replicas non pris en charge"),
             DbError::TooManyReplicas => f.write_str("trop de replicas"),
             DbError::OpPending => f.write_str("une operation est en attente"),
+            DbError::NoPendingOp => f.write_str("aucune operation en attente"),
+            DbError::AgentOffline => f.write_str("agent hors ligne"),
+            DbError::RetryTooSoon => f.write_str("operation envoyee a l'instant"),
             DbError::OtherServer => f.write_str("environnement sur un autre serveur"),
             DbError::MoveInProgress => f.write_str("deplacement en cours"),
             DbError::VariableExists => f.write_str("variable deja presente"),

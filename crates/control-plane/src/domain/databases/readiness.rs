@@ -7,10 +7,12 @@
 //!   [`READY_RECHECK_SECS`] secondes) le reevalue, meme sans aucun rapport
 //!   de l'agent. Une base `running` (ou `failed` apres avoir tourne, D16)
 //!   n'ajoute aucun delai ; un environnement sans base non plus.
-//! - Borne : [`READY_TIMEOUT_SECS`] apres la creation de la base, ou apres
-//!   la mise en file du deploiement s'il est plus recent (base recreee par
-//!   l'agent, qui repasse `creating`), le deploiement echoue avec
-//!   [`not_ready`].
+//! - Borne : [`READY_TIMEOUT_SECS`] apres le debut du dernier passage de la
+//!   base en `creating` (`databases.creating_since` : sa creation, ou sa
+//!   recreation par l'agent, revue Q13 M1), ou apres la mise en file du
+//!   deploiement s'il est plus recent, le deploiement echoue avec
+//!   [`not_ready`]. La reprise differee tombe au plus tard a la borne
+//!   (revue Q13, M2).
 //! - Passage `creating` → `running` ou `failed` ([`settled`], appele par
 //!   `ops::on_status` et par un echec pose par le plan de controle) :
 //!   l'avancement de l'environnement lie repart tout de suite ; sur un
@@ -54,16 +56,18 @@ pub fn not_ready(name: &str) -> String {
 /// Ce qu'attend le deploiement de `environment` mis en file a `queued_at`
 /// avant de demarrer a `now` :
 /// - `None` : rien n'attend (aucune base `creating` reliee) ;
-/// - `Some(Ok(()))` : attendre ;
+/// - `Some(Ok(borne))` : attendre, au plus jusqu'a `borne` (la plus proche
+///   des bases attendues) ;
 /// - `Some(Err(raison))` : echouer, la borne est depassee.
 pub async fn readiness(
     conn: &mut PgConnection,
     environment: Uuid,
     queued_at: Timestamp,
     now: Timestamp,
-) -> sqlx::Result<Option<Result<(), String>>> {
+) -> sqlx::Result<Option<Result<Timestamp, String>>> {
     let creating: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT d.name, (extract(epoch FROM d.created_at) * 1000000)::int8 \
+        "SELECT d.name, \
+                (extract(epoch FROM COALESCE(d.creating_since, d.created_at)) * 1000000)::int8 \
          FROM database_links l JOIN databases d ON d.id = l.database_id \
          WHERE l.environment_id = $1 AND d.state = 'creating' \
          ORDER BY d.created_at, d.name",
@@ -75,13 +79,25 @@ pub async fn readiness(
         return Ok(None);
     }
     let timeout_us = READY_TIMEOUT_SECS * 1_000_000;
-    for (name, created_us) in &creating {
-        let since = (*created_us).max(queued_at.as_microsecond());
+    let mut deadline_us = i64::MAX;
+    for (name, since_us) in &creating {
+        let since = (*since_us).max(queued_at.as_microsecond());
         if now.as_microsecond().saturating_sub(since) >= timeout_us {
             return Ok(Some(Err(not_ready(name))));
         }
+        deadline_us = deadline_us.min(since.saturating_add(timeout_us));
     }
-    Ok(Some(Ok(())))
+    let deadline = Timestamp::from_microsecond(deadline_us).unwrap_or(Timestamp::MAX);
+    Ok(Some(Ok(deadline)))
+}
+
+/// Echeance de la reprise differee : `now` + [`READY_RECHECK_SECS`], mais
+/// jamais apres la borne `deadline` (secondes Unix), pour que le
+/// deploiement echoue a l'heure (revue Q13, M2).
+pub fn recheck_at(now: f64, deadline: f64) -> f64 {
+    #[allow(clippy::cast_precision_loss)]
+    let next = now + READY_RECHECK_SECS as f64;
+    next.min(deadline.max(now))
 }
 
 fn advance_payload(environment: Uuid) -> sqlx::Result<serde_json::Value> {
@@ -91,14 +107,15 @@ fn advance_payload(environment: Uuid) -> sqlx::Result<serde_json::Value> {
     .map_err(|e| sqlx::Error::Encode(Box::new(e)))
 }
 
-/// Reprise differee de l'avancement de `environment`, a `now` +
-/// [`READY_RECHECK_SECS`] (secondes Unix de l'horloge de l'application),
-/// sauf si un avancement y attend deja en file : il reevaluera l'attente et
-/// remettra sa propre reprise. Dans la transaction de l'appelant.
+/// Reprise differee de l'avancement de `environment`, a [`recheck_at`]
+/// (secondes Unix de l'horloge de l'application), sauf si un avancement y
+/// attend deja en file : il reevaluera l'attente et remettra sa propre
+/// reprise. Dans la transaction de l'appelant.
 pub async fn schedule_recheck(
     conn: &mut PgConnection,
     environment: Uuid,
     now: f64,
+    deadline: f64,
 ) -> sqlx::Result<()> {
     let payload = advance_payload(environment)?;
     let queued: bool = sqlx::query_scalar(
@@ -110,8 +127,7 @@ pub async fn schedule_recheck(
     .fetch_one(&mut *conn)
     .await?;
     if !queued {
-        #[allow(clippy::cast_precision_loss)]
-        let run_at = now + READY_RECHECK_SECS as f64;
+        let run_at = recheck_at(now, deadline);
         jobs::enqueue_with(
             conn,
             JobKind::Deploy,
@@ -187,5 +203,13 @@ mod tests {
     #[test]
     fn timeout_is_ten_minutes() {
         assert_eq!(READY_TIMEOUT_SECS, 600);
+    }
+
+    #[test]
+    fn recheck_never_passes_the_deadline() {
+        assert_eq!(recheck_at(1000.0, 5000.0), 1030.0);
+        assert_eq!(recheck_at(1000.0, 1012.5), 1012.5);
+        // Borne deja passee : tout de suite.
+        assert_eq!(recheck_at(1000.0, 900.0), 1000.0);
     }
 }

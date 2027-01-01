@@ -40,7 +40,8 @@ const COLUMNS: &str = "d.id, d.name, d.engine, d.version, d.image, d.server_id, 
      l.environment_id AS link_environment_id, e.name AS link_environment, \
      l.variable AS link_variable, \
      o.id AS op_id, o.kind AS op_kind, \
-     (extract(epoch FROM o.requested_at) * 1000000)::int8 AS op_requested_us";
+     (extract(epoch FROM o.requested_at) * 1000000)::int8 AS op_requested_us, \
+     (extract(epoch FROM o.last_sent_at) * 1000000)::int8 AS op_sent_us";
 
 const FROM: &str = "FROM databases d \
      LEFT JOIN database_links l ON l.database_id = d.id \
@@ -71,6 +72,7 @@ struct Row {
     op_id: Option<Uuid>,
     op_kind: Option<String>,
     op_requested_us: Option<i64>,
+    op_sent_us: Option<i64>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -125,6 +127,11 @@ impl Row {
                 id,
                 kind: OpKind::parse(&kind).ok_or_else(|| bad_value("operation inconnue"))?,
                 requested_at: Timestamp::from_microsecond(us).map_err(decode)?,
+                sent_at: self
+                    .op_sent_us
+                    .map(Timestamp::from_microsecond)
+                    .transpose()
+                    .map_err(decode)?,
             }),
             _ => None,
         };

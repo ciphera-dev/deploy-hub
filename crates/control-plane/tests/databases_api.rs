@@ -537,7 +537,10 @@ async fn admin_deletes_with_step_up_and_exact_name() {
     assert_eq!(r.status, 401, "{}", r.raw);
     assert_eq!(r.code(), "invalid_credentials");
     assert!(t.exists(id).await);
-    assert_eq!(t.audits("database.delete.failure").await.len(), 1);
+    let failures = t.audits("database.delete.failure").await;
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].1["database_id"], json!(id));
+    assert_eq!(failures[0].1["name"], "main");
     assert!(drain(&mut t.rx_a).is_empty());
 
     // Nom exact et bon mot de passe : supprimee, retrait envoye.
@@ -1118,6 +1121,11 @@ async fn reveal_requires_step_up() {
     let failures = t.audits("database.credentials.failure").await;
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0].0, Some(dev.0));
+    // La base visee est nommee (revue Q11, M2), sans aucune valeur secrete.
+    assert_eq!(failures[0].1["database_id"], json!(id));
+    assert_eq!(failures[0].1["name"], "main");
+    assert_eq!(failures[0].1["reason"], "invalid_credentials");
+    assert!(!failures[0].1.to_string().contains(wrong.as_str()));
     assert!(t.audits("database.credentials.reveal").await.is_empty());
     let app = t.secrets(id).await.app;
     assert!(!r.raw.contains(app.as_str()), "mot de passe dans un refus");
@@ -2957,4 +2965,87 @@ mod auto_creation {
         assert_eq!(r.json()["databases"], json!([]));
         assert!(r.json()["environments"].is_array());
     }
+}
+
+/// « Relancer » (`POST /api/databases/{id}/ops/retry`, tache 18) : ecriture
+/// (le lecteur est refuse), meme `op_id` renvoye, refus nommes sans
+/// operation, trop tot ou agent hors ligne.
+#[tokio::test]
+async fn retry_resends_the_pending_op() {
+    let t = &mut api().await;
+    let id = t.create("main", "postgresql", "17").await;
+    let path = format!("/api/databases/{id}/ops/retry");
+    let dev = t.developer.1.clone();
+
+    let r = send(&t.state, &dev, "POST", &path, None).await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.code(), "no_pending_op");
+
+    let r = send(
+        &t.state,
+        &dev,
+        "POST",
+        &format!("/api/databases/{id}/restart"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    assert_eq!(r.json()["pending_op"], "restart");
+    assert!(r.json()["pending_op_since"].is_string(), "{}", r.raw);
+    assert!(r.json()["pending_op_sent_at"].is_string(), "{}", r.raw);
+    let op: Uuid = sqlx::query_scalar("SELECT id FROM database_ops WHERE database_id = $1")
+        .bind(id)
+        .fetch_one(&t.state.db)
+        .await
+        .unwrap();
+    drain(&mut t.rx_a);
+
+    // Envoyee a l'instant : trop tot.
+    let r = send(&t.state, &dev, "POST", &path, None).await;
+    assert_eq!(r.status, 429, "{}", r.raw);
+    assert_eq!(r.code(), "retry_too_soon");
+    assert!(drain(&mut t.rx_a).is_empty());
+
+    // Lecteur : refuse avant tout.
+    let r = send(&t.state, &t.viewer.1.clone(), "POST", &path, None).await;
+    assert_eq!(r.status, 403, "{}", r.raw);
+
+    // Une minute plus tard : renvoyee avec le meme `op_id`, auditee.
+    let back = "UPDATE database_ops SET last_sent_at = last_sent_at - interval '1 minute'";
+    sqlx::query(back).execute(&t.state.db).await.unwrap();
+    let r = send(&t.state, &dev, "POST", &path, None).await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    assert_eq!(r.json()["pending_op"], "restart");
+    let sent: Vec<Uuid> = drain(&mut t.rx_a)
+        .iter()
+        .filter_map(|o| match o {
+            ControlToAgent::DatabaseOp { op_id, .. } => Some(*op_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, [op]);
+    let audits = t.audits("database.op.retry").await;
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].0, Some(t.developer.0));
+    assert_eq!(audits[0].1["op_id"], json!(op));
+    assert_eq!(audits[0].1["name"], "main");
+    assert_eq!(audits[0].1["kind"], "restart");
+
+    // Agent hors ligne : refuse, l'operation repartira a la reconnexion.
+    sqlx::query(back).execute(&t.state.db).await.unwrap();
+    t.state.agents.disconnect(ServerId(t.a));
+    let r = send(&t.state, &dev, "POST", &path, None).await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.code(), "agent_offline");
+
+    // Base inconnue.
+    let r = send(
+        &t.state,
+        &dev,
+        "POST",
+        &format!("/api/databases/{}/ops/retry", Uuid::new_v4()),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 404, "{}", r.raw);
 }

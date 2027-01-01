@@ -42,6 +42,7 @@ pub struct DatabaseLinkView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct ReplicaView {
     /// Numero, de 1 a 3.
+    #[schema(minimum = 1, maximum = 3)]
     pub index: u8,
     /// Alias sur le reseau de la base (`<nom>-r<n>.db.internal`).
     pub host: String,
@@ -85,6 +86,14 @@ pub struct DatabaseView {
     /// Operation en attente de l'agent (`rotate` ou `restart`) : les
     /// changements de l'etat voulu sont refuses en attendant (`op_pending`).
     pub pending_op: Option<String>,
+    /// Demande de l'operation en attente (RFC 3339). Sans accuse, elle est
+    /// renvoyee a delai croissant (1, 2, 5, 10 puis 30 min) et close en
+    /// echec 24 h apres cette date.
+    pub pending_op_since: Option<String>,
+    /// Dernier envoi de l'operation en attente a l'agent (RFC 3339 ; `null` :
+    /// jamais partie, agent hors ligne). « Relancer » :
+    /// `POST /api/databases/{id}/ops/retry`.
+    pub pending_op_sent_at: Option<String>,
     /// Une image plus recente de la meme branche est epinglee par cette
     /// version de Ciphera (`POST /api/databases/{id}/update`).
     pub update_available: bool,
@@ -250,6 +259,7 @@ impl fmt::Debug for DatabaseCredentials {
 #[derive(Serialize, ToSchema)]
 pub struct ReplicaCredentials {
     /// Numero, de 1 a 3.
+    #[schema(minimum = 1, maximum = 3)]
     pub index: u8,
     /// Alias du replica (`<nom>-r<n>.db.internal`).
     pub host: String,
@@ -272,6 +282,7 @@ impl fmt::Debug for ReplicaCredentials {
 #[serde(deny_unknown_fields)]
 pub struct ReplicasBody {
     /// Nombre de replicas voulus, de 0 a 3 (PostgreSQL seulement).
+    #[schema(maximum = 3)]
     pub count: u8,
 }
 
@@ -419,6 +430,30 @@ pub fn unlink_database() {}
 )]
 #[allow(dead_code)]
 pub fn update_database() {}
+
+/// Relance tout de suite l'operation en attente de la base (rotation ou
+/// redemarrage sans accuse de l'agent), avec le meme identifiant
+/// d'operation (developpeur et plus). Sans accuse, une operation est deja
+/// renvoyee a delai croissant (1, 2, 5, 10 puis 30 min) et close en echec
+/// 24 h apres sa demande. Audit `database.op.retry`.
+#[utoipa::path(
+    post,
+    path = "/api/databases/{id}/ops/retry",
+    tag = "databases",
+    params(
+        ("id" = String, Path, description = "Identifiant de la base"),
+        ("X-CSRF-Token" = Option<String>, Header, description = "Jeton CSRF de la session (obligatoire)"),
+    ),
+    responses(
+        (status = 202, description = "Operation renvoyee a l'agent", body = DatabaseView),
+        (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
+        (status = 404, description = "`database_not_found`"),
+        (status = 409, description = "`no_pending_op` (rien a relancer), `agent_offline` (l'operation repartira a la reconnexion de l'agent)"),
+        (status = 429, description = "`retry_too_soon` (operation envoyee il y a moins de 30 s)"),
+    )
+)]
+#[allow(dead_code)]
+pub fn retry_database_op() {}
 
 /// Redemarre la base et ses replicas (developpeur et plus) : operation
 /// envoyee a l'agent, close a son accuse. Audit `database.restart`.

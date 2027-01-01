@@ -13,13 +13,18 @@
 //! - Rotation (D7) : le nouveau mot de passe est scelle sur la ligne
 //!   `database_ops`, envoye et renvoye avec le meme `op_id` tant qu'il n'est
 //!   pas accuse ; il n'est adopte qu'a l'accuse `ok: true`.
+//! - Operation sans accuse (tache 18, suivi Q07 I3) : renvoyee a chaque
+//!   `State`, et par le balayage periodique ([`sweep_ops`]) apres un delai
+//!   croissant ([`OP_RETRY_DELAYS_SECS`]) ; close en echec
+//!   ([`OP_EXPIRED`]) [`OP_GIVE_UP_SECS`] apres sa demande, avec l'audit de
+//!   son resultat. « Relancer » ([`retry_op`]) la renvoie tout de suite.
 //!
 //! Aucun mot de passe n'est journalise : les journaux ne portent que des
 //! identifiants et des textes fixes (jamais le texte de sqlx ni un ordre).
 
 use proto::{
     ControlToAgent, DatabaseLink, DatabaseOpKind, DatabaseSpec, DatabaseState, DatabaseStatus,
-    EnvValue, ImageRef, MAX_DATABASE_MESSAGE,
+    EnvValue, ImageRef, MAX_DATABASE_MESSAGE, database_messages,
 };
 use serde_json::json;
 use shared::databases::{Account, MAX_REPLICAS, image_for};
@@ -50,6 +55,23 @@ const OP_FAILED: &str = "L'agent n'a pas pu appliquer l'opération.";
 /// Issue d'une rotation dont le nouveau mot de passe est illisible (accusee,
 /// ou a renvoyer).
 const OP_UNREADABLE: &str = "Nouveau mot de passe illisible : rotation abandonnée.";
+/// Issue d'une operation sans accuse de l'agent [`OP_GIVE_UP_SECS`] apres
+/// sa demande.
+pub const OP_EXPIRED: &str = "Aucune réponse de l'agent en 24 heures : opération abandonnée.";
+
+/// Delais (secondes) entre un envoi d'une operation sans accuse et son
+/// renvoi : 1, 2, 5, 10 puis 30 min ; le dernier se repete.
+pub const OP_RETRY_DELAYS_SECS: [i64; 5] = [60, 120, 300, 600, 1800];
+/// Une operation sans accuse est close en echec 24 h apres sa demande.
+pub const OP_GIVE_UP_SECS: i64 = 24 * 3600;
+/// « Relancer » est refuse moins de 30 s apres le dernier envoi.
+pub const OP_RETRY_MIN_SECS: i64 = 30;
+
+/// Delai avant le renvoi qui suit le `sent`-ieme envoi (1 pour le premier).
+pub fn retry_delay_secs(sent: i32) -> i64 {
+    let index = usize::try_from(sent.saturating_sub(1)).unwrap_or(0);
+    OP_RETRY_DELAYS_SECS[index.min(OP_RETRY_DELAYS_SECS.len() - 1)]
+}
 
 // --- Etat voulu -------------------------------------------------------------
 
@@ -115,21 +137,32 @@ async fn set_failed(state: &AppState, id: Uuid, message: &str) -> sqlx::Result<(
 
 /// Agent de `server` en protocole < 8 : ses bases `creating` ou `running`
 /// passent en echec (D12). L'etat voulu est garde, renvoye a l'agent mis a
-/// jour.
-async fn fail_outdated(conn: &mut PgConnection, server: Uuid) -> sqlx::Result<()> {
-    let failed = sqlx::query(
-        "UPDATE databases SET state = 'failed', state_message = $2 \
-         WHERE server_id = $1 AND state IN ('creating', 'running')",
+/// jour. Les deploiements qui attendaient une base `creating` echouent tout
+/// de suite avec la raison (revue Q13, M5). Lignes verrouillees par
+/// identifiant (ordre fixe), puis environnements : meme ordre que
+/// [`on_status`].
+async fn fail_outdated(state: &AppState, server: Uuid) -> sqlx::Result<()> {
+    let mut tx = state.db.begin().await?;
+    let failed: Vec<(Uuid, String)> = sqlx::query_as(
+        "WITH old AS (SELECT id, state FROM databases \
+                      WHERE server_id = $1 AND state IN ('creating', 'running') \
+                      ORDER BY id FOR UPDATE) \
+         UPDATE databases d SET state = 'failed', state_message = $2 FROM old \
+         WHERE d.id = old.id RETURNING d.id, old.state",
     )
     .bind(server)
     .bind(AGENT_OUTDATED)
-    .execute(conn)
-    .await?
-    .rows_affected();
-    if failed > 0 {
-        tracing::warn!(%server, failed, "agent trop ancien pour les bases : bases en echec");
+    .fetch_all(&mut *tx)
+    .await?;
+    if !failed.is_empty() {
+        tracing::warn!(%server, failed = failed.len(), "agent trop ancien pour les bases : bases en echec");
     }
-    Ok(())
+    for (id, previous) in &failed {
+        if previous == "creating" {
+            readiness::settled(&mut tx, state, *id, Some(AGENT_OUTDATED)).await?;
+        }
+    }
+    tx.commit().await
 }
 
 /// Issue d'un envoi verifie ([`send_ensure`]), appliquee apres le verrou.
@@ -167,10 +200,7 @@ async fn after_ensure(state: &AppState, server: Uuid, id: Uuid, sent: Sent) -> s
     match sent {
         Sent::Done => Ok(()),
         Sent::Invalid => set_failed(state, id, INVALID_SPEC).await,
-        Sent::Outdated => {
-            let mut conn = state.db.acquire().await?;
-            fail_outdated(&mut conn, server).await
-        }
+        Sent::Outdated => fail_outdated(state, server).await,
     }
 }
 
@@ -257,7 +287,8 @@ fn op_order(secrets: &SecretBox, row: PendingRow) -> Result<(Uuid, Uuid, Control
 }
 
 /// Envoie l'operation `op` de la base `id` a `server`, apres l'avoir
-/// verifiee (hors limites : close en echec, jamais envoyee).
+/// verifiee (hors limites : close en echec avec l'audit de son resultat,
+/// jamais envoyee). Un envoi parti est compte ([`record_sent`]).
 async fn send_op(
     state: &AppState,
     conn: &mut PgConnection,
@@ -266,16 +297,81 @@ async fn send_op(
 ) -> sqlx::Result<()> {
     if order.validate().is_err() {
         tracing::error!(database = %id, op = %op, %server, "operation de base hors limites : non envoyee");
-        return finish_op(conn, op, false, INVALID_OP).await;
+        return close_failed(conn, op, id, INVALID_OP, "invalid_op").await;
     }
     match state.agents.send(ServerId(server), order) {
-        Ok(()) => Ok(()),
-        Err(SendError::Unsupported) => fail_outdated(conn, server).await,
+        Ok(()) => record_sent(conn, op, orchestrator::now(state)).await,
+        Err(SendError::Unsupported) => fail_outdated(state, server).await,
         Err(e) => {
             tracing::warn!(database = %id, op = %op, %server, "operation de base non envoyee : {e}");
             Ok(())
         }
     }
+}
+
+/// Envoi de l'operation `op` parti a `now` (secondes Unix de l'horloge de
+/// l'application) : un envoi de plus, renvoi du apres
+/// [`retry_delay_secs`] de ce nombre d'envois.
+async fn record_sent(conn: &mut PgConnection, op: Uuid, now: f64) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE database_ops SET attempts = attempts + 1, last_sent_at = to_timestamp($2), \
+             next_attempt_at = to_timestamp($2) \
+                 + make_interval(secs => ($3::int8[])[LEAST(attempts + 1, $4)]) \
+         WHERE id = $1 AND finished_at IS NULL",
+    )
+    .bind(op)
+    .bind(now)
+    .bind(OP_RETRY_DELAYS_SECS.as_slice())
+    .bind(i32::try_from(OP_RETRY_DELAYS_SECS.len()).unwrap_or(i32::MAX))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Audit du resultat d'une operation de genre `kind`.
+fn result_action(kind: &str) -> &'static str {
+    match OpKind::parse(kind) {
+        Some(OpKind::Restart) => "database.restart.result",
+        _ => "database.rotate.result",
+    }
+}
+
+/// Close en echec l'operation `op` de la base `id`, sans accuse de l'agent
+/// (hors limites, illisible, sans reponse), avec l'audit de son resultat
+/// (`ok: false`, `reason`, jamais de valeur) dans la meme transaction.
+/// Deja close : rien.
+async fn close_failed(
+    conn: &mut PgConnection,
+    op: Uuid,
+    id: Uuid,
+    message: &str,
+    reason: &'static str,
+) -> sqlx::Result<()> {
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    let closed: Option<(String, Option<Uuid>)> = sqlx::query_as(
+        "UPDATE database_ops SET finished_at = now(), outcome = 'failed', message = $2 \
+         WHERE id = $1 AND finished_at IS NULL RETURNING kind, requested_by",
+    )
+    .bind(op)
+    .bind(message)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((kind, requested_by)) = closed {
+        audit(
+            &mut tx,
+            None,
+            result_action(&kind),
+            json!({
+                "database_id": id,
+                "op_id": op,
+                "ok": false,
+                "reason": reason,
+                "requested_by": requested_by,
+            }),
+        )
+        .await?;
+    }
+    tx.commit().await
 }
 
 /// A chaque `State` de l'agent `server` (reconnexion comprise) : l'etat
@@ -288,10 +384,10 @@ pub async fn send_all(state: &AppState, server: Uuid) -> sqlx::Result<()> {
     let Some(version) = state.agents.version(ServerId(server)) else {
         return Ok(());
     };
-    let mut conn = state.db.acquire().await?;
     if i32::from(version) < MIN_AGENT_PROTO {
-        return fail_outdated(&mut conn, server).await;
+        return fail_outdated(state, server).await;
     }
+    let mut conn = state.db.acquire().await?;
 
     // 1. Etat voulu de chaque base du serveur, chacune sous le verrou
     // partage de sa ligne (ordonne avec sa suppression).
@@ -327,7 +423,7 @@ pub async fn send_all(state: &AppState, server: Uuid) -> sqlx::Result<()> {
             Ok(order) => send_op(state, &mut conn, server, order).await?,
             Err(e) => {
                 tracing::error!(database = %id, op = %op, "operation de base illisible ({e}) : close en echec");
-                finish_op(&mut conn, op, false, OP_UNREADABLE).await?;
+                close_failed(&mut conn, op, id, OP_UNREADABLE, "unreadable").await?;
             }
         }
     }
@@ -354,13 +450,183 @@ async fn send_removals(
         };
         match state.agents.send(ServerId(server), order) {
             Ok(()) => {}
-            Err(SendError::Unsupported) => return fail_outdated(conn, server).await,
+            Err(SendError::Unsupported) => return fail_outdated(state, server).await,
             Err(e) => {
                 tracing::warn!(database = %id, %server, "retrait de base non envoye : {e}");
             }
         }
     }
     Ok(())
+}
+
+// --- Renvois a delai croissant et borne de 24 h ----------------------------
+
+/// Bilan d'un balayage des operations en attente.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SweepReport {
+    /// Operations closes en echec ([`OP_EXPIRED`]).
+    pub expired: usize,
+    /// Operations renvoyees a leur agent.
+    pub resent: usize,
+}
+
+/// Operation en attente dont le renvoi est du, avec le serveur de sa base.
+#[derive(sqlx::FromRow)]
+struct DueRow {
+    id: Uuid,
+    database_id: Uuid,
+    kind: String,
+    password_sealed: Option<Vec<u8>>,
+    server_id: Uuid,
+}
+
+/// Balayage periodique (chien de garde des deploiements, chaque minute) :
+/// 1. toute operation sans accuse [`OP_GIVE_UP_SECS`] apres sa demande est
+///    close en echec ([`OP_EXPIRED`]), avec l'audit de son resultat
+///    (`ok: false`) : D15 ne reste pas bloque jusqu'a une reconnexion ;
+/// 2. toute operation dont le renvoi est du (jamais partie, ou
+///    [`retry_delay_secs`] apres son dernier envoi) repart, avec le meme
+///    `op_id`, a l'agent de sa base s'il est connecte en protocole >= 8.
+///
+/// Rejouer une operation est sans danger : l'agent la reconnait par son
+/// `op_id` (tache 7).
+pub async fn sweep_ops(state: &AppState) -> sqlx::Result<SweepReport> {
+    let now = orchestrator::now(state);
+    let mut conn = state.db.acquire().await?;
+    let mut report = SweepReport::default();
+
+    #[allow(clippy::cast_precision_loss)]
+    let give_up = OP_GIVE_UP_SECS as f64;
+    let expired: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT id, database_id FROM database_ops \
+         WHERE finished_at IS NULL AND requested_at <= to_timestamp($1::float8 - $2::float8) \
+         ORDER BY requested_at, id",
+    )
+    .bind(now)
+    .bind(give_up)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (op, id) in expired {
+        tracing::warn!(database = %id, op = %op, "operation de base sans accuse en 24 h : close en echec");
+        close_failed(&mut conn, op, id, OP_EXPIRED, "no_ack").await?;
+        report.expired += 1;
+    }
+
+    let due: Vec<DueRow> = sqlx::query_as(
+        "SELECT o.id, o.database_id, o.kind, o.password_sealed, d.server_id \
+         FROM database_ops o JOIN databases d ON d.id = o.database_id \
+         WHERE o.finished_at IS NULL \
+           AND (o.next_attempt_at IS NULL OR o.next_attempt_at <= to_timestamp($1::float8)) \
+         ORDER BY o.requested_at, o.id",
+    )
+    .bind(now)
+    .fetch_all(&mut *conn)
+    .await?;
+    for row in due {
+        let server = row.server_id;
+        let connected = state
+            .agents
+            .version(ServerId(server))
+            .is_some_and(|v| i32::from(v) >= MIN_AGENT_PROTO);
+        if !connected {
+            // Hors ligne (ou agent trop ancien, traite par `send_all`) :
+            // l'operation repart a la reconnexion.
+            continue;
+        }
+        let (op, id) = (row.id, row.database_id);
+        let pending = PendingRow {
+            id: row.id,
+            database_id: row.database_id,
+            kind: row.kind,
+            password_sealed: row.password_sealed,
+        };
+        match op_order(&state.secrets, pending) {
+            Ok(order) => {
+                tracing::info!(database = %id, op = %op, "operation de base sans accuse : renvoyee");
+                send_op(state, &mut conn, server, order).await?;
+                report.resent += 1;
+            }
+            Err(e) => {
+                tracing::error!(database = %id, op = %op, "operation de base illisible ({e}) : close en echec");
+                close_failed(&mut conn, op, id, OP_UNREADABLE, "unreadable").await?;
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// Operation en attente lue par [`retry_op`] : id, genre, mot de passe
+/// scelle, envois, envoi trop recent.
+type RetryRow = (Uuid, String, Option<Vec<u8>>, i32, bool);
+
+/// « Relancer » (`POST /api/databases/{id}/ops/retry`) : renvoie tout de
+/// suite l'operation en attente de la base `id`, avec le meme `op_id`, et
+/// rend son identifiant. Refus : aucune operation en attente
+/// ([`DbError::NoPendingOp`]), agent hors ligne ([`DbError::AgentOffline`]),
+/// dernier envoi il y a moins de [`OP_RETRY_MIN_SECS`]
+/// ([`DbError::RetryTooSoon`]). Audit `database.op.retry` (jamais de
+/// valeur), dans la transaction de la demande.
+pub async fn retry_op(state: &AppState, id: Uuid, actor: Uuid) -> Result<Uuid, DbError> {
+    let now = orchestrator::now(state);
+    let mut tx = state.db.begin().await?;
+    let db = store::lock(&mut tx, id).await?.ok_or(DbError::NotFound)?;
+    #[allow(clippy::cast_precision_loss)]
+    let min_gap = OP_RETRY_MIN_SECS as f64;
+    let row: Option<RetryRow> = sqlx::query_as(
+        "SELECT id, kind, password_sealed, attempts, \
+                COALESCE(last_sent_at > to_timestamp($2::float8 - $3::float8), false) \
+         FROM database_ops WHERE database_id = $1 AND finished_at IS NULL FOR UPDATE",
+    )
+    .bind(id)
+    .bind(now)
+    .bind(min_gap)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (op, kind, sealed, attempts, too_soon) = row.ok_or(DbError::NoPendingOp)?;
+    let connected = state
+        .agents
+        .version(ServerId(db.server_id))
+        .is_some_and(|v| i32::from(v) >= MIN_AGENT_PROTO);
+    if !connected {
+        return Err(DbError::AgentOffline);
+    }
+    if too_soon {
+        return Err(DbError::RetryTooSoon);
+    }
+    audit(
+        &mut tx,
+        Some(actor),
+        "database.op.retry",
+        json!({
+            "database_id": id,
+            "name": db.name,
+            "engine": db.engine.as_str(),
+            "server_id": db.server_id,
+            "op_id": op,
+            "kind": kind,
+            "attempts": attempts,
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+    let pending = PendingRow {
+        id: op,
+        database_id: id,
+        kind,
+        password_sealed: sealed,
+    };
+    match op_order(&state.secrets, pending) {
+        Ok(order) => {
+            let mut conn = state.db.acquire().await?;
+            send_op(state, &mut conn, db.server_id, order).await?;
+        }
+        Err(e) => {
+            tracing::error!(database = %id, op = %op, "operation de base illisible ({e}) : close en echec");
+            let mut conn = state.db.acquire().await?;
+            close_failed(&mut conn, op, id, OP_UNREADABLE, "unreadable").await?;
+        }
+    }
+    Ok(op)
 }
 
 // --- Rapports de l'agent ----------------------------------------------------
@@ -438,11 +704,15 @@ pub async fn on_status(state: &AppState, server: Uuid, status: DatabaseStatus) -
     let connections = status
         .connections
         .map(|c| i32::try_from(c).unwrap_or(i32::MAX));
+    // Retour en `creating` (base recreee par l'agent) : la borne d'attente
+    // des deploiements repart de maintenant (revue Q13, M1).
     sqlx::query(
         "UPDATE databases SET state = $2, state_message = $3, \
              used_bytes = COALESCE($4, used_bytes), connections = COALESCE($5, connections), \
              measured_at = CASE WHEN $4::int8 IS NULL AND $5::int4 IS NULL THEN measured_at \
-                                ELSE now() END \
+                                ELSE now() END, \
+             creating_since = CASE WHEN $2 = 'creating' AND state <> 'creating' \
+                                   THEN to_timestamp($6::float8) ELSE creating_since END \
          WHERE id = $1",
     )
     .bind(id)
@@ -450,6 +720,7 @@ pub async fn on_status(state: &AppState, server: Uuid, status: DatabaseStatus) -
     .bind(message)
     .bind(used)
     .bind(connections)
+    .bind(orchestrator::now(state))
     .execute(&mut *tx)
     .await?;
     let wanted: Vec<i16> =
@@ -476,9 +747,12 @@ pub async fn on_status(state: &AppState, server: Uuid, status: DatabaseStatus) -
         .await?;
     }
     // Sortie de `creating` : les deploiements qui attendaient la base
-    // repartent tout de suite, ou echouent avec la raison (tache 13).
+    // repartent tout de suite, ou echouent avec la raison (tache 13). La
+    // raison n'est reprise que si elle est de la liste fixe du protocole ;
+    // sinon « cause inconnue » (revue Q13, M4).
     if previous == "creating" && db_state != "creating" {
-        let failure = (db_state == "failed").then(|| message.unwrap_or_default());
+        let failure = (db_state == "failed")
+            .then(|| message.and_then(database_messages::known).unwrap_or(""));
         readiness::settled(&mut tx, state, id, failure).await?;
     }
     tx.commit().await
@@ -603,7 +877,13 @@ pub async fn on_op_result(
     };
     let rotate = OpKind::parse(&kind) == Some(OpKind::Rotate);
     let mut done = ok;
-    let mut outcome_message = message.as_deref().map_or(OP_FAILED, bounded).to_string();
+    // Message de l'agent repris seulement s'il est de la liste fixe du
+    // protocole (revue Q13, M4).
+    let mut outcome_message = message
+        .as_deref()
+        .and_then(database_messages::known)
+        .unwrap_or(OP_FAILED)
+        .to_string();
     // Projet lie dont la variable geree a ete reecrite : masquage de ses
     // journaux a relire apres le commit (nouvelle valeur secrete).
     let mut rewritten = None;
@@ -656,20 +936,18 @@ pub async fn on_op_result(
     }
     finish_op(&mut tx, op, done, &outcome_message).await?;
     let adopted = done && rotate;
-    if rotate {
-        audit(
-            &mut tx,
-            None,
-            "database.rotate.result",
-            json!({
-                "database_id": id,
-                "op_id": op,
-                "ok": done,
-                "requested_by": requested_by,
-            }),
-        )
-        .await?;
-    }
+    audit(
+        &mut tx,
+        None,
+        result_action(&kind),
+        json!({
+            "database_id": id,
+            "op_id": op,
+            "ok": done,
+            "requested_by": requested_by,
+        }),
+    )
+    .await?;
     tx.commit().await?;
     if let Some(project) = rewritten {
         state.logs.invalidate(project);

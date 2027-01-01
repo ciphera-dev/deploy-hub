@@ -3836,7 +3836,7 @@ async fn deploy_fails_when_the_database_failed() {
     env.agent_says(database_status(
         db,
         proto::DatabaseState::Failed {
-            message: "processeur sans AVX".into(),
+            message: proto::database_messages::START_FAILED.into(),
         },
     ))
     .await;
@@ -3846,9 +3846,126 @@ async fn deploy_fails_when_the_database_failed() {
         assert_eq!(env.status(d).await, "failed");
         assert_eq!(
             deployment_error(&env, d).await.as_deref(),
-            Some("La base main n'a pas démarré : processeur sans AVX")
+            Some("La base main n'a pas démarré : Démarrage de la base impossible.")
         );
     }
+}
+
+/// Message d'echec hors de la liste fixe du protocole : il n'entre pas dans
+/// l'erreur du deploiement (revue Q13, M4).
+#[tokio::test]
+async fn unknown_agent_message_is_an_unknown_cause() {
+    let env = Env::new().await;
+    let (project, production) = image_project(&env.state, "web").await;
+    let db = linked_creating_database(&env, production).await;
+    let id = deploy(&env.state, project).await;
+    env.run_jobs().await;
+    env.agent_says(database_status(
+        db,
+        proto::DatabaseState::Failed {
+            message: "sortie brute du moteur : FATAL role prod_main".into(),
+        },
+    ))
+    .await;
+    env.run_jobs().await;
+    assert_eq!(env.status(id).await, "failed");
+    assert_eq!(
+        deployment_error(&env, id).await.as_deref(),
+        Some("La base main n'a pas démarré : cause inconnue")
+    );
+}
+
+/// La borne de 10 min part du retour en `creating` (base recreee par
+/// l'agent), pas de la creation de la base (revue Q13, M1).
+#[tokio::test]
+async fn deadline_counts_from_the_return_to_creating() {
+    let env = Env::new().await;
+    let (_project, production) = image_project(&env.state, "web").await;
+    let db = linked_creating_database(&env, production).await;
+    env.agent_says(database_status(db, proto::DatabaseState::Running))
+        .await;
+    let start = jiff::Timestamp::try_from(env.state.clock.now()).unwrap();
+    env.advance_clock(Duration::from_secs(20 * 60));
+    env.agent_says(database_status(db, proto::DatabaseState::Creating))
+        .await;
+    let now = jiff::Timestamp::try_from(env.state.clock.now()).unwrap();
+    let since: f64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM creating_since)::float8 FROM databases WHERE id = $1",
+    )
+    .bind(db)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    let now_secs = now.as_microsecond() as f64 / 1e6;
+    assert!((since - now_secs).abs() < 1.0, "{since} != {now_secs}");
+    // Deploiement en file depuis le debut : il attend encore 10 min.
+    let mut conn = env.state.db.acquire().await.unwrap();
+    let waited = databases::readiness::readiness(&mut conn, production, start, now)
+        .await
+        .unwrap();
+    let deadline = waited.expect("attente").expect("borne non depassee");
+    let left = deadline.as_microsecond() - now.as_microsecond();
+    assert!((599_000_000..=601_000_000).contains(&left), "{left}");
+    // Un rapport `creating` de plus ne repousse pas la borne.
+    drop(conn);
+    env.advance_clock(Duration::from_secs(60));
+    env.agent_says(database_status(db, proto::DatabaseState::Creating))
+        .await;
+    let again: f64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM creating_since)::float8 FROM databases WHERE id = $1",
+    )
+    .bind(db)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!((again - since).abs() < 1e-3);
+}
+
+/// Agent redescendu sous la v8 : les deploiements qui attendaient une base
+/// `creating` echouent tout de suite, avec la raison (revue Q13, M5).
+#[tokio::test]
+async fn outdated_agent_fails_waiting_deploys_at_once() {
+    let env = Env::new().await;
+    let (project, production) = image_project(&env.state, "web").await;
+    linked_creating_database(&env, production).await;
+    let id = deploy(&env.state, project).await;
+    env.run_jobs().await;
+    assert_eq!(env.status(id).await, "queued");
+    let _old = env
+        .state
+        .agents
+        .attach_channel_as(shared::ids::ServerId(env.server), 7, None);
+    env.agent_says(AgentToControl::State(proto::AgentState::default()))
+        .await;
+    env.run_jobs().await;
+    assert_eq!(env.status(id).await, "failed");
+    assert_eq!(
+        deployment_error(&env, id).await.as_deref(),
+        Some("La base main n'a pas démarré : Agent trop ancien : mettez à jour ce serveur.")
+    );
+}
+
+/// La reprise differee tombe a la borne, pas 30 s apres (revue Q13, M2).
+#[tokio::test]
+async fn recheck_is_scheduled_no_later_than_the_deadline() {
+    let env = Env::new().await;
+    let (project, production) = image_project(&env.state, "web").await;
+    linked_creating_database(&env, production).await;
+    deploy(&env.state, project).await;
+    env.run_jobs().await;
+    env.advance_clock(Duration::from_secs(590));
+    env.run_jobs().await;
+    let run_at: f64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM run_at)::float8 FROM jobs WHERE kind = 'deploy' \
+         AND status = 'queued' AND payload = $1::jsonb",
+    )
+    .bind(json!({ "environment_id": production }).to_string())
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    let now = env.state.clock.unix_secs();
+    let ahead = run_at - now;
+    assert!(ahead > 0.0 && ahead < 25.0, "reprise dans {ahead} s");
 }
 
 #[tokio::test]

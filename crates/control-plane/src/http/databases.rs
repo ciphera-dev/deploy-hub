@@ -4,7 +4,8 @@
 //! `POST /api/databases/{id}/restart`, `POST /api/databases/{id}/update` ;
 //! tache 11 : `POST /api/databases/{id}/credentials` (revelation apres
 //! confirmation renforcee), `POST /api/databases/{id}/rotate`,
-//! `PUT /api/databases/{id}/replicas`.
+//! `PUT /api/databases/{id}/replicas` ; tache 18 : `POST
+//! /api/databases/{id}/ops/retry` (« Relancer » une operation sans accuse).
 //!
 //! - Droits (D1) : lecture `Databases` lecture ; creation, stockage,
 //!   redemarrage, mise a jour d'image, replicas, rotation et revelation
@@ -73,6 +74,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/databases/{id}/rotate", post(rotate))
         .route("/api/databases/{id}/replicas", put(replicas))
         .route("/api/databases/{id}/link", put(link).delete(unlink))
+        .route("/api/databases/{id}/ops/retry", post(retry_op))
         .layer(DefaultBodyLimit::max(MAX_BODY))
 }
 
@@ -130,6 +132,19 @@ fn db_error(context: &str, e: DbError) -> ApiError {
         DbError::OpPending => conflict(
             "op_pending",
             "Une opération est en cours sur cette base : attendez sa fin.",
+        ),
+        DbError::NoPendingOp => conflict(
+            "no_pending_op",
+            "Aucune opération n'attend l'agent sur cette base.",
+        ),
+        DbError::AgentOffline => conflict(
+            "agent_offline",
+            "L'agent de ce serveur est hors ligne : l'opération repartira à sa reconnexion.",
+        ),
+        DbError::RetryTooSoon => ApiError::new(
+            429,
+            "retry_too_soon",
+            "L'opération vient d'être renvoyée : attendez 30 secondes avant de relancer.",
         ),
         DbError::OtherServer => conflict(
             "database_other_server",
@@ -242,11 +257,17 @@ fn view(state: &AppState, db: Database, server_name: String) -> DatabaseView {
             environment: l.environment,
             variable: l.variable,
         }),
+        pending_op_since: db.pending_op.as_ref().map(|o| rfc3339(o.requested_at)),
+        pending_op_sent_at: db.pending_op.as_ref().and_then(|o| o.sent_at).map(rfc3339),
         pending_op: db.pending_op.map(|o| o.kind.as_str().to_owned()),
         update_available,
         auto_created: db.auto_created,
-        created_at: db.created_at.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+        created_at: rfc3339(db.created_at),
     }
+}
+
+fn rfc3339(t: jiff::Timestamp) -> String {
+    t.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
 
 /// Vue de la base `id` lue maintenant (404 si elle n'existe plus).
@@ -882,6 +903,21 @@ async fn rotate(
         .into_response())
 }
 
+/// `POST /api/databases/{id}/ops/retry` : renvoie tout de suite l'operation
+/// en attente (meme `op_id`) ; audit `database.op.retry` ecrit par le
+/// domaine.
+async fn retry_op(
+    State(state): State<AppState>,
+    auth: Require<res::Databases, lvl::Write>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let id = parse_id(&id)?;
+    ops::retry_op(&state, id, auth.user.id)
+        .await
+        .map_err(|e| db_error("relance d'une operation de base", e))?;
+    accepted_view(&state, id).await
+}
+
 /// `PUT /api/databases/{id}/replicas` : PostgreSQL, `MAX_REPLICAS` au plus
 /// (D8) ; audit `database.replicas` ecrit par le domaine.
 async fn replicas(
@@ -956,13 +992,14 @@ async fn reveal(
 ) -> Result<Response, ApiError> {
     let id = parse_id(&id)?;
     let Json(input) = body.map_err(|_| invalid("Requête invalide."))?;
-    {
+    let target = {
         let mut conn = acquire(&state).await?;
-        store::get(&mut conn, id)
+        let db = store::get(&mut conn, id)
             .await
             .map_err(sql("lecture d'une base"))?
             .ok_or_else(not_found)?;
-    }
+        failure_target(&db)
+    };
     let Some(password) = input.password else {
         return Err(ApiError::new(
             422,
@@ -970,13 +1007,14 @@ async fn reveal(
             "Mot de passe requis pour afficher les identifiants.",
         ));
     };
-    let proof = match step_up::verify(
+    let proof = match step_up::verify_for(
         &state,
         &auth.user,
         ip,
         password,
         input.code,
         "database.credentials.failure",
+        &target,
     )
     .await?
     {
@@ -1027,6 +1065,15 @@ async fn reveal(
     Ok(res)
 }
 
+/// Base visee, reprise dans l'audit d'un echec de confirmation (revue Q11,
+/// M2) : identifiant et nom, jamais de valeur secrete.
+fn failure_target(db: &Database) -> serde_json::Map<String, serde_json::Value> {
+    let mut target = serde_json::Map::new();
+    target.insert("database_id".into(), json!(db.id));
+    target.insert("name".into(), json!(db.name));
+    target
+}
+
 /// `DELETE /api/databases/{id}`
 async fn delete(
     State(state): State<AppState>,
@@ -1038,7 +1085,7 @@ async fn delete(
     let id = parse_id(&id)?;
     let Json(input) = body.map_err(|_| invalid("Mot de passe requis pour confirmer."))?;
     // Refus de fond avant la confirmation : aucun essai consomme.
-    {
+    let target = {
         let mut conn = acquire(&state).await?;
         let db = store::get(&mut conn, id)
             .await
@@ -1051,14 +1098,16 @@ async fn delete(
                 "Saisissez exactement le nom de la base pour confirmer sa suppression.",
             ));
         }
-    }
-    let proof = match step_up::verify(
+        failure_target(&db)
+    };
+    let proof = match step_up::verify_for(
         &state,
         &auth.user,
         ip,
         input.password,
         input.code,
         "database.delete.failure",
+        &target,
     )
     .await?
     {

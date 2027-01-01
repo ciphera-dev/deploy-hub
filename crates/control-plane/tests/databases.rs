@@ -876,7 +876,7 @@ mod live {
             op_id: op,
             database_id: DatabaseId(id),
             ok,
-            message: (!ok).then(|| "Mot de passe refuse par l'agent.".to_string()),
+            message: (!ok).then(|| proto::database_messages::PASSWORD_REFUSED.to_string()),
         }
     }
 
@@ -1281,6 +1281,262 @@ mod live {
         assert_eq!(sent, [(op, id, None)]);
         l.says(l.a, result(op, id, true)).await;
         assert_eq!(l.op_row(op).await, (Some("done".into()), None, true));
+    }
+
+    /// Envois de l'operation `op` : (nombre, secondes entre le dernier envoi
+    /// et le renvoi du).
+    async fn sends(l: &Live, op: Uuid) -> (i32, Option<f64>) {
+        sqlx::query_as(
+            "SELECT attempts, extract(epoch FROM next_attempt_at - last_sent_at)::float8 \
+             FROM database_ops WHERE id = $1",
+        )
+        .bind(op)
+        .fetch_one(&l.state.db)
+        .await
+        .unwrap()
+    }
+
+    /// Renvoi de `op` du des maintenant.
+    async fn due_now(l: &Live, op: Uuid) {
+        sqlx::query(
+            "UPDATE database_ops SET next_attempt_at = now() - interval '1 hour' WHERE id = $1",
+        )
+        .bind(op)
+        .execute(&l.state.db)
+        .await
+        .unwrap();
+    }
+
+    async fn requested_ago(l: &Live, op: Uuid, hours: i32) {
+        sqlx::query(
+            "UPDATE database_ops SET requested_at = now() - make_interval(hours => $2) \
+             WHERE id = $1",
+        )
+        .bind(op)
+        .bind(hours)
+        .execute(&l.state.db)
+        .await
+        .unwrap();
+    }
+
+    /// Suivi Q07 I3 : sans accuse, l'operation repart avec le meme `op_id`
+    /// apres 1, 2, 5, 10 puis 30 min (le dernier delai se repete), seulement
+    /// quand l'agent de sa base est connecte.
+    #[tokio::test]
+    async fn unacknowledged_op_is_resent_with_growing_delays() {
+        let mut l = live().await;
+        let id = l.create("main").await;
+        let op = ops::request_restart(&l.state, id, l.owner).await.unwrap();
+        assert_eq!(db_ops(&drain(&mut l.rx_a)), [(op, id, None)]);
+        assert_eq!(sends(&l, op).await, (1, Some(60.0)));
+        // Pas encore du : rien ne repart.
+        assert_eq!(
+            ops::sweep_ops(&l.state).await.unwrap(),
+            ops::SweepReport::default()
+        );
+        assert!(db_ops(&drain(&mut l.rx_a)).is_empty());
+        for (n, delay) in [(2, 120.0), (3, 300.0), (4, 600.0), (5, 1800.0), (6, 1800.0)] {
+            due_now(&l, op).await;
+            let r = ops::sweep_ops(&l.state).await.unwrap();
+            assert_eq!(
+                r,
+                ops::SweepReport {
+                    expired: 0,
+                    resent: 1
+                }
+            );
+            assert_eq!(db_ops(&drain(&mut l.rx_a)), [(op, id, None)]);
+            assert_eq!(sends(&l, op).await, (n, Some(delay)));
+        }
+        // Une rotation repart avec son mot de passe scelle, inchange.
+        let other = l.create("other").await;
+        let rot = ops::request_rotation(&l.state, other, l.owner)
+            .await
+            .unwrap();
+        let first = db_ops(&drain(&mut l.rx_a));
+        due_now(&l, rot).await;
+        ops::sweep_ops(&l.state).await.unwrap();
+        let again: Vec<_> = db_ops(&drain(&mut l.rx_a))
+            .into_iter()
+            .filter(|o| o.0 == rot)
+            .collect();
+        assert_eq!(again.len(), 1);
+        assert!(again[0].2 == first[0].2, "meme mot de passe renvoye");
+        // Agent hors ligne : rien ne part, rien n'est compte.
+        l.state.agents.disconnect(ServerId(l.a));
+        due_now(&l, op).await;
+        assert_eq!(ops::sweep_ops(&l.state).await.unwrap().resent, 0);
+        assert_eq!(sends(&l, op).await.0, 6);
+        assert_eq!(
+            l.count("SELECT count(*) FROM database_ops WHERE finished_at IS NULL")
+                .await,
+            2
+        );
+    }
+
+    /// Suivi Q07 I3 : 24 h sans accuse, l'operation est close en echec avec
+    /// l'audit de son resultat ; l'ancien mot de passe reste, un accuse
+    /// tardif est ignore et les changements de la base sont de nouveau
+    /// permis (D15).
+    #[tokio::test]
+    async fn op_without_ack_is_closed_after_24_hours() {
+        let mut l = live().await;
+        let id = l.create("main").await;
+        let old = l.app_password(id).await;
+        let op = ops::request_rotation(&l.state, id, l.owner).await.unwrap();
+        drain(&mut l.rx_a);
+        requested_ago(&l, op, 23).await;
+        assert_eq!(ops::sweep_ops(&l.state).await.unwrap().expired, 0);
+        assert_eq!(l.op_row(op).await, (None, None, false));
+
+        requested_ago(&l, op, 25).await;
+        let r = ops::sweep_ops(&l.state).await.unwrap();
+        assert_eq!(r.expired, 1);
+        assert_eq!(r.resent, 0, "une operation close ne repart pas");
+        assert_eq!(
+            l.op_row(op).await,
+            (Some("failed".into()), Some(ops::OP_EXPIRED.into()), true)
+        );
+        let audit = l.audits("database.rotate.result").await;
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0]["ok"], false);
+        assert_eq!(audit[0]["reason"], "no_ack");
+        assert_eq!(audit[0]["op_id"], json!(op));
+        assert_eq!(audit[0]["requested_by"], json!(l.owner));
+        assert!(l.app_password(id).await == old);
+        assert!(db_ops(&drain(&mut l.rx_a)).is_empty());
+
+        // Accuse tardif : ignore, rien n'est adopte.
+        l.says(l.a, result(op, id, true)).await;
+        assert!(l.app_password(id).await == old);
+        assert_eq!(l.audits("database.rotate.result").await.len(), 1);
+        // D15 libere.
+        ops::set_replicas(&l.state, id, 1, l.owner).await.unwrap();
+        ops::request_rotation(&l.state, id, l.owner).await.unwrap();
+
+        // Un redemarrage sans accuse est clos de meme.
+        let other = l.create("other").await;
+        let restart = ops::request_restart(&l.state, other, l.owner)
+            .await
+            .unwrap();
+        requested_ago(&l, restart, 25).await;
+        assert_eq!(ops::sweep_ops(&l.state).await.unwrap().expired, 1);
+        let audit = l.audits("database.restart.result").await;
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0]["ok"], false);
+        assert_eq!(audit[0]["database_id"], json!(other));
+    }
+
+    /// « Relancer » : meme `op_id` tout de suite, un envoi de plus ; refus
+    /// sans operation, trop tot apres un envoi, agent hors ligne.
+    #[tokio::test]
+    async fn retry_sends_the_pending_op_now() {
+        let mut l = live().await;
+        let id = l.create("main").await;
+        assert!(matches!(
+            ops::retry_op(&l.state, id, l.owner).await,
+            Err(DbError::NoPendingOp)
+        ));
+        let op = ops::request_rotation(&l.state, id, l.owner).await.unwrap();
+        let first = db_ops(&drain(&mut l.rx_a));
+        assert!(matches!(
+            ops::retry_op(&l.state, id, l.owner).await,
+            Err(DbError::RetryTooSoon)
+        ));
+        let back = "UPDATE database_ops SET last_sent_at = last_sent_at - interval '1 minute'";
+        sqlx::query(back).execute(&l.state.db).await.unwrap();
+        assert_eq!(ops::retry_op(&l.state, id, l.owner).await.unwrap(), op);
+        let again = db_ops(&drain(&mut l.rx_a));
+        assert_eq!(again.len(), 1);
+        assert_eq!((again[0].0, again[0].1), (op, id));
+        assert!(again[0].2 == first[0].2, "meme mot de passe renvoye");
+        assert_eq!(sends(&l, op).await, (2, Some(120.0)));
+        let audit = l.audits("database.op.retry").await;
+        assert_eq!(audit.len(), 1);
+        let password = again[0].2.clone().unwrap();
+        assert!(!audit[0].to_string().contains(password.as_str()));
+
+        sqlx::query(back).execute(&l.state.db).await.unwrap();
+        l.state.agents.disconnect(ServerId(l.a));
+        assert!(matches!(
+            ops::retry_op(&l.state, id, l.owner).await,
+            Err(DbError::AgentOffline)
+        ));
+        assert!(matches!(
+            ops::retry_op(&l.state, Uuid::new_v4(), l.owner).await,
+            Err(DbError::NotFound)
+        ));
+    }
+
+    /// Revue Q11, M4 : une operation hors des limites du protocole n'est
+    /// jamais envoyee ; elle est close en echec avec l'audit de son
+    /// resultat.
+    #[tokio::test]
+    async fn invalid_op_is_closed_with_its_result_audit() {
+        let mut l = live().await;
+        let id = l.create("main").await;
+        let op = Uuid::new_v4();
+        // Mot de passe hors forme (`valid_password`), tire a l'execution.
+        let bad = format!("{}!", Uuid::new_v4().simple());
+        let sealed = l
+            .state
+            .secrets
+            .seal_bound(
+                &control_plane::secrets::labels::database_op_password(op),
+                bad.as_bytes(),
+            )
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO database_ops (id, database_id, kind, password_sealed, requested_by) \
+             VALUES ($1, $2, 'rotate', $3, $4)",
+        )
+        .bind(op)
+        .bind(id)
+        .bind(sealed)
+        .bind(l.owner)
+        .execute(&l.state.db)
+        .await
+        .unwrap();
+        ops::send_all(&l.state, l.a).await.unwrap();
+        assert!(db_ops(&drain(&mut l.rx_a)).is_empty());
+        let (outcome, message, finished) = l.op_row(op).await;
+        assert_eq!(outcome.as_deref(), Some("failed"));
+        assert!(finished);
+        assert!(message.is_some_and(|m| m.contains("hors des limites")));
+        let audit = l.audits("database.rotate.result").await;
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0]["ok"], false);
+        assert_eq!(audit[0]["reason"], "invalid_op");
+        assert!(!audit[0].to_string().contains(bad.as_str()));
+    }
+
+    /// Revue Q13, M4 : un message d'echec hors de la liste fixe n'est pas
+    /// repris dans l'issue de l'operation.
+    #[tokio::test]
+    async fn unknown_op_message_is_replaced_by_a_fixed_text() {
+        let mut l = live().await;
+        let id = l.create("main").await;
+        let op = ops::request_restart(&l.state, id, l.owner).await.unwrap();
+        drain(&mut l.rx_a);
+        l.says(
+            l.a,
+            AgentToControl::DatabaseOpResult {
+                op_id: op,
+                database_id: DatabaseId(id),
+                ok: false,
+                message: Some("sortie du moteur : ERROR role".into()),
+            },
+        )
+        .await;
+        let (outcome, message, _) = l.op_row(op).await;
+        assert_eq!(outcome.as_deref(), Some("failed"));
+        assert_eq!(
+            message.as_deref(),
+            Some("L'agent n'a pas pu appliquer l'opération.")
+        );
+        let audit = l.audits("database.restart.result").await;
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0]["ok"], false);
     }
 
     #[tokio::test]

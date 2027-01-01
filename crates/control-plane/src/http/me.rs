@@ -165,6 +165,41 @@ pub(crate) async fn reauthenticate(
     password_input: Zeroizing<String>,
     failure_action: &str,
 ) -> Result<Reauth, ApiError> {
+    reauthenticate_for(
+        state,
+        user,
+        ip,
+        password_input,
+        failure_action,
+        &serde_json::Map::new(),
+    )
+    .await
+}
+
+/// Detail d'audit `detail` complete par la cible de l'action (`target` :
+/// identifiants et noms, jamais de secret) ; les cles de `detail` priment.
+pub(crate) fn with_target(
+    mut detail: serde_json::Value,
+    target: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Value {
+    if let Some(map) = detail.as_object_mut() {
+        for (k, v) in target {
+            map.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+    detail
+}
+
+/// Comme [`reauthenticate`], avec la cible de l'action reprise dans l'audit
+/// d'un echec ([`with_target`]).
+pub(crate) async fn reauthenticate_for(
+    state: &AppState,
+    user: &CurrentUser,
+    ip: &str,
+    password_input: Zeroizing<String>,
+    failure_action: &str,
+    target: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Reauth, ApiError> {
     if password_input.is_empty() || password_input.chars().count() > password::MAX_LEN {
         return Err(invalid_request());
     }
@@ -209,7 +244,7 @@ pub(crate) async fn reauthenticate(
         &mut tx,
         Some(user.id),
         failure_action,
-        json!({ "ip": ip, "reason": "invalid_credentials" }),
+        with_target(json!({ "ip": ip, "reason": "invalid_credentials" }), target),
     )
     .await
     .map_err(|e| internal("audit du profil", e))?;

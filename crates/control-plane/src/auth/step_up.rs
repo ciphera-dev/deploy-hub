@@ -21,7 +21,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::{CurrentUser, internal, rate_limit, recovery, totp};
-use crate::http::me::{Reauth, reauthenticate};
+use crate::http::me::{Reauth, reauthenticate_for, with_target};
 use crate::http::mfa::{Candidate, MAX_CODE_LEN, rate_limited};
 use crate::state::AppState;
 
@@ -111,6 +111,29 @@ pub async fn verify(
     code: Option<Zeroizing<String>>,
     failure_action: &str,
 ) -> Result<StepUp, ApiError> {
+    verify_for(
+        state,
+        user,
+        ip,
+        password,
+        code,
+        failure_action,
+        &serde_json::Map::new(),
+    )
+    .await
+}
+
+/// Comme [`verify`], avec la cible de l'action (`target`, identifiants et
+/// noms seulement, jamais de secret) reprise dans l'audit d'un echec.
+pub async fn verify_for(
+    state: &AppState,
+    user: &CurrentUser,
+    ip: IpAddr,
+    password: Zeroizing<String>,
+    code: Option<Zeroizing<String>>,
+    failure_action: &str,
+    target: &serde_json::Map<String, serde_json::Value>,
+) -> Result<StepUp, ApiError> {
     let code = code.filter(|c| !c.trim().is_empty());
     if code.as_ref().is_some_and(|c| c.len() > MAX_CODE_LEN) {
         return Err(ApiError::new(422, "validation_failed", "Requête invalide."));
@@ -130,7 +153,7 @@ pub async fn verify(
     }
     let ip_text = ip.to_string();
     let password_attempt =
-        match reauthenticate(state, user, &ip_text, password, failure_action).await? {
+        match reauthenticate_for(state, user, &ip_text, password, failure_action, target).await? {
             Reauth::Verified(attempt, _) => attempt,
             Reauth::Limited(response) => return Ok(StepUp::Limited(response)),
         };
@@ -175,7 +198,7 @@ pub async fn verify(
             &mut conn,
             Some(user.id),
             failure_action,
-            json!({ "ip": ip_text, "reason": "invalid_code" }),
+            with_target(json!({ "ip": ip_text, "reason": "invalid_code" }), target),
         )
         .await
         .map_err(|e| internal("audit du step-up", e))?;

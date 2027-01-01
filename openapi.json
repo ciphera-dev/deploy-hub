@@ -1401,6 +1401,68 @@
         ]
       }
     },
+    "/api/databases/{id}/ops/retry": {
+      "post": {
+        "tags": [
+          "databases"
+        ],
+        "summary": "Relance tout de suite l'operation en attente de la base (rotation ou\nredemarrage sans accuse de l'agent), avec le meme identifiant\nd'operation (developpeur et plus). Sans accuse, une operation est deja\nrenvoyee a delai croissant (1, 2, 5, 10 puis 30 min) et close en echec\n24 h apres sa demande. Audit `database.op.retry`.",
+        "operationId": "retry_database_op",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant de la base",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Jeton CSRF de la session (obligatoire)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Operation renvoyee a l'agent",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role insuffisant, ou jeton CSRF absent ou invalide"
+          },
+          "404": {
+            "description": "`database_not_found`"
+          },
+          "409": {
+            "description": "`no_pending_op` (rien a relancer), `agent_offline` (l'operation repartira a la reconnexion de l'agent)"
+          },
+          "429": {
+            "description": "`retry_too_soon` (operation envoyee il y a moins de 30 s)"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/api/databases/{id}/replicas": {
       "put": {
         "tags": [
@@ -10630,6 +10692,20 @@
             ],
             "description": "Operation en attente de l'agent (`rotate` ou `restart`) : les\nchangements de l'etat voulu sont refuses en attendant (`op_pending`)."
           },
+          "pending_op_sent_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Dernier envoi de l'operation en attente a l'agent (RFC 3339 ; `null` :\njamais partie, agent hors ligne). « Relancer » :\n`POST /api/databases/{id}/ops/retry`."
+          },
+          "pending_op_since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Demande de l'operation en attente (RFC 3339). Sans accuse, elle est\nrenvoyee a delai croissant (1, 2, 5, 10 puis 30 min) et close en\nechec 24 h apres cette date."
+          },
           "port": {
             "type": "integer",
             "format": "int32",
@@ -14225,7 +14301,8 @@
             "type": "integer",
             "format": "int32",
             "description": "Numero, de 1 a 3.",
-            "minimum": 0
+            "maximum": 3,
+            "minimum": 1
           },
           "url": {
             "type": "string",
@@ -14250,7 +14327,8 @@
             "type": "integer",
             "format": "int32",
             "description": "Numero, de 1 a 3.",
-            "minimum": 0
+            "maximum": 3,
+            "minimum": 1
           },
           "state": {
             "type": "string",
@@ -14289,6 +14367,7 @@
             "type": "integer",
             "format": "int32",
             "description": "Nombre de replicas voulus, de 0 a 3 (PostgreSQL seulement).",
+            "maximum": 3,
             "minimum": 0
           }
         },

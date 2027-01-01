@@ -178,6 +178,7 @@ use utoipa::OpenApi;
         databases::create_database,
         databases::update_database,
         databases::restart_database,
+        databases::retry_database_op,
         databases::update_database_image,
         databases::delete_database,
         databases::reveal_database_credentials,

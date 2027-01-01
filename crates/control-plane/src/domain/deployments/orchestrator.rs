@@ -1041,8 +1041,10 @@ async fn start_next(state: &AppState, environment: Uuid) -> sqlx::Result<Option<
                 jiff::Timestamp::from_microsecond(queued_us).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
             match databases::readiness::readiness(&mut tx, environment, queued_at, now_ts).await? {
                 None => {}
-                Some(Ok(())) => {
-                    databases::readiness::schedule_recheck(&mut tx, environment, at).await?;
+                Some(Ok(deadline)) => {
+                    let deadline = deadline.as_microsecond() as f64 / 1_000_000.0;
+                    databases::readiness::schedule_recheck(&mut tx, environment, at, deadline)
+                        .await?;
                     tx.commit().await?;
                     return Ok(None);
                 }
@@ -2655,6 +2657,15 @@ pub async fn run(
                 log_touches.retain(|_, t| t.elapsed() < LOG_TOUCH_EVERY);
                 if let Err(e) = sweep_stale(&state).await {
                     tracing::error!(error = %e, "chien de garde des deploiements");
+                }
+                // Operations de base sans accuse : renvoi a delai croissant,
+                // cloture en echec apres 24 h (tache 18).
+                match databases::ops::sweep_ops(&state).await {
+                    Ok(r) if r.expired > 0 => {
+                        tracing::warn!(expired = r.expired, resent = r.resent, "operations de base sans accuse");
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::error!(error = %e, "balayage des operations de base"),
                 }
             }
         }
