@@ -473,3 +473,7 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - M4 : `/data/configdb` de MongoDB partage le volume des données.
 - M8 (T18) : aucun test IT des droits limités du compte application ; `-@dangerous` retire aussi `INFO` chez Redis (gênant pour certains clients, BullMQ par exemple), à documenter.
 - T18 : PostgreSQL (Q04) garde `DAC_OVERRIDE` et `FOWNER`, et sa garde « prête » n'exige pas une initialisation complète (même limite que M3 de Q05).
+
+## 2027-01-01 — Suivis de v0.2 T3 Q06, non bloquants
+- M6 (T18) : `links` et `extra_hosts` restent permis dans Compose (effet local au conteneur) : à écrire dans `docs/operations/compose.md`, avec le refus du point dans un nom de service (au build, et au déploiement seulement avec une base).
+- Le détachement par `reenforce` après une restauration est asynchrone (fenêtre très courte) ; le câblage de `main.rs` n'a pas de test ; le 404 ignoré dans `recreate` n'est prouvé que par le faux Docker.
