@@ -1,4 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import { useRef, useState, type CSSProperties } from "react";
 
 import { Badge, Button, Icon, IconButton, Tabs, useToast } from "@/design-system";
@@ -11,7 +12,7 @@ import { ApiError } from "@/lib/api/errors";
 import { copyText } from "@/lib/clipboard";
 import { gridCols, tableMin } from "@/lib/responsive";
 
-import { bulkProjectVariables, deleteProjectVariable, download, envLabel, fetchGlobalVariables, fetchProjectVariables, fetchVariablesStatus, GLOBAL_VARIABLES_QUERY_KEY, projectVariablesQueryKey, putProjectVariable, shortSecretKeys, shortSecretNotice, updateGlobalVariable, variablesStatusQueryKey, type GlobalVariable, type ProjectVariable } from "./api";
+import { bulkProjectVariables, deleteProjectVariable, download, envLabel, fetchGlobalVariables, fetchProjectVariables, fetchVariablesStatus, GLOBAL_VARIABLES_QUERY_KEY, keptManagedKeys, keptManagedNotice, projectVariablesQueryKey, putProjectVariable, shortSecretKeys, shortSecretNotice, updateGlobalVariable, variablesStatusQueryKey, type GlobalVariable, type ProjectVariable } from "./api";
 import { BuildArgConfirmations } from "./BuildArgConfirmations";
 import { dotenvLine } from "./dotenv";
 import "./variables.css";
@@ -33,7 +34,11 @@ import "./variables.css";
 // - un secret global nomme ses projets : un administrateur voit ceux qui ne
 //   visent pas encore ce projet et peut les « Appliquer à ce projet » ;
 // - projet Compose : arguments de build secrets confirmés (« Figer cette
-//   valeur secrète dans l'image »), par environnement.
+//   valeur secrète dans l'image »), par environnement ;
+// - variable gérée par une base reliée (D2) : « Fournie par la base <nom> », avec
+//   un lien vers la base, sans Modifier ni Supprimer ; absente du mode .env, et
+//   laissée intacte par un import (avertissement `managed_by_database`) ;
+// - lecteur : la liste lui est refusée (403) ; l'onglet le dit sans rien demander.
 
 const hair = "1px solid var(--border-subtle)";
 const lbl: CSSProperties = { font: "400 12px/1 var(--font-sans)", color: "var(--text-subtle)" };
@@ -101,6 +106,7 @@ function VarRow({ r, env, canEdit, onEdit, onDelete, reveal, setReveal, flash }:
   const [h, setH] = useState(false);
   const value = r.value ?? "";
   const shown = r.secret ? "••••••••••••" : reveal ? value : "•".repeat(Math.min(12, Math.max(6, value.length)));
+  const managed = r.managed_by ?? null;
   return (
     <div data-testid={`var-${r.key}`} onMouseEnter={() => setH(true)} onMouseLeave={() => setH(false)} style={{ display: "grid", gridTemplateColumns: COLS, gap: 12, alignItems: "center", minHeight: 52, padding: "0 12px", borderBottom: hair, background: h ? "var(--surface-raised)" : "transparent" }}>
       <div style={{ ...cell, display: "flex", alignItems: "center", gap: 8 }}>
@@ -109,7 +115,16 @@ function VarRow({ r, env, canEdit, onEdit, onDelete, reveal, setReveal, flash }:
         {r.pending_apply && <span title="Non appliquée" aria-label="Non appliquée" style={{ width: 6, height: 6, borderRadius: 99, background: "#e5b454", flex: "none" }}></span>}
       </div>
       <div style={{ ...cell, display: "flex", alignItems: "center", gap: 8 }}>
-        <span style={{ ...cell, font: "400 12px/1 var(--font-mono)", color: r.secret ? "var(--text-subtle)" : "var(--text-body)" }}>{shown}</span>
+        {managed ? (
+          <span style={{ ...cell, font: "400 12px/1 var(--font-sans)", color: "var(--text-body)" }}>
+            {"Fournie par la base "}
+            <Link to="/databases" search={{ open: managed.database_id }} className="var-link">
+              {managed.database}
+            </Link>
+          </span>
+        ) : (
+          <span style={{ ...cell, font: "400 12px/1 var(--font-mono)", color: r.secret ? "var(--text-subtle)" : "var(--text-body)" }}>{shown}</span>
+        )}
         {!r.secret && h && (
           <button type="button" aria-label={reveal ? "Masquer" : "Afficher"} onClick={() => setReveal(!reveal)} style={{ background: "none", border: 0, padding: 0, cursor: "pointer", color: "var(--text-subtle)", display: "flex", flex: "none" }}>
             <Icon name={reveal ? "EyeOff" : "Eye"} size={13} />
@@ -133,8 +148,8 @@ function VarRow({ r, env, canEdit, onEdit, onDelete, reveal, setReveal, flash }:
             }}
           />
         )}
-        {canEdit && <IconButton size={28} variant="ghost" icon="Pencil" label="Modifier" onClick={onEdit} />}
-        {canEdit && <IconButton size={28} variant="ghost" icon="Trash" label="Supprimer" onClick={onDelete} />}
+        {canEdit && !managed && <IconButton size={28} variant="ghost" icon="Pencil" label="Modifier" onClick={onEdit} />}
+        {canEdit && !managed && <IconButton size={28} variant="ghost" icon="Trash" label="Supprimer" onClick={onDelete} />}
       </div>
     </div>
   );
@@ -148,9 +163,11 @@ export function ProjectVariables({ project }: { project: Project }) {
   const role = useRole();
   const canEdit = role === "owner" || role === "admin" || role === "developer";
   const isAdmin = role === "owner" || role === "admin";
+  // Lecteur : la liste lui est refusée (403) ; rien n'est demandé, l'onglet l'explique.
+  const viewer = role === "viewer";
   const actions = useDeploymentActions(project.id, env);
-  const query = useQuery({ queryKey: projectVariablesQueryKey(project.id, env), queryFn: () => fetchProjectVariables(project.id, env) });
-  const status = useQuery({ queryKey: variablesStatusQueryKey(project.id, env), queryFn: () => fetchVariablesStatus(project.id, env) });
+  const query = useQuery({ queryKey: projectVariablesQueryKey(project.id, env), queryFn: () => fetchProjectVariables(project.id, env), enabled: !viewer });
+  const status = useQuery({ queryKey: variablesStatusQueryKey(project.id, env), queryFn: () => fetchVariablesStatus(project.id, env), enabled: !viewer });
   // Liste réservée aux administrateurs (Variables › Admin) : aucune requête sinon.
   const allGlobals = useQuery({ queryKey: GLOBAL_VARIABLES_QUERY_KEY, queryFn: fetchGlobalVariables, enabled: isAdmin });
   const [q, setQ] = useState("");
@@ -240,7 +257,8 @@ export function ProjectVariables({ project }: { project: Project }) {
       flash("Variable supprimée");
     });
   const openRaw = () => {
-    setRawTxt(own.map((r) => (r.secret ? `${r.key}=  # secret` : dotenvLine(r.key, r.value ?? ""))).join("\n") + "\n");
+    // Variables gérées absentes : l'import les laisse intactes de toute façon.
+    setRawTxt(own.filter((r) => !r.managed_by).map((r) => (r.secret ? `${r.key}=  # secret` : dotenvLine(r.key, r.value ?? ""))).join("\n") + "\n");
     setRaw(true);
   };
   const applyRaw = () =>
@@ -253,8 +271,8 @@ export function ProjectVariables({ project }: { project: Project }) {
       store(result.list);
       setRaw(false);
       const saved = result.list.filter((r) => !r.inherited).length + " variables enregistrées";
-      const notice = shortSecretNotice(shortSecretKeys(result.list));
-      flash(notice ? `${saved}. ${notice}` : saved, notice ? 6000 : undefined);
+      const notice = [shortSecretNotice(shortSecretKeys(result.list)), keptManagedNotice(keptManagedKeys(result.list))].filter(Boolean).join(" ");
+      flash(notice ? `${saved}. ${notice}` : saved, notice ? 8000 : undefined);
     });
   const downloadEnv = () => {
     // Sans les secrets : leur valeur n'est jamais relue.
@@ -262,6 +280,7 @@ export function ProjectVariables({ project }: { project: Project }) {
     flash(".env téléchargé");
   };
 
+  if (viewer) return <div style={{ padding: "28px 12px", font: "400 13px/1.5 var(--font-sans)", color: "var(--text-muted)" }}>Votre rôle (lecteur) ne permet pas de voir les variables de ce projet. Demandez le rôle ops ou développeur à un administrateur.</div>;
   if (query.isError) {
     const forbidden = query.error instanceof ApiError && query.error.status === 403;
     return <div style={{ padding: "28px 12px", font: "400 13px/1.5 var(--font-sans)", color: "var(--text-muted)" }}>{forbidden ? "Accès refusé : votre rôle ne permet pas de voir les variables." : "Variables indisponibles pour le moment."}</div>;
@@ -341,7 +360,7 @@ export function ProjectVariables({ project }: { project: Project }) {
             <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "10px 14px", borderBottom: hair, ...lbl }}>
               <Icon name="FileCode" size={13} />
               {project.name}.{env}.env<span style={{ flex: 1 }}></span>
-              <span>Les secrets vides conservent leur valeur actuelle</span>
+              <span>{own.some((r) => r.managed_by) ? "Les secrets vides conservent leur valeur ; les variables fournies par une base restent intactes" : "Les secrets vides conservent leur valeur actuelle"}</span>
             </div>
             <textarea aria-label="Contenu .env" value={rawTxt} onChange={(e) => setRawTxt(e.target.value)} spellCheck="false" className="log-scroll" style={{ display: "block", width: "100%", height: 300, resize: "vertical", padding: "14px 16px", border: 0, background: "var(--gray-0)", color: "var(--text-body)", font: "400 12px/1.8 var(--font-mono)", outline: "none" }}></textarea>
           </div>

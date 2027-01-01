@@ -58,10 +58,19 @@ export function refusedToday(analysis: ComposeAnalysis): boolean {
   return analysis.points.some((p) => (p.today ?? p.action) === "refused");
 }
 
+/** Construction des points D18 (`compose_analysis.rs`) : nom de service avec un point. */
+export const DOTTED_SERVICE = "nom de service";
+
+/** Services refusés par D18 : leur nom, qui contient un point, pourrait prendre l'adresse d'une base. */
+export function dottedServices(analysis: ComposeAnalysis): string[] {
+  return analysis.points.filter((p) => p.construction === DOTTED_SERVICE && p.action === "refused").map((p) => p.location);
+}
+
 /** Encadré « Ce que Ciphera va adapter ». */
 export function AdaptBox({ analysis }: { analysis: ComposeAnalysis }) {
   const id = useId();
   const refused = refusedToday(analysis);
+  const dotted = dottedServices(analysis);
   const kept = analysis.points.filter((p) => p.action === "kept");
   const groups = GROUPS.map((g) => ({ ...g, points: analysis.points.filter((p) => p.action === g.action) })).filter((g) => g.points.length);
   return (
@@ -73,6 +82,11 @@ export function AdaptBox({ analysis }: { analysis: ComposeAnalysis }) {
         <div role="alert" style={{ padding: "10px 14px", borderRadius: "var(--radius-lg)", background: "rgba(239,68,68,.05)", border: "1px solid rgba(239,68,68,.18)", font: "400 12px/1.4 var(--font-sans)", color: "var(--text-body)" }}>
           Tel quel, ce fichier sera refusé aujourd'hui : corrigez dans le dépôt les points « Refusé » et ceux marqués « Aujourd'hui : refusé », sinon le premier déploiement échouera.
         </div>
+      )}
+      {dotted.length > 0 && (
+        <p role="note" style={{ margin: 0, ...lbl, color: "var(--text-body)" }}>
+          {`Nom de service refusé : ${dotted.join(", ")}. Un nom de service avec un point pourrait prendre l'adresse réservée à une base de données (<nom>.db.internal). Renommez-le sans point dans le dépôt, par exemple api-internal.`}
+        </p>
       )}
       {!groups.length && <span style={lbl}>Aucune adaptation prévue.</span>}
       {groups.map((g) => (
@@ -124,10 +138,17 @@ export type SecretMode = "new" | "existing";
 
 type GenerateSpec = NonNullable<ComposeVariable["generate"]>;
 
-/** Variables saisissables, dans l'ordre d'affichage (obligatoires d'abord, défauts à la fin). */
-export function orderedVariables(analysis: ComposeAnalysis): ComposeVariable[] {
+/** Noms repris par le bloc « Base de données » (variable de la base et variables liées). */
+export type Skip = ReadonlySet<string>;
+const NONE: Skip = new Set();
+
+/**
+ * Variables saisissables, dans l'ordre d'affichage (obligatoires d'abord, défauts à la fin),
+ * sans celles que le bloc « Base de données » prend en charge (`skip`).
+ */
+export function orderedVariables(analysis: ComposeAnalysis, skip: Skip = NONE): ComposeVariable[] {
   const rank = { required: 0, empty: 1, suggested: 2, default: 3 } as const;
-  return analysis.variables.filter((v) => v.settable).sort((a, b) => rank[a.need] - rank[b.need]);
+  return analysis.variables.filter((v) => v.settable && !skip.has(v.name)).sort((a, b) => rank[a.need] - rank[b.need]);
 }
 
 /** La valeur sera-t-elle générée par Ciphera ? Jamais pour une variable « à fournir ». */
@@ -141,9 +162,9 @@ function proposal(v: ComposeVariable, mode: SecretMode): string | null {
 }
 
 /** Noms des variables obligatoires encore vides (ni générées, ni proposées). */
-export function missingRequired(analysis: ComposeAnalysis | null, inputs: Record<string, VarInput>, mode: SecretMode): string[] {
+export function missingRequired(analysis: ComposeAnalysis | null, inputs: Record<string, VarInput>, mode: SecretMode, skip: Skip = NONE): string[] {
   if (!analysis) return [];
-  return orderedVariables(analysis)
+  return orderedVariables(analysis, skip)
     .filter((v) => v.need === "required" && !isGenerated(v, inputs[v.name], mode) && !proposal(v, mode) && !(inputs[v.name]?.value ?? "").trim())
     .map((v) => v.name);
 }
@@ -155,9 +176,9 @@ export type VariableToSend = { key: string; value: string; secret: boolean; mode
  * valeur est tirée par le serveur), celles qui ont une valeur et, en projet
  * neuf, les valeurs proposées laissées vides. Une variable vide n'est jamais envoyée.
  */
-export function variablesToSend(analysis: ComposeAnalysis | null, inputs: Record<string, VarInput>, mode: SecretMode): VariableToSend[] {
+export function variablesToSend(analysis: ComposeAnalysis | null, inputs: Record<string, VarInput>, mode: SecretMode, skip: Skip = NONE): VariableToSend[] {
   if (!analysis) return [];
-  return orderedVariables(analysis).flatMap((v): VariableToSend[] => {
+  return orderedVariables(analysis, skip).flatMap((v): VariableToSend[] => {
     const input = inputs[v.name];
     if (isGenerated(v, input, mode) && v.generate) return [{ key: v.name, value: "", secret: true, mode: "generate", generate: v.generate }];
     const secret = input?.secret ?? v.secret;
@@ -261,9 +282,9 @@ function SecretModeChoice({ mode, onMode }: { mode: SecretMode; onMode: (next: S
 }
 
 /** Champs « Variables à renseigner ». */
-export function VariableFields({ analysis, inputs, mode, onMode, onChange }: { analysis: ComposeAnalysis; inputs: Record<string, VarInput>; mode: SecretMode; onMode: (next: SecretMode) => void; onChange: (name: string, next: VarInput) => void }) {
+export function VariableFields({ analysis, inputs, mode, onMode, onChange, skip = NONE }: { analysis: ComposeAnalysis; inputs: Record<string, VarInput>; mode: SecretMode; onMode: (next: SecretMode) => void; onChange: (name: string, next: VarInput) => void; skip?: Skip }) {
   const id = useId();
-  const all = orderedVariables(analysis);
+  const all = orderedVariables(analysis, skip);
   const main = all.filter((v) => v.need !== "default");
   const defaults = all.filter((v) => v.need === "default");
   const unsettable = analysis.variables.filter((v) => !v.settable);

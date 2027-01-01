@@ -5,7 +5,9 @@ import { setupServer } from "msw/node";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 
 import { ToastProvider } from "@/design-system";
+import { ME_QUERY_KEY } from "@/features/auth/api";
 import { setCsrfToken } from "@/lib/api/csrf";
+import { databaseView, ENGINES } from "@/mocks/fixtures/databases";
 import { COMPOSE_FILES, composeServices, GITHUB_BRANCHES, GITHUB_REPOS, ORDINARY, REFERENCE_ANALYSIS } from "@/mocks/fixtures/github";
 import { DEPLOYMENTS, queuedDeployment } from "@/mocks/fixtures/deployments";
 import { PROJECT_SUMMARIES, projectDetail } from "@/mocks/fixtures/projects";
@@ -27,6 +29,9 @@ let servicesReply: (path: string) => Response;
 let analysisReply: () => Response;
 let scans: string[];
 let analyses: string[];
+let envReply: () => Response;
+let envAnalyses: string[];
+let engineGets: number;
 
 const NOT_CONNECTED = () => HttpResponse.json({ error: { code: "github_not_connected", message: "GitHub n'est pas connecté." } }, { status: 404 });
 
@@ -62,6 +67,14 @@ const server = setupServer(
     return securityReply();
   }),
   http.get("*/api/deployments/:id", () => polled()),
+  http.get("*/api/git/providers/github/env-analysis", ({ request }) => {
+    envAnalyses.push(new URL(request.url).search);
+    return envReply();
+  }),
+  http.get("*/api/databases/engines", () => {
+    engineGets += 1;
+    return HttpResponse.json(ENGINES);
+  }),
 );
 
 beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
@@ -77,6 +90,10 @@ beforeEach(() => {
   analysisReply = () => HttpResponse.json({ ...REFERENCE_ANALYSIS, variables: REFERENCE_ANALYSIS.variables.filter((v) => v.need !== "required") });
   scans = [];
   analyses = [];
+  // Par defaut : aucune base attendue hors Compose.
+  envReply = () => HttpResponse.json({ variables: [], expected_databases: [], truncated: false });
+  envAnalyses = [];
+  engineGets = 0;
   deployPosts = [];
   securityPatches = [];
   securityReply = () => HttpResponse.json({});
@@ -86,11 +103,17 @@ beforeEach(() => {
 });
 afterEach(() => server.resetHandlers());
 
-function renderModal() {
+/**
+ * Fenêtre montée avec le compte déjà chargé par le shell (`role`), posé dans le cache avant le
+ * rendu : aucun état intermédiaire « rôle inconnu » à attendre.
+ */
+function renderModal(role = "developer") {
   const onClose = vi.fn();
   const onOpen = vi.fn();
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  client.setQueryData(ME_QUERY_KEY, { id: "u1", name: "Alice Martin", email: "alice@example.com", role, csrf_token: "csrf-1" });
   render(
-    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+    <QueryClientProvider client={client}>
       <ToastProvider>
         <NewProjectModal onClose={onClose} onOpen={onOpen} />
       </ToastProvider>
@@ -859,4 +882,172 @@ it("secrets générés : un secret généré passé en argument de build demande
   await clickCreate();
   await waitFor(() => expect(posts).toHaveLength(1));
   expect(posts[0].body.build_arg_confirmations).toEqual([{ arg: "JWT_SECRET", variable: "JWT_SECRET" }]);
+});
+// --- Bases attendues (D11, tâche 17) ----------------------------------------------------------
+
+const PG_CERTAIN = { engine: "postgresql", engine_certain: true, variable: "DATABASE_URL", related: [] as string[] };
+/** Adresse d'une base existante, sans mot de passe (aucun secret en littéral). */
+const OWN_URL = ["postgres://app", "db.example.com:5432/app"].join("@");
+
+/** Dépôt importé depuis la liste, build Railpack (analyse `env-analysis`). */
+async function importRailpack(role = "developer") {
+  reposReply = () => HttpResponse.json(GITHUB_REPOS);
+  renderModal(role);
+  fireEvent.click(await screen.findByRole("button", { name: "Importer acme/web" }));
+}
+
+const dbBlock = (variable = "DATABASE_URL") => screen.findByRole("region", { name: `Base de données ${variable}` });
+const ownBox = (block: HTMLElement) => within(block).getByRole("checkbox", { name: "J'utilise ma propre base" });
+
+it("propose la base attendue décochée par défaut", async () => {
+  envReply = () => HttpResponse.json({ variables: ["DATABASE_URL"], expected_databases: [PG_CERTAIN], truncated: false });
+  await importRailpack();
+  const block = await dbBlock();
+  expect(block).toHaveTextContent(/Ciphera va créer une base PostgreSQL sur .+ et fournir DATABASE_URL\./);
+  expect(ownBox(block)).not.toBeChecked();
+  expect(ownBox(block)).toBeEnabled();
+  // Moteur certain : pas de choix du moteur ; version la plus récente proposée.
+  expect(within(block).queryByRole("combobox", { name: "Moteur de DATABASE_URL" })).not.toBeInTheDocument();
+  expect(await within(block).findByRole("combobox", { name: "Version de DATABASE_URL" })).toHaveTextContent("PostgreSQL 17");
+  expect(within(block).queryByLabelText("DATABASE_URL")).not.toBeInTheDocument();
+  expect(envAnalyses).toEqual([expect.stringContaining("repo=acme%2Fweb")]);
+  expect(envAnalyses[0]).not.toContain("path=");
+  reply = () => HttpResponse.json({ ...projectDetail(PROJECT_SUMMARIES[0]), databases: [databaseView({ id: "00000000-0000-4000-8000-00000000d0aa", name: "web-db", engine: "postgresql", version: "17", state: "creating", auto_created: true, link: { project_id: PROJECT_SUMMARIES[0].id, project: "web", environment: "production", variable: "DATABASE_URL" } })] }, { status: 201 });
+  await clickCreate();
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0].body.databases).toEqual([{ engine: "postgresql", version: "17", variable: "DATABASE_URL" }]);
+  expect(posts[0].body).not.toHaveProperty("variables");
+  expect(await screen.findByRole("list", { name: "Bases créées" })).toHaveTextContent("Base web-db (PostgreSQL 17) en création sur local, fournie dans DATABASE_URL.");
+});
+
+it("cocher « J'utilise ma propre base » demande l'adresse et n'envoie aucune base", async () => {
+  envReply = () => HttpResponse.json({ variables: ["DATABASE_URL"], expected_databases: [PG_CERTAIN], truncated: false });
+  await importRailpack();
+  const block = await dbBlock();
+  fireEvent.click(ownBox(block));
+  expect(ownBox(block)).toBeChecked();
+  expect(block).toHaveTextContent("Aucune base n'est créée");
+  const field = within(block).getByLabelText("DATABASE_URL");
+  expect(field).toHaveAttribute("type", "password");
+  expect(screen.getByText("Variables obligatoires à renseigner : DATABASE_URL.")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Créer le projet" })).toBeDisabled();
+  fireEvent.change(field, { target: { value: OWN_URL } });
+  await clickCreate();
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0].body).not.toHaveProperty("databases");
+  expect(posts[0].body.variables).toEqual([{ key: "DATABASE_URL", value: OWN_URL, secret: true, mode: "provide" }]);
+});
+
+it("le mode Connecter à l'existant coche la case", async () => {
+  analysisReply = () => HttpResponse.json({ ...C9_ANALYSIS, expected_databases: [PG_CERTAIN], expects_database: true });
+  await importAndCompose();
+  const block = await dbBlock();
+  expect(ownBox(block)).not.toBeChecked();
+  const fields = screen.getByRole("region", { name: "Variables à renseigner" });
+  fireEvent.click(within(fields).getByRole("radio", { name: /Connecter à l'existant/ }));
+  expect(ownBox(block)).toBeChecked();
+  // Cochée d'office, mais modifiable.
+  expect(ownBox(block)).toBeEnabled();
+  fireEvent.click(ownBox(block));
+  expect(ownBox(block)).not.toBeChecked();
+  // Revenir au projet neuf puis à l'existant : la case suit de nouveau le mode.
+  fireEvent.click(within(fields).getByRole("radio", { name: /Projet neuf/ }));
+  fireEvent.click(within(fields).getByRole("radio", { name: /Connecter à l'existant/ }));
+  expect(ownBox(block)).toBeChecked();
+});
+
+it("moteur incertain : choix proposé, PostgreSQL par défaut", async () => {
+  envReply = () => HttpResponse.json({ variables: ["DATABASE_URL"], expected_databases: [{ ...PG_CERTAIN, engine_certain: false }], truncated: false });
+  await importRailpack();
+  const block = await dbBlock();
+  const engine = within(block).getByRole("combobox", { name: "Moteur de DATABASE_URL" });
+  expect(engine).toHaveTextContent("PostgreSQL");
+  expect(block).toHaveTextContent("Moteur deviné");
+  fireEvent.keyDown(engine, { key: "Enter" });
+  fireEvent.click(await screen.findByRole("option", { name: "MySQL" }));
+  expect(block).toHaveTextContent("Ciphera va créer une base MySQL");
+  expect(await within(block).findByRole("combobox", { name: "Version de DATABASE_URL" })).toHaveTextContent("MySQL 8.4");
+  await clickCreate();
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0].body.databases).toEqual([{ engine: "mysql", version: "8.4", variable: "DATABASE_URL" }]);
+});
+
+it("aucune base proposée quand le Compose la déclare", async () => {
+  // Fichier de référence : un service postgres sert la base, l'analyse n'en attend aucune.
+  await importAndCompose();
+  await screen.findByRole("region", { name: "Variables à renseigner" });
+  expect(screen.queryByRole("region", { name: /^Base de données/ })).not.toBeInTheDocument();
+  await clickCreate();
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0].body).not.toHaveProperty("databases");
+  // Le catalogue des moteurs n'est lu que s'il sert.
+  expect(engineGets).toBe(0);
+});
+
+it("les variables liées peuvent rester vides", async () => {
+  // M14 : POSTGRES_USER, exigée par le fichier, devient facultative quand Ciphera crée la base.
+  const user = { name: "POSTGRES_USER", need: "required", forms: ["required"], secret: false, build: false, places: ["app.environment"], settable: true, today: "applied", ...ORDINARY } as const;
+  const url = { name: "DATABASE_URL", need: "required", forms: ["required"], secret: true, build: false, places: ["app.environment"], settable: true, today: "applied", ...ORDINARY } as const;
+  analysisReply = () =>
+    HttpResponse.json({ ...REFERENCE_ANALYSIS, variables: [...REFERENCE_ANALYSIS.variables.filter((v) => v.need !== "required"), url, user], expected_databases: [{ ...PG_CERTAIN, related: ["POSTGRES_USER"] }], expects_database: true });
+  await importAndCompose();
+  const block = await dbBlock();
+  const fields = screen.getByRole("region", { name: "Variables à renseigner" });
+  // Reprises par le bloc de la base, pas demandées deux fois.
+  expect(within(fields).queryByLabelText("POSTGRES_USER")).not.toBeInTheDocument();
+  expect(within(fields).queryByLabelText("DATABASE_URL")).not.toBeInTheDocument();
+  expect(within(block).getByLabelText("POSTGRES_USER")).toHaveValue("");
+  expect(block).toHaveTextContent("Valeurs visibles dans Bases de données après création.");
+  expect(within(block).getByText("Facultative")).toBeInTheDocument();
+  expect(screen.queryByText(/Variables obligatoires à renseigner/)).not.toBeInTheDocument();
+  await clickCreate();
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0].body.databases).toEqual([{ engine: "postgresql", version: "17", variable: "DATABASE_URL" }]);
+  const sent = (posts[0].body.variables ?? []) as { key: string }[];
+  expect(sent.map((v) => v.key)).not.toContain("POSTGRES_USER");
+  expect(sent.map((v) => v.key)).not.toContain("DATABASE_URL");
+});
+
+it("rôle sans droit sur les bases : case cochée et explication", async () => {
+  envReply = () => HttpResponse.json({ variables: ["DATABASE_URL"], expected_databases: [PG_CERTAIN], truncated: false });
+  await importRailpack("ops");
+  const block = await dbBlock();
+  expect(ownBox(block)).toBeChecked();
+  expect(ownBox(block)).toBeDisabled();
+  expect(within(block).getByRole("note")).toHaveTextContent("Votre rôle ne permet pas de créer une base de données");
+  fireEvent.change(within(block).getByLabelText("DATABASE_URL"), { target: { value: OWN_URL } });
+  await clickCreate();
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0].body).not.toHaveProperty("databases");
+  expect(posts[0].body.variables).toEqual([{ key: "DATABASE_URL", value: OWN_URL, secret: true, mode: "provide" }]);
+});
+
+it("un service Compose nommé comme un alias de base est signalé", async () => {
+  const dotted = { location: "api.db", construction: "nom de service", action: "refused", today: "refused", reason: "Nom de service avec un point : refusé, il pourrait prendre l'adresse réservée à une base de données (<nom>.db.internal).", alternative: "Renommez le service sans point (par exemple api-internal)." } as const;
+  analysisReply = () => HttpResponse.json({ ...REFERENCE_ANALYSIS, variables: REFERENCE_ANALYSIS.variables.filter((v) => v.need !== "required"), points: [...REFERENCE_ANALYSIS.points, dotted] });
+  await importAndCompose();
+  const adapt = await screen.findByRole("region", { name: "Ce que Ciphera va adapter" });
+  expect(within(adapt).getByRole("note")).toHaveTextContent("Nom de service refusé : api.db. Un nom de service avec un point pourrait prendre l'adresse réservée à une base de données");
+  // Le point reste aussi listé avec les refus, et le fichier est annoncé refusé tel quel.
+  expect(within(adapt).getByText("api.db")).toBeInTheDocument();
+  expect(within(adapt).getByRole("alert")).toHaveTextContent("Tel quel, ce fichier sera refusé aujourd'hui");
+});
+
+it("Dockerfile : l'analyse lit le chemin saisi, après une pause de frappe", async () => {
+  envReply = () => HttpResponse.json({ variables: ["REDIS_URL"], expected_databases: [{ engine: "redis", engine_certain: true, variable: "REDIS_URL", related: [] }], truncated: false });
+  await importRailpack();
+  fireEvent.click(screen.getByRole("button", { name: /Dockerfile/ }));
+  const block = await dbBlock("REDIS_URL");
+  expect(block).toHaveTextContent("Ciphera va créer une base Redis");
+  await waitFor(() => expect(envAnalyses.some((q) => q.includes("path=Dockerfile"))).toBe(true));
+});
+
+it("refus agent trop ancien : rien n'est créé, le message le dit", async () => {
+  envReply = () => HttpResponse.json({ variables: ["DATABASE_URL"], expected_databases: [PG_CERTAIN], truncated: false });
+  reply = () => HttpResponse.json({ error: { code: "agent_outdated", message: "Agent trop ancien." } }, { status: 409 });
+  await importRailpack();
+  await dbBlock();
+  await clickCreate();
+  expect(await screen.findByRole("alert")).toHaveTextContent("L'agent du serveur de production est trop ancien pour les bases managées");
+  expect(screen.getByRole("button", { name: "Créer le projet" })).toBeInTheDocument();
 });

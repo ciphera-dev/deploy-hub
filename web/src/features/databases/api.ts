@@ -48,21 +48,26 @@ export async function fetchDatabases(signal?: AbortSignal): Promise<DatabaseView
   return unwrap(await api.GET("/api/databases", { signal }));
 }
 
-export function useDatabases(): UseQueryResult<DatabaseView[]> {
+export function useDatabases(enabled = true): UseQueryResult<DatabaseView[]> {
   return useQuery({
     queryKey: databasesQueryKey,
+    enabled,
     queryFn: ({ signal }) => fetchDatabases(signal),
     refetchInterval: (q) => (q.state.data?.some(isBusy) ? DATABASES_POLL_MS : DATABASES_REFRESH_MS),
     meta: KEEP_PAGE_ON_REFETCH_ERROR,
   });
 }
 
-/** GET /api/databases/engines : catalogue des moteurs et versions (fixe pour une version de Ciphera). */
-export function useEngines(): UseQueryResult<EngineView[]> {
+/**
+ * GET /api/databases/engines : catalogue des moteurs et versions (fixe pour une version de
+ * Ciphera). `enabled` : lu seulement quand il sert (assistant « Nouveau projet » avec une base attendue).
+ */
+export function useEngines(enabled = true): UseQueryResult<EngineView[]> {
   return useQuery({
     queryKey: enginesQueryKey,
     queryFn: async ({ signal }) => unwrap(await api.GET("/api/databases/engines", { signal })),
     staleTime: Infinity,
+    enabled,
   });
 }
 

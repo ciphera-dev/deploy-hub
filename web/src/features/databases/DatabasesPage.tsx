@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { useSearch } from "@tanstack/react-router";
+import { useEffect, useState } from "react";
 
 import { Button, Icon } from "@/design-system";
 import { fetchMe, ME_QUERY_KEY, MFA_PENDING } from "@/features/auth/api";
@@ -13,6 +14,17 @@ import "./databases.css";
 // avec D14 : en-tête et compteurs (stockage, connexions ; « Requêtes / s » à « — » jusqu'à la
 // tranche 5 ; sauvegardes annoncées, tranche 4), puces par moteur (Redis à la place de
 // CouchDB, D3), recherche, tableau, détail déplié et fenêtre « Nouvelle base de données ».
+
+/** Paramètres d'URL de la page : `open`, base à déplier (identifiant UUID), rien d'autre. */
+export type DatabasesSearch = { open?: string };
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** `validateSearch` de `/databases` : un identifiant de base valide est gardé, tout le reste retiré. */
+export function validateDatabasesSearch(search: Record<string, unknown>): DatabasesSearch {
+  const open = search.open;
+  return typeof open === "string" && UUID_RE.test(open) ? { open: open.toLowerCase() } : {};
+}
 
 /** Droits du compte chargé par le shell, sans nouvelle requête. */
 function useRights(): DatabaseRights {
@@ -100,7 +112,19 @@ export function DatabasesPage() {
   const rights = useRights();
   const [filter, setFilter] = useState<string>("all");
   const [q, setQ] = useState("");
-  const [open, setOpen] = useState<string | null>(null);
+  // Lien vers une base (`?open=`) : dépliée dès l'arrivée (ou quand le lien change), puis
+  // amenée à l'écran une fois la liste lue.
+  const linked = (useSearch({ strict: false }) as DatabasesSearch).open ?? null;
+  const [open, setOpen] = useState<string | null>(linked);
+  const [seen, setSeen] = useState(linked);
+  if (linked !== seen) {
+    setSeen(linked);
+    if (linked) setOpen(linked);
+  }
+  const listed = !!linked && !!query.data?.some((d) => d.id === linked);
+  useEffect(() => {
+    if (listed) document.querySelector(`[data-testid="database-${linked}"]`)?.scrollIntoView?.({ block: "nearest" });
+  }, [linked, listed]);
   const [adding, setAdding] = useState(false);
   const list = query.data;
 

@@ -2,3 +2,7 @@
 @media (max-width: 767.98px) {
   .var-inherit { gap: 6px !important; padding: 10px 16px !important; }
 }
+
+/* Variable geree par une base : lien vers la base (page Bases de donnees, ligne depliee). */
+.var-link { color: var(--text-strong); font-weight: 500; text-decoration: underline; text-underline-offset: 3px; }
+.var-link:focus-visible { outline: 2px solid var(--text-strong); outline-offset: 2px; border-radius: 4px; }

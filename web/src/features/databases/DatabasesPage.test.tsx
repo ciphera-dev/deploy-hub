@@ -113,3 +113,18 @@ it("connexions sans plafond pour MongoDB", async () => {
   expect(within(await row(PG_ID)).getByTestId("connections")).toHaveTextContent("42 / 100");
   expect(within(await row(MYSQL_ID)).getByTestId("connections")).toHaveTextContent("61 / 151");
 });
+
+it("lien « Fournie par la base » : ?open= déplie la base visée", async () => {
+  mount(`/databases?open=${REDIS_ID}`);
+  const redis = await row(REDIS_ID);
+  await waitFor(() => expect(redis).toHaveAttribute("data-open", "true"));
+  expect(await within(redis).findByRole("region", { name: "Connexion" })).toBeInTheDocument();
+  expect(await row(PG_ID)).toHaveAttribute("data-open", "false");
+});
+
+it("?open= invalide : rien n'est déplié", async () => {
+  mount("/databases?open=pas-un-identifiant");
+  const pg = await row(PG_ID);
+  expect(pg).toHaveAttribute("data-open", "false");
+  expect(within(pg).queryByRole("region", { name: "Connexion" })).toBeNull();
+});

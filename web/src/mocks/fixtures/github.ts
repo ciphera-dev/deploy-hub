@@ -121,6 +121,19 @@ type ComposeAnalysis = components["schemas"]["ComposeAnalysis"];
 /** Champs C9 d'une variable ordinaire sans valeur proposée. */
 export const ORDINARY = { class: "ordinary", generate: null, format_from: null, purpose: null, proposed: null, database: false } as const satisfies Partial<components["schemas"]["ComposeVariable"]>;
 
+/**
+ * Analyse hors Compose (`env-analysis`, Dockerfile ou Railpack) : une base PostgreSQL devinée
+ * (`DATABASE_URL` sans adresse lue) avec ses variables liées, et Redis. Noms seulement.
+ */
+export const ENV_ANALYSIS: components["schemas"]["EnvAnalysis"] = {
+  variables: ["DATABASE_URL", "DB_USER", "DB_PASSWORD", "REDIS_URL", "NODE_ENV"],
+  expected_databases: [
+    { engine: "postgresql", engine_certain: false, variable: "DATABASE_URL", related: ["DB_USER", "DB_PASSWORD"] },
+    { engine: "redis", engine_certain: true, variable: "REDIS_URL", related: [] },
+  ],
+  truncated: false,
+};
+
 /** Analyse du fichier de reference : noms de variables seulement, jamais de valeur. */
 export const REFERENCE_ANALYSIS: ComposeAnalysis = {
   variables: [

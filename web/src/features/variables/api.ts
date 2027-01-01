@@ -33,6 +33,20 @@ export function shortSecretNotice(keys: string[]): string | null {
   return `${keys.join(", ")} : secret de moins de 4 caractères, enregistré mais non masqué dans les journaux.`;
 }
 
+/** Avertissement d'un import `.env` : variable gérée par une base reliée, laissée intacte. */
+export const MANAGED_BY_DATABASE = "managed_by_database";
+
+/** Clés laissées intactes par un import `.env` parce qu'une base les fournit. */
+export function keptManagedKeys(rows: { key: string; warnings?: string[] }[]): string[] {
+  return rows.filter((r) => r.warnings?.includes(MANAGED_BY_DATABASE)).map((r) => r.key);
+}
+
+/** Message affiché après un import qui touchait une variable gérée (`null` s'il n'y en a pas). */
+export function keptManagedNotice(keys: string[]): string | null {
+  if (keys.length === 0) return null;
+  return `${keys.join(", ")} : fournie par une base de données, laissée intacte. Déliez la base pour la remplacer.`;
+}
+
 /** `production` → `Production`. */
 export function envLabel(name: string): string {
   return name.charAt(0).toUpperCase() + name.slice(1);

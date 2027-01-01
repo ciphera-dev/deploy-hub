@@ -168,6 +168,7 @@ const GESTURE_MESSAGES: Record<string, string> = {
   move_not_ready: "Aucun déploiement n'a encore réussi sur le nouveau serveur : attendez sa réussite pour terminer.",
   removal_pending: "Ce serveur n'a pas encore confirmé le retrait précédent de cet environnement : réessayez quand il sera en ligne.",
   production_environment: "L'environnement de production ne se supprime pas : supprimez le projet pour le retirer.",
+  environment_has_database: "Une base de données est reliée à cet environnement : elle reste sur son serveur. Déliez-la dans Bases de données avant de déplacer l'environnement.",
   second_factor_unavailable: "La vérification du second facteur est indisponible pour le moment. Réessayez plus tard.",
 };
 

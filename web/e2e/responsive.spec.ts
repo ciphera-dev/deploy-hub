@@ -189,6 +189,25 @@ const SCENARIOS: Scenario[] = [
       await dialog.getByText("Avec une valeur par défaut (1)").click();
     },
   },
+  {
+    // Bases attendues (D11) : analyse env-analysis d'un projet Railpack (API simulee) ; moteur
+    // devine avec ses variables liees, et Redis en « J'utilise ma propre base » (adresse saisie).
+    name: "nouveau-projet-base-attendue",
+    path: "/projects",
+    ready: text("ciphera-web"),
+    storage: { "ciphera.msw.github": "all" },
+    act: async (page) => {
+      await page.getByRole("button", { name: "Importer un dépôt" }).click();
+      const dialog = page.getByRole("dialog", { name: "Nouveau projet" });
+      await dialog.getByRole("button", { name: "Importer acme/web" }).click();
+      const pg = dialog.getByRole("region", { name: "Base de données DATABASE_URL" });
+      await expect(pg).toBeVisible();
+      await expect(pg.getByRole("combobox", { name: "Version de DATABASE_URL" })).toBeVisible();
+      const redis = dialog.getByRole("region", { name: "Base de données REDIS_URL" });
+      await redis.getByRole("checkbox", { name: "J'utilise ma propre base" }).check();
+      await expect(redis.getByLabel("REDIS_URL")).toBeVisible();
+    },
+  },
   { name: "projet", path: `/projects/${P1}`, ready: text("Activité récente") },
   {
     name: "projet-selecteur-ouvert",

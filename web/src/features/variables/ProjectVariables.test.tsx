@@ -175,12 +175,59 @@ it("ops : lecture seule (ni ajout, ni modification)", async () => {
   expect(within(row).queryByRole("button", { name: "Supprimer" })).not.toBeInTheDocument();
 });
 
-it("lecteur : refus du serveur, écran « Accès refusé » sans aucune variable", async () => {
+it("lecteur : la liste n'est pas demandée, l'onglet explique le refus sans quitter le projet", async () => {
   role = "viewer";
-  server.use(http.get("*/api/projects/:id/variables", () => HttpResponse.json({ error: { code: "forbidden", message: "Accès refusé." } }, { status: 403 })));
+  let refused = 0;
+  server.use(
+    http.get("*/api/projects/:id/variables", () => {
+      refused += 1;
+      return HttpResponse.json({ error: { code: "forbidden", message: "Accès refusé." } }, { status: 403 });
+    }),
+    http.get("*/api/projects/:id/variables/status", () => {
+      refused += 1;
+      return HttpResponse.json({ error: { code: "forbidden", message: "Accès refusé." } }, { status: 403 });
+    }),
+  );
   mount(`/projects/${WEB.id}/variables`);
-  expect(await screen.findByText("Accès refusé", {}, { timeout: 5000 })).toBeInTheDocument();
+  expect(await screen.findByText(/Votre rôle \(lecteur\) ne permet pas de voir les variables de ce projet/, {}, { timeout: 5000 })).toBeInTheDocument();
+  // Pas d'écran d'erreur plein page : l'en-tête du projet reste affiché.
+  expect(screen.queryByRole("heading", { name: "Accès refusé" })).not.toBeInTheDocument();
+  expect(screen.getAllByText(WEB.name).length).toBeGreaterThan(0);
   expect(screen.queryByTestId("var-PORT")).not.toBeInTheDocument();
+  expect(refused).toBe(0);
+});
+
+it("la variable gérée n'est pas modifiable", async () => {
+  mount(`/projects/${WEB.id}/variables`);
+  const row = await screen.findByTestId("var-REDIS_URL", {}, { timeout: 5000 });
+  expect(row).toHaveTextContent("Fournie par la base cache");
+  expect(within(row).getByRole("link", { name: "cache" })).toHaveAttribute("href", "/databases?open=00000000-0000-4000-8000-00000000d004");
+  // Propriétaire : Modifier et Supprimer sur les autres variables, jamais sur la variable gérée.
+  expect(within(screen.getByTestId("var-STRIPE_SECRET_KEY")).getByRole("button", { name: "Modifier" })).toBeInTheDocument();
+  expect(within(row).queryByRole("button", { name: "Modifier" })).not.toBeInTheDocument();
+  expect(within(row).queryByRole("button", { name: "Supprimer" })).not.toBeInTheDocument();
+  // Mode .env : absente du texte, elle reste intacte.
+  screen.getByRole("button", { name: ".env" }).click();
+  const area = (await screen.findByLabelText("Contenu .env")) as HTMLTextAreaElement;
+  expect(area.value).not.toContain("REDIS_URL");
+  expect(screen.getByText(/les variables fournies par une base restent intactes/)).toBeInTheDocument();
+});
+
+it("import .env qui touche une variable gérée : l'avertissement managed_by_database est affiché", async () => {
+  server.use(
+    http.put("*/api/projects/:id/variables/bulk", async ({ request }) => {
+      bulks.push({ env: new URL(request.url).searchParams.get("env"), body: await request.json() });
+      return HttpResponse.json(PROJECT_VARIABLES.map((v) => (v.key === "REDIS_URL" ? { ...v, warnings: ["managed_by_database"] } : v)));
+    }),
+  );
+  mount(`/projects/${WEB.id}/variables`);
+  await screen.findByTestId("var-PORT", {}, { timeout: 5000 });
+  screen.getByRole("button", { name: ".env" }).click();
+  const area = (await screen.findByLabelText("Contenu .env")) as HTMLTextAreaElement;
+  fireEvent.change(area, { target: { value: area.value + "REDIS_URL=redis://autre:6379/0\n" } });
+  screen.getByRole("button", { name: "Enregistrer" }).click();
+  await waitFor(() => expect(bulks).toHaveLength(1));
+  expect(await screen.findByText(/REDIS_URL : fournie par une base de données, laissée intacte\. Déliez la base pour la remplacer\./)).toBeInTheDocument();
 });
 
 it("suppression seule : le bandeau « non appliquées » s'affiche aussi", async () => {

@@ -31,6 +31,7 @@ const server = setupServer(
   http.get("*/api/projects/:id/overview", () => HttpResponse.json(emptyOverview(WEB_SERVICES[0]!))),
   http.get("*/api/deployments", () => HttpResponse.json([])),
   http.get("*/api/servers", () => HttpResponse.json(SERVERS)),
+  http.get("*/api/databases", () => HttpResponse.json([])),
   http.post("*/api/projects/:id/environments/:env/move", async ({ request, params }) => {
     posts.push({ path: "move", env: String(params.env), body: await request.json(), csrf: request.headers.get("x-csrf-token") });
     const reply = moveReply();
@@ -218,11 +219,12 @@ it("un refus du déplacement s'explique", async () => {
 describe("messages des refus", () => {
   const msg = (status: number, code: string) => gestureMessage(status, code, "message du serveur");
   it("chaque code de l'API a son message", () => {
-    const codes = ["same_server", "server_offline", "server_draining", "server_revoked", "unknown_server", "not_moving", "deployment_in_progress", "move_in_progress", "move_not_ready", "removal_pending", "production_environment", "second_factor_unavailable"];
+    const codes = ["same_server", "server_offline", "server_draining", "server_revoked", "unknown_server", "not_moving", "deployment_in_progress", "move_in_progress", "move_not_ready", "removal_pending", "production_environment", "environment_has_database", "second_factor_unavailable"];
     const texts = codes.map((c) => msg(409, c));
     expect(new Set(texts).size).toBe(codes.length);
     for (const t of texts) expect(t).not.toBe("message du serveur");
     expect(msg(409, "same_server")).toBe("L'environnement est déjà sur ce serveur : choisissez-en un autre.");
+    expect(msg(409, "environment_has_database")).toMatch(/Déliez-la dans Bases de données avant de déplacer/);
     expect(msg(409, "not_moving")).toBe("Aucun déplacement n'est en cours pour cet environnement (il vient peut-être d'être terminé ou annulé).");
   });
   it("les échecs de confirmation sont expliqués", () => {

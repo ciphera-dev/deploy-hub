@@ -1,17 +1,21 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Fragment, useEffect, useState, type CSSProperties } from "react";
 
-import { composeAnalysisQueryKey, composeFilesQueryKey, composeServicesQueryKey, fetchComposeAnalysis, fetchComposeFiles, fetchComposeServices, fetchGithubBranches, fetchGithubRepos, GITHUB_REPOS_QUERY_KEY, githubBranchesQueryKey, type GithubRepo } from "@/features/connectors/api";
+import { composeAnalysisQueryKey, composeFilesQueryKey, composeServicesQueryKey, envAnalysisQueryKey, fetchComposeAnalysis, fetchComposeFiles, fetchComposeServices, fetchEnvAnalysis, fetchGithubBranches, fetchGithubRepos, GITHUB_REPOS_QUERY_KEY, githubBranchesQueryKey, type GithubRepo } from "@/features/connectors/api";
 import { Badge, Button, Icon, Modal, RadioCard, Select, StatusDot, Switch, TextField, type IconName } from "@/design-system";
 
+import { fetchMe, ME_QUERY_KEY, MFA_PENDING } from "@/features/auth/api";
+import { databaseRights, databasesQueryKey, ENGINE_LABELS, useEngines } from "@/features/databases/api";
+import { databaseServerUnavailable } from "@/features/databases/NewDatabaseModal";
 import { createDeployment, DEPLOYMENTS_QUERY_KEY, deploymentQueryKey, fetchDeployment, isActive, POLL_MS, type Deployment } from "@/features/deployments/api";
 import { defaultServer, ServerField, useServerChoices } from "@/features/environments/ServerField";
 import { gridCols } from "@/lib/responsive";
 
-import { createProject, type Build, type NewProject, type Project } from "./api";
+import { createProject, type Build, type NewProject, type Project, type ProjectCreated } from "./api";
 import { AdaptBox, buildArgConfirmations, BuildArgsBox, missingRequired, VariableFields, variablesToSend, type SecretMode, type VarInput } from "./ComposePlan";
 import { updateServiceSecurity } from "./overview/api";
 import { DeployProgress } from "./DeployProgress";
+import { databaseNames, databasesToSend, databaseVariablesToSend, ExpectedDatabases, missingDatabaseInputs, plannedDatabases, type DatabaseChoice } from "./ExpectedDatabases";
 import { ScanField, type ScanStatus } from "./ScanField";
 import { timeAgo } from "./format";
 
@@ -44,6 +48,12 @@ import { timeAgo } from "./format";
 // format propose par l'analyse, la valeur etant tiree par le serveur ;
 // « Connecter a l'existant » ne genere rien. Choix modifiable par variable ; une
 // variable « a fournir » n'est jamais generee ni preremplie.
+// Bases attendues (D11) : lues dans l'analyse Compose, ou dans `env-analysis` pour
+// un Dockerfile ou Railpack. Un bloc « Base de donnees » par base : Ciphera la cree
+// sur le serveur de la production et fournit sa variable (`databases[]`), sauf si
+// « J'utilise ma propre base » est coche (adresse saisie comme secret, dans
+// `variables[]`). Case cochee d'office en « Connecter a l'existant » et pour un role
+// sans droit sur les bases ou les variables.
 
 /** Utilisateur proposé par « Exécuter sans root ». */
 const NON_ROOT = "1000:1000";
@@ -108,6 +118,12 @@ function Stepper({ step }: { step: number }) {
   );
 }
 
+/** Rôle du compte chargé par le shell, sans nouvelle requête (`null` tant qu'il n'est pas connu). */
+function useRole(): string | null {
+  const me = useQuery({ queryKey: ME_QUERY_KEY, queryFn: fetchMe, retryOnMount: false, refetchOnMount: false });
+  return me.data && me.data !== MFA_PENDING ? me.data.role : null;
+}
+
 /** Nom de projet propose : dernier segment du depot ou de l'image, en minuscules sans tag. */
 function suggestName(provider: Provider, input: string): string {
   const withoutTag = provider === "docker" ? input.trim().split("@")[0].replace(/:[^/]*$/, "") : input.trim().replace(/\.git$/, "").replace(/\/$/, "");
@@ -152,7 +168,7 @@ export function NewProjectModal({ onClose, onOpen, onCreated, onOpenDeployment }
   const effServer = serverId || defaultServer(serverList);
   // Liste lue mais aucun serveur utilisable : ne pas laisser le serveur en choisir un en silence.
   const noServer = !!serverList && !effServer;
-  const [created, setCreated] = useState<Project | null>(null);
+  const [created, setCreated] = useState<ProjectCreated | null>(null);
   const [first, setFirst] = useState<Deployment | null>(null);
   const [launchError, setLaunchError] = useState<string | null>(null);
   const queryClient = useQueryClient();
@@ -204,8 +220,30 @@ export function NewProjectModal({ onClose, onOpen, onCreated, onOpenDeployment }
     setSecretMode(next);
     // Le mode s'applique de nouveau à toutes les variables ; les saisies restent.
     setVarInputs((all) => Object.fromEntries(Object.entries(all).map(([k, v]) => [k, { value: v.value, secret: v.secret }])));
+    // « J'utilise ma propre base » suit de nouveau le mode (C9 : cochée à l'existant).
+    setDbChoices((all) => Object.fromEntries(Object.entries(all).map(([k, c]) => [k, { engine: c.engine, version: c.version }])));
   };
-  const missing = missingRequired(analysis, varInputs, secretMode);
+  // Analyse hors Compose (Dockerfile, Railpack) : bases attendues seulement. Chemin tapé : lu après une pause de frappe.
+  const [scanDockerfile] = useSettled(kind === "dockerfile" ? dockerfilePath.trim() : "", kind === "dockerfile" ? BRANCH_TYPING_MS : 0);
+  const dockerTyping = kind === "dockerfile" && scanDockerfile !== dockerfilePath.trim();
+  const envOn = scanOn && kind !== "compose" && scanBranch !== "" && !typing && (kind === "railpack" || scanDockerfile !== "");
+  const envQuery = useQuery({ queryKey: envAnalysisQueryKey(repoName, scanBranch, scanDockerfile), queryFn: () => fetchEnvAnalysis(repoName, scanBranch, scanDockerfile), enabled: envOn && !dockerTyping, retry: false, staleTime: 60_000 });
+  const envAnalysis = envOn && !dockerTyping ? (envQuery.data ?? null) : null;
+  const expected = isImage ? [] : kind === "compose" ? (analysis?.expected_databases ?? []) : (envAnalysis?.expected_databases ?? []);
+
+  // Droit de créer une base avec le projet : écrire les bases et les variables (D1, D11).
+  const role = useRole();
+  const canCreateDb = role === null ? null : databaseRights(role).link;
+  const engines = useEngines(expected.length > 0);
+  const [dbChoices, setDbChoices] = useState<Record<string, DatabaseChoice>>({});
+  const planned = plannedDatabases(expected, dbChoices, secretMode, canCreateDb === true, engines.data);
+  const skip = databaseNames(expected);
+  const composeVar = (name: string) => analysis?.variables.find((v) => v.name === name);
+  const secretOf = (name: string) => composeVar(name)?.secret;
+  const requiredOf = (name: string) => composeVar(name)?.need === "required";
+  const chosenServer = serverList?.find((s) => s.id === effServer) ?? null;
+
+  const missing = [...missingRequired(analysis, varInputs, secretMode, skip), ...missingDatabaseInputs(planned, varInputs, requiredOf)];
   const candidate = analysis?.candidates.find((c) => c.service === effService.trim() && c.kind === "web");
   const [portInput, setPortInput] = useState<string | null>(null);
   const suggestedPort = candidate?.port ?? (analysis && effService.trim() === analysis.recommended ? analysis.recommended_port : null);
@@ -215,8 +253,8 @@ export function NewProjectModal({ onClose, onOpen, onCreated, onOpenDeployment }
   const domain = candidate?.domain ?? (effService.trim() === analysis?.recommended ? analysis?.suggested_domain : null) ?? null;
 
   // Creation bloquee pendant l'analyse, et tant qu'une variable obligatoire manque.
-  const analyzing = kind === "compose" && servicesOn && analysisQuery.isLoading;
-  const blocked = !isImage && kind === "compose" && (analyzing || missing.length > 0 || portInvalid);
+  const analyzing = (kind === "compose" && servicesOn && analysisQuery.isLoading) || (kind !== "compose" && envOn && (dockerTyping || envQuery.isLoading));
+  const blocked = !isImage && (analyzing || missing.length > 0 || (kind === "compose" && portInvalid));
 
   const resetScan = () => {
     setBranchManual(false);
@@ -246,10 +284,15 @@ export function NewProjectModal({ onClose, onOpen, onCreated, onOpenDeployment }
     if (serverList && effServer) body.server_id = effServer;
     if (!isImage && kind === "compose") {
       if (typeof port === "number" && !Number.isNaN(port)) body.internal_port = port;
-      const variables = variablesToSend(analysis, varInputs, secretMode);
-      if (variables.length) body.variables = variables;
       const confirmations = buildArgConfirmations(analysis, varInputs, secretMode, argChecks);
       if (confirmations.length) body.build_arg_confirmations = confirmations;
+    }
+    if (!isImage) {
+      // Variables du fichier, puis celles des bases (adresse saisie, variables liées renseignées).
+      const variables = [...(kind === "compose" ? variablesToSend(analysis, varInputs, secretMode, skip) : []), ...databaseVariablesToSend(planned, varInputs, secretOf)];
+      if (variables.length) body.variables = variables;
+      const databases = databasesToSend(planned);
+      if (databases.length) body.databases = databases;
     }
     setPending(true);
     setError(null);
@@ -258,6 +301,7 @@ export function NewProjectModal({ onClose, onOpen, onCreated, onOpenDeployment }
     if (!result.ok) return setError(result.message);
     setCreated(result.project);
     onCreated?.(result.project);
+    if (result.project.databases?.length) void queryClient.invalidateQueries({ queryKey: databasesQueryKey });
     setStep(2);
     // Sans root : réglé avant le premier déploiement ; un refus laisse le projet créé, sans le lancer en root.
     const serviceId = result.project.services[0]?.id;
@@ -451,9 +495,21 @@ export function NewProjectModal({ onClose, onOpen, onCreated, onOpenDeployment }
                 {kind === "compose" && servicesOn && analysisQuery.isError && <span style={lbl}>{`Analyse indisponible : ${analysisQuery.error.message}`}</span>}
                 {analyzing && <span style={lbl}>Analyse du fichier…</span>}
                 {analysis && <AdaptBox analysis={analysis} />}
-                {analysis && <VariableFields analysis={analysis} inputs={varInputs} mode={secretMode} onMode={changeSecretMode} onChange={(k, next) => setVarInputs((all) => ({ ...all, [k]: next }))} />}
+                {analysis && <VariableFields analysis={analysis} inputs={varInputs} mode={secretMode} onMode={changeSecretMode} onChange={(k, next) => setVarInputs((all) => ({ ...all, [k]: next }))} skip={skip} />}
+                {kind === "dockerfile" && envOn && envQuery.isError && <span style={lbl}>{`Analyse des variables indisponible : ${envQuery.error.message}`}</span>}
+                <ExpectedDatabases
+                  planned={planned}
+                  serverName={chosenServer?.name ?? null}
+                  serverProblem={chosenServer ? databaseServerUnavailable(chosenServer) : null}
+                  canCreate={canCreateDb}
+                  inputs={varInputs}
+                  secretOf={secretOf}
+                  requiredOf={requiredOf}
+                  onChoice={(k, next) => setDbChoices((all) => ({ ...all, [k]: next }))}
+                  onInput={(k, next) => setVarInputs((all) => ({ ...all, [k]: next }))}
+                />
                 {analysis && <BuildArgsBox analysis={analysis} inputs={varInputs} mode={secretMode} checked={argChecks} onCheck={(k, next) => setArgChecks((all) => ({ ...all, [k]: next }))} />}
-                {kind === "compose" && missing.length > 0 && (
+                {missing.length > 0 && (
                   <div role="status" style={{ padding: "10px 14px", borderRadius: "var(--radius-lg)", border: hair, font: "400 12px/1.4 var(--font-sans)", color: "var(--text-body)" }}>
                     {`Variables obligatoires à renseigner : ${missing.join(", ")}.`}
                   </div>
@@ -466,6 +522,15 @@ export function NewProjectModal({ onClose, onOpen, onCreated, onOpenDeployment }
               </div>
             )}
           </>
+        )}
+        {step === 2 && created && (created.databases ?? []).length > 0 && (
+          <ul aria-label="Bases créées" style={{ listStyle: "none", margin: 0, padding: 0, display: "flex", flexDirection: "column", gap: 4 }}>
+            {(created.databases ?? []).map((d) => (
+              <li key={d.id} style={{ ...lbl, lineHeight: 1.5 }}>
+                {`Base ${d.name} (${ENGINE_LABELS[d.engine] ?? d.engine} ${d.version}) en création sur ${d.server.name}${d.link ? `, fournie dans ${d.link.variable}` : ""}. Le premier déploiement attend qu'elle soit prête.`}
+              </li>
+            ))}
+          </ul>
         )}
         {step === 2 && created && !launchError && <DeployProgress deployment={live} subtitle={`${created.name} · ${isImage ? source.trim() : effBranch.trim()} · production`} onOpenDeployment={onOpenDeployment} />}
         {step === 2 && created && launchError && (

@@ -19,7 +19,9 @@ import "./environments.css";
 // sont copies. Les secrets ne sont pas copies par defaut (D3) : la case
 // « Copier aussi les secrets » n'existe que pour l'administrateur et le
 // proprietaire (Variables:Admin). Apres la creation : cles des secrets a
-// fournir (jamais de valeur) et lien vers les variables de l'environnement.
+// fournir (jamais de valeur) et lien vers les variables de l'environnement ;
+// variables fournies par une base reliée à la source, jamais copiées
+// (`not_copied_managed`) : reliez une base au nouvel environnement pour les obtenir.
 // Les variables globales ciblent un environnement par son nom : si des globales
 // visent deja le nom saisi, la fenetre le dit (compteurs seulement, R24).
 // Aucun champ de cette fenetre n'est garde dans le stockage du navigateur.
@@ -143,6 +145,21 @@ export function NewEnvironmentModal({ project, environments, onClose, onOpen }: 
             </>
           )}
         </section>
+        {(created.not_copied_managed ?? []).length > 0 && (
+          <section aria-label="Variables fournies par une base" className="env-stack">
+            <span style={lbl}>Variables fournies par une base</span>
+            <span style={small}>{`Elles ne sont pas copiées : chaque base ne sert qu'un environnement. Reliez une base à ${env.name} pour les obtenir.`}</span>
+            <ul className="env-keys">
+              {created.not_copied_managed.map((k) => (
+                <li key={k}>{k}</li>
+              ))}
+            </ul>
+            <Link to="/databases" onClick={onClose} className="env-link">
+              Ouvrir Bases de données
+              <Icon name="ArrowRight" size={13} />
+            </Link>
+          </section>
+        )}
         <p style={{ ...small, margin: 0 }}>
           {env.branch ? `Aucun déploiement n'est lancé : poussez sur ${env.branch} ou utilisez « Redéployer ». ` : "Aucun déploiement n'est lancé : utilisez « Redéployer ». "}
           {target ? `Vos domaines de cet environnement devront viser ${target}.` : "Domaines : les enregistrements DNS visent l'IP du serveur de cet environnement (onglet Domaines)."}

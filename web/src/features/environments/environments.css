@@ -36,3 +36,6 @@
 .env-dns__state { color: var(--text-subtle); }
 .env-dns__state--old, .env-dns__state--elsewhere { color: #fbbf24; }
 .env-dns__state--new { color: var(--green-500); }
+
+/* Environnement relie a une base : explication a la place de « Deplacer » (D10). */
+.env-linked { max-width: 300px; text-align: left; }

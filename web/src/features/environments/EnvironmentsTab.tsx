@@ -4,6 +4,7 @@ import { useState } from "react";
 
 import { Badge, Button, IconButton, Modal, TextField } from "@/design-system";
 import { fetchMe, ME_QUERY_KEY, MFA_PENDING } from "@/features/auth/api";
+import { useDatabases, type DatabaseView } from "@/features/databases/api";
 import type { Project } from "@/features/projects/api";
 import { dateTime } from "@/features/servers/format";
 
@@ -17,8 +18,10 @@ import "./environments.css";
 // les rôles qui écrivent sur les projets ; production suit la branche des
 // réglages Git), domaines, dernier déploiement, actions. « Déplacer » et
 // « Supprimer » : administrateur et propriétaire (D5) ; production ne se
-// supprime pas. Le rôle ne sert qu'à l'affichage : le serveur refait chaque
-// contrôle et fait foi.
+// supprime pas. Un environnement relié à une base ne se déplace pas (D10,
+// `409 environment_has_database`) : à la place de « Déplacer », la ligne nomme la
+// base et renvoie vers elle. Le rôle ne sert qu'à l'affichage : le serveur refait
+// chaque contrôle et fait foi.
 
 type Dialog = { kind: "move" | "delete" | "branch"; env: EnvironmentView } | null;
 
@@ -91,9 +94,16 @@ function BranchCell({ project, env, canWrite, onEdit }: { project: Project; env:
   );
 }
 
+/** Bases reliées à un environnement du projet (lecture des bases : tous les rôles). */
+function linkedTo(databases: DatabaseView[] | undefined, projectId: string, env: string): DatabaseView[] {
+  return (databases ?? []).filter((d) => d.link?.project_id === projectId && d.link.environment === env);
+}
+
 export function EnvironmentsTab({ project }: { project: Project }) {
   const query = useEnvironments(project.id);
   const rights = useProjectRights();
+  // Seul « Déplacer » s'en sert : lu pour l'administration seulement.
+  const databases = useDatabases(rights.admin);
   const [dialog, setDialog] = useState<Dialog>(null);
   const list = query.data;
   const close = () => setDialog(null);
@@ -128,6 +138,7 @@ export function EnvironmentsTab({ project }: { project: Project }) {
           <tbody>
             {list.map((env) => {
               const badge = serverBadge(env);
+              const linked = linkedTo(databases.data, project.id, env.name);
               return (
                 <tr key={env.id}>
                   <th scope="row">
@@ -154,9 +165,18 @@ export function EnvironmentsTab({ project }: { project: Project }) {
                   <td>
                     {rights.admin && (
                       <span className="env-cell env-cell--end">
-                        <Button size="sm" icon="ArrowRightLeft" aria-label={`Déplacer ${env.name}`} disabled={!!env.moving} aria-describedby={env.moving ? `env-moving-${env.id}` : undefined} onClick={() => setDialog({ kind: "move", env })}>
-                          Déplacer
-                        </Button>
+                        {linked.length > 0 ? (
+                          <span className="env-note env-linked">
+                            {`Reliée à la base ${linked.map((d) => d.name).join(", ")} : une base reste sur son serveur. Déliez-la avant de déplacer cet environnement. `}
+                            <Link to="/databases" search={{ open: linked[0]!.id }} className="env-link env-link--small">
+                              Voir la base
+                            </Link>
+                          </span>
+                        ) : (
+                          <Button size="sm" icon="ArrowRightLeft" aria-label={`Déplacer ${env.name}`} disabled={!!env.moving} aria-describedby={env.moving ? `env-moving-${env.id}` : undefined} onClick={() => setDialog({ kind: "move", env })}>
+                            Déplacer
+                          </Button>
+                        )}
                         {env.name !== PRODUCTION && (
                           <Button size="sm" icon="Trash" aria-label={`Supprimer ${env.name}`} onClick={() => setDialog({ kind: "delete", env })}>
                             Supprimer

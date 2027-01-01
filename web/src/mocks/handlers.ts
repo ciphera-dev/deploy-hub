@@ -10,7 +10,7 @@ import { liveMetrics, LOCAL_ID, serverMetrics } from "./fixtures/monitoring";
 import { WEB_DOMAINS } from "./fixtures/domains";
 import { environmentServer, moveStatus, movingEnvironments, STAGING_DOMAINS, WEB_ENVIRONMENTS, webProjectWithEnvironments } from "./fixtures/environments";
 import { createdHook, DEPLOY_HOOKS, gitSettings } from "./fixtures/git";
-import { COMPOSE_FILES, composeServices, GITHUB_BRANCHES, GITHUB_REPOS, githubScenario, REFERENCE_ANALYSIS } from "./fixtures/github";
+import { COMPOSE_FILES, composeServices, ENV_ANALYSIS, GITHUB_BRANCHES, GITHUB_REPOS, githubScenario, REFERENCE_ANALYSIS } from "./fixtures/github";
 import { emptyOverview, WEB_OVERVIEW, WEB_SERVICES } from "./fixtures/overview";
 import { PROJECT_SUMMARIES, projectDetail } from "./fixtures/projects";
 import { createdJoinToken, joinTokenStatus, LINK_NOT_REACHABLE, LOCAL_SERVER_ID, SERVERS, serverOperation, serverOperations, SSH_KEYS } from "./fixtures/servers";
@@ -356,8 +356,15 @@ export const handlers: AnyHandler[] = [
   }),
   http.get("*/api/projects/:id/variables", () => HttpResponse.json(PROJECT_VARIABLES)),
   http.put("*/api/projects/:id/variables", () => HttpResponse.json(PROJECT_VARIABLES)),
-  http.put("*/api/projects/:id/variables/bulk", () => HttpResponse.json(PROJECT_VARIABLES)),
-  http.delete("*/api/projects/:id/variables/:key", () => new HttpResponse(null, { status: 204 })),
+  // Import .env : une variable gérée par une base est laissée intacte, avec l'avertissement `managed_by_database`.
+  http.put("*/api/projects/:id/variables/bulk", async ({ request }) => {
+    const { content } = (await request.json()) as { content: string };
+    const touched = new Set(content.split("\n").map((l) => l.split("=")[0]!.trim()));
+    return HttpResponse.json(PROJECT_VARIABLES.map((v) => (v.managed_by && touched.has(v.key) ? { ...v, warnings: ["managed_by_database"] } : v)));
+  }),
+  http.delete("*/api/projects/:id/variables/:key", ({ params }) =>
+    PROJECT_VARIABLES.some((v) => v.key === params.key && v.managed_by) ? HttpResponse.json({ error: { code: "variable_managed_by_database", message: "Variable gérée par une base : déliez la base pour la retirer." } }, { status: 409 }) : new HttpResponse(null, { status: 204 }),
+  ),
   http.get("*/api/projects/:id/build-args", () => HttpResponse.json([])),
   http.put("*/api/projects/:id/build-args/:arg/:variable", ({ params }) => HttpResponse.json([{ arg: String(params.arg), variable: String(params.variable), confirmed_at: new Date().toISOString(), confirmed_by: "Alice Martin" }])),
   http.delete("*/api/projects/:id/build-args/:arg/:variable", () => new HttpResponse(null, { status: 204 })),
@@ -375,6 +382,7 @@ export const handlers: AnyHandler[] = [
   http.get("*/api/git/providers/github/compose-files", () => HttpResponse.json(COMPOSE_FILES)),
   http.get("*/api/git/providers/github/compose-services", ({ request }) => HttpResponse.json(composeServices(new URL(request.url).searchParams.get("path") ?? ""))),
   http.get("*/api/git/providers/github/compose-analysis", () => HttpResponse.json(REFERENCE_ANALYSIS)),
+  http.get("*/api/git/providers/github/env-analysis", () => HttpResponse.json(ENV_ANALYSIS)),
   // Noms des environnements de la session (« Nouvel environnement » en ajoute).
   http.get("*/api/projects", () => HttpResponse.json(PROJECT_SUMMARIES.map((p) => ({ ...p, environments: environmentsOf(p.id).map((e) => e.name) })))),
   http.get("*/api/projects/:id", ({ params }) => {
@@ -400,7 +408,9 @@ export const handlers: AnyHandler[] = [
     if (server.draining) return HttpResponse.json({ error: { code: "server_draining", message: "Ce serveur est en drainage : il ne reçoit plus de nouvel environnement." } }, { status: 409 });
     const created: EnvironmentView = { id: crypto.randomUUID(), name: body.name, server: environmentServer(server.id), branch: body.branch ?? null, moving: null, domains: 1, status: "none", last_deployment_at: null, volumes_left_on: [] };
     list.push(created);
-    return HttpResponse.json({ environment: created, secrets_to_provide: body.copy_secrets ? [] : ["DATABASE_URL", "STRIPE_SECRET_KEY"], not_copied_managed: [] }, { status: 201 });
+    // Variables gérées des bases reliées à la source : jamais copiées (D2).
+    const managed = demoDatabases.filter((d) => d.link?.project_id === found.id && d.link.environment === ((body as { copy_from?: string }).copy_from ?? "production")).map((d) => d.link!.variable).sort();
+    return HttpResponse.json({ environment: created, secrets_to_provide: body.copy_secrets ? [] : ["DATABASE_URL", "STRIPE_SECRET_KEY"], not_copied_managed: managed }, { status: 201 });
   }),
   // Réglages, déplacement et suppression d'un environnement (démonstration, sans confirmation réelle).
   http.patch("*/api/projects/:id/environments/:env", async ({ params, request }) => {
@@ -428,6 +438,7 @@ export const handlers: AnyHandler[] = [
     if (!env?.server) return HttpResponse.json({ error: { code: "not_found", message: "Environnement introuvable." } }, { status: 404 });
     const { server_id } = (await request.json()) as { server_id: string };
     if (env.moving) return HttpResponse.json({ error: { code: "move_in_progress", message: "Un déplacement est déjà en cours." } }, { status: 409 });
+    if (demoDatabases.some((d) => !!d.link && d.link.project_id === params.id && d.link.environment === env.name)) return HttpResponse.json({ error: { code: "environment_has_database", message: "Une base est reliée à cet environnement." } }, { status: 409 });
     if (server_id === env.server.id) return HttpResponse.json({ error: { code: "same_server", message: "L'environnement est déjà sur ce serveur." } }, { status: 409 });
     const target = demoServers.find((s) => s.id === server_id);
     if (!target) return HttpResponse.json({ error: { code: "unknown_server", message: "Serveur introuvable." } }, { status: 422 });

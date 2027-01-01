@@ -109,8 +109,10 @@ export type ComposeAnalysis = components["schemas"]["ComposeAnalysis"];
 export type ComposeAction = components["schemas"]["ComposeAction"];
 export type ComposeVariable = components["schemas"]["ComposeVariable"];
 export type ComposeBuildArg = components["schemas"]["ComposeBuildArg"];
+export type EnvAnalysis = components["schemas"]["EnvAnalysis"];
+export type ExpectedDatabase = components["schemas"]["ExpectedDatabaseView"];
 
-type ScanPath = "/api/git/providers/github/branches" | "/api/git/providers/github/compose-files" | "/api/git/providers/github/compose-services" | "/api/git/providers/github/compose-analysis";
+type ScanPath = "/api/git/providers/github/branches" | "/api/git/providers/github/compose-files" | "/api/git/providers/github/compose-services" | "/api/git/providers/github/compose-analysis" | "/api/git/providers/github/env-analysis";
 
 async function scan<T>(path: ScanPath, query: Record<string, string>, fallback: string): Promise<T> {
   let result;
@@ -144,6 +146,17 @@ export const composeAnalysisQueryKey = (repo: string, branch: string, path: stri
 /** GET /api/git/providers/github/compose-analysis : variables, points adaptes et candidats (jamais de valeur). */
 export function fetchComposeAnalysis(repo: string, branch: string, path: string): Promise<ComposeAnalysis> {
   return scan("/api/git/providers/github/compose-analysis", { repo, branch, path }, "Analyse du fichier Compose impossible.");
+}
+
+export const envAnalysisQueryKey = (repo: string, branch: string, path: string) => ["git", "github", "env-analysis", repo, branch, path] as const;
+
+/**
+ * GET /api/git/providers/github/env-analysis : noms lus dans le Dockerfile et les modèles
+ * d'environnement, et bases attendues (projet Dockerfile ou Railpack ; jamais de valeur, jamais
+ * `.env`). Sans `path`, le serveur lit `Dockerfile`.
+ */
+export function fetchEnvAnalysis(repo: string, branch: string, path: string): Promise<EnvAnalysis> {
+  return scan("/api/git/providers/github/env-analysis", path ? { repo, branch, path } : { repo, branch }, "Analyse du dépôt impossible.");
 }
 
 /** GET /api/git/providers/github/compose-services : services du fichier, recommande en tete. */

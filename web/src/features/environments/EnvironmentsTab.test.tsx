@@ -6,7 +6,9 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from "vitest";
 
 import { AppProviders, createAppQueryClient } from "@/app/providers";
 import { createAppRouter } from "@/app/router";
+import type { DatabaseView } from "@/features/databases/api";
 import { setCsrfToken } from "@/lib/api/csrf";
+import { DATABASES, PG_ID } from "@/mocks/fixtures/databases";
 import { WEB_ENVIRONMENTS, webProjectWithEnvironments } from "@/mocks/fixtures/environments";
 import { DEPLOY_HOOKS } from "@/mocks/fixtures/git";
 import { SERVERS } from "@/mocks/fixtures/servers";
@@ -21,6 +23,8 @@ let environments = WEB_ENVIRONMENTS;
 let deletes: { env: string; body: unknown; csrf: string | null }[] = [];
 let patches: { env: string; body: unknown }[] = [];
 let deleteReply: () => Response = () => new HttpResponse(null, { status: 204 });
+let databases: DatabaseView[] = [];
+let databaseGets = 0;
 
 const server = setupServer(
   http.get("*/api/me", () => HttpResponse.json({ id: "u1", name: "Alice Martin", email: "alice@example.com", role, csrf_token: "csrf-1" })),
@@ -29,6 +33,10 @@ const server = setupServer(
   http.get("*/api/projects/:id/environments", () => HttpResponse.json(environments)),
   http.get("*/api/servers", () => HttpResponse.json(SERVERS)),
   http.get("*/api/deployments", () => HttpResponse.json([])),
+  http.get("*/api/databases", () => {
+    databaseGets += 1;
+    return HttpResponse.json(databases);
+  }),
   // Deux hooks visent staging, un la production.
   http.get("*/api/projects/:id/deploy-hooks", () =>
     HttpResponse.json([...DEPLOY_HOOKS, { ...DEPLOY_HOOKS[0]!, id: "00000000-0000-4000-8000-0000000000a8", environment: "staging" }, { ...DEPLOY_HOOKS[0]!, id: "00000000-0000-4000-8000-0000000000a9", environment: "staging" }]),
@@ -54,6 +62,8 @@ beforeEach(() => {
   deletes = [];
   patches = [];
   deleteReply = () => new HttpResponse(null, { status: 204 });
+  databases = [];
+  databaseGets = 0;
   localStorage.clear();
   sessionStorage.clear();
 }, 30_000);
@@ -174,3 +184,23 @@ it("phrase des deploy hooks supprimés : nombre, ou générique si la liste est 
   expect(hooksNotice(1)).toBe(" 1 deploy hook sera supprimé.");
   expect(hooksNotice(3)).toBe(" 3 deploy hooks seront supprimés.");
 });
+
+it("déplacer un environnement lié est expliqué", async () => {
+  // prod-main est reliée à la production de ciphera-web (fixtures des bases) ; staging n'a pas de base.
+  databases = DATABASES.filter((d) => d.id === PG_ID);
+  mount();
+  const production = await row("production");
+  await waitFor(() => expect(within(production).queryByRole("button", { name: "Déplacer production" })).toBeNull());
+  expect(production).toHaveTextContent("Reliée à la base prod-main : une base reste sur son serveur. Déliez-la avant de déplacer cet environnement.");
+  expect(within(production).getByRole("link", { name: "Voir la base" })).toHaveAttribute("href", `/databases?open=${PG_ID}`);
+  const staging = await row("staging");
+  expect(within(staging).getByRole("button", { name: "Déplacer staging" })).toBeInTheDocument();
+}, 30_000);
+
+it("un développeur ne demande pas la liste des bases", async () => {
+  role = "developer";
+  mount();
+  await row("production");
+  await new Promise((r) => setTimeout(r, 200));
+  expect(databaseGets).toBe(0);
+}, 30_000);

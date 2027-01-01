@@ -23,6 +23,8 @@ export const PROJECT_VARIABLES: ProjectVariable[] = [
   { key: "RESEND_API_KEY", value: null, secret: true, inherited: true, pending_apply: false, updated_at: ago(12), updated_by: "Lina Moreau" },
   { key: "SENTRY_DSN", value: "https://8f2c@o4501.ingest.sentry.io/77", secret: false, inherited: true, pending_apply: false, updated_at: ago(3), updated_by: "Alex Martin" },
   { key: "STRIPE_SECRET_KEY", value: null, secret: true, inherited: false, pending_apply: false, updated_at: ago(12), updated_by: "Yanis Benali" },
+  // Fournie par la base « cache » reliée à production (fixtures/databases.ts, REDIS_ID) : ni modifiable, ni supprimable.
+  { key: "REDIS_URL", value: null, secret: true, inherited: false, pending_apply: false, updated_at: ago(2), updated_by: "Alex Martin", managed_by: { database_id: "00000000-0000-4000-8000-00000000d004", database: "cache" } },
 ];
 
 const [WEB, BILLING, , , MARKETING] = PROJECT_SUMMARIES;

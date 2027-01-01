@@ -15,6 +15,7 @@ const WEB = webProjectWithEnvironments();
 let role = "owner";
 let posts: { body: unknown; csrf: string | null }[] = [];
 let reachAsked: string[] = [];
+let notCopiedManaged: string[] = [];
 
 const CREATED = {
   environment: { ...WEB_ENVIRONMENTS[1]!, id: "00000000-0000-4000-8000-0000000000e9", name: "preview", branch: "feature/x", status: "none", domains: 1, last_deployment_at: null },
@@ -38,7 +39,7 @@ const server = setupServer(
   }),
   http.post("*/api/projects/:id/environments", async ({ request }) => {
     posts.push({ body: await request.json(), csrf: request.headers.get("x-csrf-token") });
-    return HttpResponse.json(CREATED, { status: 201 });
+    return HttpResponse.json({ ...CREATED, not_copied_managed: notCopiedManaged }, { status: 201 });
   }),
 );
 
@@ -49,6 +50,7 @@ beforeEach(() => {
   role = "owner";
   posts = [];
   reachAsked = [];
+  notCopiedManaged = [];
 });
 afterEach(() => server.resetHandlers());
 
@@ -153,4 +155,34 @@ it("prévient quand des variables globales ciblent déjà le nom saisi", async (
   fireEvent.change(nameField(dialog), { target: { value: "Pré-prod" } });
   await new Promise((r) => setTimeout(r, 400));
   expect(reachAsked).not.toContain("Pré-prod");
+});
+
+it("le nouvel environnement dit que la variable gérée n'est pas copiée", async () => {
+  notCopiedManaged = ["DATABASE_URL", "REDIS_URL"];
+  const dialog = await openModal();
+  fireEvent.change(nameField(dialog), { target: { value: "preview" } });
+  const branch = await within(dialog).findByRole("combobox", { name: "Branche" });
+  fireEvent.keyDown(branch, { key: "Enter" });
+  fireEvent.click(await screen.findByRole("option", { name: "feature/x" }));
+  const create = within(dialog).getByRole("button", { name: "Créer l'environnement" });
+  await waitFor(() => expect(create).toBeEnabled());
+  fireEvent.click(create);
+  const managed = await screen.findByRole("region", { name: "Variables fournies par une base" });
+  expect(managed).toHaveTextContent("Elles ne sont pas copiées : chaque base ne sert qu'un environnement. Reliez une base à preview pour les obtenir.");
+  expect(within(managed).getByText("DATABASE_URL")).toBeInTheDocument();
+  expect(within(managed).getByText("REDIS_URL")).toBeInTheDocument();
+  expect(within(managed).getByRole("link", { name: /Ouvrir Bases de données/ })).toHaveAttribute("href", "/databases");
+});
+
+it("sans variable gérée, rien n'est annoncé", async () => {
+  const dialog = await openModal();
+  fireEvent.change(nameField(dialog), { target: { value: "preview" } });
+  const branch = await within(dialog).findByRole("combobox", { name: "Branche" });
+  fireEvent.keyDown(branch, { key: "Enter" });
+  fireEvent.click(await screen.findByRole("option", { name: "feature/x" }));
+  const create = within(dialog).getByRole("button", { name: "Créer l'environnement" });
+  await waitFor(() => expect(create).toBeEnabled());
+  fireEvent.click(create);
+  await screen.findByRole("region", { name: "Secrets à fournir" });
+  expect(screen.queryByRole("region", { name: "Variables fournies par une base" })).toBeNull();
 });
