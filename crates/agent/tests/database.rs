@@ -357,12 +357,8 @@ async fn secrets_never_in_env_cmd_or_labels() {
             "secret dans un argv"
         );
         assert!(!leaks(&call.stdin), "secret sur l'entree d'un exec");
-        assert!(
-            !call
-                .argv
-                .iter()
-                .any(|a| a == "sh" || a == "bash" || a == "-c")
-        );
+        // Jamais un shell : argv fixe, sans interpretation.
+        assert!(!["sh", "bash", "dash"].contains(&call.argv[0].as_str()));
     }
     // Les etiquettes de Docker (simule) non plus.
     let labels = b
@@ -590,6 +586,44 @@ async fn concurrent_ensure_creates_once() {
     let calls = b.docker.calls();
     assert_eq!(calls.iter().filter(|c| c.starts_with("create:")).count(), 1);
     assert_eq!(calls.iter().filter(|c| c.starts_with("pull:")).count(), 1);
+}
+
+/// I5 : un second `ensure` identique arrive pendant le tirage du premier ;
+/// il est fusionne (aucun second passage, aucun second rapport).
+#[tokio::test(start_paused = true)]
+async fn identical_ensure_during_a_pull_is_merged() {
+    let b = bench();
+    *b.docker.pull_delay.lock().unwrap() = Duration::from_secs(5);
+    let s = spec(None);
+    let (tx, rx) = mpsc::channel(64);
+    let (d1, s1, t1) = (b.dbs.clone(), s.clone(), tx.clone());
+    let one = tokio::spawn(async move { d1.ensure(s1, &t1).await });
+    // Le premier est dans son tirage.
+    while !b.docker.calls().iter().any(|c| c.starts_with("pull:")) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    b.dbs.ensure(s.clone(), &tx).await;
+    one.await.unwrap();
+    drop(tx);
+    let msgs = drain(rx).await;
+    assert_eq!(
+        states(&msgs),
+        [DatabaseState::Creating, DatabaseState::Running]
+    );
+    let calls = b.docker.calls();
+    assert_eq!(
+        calls.iter().filter(|c| c.starts_with("endpoints:")).count(),
+        1
+    );
+    assert_eq!(calls.iter().filter(|c| c.starts_with("exec:")).count(), 1);
+    // Une spec differente, elle, n'est pas fusionnee.
+    let mut other = s.clone();
+    other.link = Some(proto::DatabaseLink {
+        project_id: ProjectId::new(),
+        environment_id: EnvironmentId::new(),
+    });
+    let msgs = b.ensure(&other).await;
+    assert_eq!(states(&msgs), [DatabaseState::Running]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1021,6 +1055,10 @@ async fn measures_report_connections_and_size() {
     let du = execs.iter().find(|e| e.argv[0] == "du").unwrap();
     assert_eq!(du.argv, ["du", "-sb", "/var/lib/postgresql/data"]);
     assert_eq!(du.user, "postgres");
+    // Requete de mesure dans l'argv (sans secret), jamais sur stdin.
+    let psql = execs.iter().find(|e| e.argv[0] == "psql").unwrap();
+    assert!(psql.stdin.is_empty());
+    assert_eq!(psql.argv[psql.argv.len() - 2], "-c");
     // Sans la taille : elle garde sa derniere valeur.
     let (tx, rx) = mpsc::channel(64);
     b.dbs.measure(false, &tx).await;

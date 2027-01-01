@@ -237,7 +237,8 @@ pub fn ready(engine: Engine) -> Option<ExecPlan> {
 }
 
 /// Connexions actives des clients (celle de la mesure comprise : l'appelant
-/// la retire). Sortie : un entier seul.
+/// la retire). Sortie : un entier seul. Requete fixe, sans secret, passee
+/// par `-c` : la mesure ne depend pas de la fermeture de stdin.
 pub fn connections(engine: Engine) -> Option<ExecPlan> {
     match engine {
         Engine::Postgresql => Some(ExecPlan {
@@ -256,11 +257,10 @@ pub fn connections(engine: Engine) -> Option<ExecPlan> {
                 "ciphera_admin",
                 "-d",
                 "ciphera_admin",
+                "-c",
+                "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend';",
             ],
-            stdin: Zeroizing::new(
-                b"SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend';\n"
-                    .to_vec(),
-            ),
+            stdin: Zeroizing::new(Vec::new()),
         }),
         _ => None,
     }

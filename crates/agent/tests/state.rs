@@ -325,3 +325,52 @@ fn version_6_database_is_migrated() {
         .unwrap();
     assert_eq!(db.compose_updated().unwrap().len(), 1);
 }
+
+/// Base de la version 8 (sans table des bases) : migree en v9 sans perte
+/// des deploiements, table des bases creee et utilisable.
+#[test]
+fn version_8_database_is_migrated() {
+    use ciphera_agent::state::DatabaseRecord;
+    use shared::databases::Engine;
+    use shared::ids::DatabaseId;
+    let path = TempPath::new("ciphera-agent-state-v8");
+    let (project, environment) = (ProjectId::new(), EnvironmentId::new());
+    let web = deployment("ghcr.io/acme/web:1", true);
+    let record = DeploymentRecord {
+        deployment: web.clone(),
+        container: ContainerId("c-web".into()),
+        port: Some(8080),
+        project: Some(project),
+        environment: Some(environment),
+    };
+    {
+        let db = StateDb::open(&path.0).unwrap();
+        db.put_record(&record).unwrap();
+    }
+    {
+        // Retour au schema 8 : sans la table de la version 9.
+        let conn = rusqlite::Connection::open(&path.0).unwrap();
+        conn.execute_batch("DROP TABLE databases; PRAGMA user_version = 8;")
+            .unwrap();
+    }
+    let db = StateDb::open(&path.0).unwrap();
+    let kept = db.deployments().unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].deployment, web);
+    assert_eq!(kept[0].project, Some(project));
+    assert_eq!(kept[0].environment, Some(environment));
+    assert!(db.databases().unwrap().is_empty());
+    let base = DatabaseRecord {
+        database_id: DatabaseId::new(),
+        engine: Engine::Postgresql,
+        image: "docker.io/library/postgres:17".into(),
+        spec_hash: "h".into(),
+    };
+    db.put_database(&base).unwrap();
+    let user_version: i64 = rusqlite::Connection::open(&path.0)
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(user_version, 9);
+    assert_eq!(db.databases().unwrap().len(), 1);
+}

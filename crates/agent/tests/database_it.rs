@@ -5,9 +5,12 @@
 
 use std::process::{Command, Output};
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use ciphera_agent::database::Databases;
-use ciphera_agent::docker::{BollardDocker, database_container, database_network};
+use ciphera_agent::docker::{
+    BollardDocker, ContainerId, DockerOps, database_container, database_network,
+};
 use ciphera_agent::ops::Operations;
 use ciphera_agent::state::StateDb;
 use proto::{AgentToControl, DatabaseSpec, DatabaseState, EnvValue, ImageRef};
@@ -32,6 +35,7 @@ fn docker(args: &[&str]) -> Output {
 
 struct Bench {
     dir: std::path::PathBuf,
+    docker: Arc<BollardDocker>,
     dbs: Arc<Databases<BollardDocker>>,
     spec: DatabaseSpec,
 }
@@ -42,7 +46,7 @@ impl Bench {
         std::fs::create_dir_all(&dir).unwrap();
         let state = StateDb::open(&dir.join("state.db")).unwrap();
         let docker = Arc::new(BollardDocker::connect().unwrap());
-        let dbs = Arc::new(Databases::new(docker, state, Operations::default()));
+        let dbs = Arc::new(Databases::new(docker.clone(), state, Operations::default()));
         let spec = DatabaseSpec {
             database_id: DatabaseId::new(),
             engine: Engine::Postgresql,
@@ -54,7 +58,12 @@ impl Bench {
             admin_password: EnvValue::new(ADMIN.clone()),
             replication_password: Some(EnvValue::new(REPL.clone())),
         };
-        Self { dir, dbs, spec }
+        Self {
+            dir,
+            docker,
+            dbs,
+            spec,
+        }
     }
 
     fn container(&self) -> String {
@@ -73,6 +82,36 @@ impl Bench {
             }
         }
         last.expect("rapport")
+    }
+
+    /// Environnement de PID 1 (le moteur), lu par l'exec bornee de l'agent.
+    async fn pid1_environ(&self) -> Vec<u8> {
+        self.docker
+            .exec_read(
+                &ContainerId(self.container()),
+                "postgres",
+                &["cat", "/proc/1/environ"],
+                &[],
+                Duration::from_secs(30),
+                64 * 1024,
+            )
+            .await
+            .expect("environnement de PID 1 lisible")
+    }
+
+    /// Mesures de l'agent (connexions et taille) : dernier rapport.
+    async fn measure(&self) -> (Option<u32>, Option<u64>) {
+        let (tx, mut rx) = mpsc::channel(16);
+        self.dbs.measure(true, &tx).await;
+        drop(tx);
+        let mut last = None;
+        while let Some(m) = rx.recv().await {
+            assert!(m.validate().is_ok());
+            if let AgentToControl::DatabaseStatus(s) = m {
+                last = Some((s.connections, s.used_bytes));
+            }
+        }
+        last.expect("rapport de mesure")
     }
 
     /// SQL en local dans le conteneur (socket, `trust`) : aucun mot de passe.
@@ -125,9 +164,18 @@ async fn postgres_17_is_ready_keeps_its_data_and_hides_its_secrets() {
     assert!(!leaks(&inspect.stdout), "secret dans docker inspect");
     let procs = docker(&["exec", &b.container(), "cat", "/proc/1/cmdline"]);
     assert!(!leaks(&procs.stdout), "secret dans l'argv");
+    // L'entrypoint retire `POSTGRES_*` avant d'executer le moteur.
+    let environ = b.pid1_environ().await;
+    assert!(!environ.is_empty());
+    assert!(!leaks(&environ), "secret dans l'environnement de PID 1");
+
+    // Mesures reelles : connexions (requete par `-c`) et `du -sb`.
+    let (connections, used) = b.measure().await;
+    assert!(connections.is_some(), "connexions non mesurees");
+    assert!(used.is_some_and(|n| n > 0), "taille non mesuree");
 
     // Comptes crees par le script d'initialisation.
-    let roles = b.psql("SELECT rolname FROM pg_roles WHERE rolname LIKE '%_%' ORDER BY 1;");
+    let roles = b.psql("SELECT rolname FROM pg_roles WHERE rolname IN ('it_main', 'ciphera_replication') ORDER BY 1;");
     assert!(roles.status.success());
     let roles = String::from_utf8_lossy(&roles.stdout);
     assert!(roles.contains("it_main"));
@@ -143,6 +191,7 @@ async fn postgres_17_is_ready_keeps_its_data_and_hides_its_secrets() {
     assert_eq!(b.ensure().await, DatabaseState::Running);
     let kept = b.psql("SELECT x FROM garde;");
     assert_eq!(String::from_utf8_lossy(&kept.stdout).trim(), "7");
+    assert!(!leaks(&b.pid1_environ().await), "secret apres redemarrage");
 
     b.cleanup().await;
     assert!(!docker(&["inspect", &b.container()]).status.success());
@@ -206,5 +255,44 @@ async fn postgres_has_no_egress_and_refuses_the_admin_account_over_tcp() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("password"), "{err}");
 
+    b.cleanup().await;
+}
+
+/// Un exec qui lit stdin jusqu'a sa fin se termine : l'agent ferme bien
+/// l'entree apres l'avoir ecrite (chemin des rotations, tache 7).
+#[tokio::test]
+#[ignore = "vrai Docker : job agent-docker"]
+async fn exec_reading_stdin_terminates_once_stdin_is_written() {
+    let b = Bench::new();
+    assert_eq!(b.ensure().await, DatabaseState::Running);
+    let input = "ligne lue sur stdin\n".repeat(4);
+    let started = std::time::Instant::now();
+    let out = b
+        .docker
+        .exec_read(
+            &ContainerId(b.container()),
+            "postgres",
+            &["cat"],
+            input.as_bytes(),
+            Duration::from_secs(20),
+            1024,
+        )
+        .await
+        .expect("cat se termine");
+    assert!(started.elapsed() < Duration::from_secs(15));
+    assert_eq!(out, input.as_bytes());
+    // Meme chose avec le code de sortie seul (`exec_stdin`).
+    let ran = b
+        .docker
+        .exec_stdin(
+            &ContainerId(b.container()),
+            "postgres",
+            &["cat"],
+            input.as_bytes(),
+            Duration::from_secs(20),
+        )
+        .await
+        .expect("cat se termine");
+    assert_eq!(ran.exit_code, 0);
     b.cleanup().await;
 }
