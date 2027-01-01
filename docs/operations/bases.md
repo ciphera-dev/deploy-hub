@@ -50,7 +50,7 @@ Supprimer un environnement ou un projet délie aussi sa base, sans la supprimer.
 Détail de la base › carte **Connexion** › **Afficher**, puis mot de passe (+ second facteur). API : `POST /api/databases/{id}/credentials { password, code? }`, réponse `Cache-Control: no-store`.
 
 - Seul le compte **application** est révélé (utilisateur, mot de passe, hôte, port, base, URL), avec l'URL de chaque réplica. Les comptes administration et réplication ne le sont jamais.
-- Chaque révélation est auditée (`database.credentials.reveal` : base, moteur, serveur, adresse IP ; jamais la valeur) ; un échec de confirmation aussi (`database.credentials.failure`). <!-- Q18a --> Depuis Q18a, l'audit d'un échec de confirmation nomme aussi la base visée. <!-- /Q18a -->
+- Chaque révélation est auditée (`database.credentials.reveal` : base, moteur, serveur, adresse IP ; jamais la valeur) ; un échec de confirmation aussi (`database.credentials.failure`). L'audit d'un échec de confirmation nomme la base visée.
 - Le panneau garde le mot de passe en mémoire 60 s au plus : il l'efface au repli du détail, quand une opération se met en attente, et après une rotation réussie. « Copier » copie l'URL complète une fois le mot de passe révélé, la forme masquée avant. L'onglet CLI ne contient jamais le mot de passe.
 - Pendant une rotation en attente, « Afficher » est grisé : le mot de passe révélé serait périmé.
 
@@ -66,10 +66,16 @@ Détail › **Régénérer le mot de passe**, confirmation, ou `POST /api/databa
 
 **Pendant l'opération** (rotation ou redémarrage en attente), sont refusés avec `409 op_pending` : mise à jour d'image, relier, délier, réplicas, stockage, nouvelle rotation ou nouveau redémarrage, et suppression de l'environnement relié. La suppression de la base reste possible.
 
-**Si l'agent ne répond pas** (serveur hors ligne, accusé perdu) : l'opération reste en attente et repart à la reconnexion de l'agent, avec le même identifiant ; l'agent la rejoue sans effet de plus.
-<!-- Q18a -->
-Avec Q18a (à venir) : elle est aussi renvoyée seule à délai croissant (1, 2, 5, 10, puis toutes les 30 min). Après 3 min d'attente, **Relancer** (droit d'écriture, `POST /api/databases/{id}/ops/retry`) la renvoie tout de suite (`409 no_pending_op`, `409 agent_offline`, `429 retry_too_soon` moins de 30 s après un envoi). Au bout de **24 h** sans réponse, elle échoue avec « Aucune réponse de l'agent en 24 heures : opération abandonnée. ». Pour une rotation, l'état du mot de passe dans la base est alors **inconnu** : l'agent a pu l'appliquer sans que l'accusé arrive. Relancer une rotation ; si les applications n'arrivent plus à se connecter, c'est la cause probable.
-<!-- /Q18a -->
+**Si l'agent ne répond pas** (serveur hors ligne, accusé perdu) : l'opération reste en attente, avec le même identifiant ; l'agent la rejoue sans effet de plus. Ciphera la renvoie seul, à délai croissant (1, 2, 5, 10, puis toutes les 30 min), et à la reconnexion de l'agent. Trois minutes après la demande, **Relancer** (droit d'écriture, `POST /api/databases/{id}/ops/retry`) la renvoie tout de suite :
+
+- `202` : l'ordre est parti vers l'agent ;
+- `409 no_pending_op` : plus rien n'attend ;
+- `409 agent_offline` : agent hors ligne ou file d'envoi pleine (l'opération repartira seule) ;
+- `409 agent_outdated` : agent en protocole inférieur à 8, à mettre à jour ;
+- `409 op_abandoned` : l'opération ne pouvait pas repartir (ordre hors limites ou mot de passe illisible) ; elle vient d'être close en échec ;
+- `429 retry_too_soon` : moins de 30 s après le dernier envoi.
+
+Seule une relance partie est auditée (`database.op.retry`). Au bout de **24 h** sans réponse, l'opération est close en échec (audit `ok: false`, `reason: "no_ack"`) avec « Aucune réponse de l'agent en 24 heures : opération abandonnée. » pour un redémarrage, et « Aucune réponse de l'agent en 24 heures. L'agent a peut-être appliqué le nouveau mot de passe : lancez une nouvelle rotation. » pour une rotation. L'état du mot de passe dans la base est alors **inconnu** : lancer une nouvelle rotation (permise dès la clôture) ; si les applications n'arrivent plus à se connecter, c'est la cause probable. Un accusé qui arrive après la clôture est ignoré.
 
 ## 5. Réplicas en lecture (PostgreSQL)
 
@@ -95,6 +101,7 @@ Quand une nouvelle version de Ciphera change l'image épinglée d'une version (c
 - Le conteneur est recréé sur le même volume : **redémarrage court**, pendant lequel l'application perd ses connexions. MariaDB démarre avec `MARIADB_AUTO_UPGRADE=1` (mise à niveau des tables système).
 - Pendant la recréation, la base repasse « en création » ; un déploiement de l'environnement relié mis en file à ce moment attend qu'elle soit prête.
 - Pas de changement de version majeure (PostgreSQL 16 → 17) dans cette version.
+- **Opérations anciennes** : au premier balayage après la mise à jour de Ciphera (dans la minute qui suit le démarrage), toute rotation ou tout redémarrage demandé depuis plus de 24 h et jamais accusé est clos en échec (voir § 4). Une opération restée en attente avant la mise à jour peut donc passer en échec d'un coup ; pour une rotation, en lancer une nouvelle.
 
 ## 8. Supprimer une base
 
@@ -128,8 +135,8 @@ Dans l'assistant **Nouveau projet**, Ciphera analyse le dépôt (fichier Compose
 | Base « en échec » : « Réseau de la base indisponible. » ou « Démarrage de la base impossible. » | Erreur Docker sur le serveur. | `journalctl -u ciphera-agent` et `journalctl -u docker` sur le serveur ; Redémarrer la base. |
 | Un déploiement reste « en file » | Sa base reliée est « en création » (création, mise à jour d'image, recréation) : le déploiement l'attend, 10 min au plus, puis échoue avec « La base <nom> n'est pas prête après 10 minutes. » ou « La base <nom> n'a pas démarré : <raison> ». Une base en échec **après** avoir tourné ne bloque pas les déploiements. | Attendre ; sinon voir l'état de la base (lignes ci-dessus) et redéployer une fois la base prête. |
 | Déploiement en échec : agent trop ancien pour les bases | L'environnement est relié à une base et l'agent de son serveur est sous le protocole 8 (`409 agent_outdated` pour un déploiement manuel). | Mettre l'agent à jour. |
-| `409 op_pending` sur un geste | Une rotation ou un redémarrage attend l'accusé de l'agent (§ 4). | Attendre la fin de l'opération (bannière du détail). <!-- Q18a --> Avec Q18a : **Relancer** après 3 min ; échec automatique après 24 h. <!-- /Q18a --> |
-| L'application n'arrive plus à se connecter après une rotation | Le redéploiement automatique n'a pas encore fini, ou a échoué : l'application a l'ancien mot de passe. <!-- Q18a --> Ou rotation close après 24 h sans accusé (état du mot de passe inconnu). <!-- /Q18a --> | Voir le déploiement de l'environnement ; redéployer. Sinon, lancer une nouvelle rotation. |
+| `409 op_pending` sur un geste | Une rotation ou un redémarrage attend l'accusé de l'agent (§ 4). | Attendre la fin de l'opération (bannière du détail). **Relancer** trois minutes après la demande (sauf `429 retry_too_soon`) ; échec automatique après 24 h (§ 4). |
+| L'application n'arrive plus à se connecter après une rotation | Le redéploiement automatique n'a pas encore fini, ou a échoué : l'application a l'ancien mot de passe. Ou rotation close après 24 h sans accusé : l'agent a peut-être appliqué le nouveau mot de passe, que Ciphera n'a pas adopté. | Voir le déploiement de l'environnement ; redéployer. Sinon, lancer une nouvelle rotation. |
 | Serveur hors ligne | L'agent n'est pas connecté : rien ne part. Création, opérations et retraits restent en attente et repartent à la reconnexion. Les identifiants restent révélables (ils sont lus sur le plan de contrôle). | Voir [serveurs.md](serveurs.md) (« jamais en ligne ») ; l'état se rattrape seul au retour. |
 | `409 database_other_server` en reliant | L'environnement est placé sur un autre serveur que la base. | Relier un environnement du même serveur. Une base ne change pas de serveur dans cette version. |
 | `409 environment_has_database` en déplaçant un environnement | Une base reliée reste sur son serveur. | Délier la base (l'application perd l'accès), ou garder l'environnement sur ce serveur. |

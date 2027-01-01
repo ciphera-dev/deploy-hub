@@ -143,7 +143,7 @@ const MESSAGES: Record<string, string> = {
   storage_shrink: "Le stockage ne peut qu'augmenter.",
   retry_too_soon: "L'opération vient d'être renvoyée : attendez 30 secondes avant de relancer.",
   agent_offline: "L'agent de ce serveur est hors ligne : l'opération repartira à sa reconnexion.",
-  op_abandoned: "L'opération ne pouvait pas être renvoyée : elle est close en échec. Relancez-la.",
+  op_abandoned: "L'opération ne pouvait pas être renvoyée et elle est close en échec : lancez une nouvelle rotation ou un nouveau redémarrage.",
   no_pending_op: "Aucune opération n'attend plus l'agent sur cette base.",
 };
 

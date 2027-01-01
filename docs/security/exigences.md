@@ -113,7 +113,7 @@ Revue de sécurité de la tranche (P13c, 2026-12-11) ; décision : `docs/adr/000
 
 ### Bases managées (v0.2, tranche 3)
 
-Décision : `docs/adr/0006-bases-de-donnees-managees.md` ; modèle de menaces : `docs/security/threat-model.md` § 3.8 ; exploitation : `docs/operations/bases.md` ; constats : `docs/security/revue-v0.2-tranche-3.md` (revue de sécurité de la tranche à faire après le durcissement Q18a : les cases cochées ci-dessous le sont d'après le code et les tests des tâches Q01 à Q17).
+Décision : `docs/adr/0006-bases-de-donnees-managees.md` ; modèle de menaces : `docs/security/threat-model.md` § 3.8 ; exploitation : `docs/operations/bases.md` ; constats : `docs/security/revue-v0.2-tranche-3.md` (revue de sécurité de la tranche à faire : les cases cochées ci-dessous le sont d'après le code et les tests des tâches Q01 à Q18a).
 
 - [x] **Identifiants après re-auth** (anti-objectif de la spec) : `POST /api/databases/{id}/credentials`, `Databases:Write` + step-up (mot de passe + second facteur), refus de fond sans consommer d'essai, compte application seul, descellement avant l'audit et le commit, réponse `no-store` ; audit `database.credentials.reveal` / `.failure` sans valeur (ASVS V2.8, V4.3.1, V8.3.1 ; CWE-306, CWE-525).
 - [x] **Aucun mot de passe dans un journal** : ni `tracing` (plan de contrôle et agent, tests par capture au niveau `trace`), ni audit, ni `ApiError`, ni `Debug`, ni message d'état (liste fixe de l'agent), ni argv, environnement ou étiquette de conteneur ou d'exec ; journaux d'un projet masqués (URL gérée et mot de passe seul) (ASVS V7.1.1, V8.3.4 ; CWE-532, CWE-214).
@@ -128,10 +128,9 @@ Décision : `docs/adr/0006-bases-de-donnees-managees.md` ; modèle de menaces : 
 - [x] **Rotation en deux temps** (D7) : mot de passe scellé sur l'opération, adopté à l'accusé `ok: true` seulement, `ok: false` = certainement pas appliqué, issue inconnue rejouée avec le même `op_id`, spec gelée pendant l'opération (D15) ; audit `database.rotate` et `.result` (ASVS V2.10.4 ; CWE-324).
 - [x] **Droits** (D1) : ressource `Databases`, suppression `Admin` + step-up + nom exact, lien `Databases:Write` + `Variables:Write`, création à la détection avec les deux droits ; chaque route dans `MATRIX`, tests 403 nommés et test croisé par rôle (ASVS V4.1.3, V4.2.1 ; CWE-862, CWE-863).
 - [x] **Cycle de vie** (D10) : supprimer un environnement ou un projet délie sans effacer ; déplacement d'un environnement lié et révocation d'un serveur porteur refusés ; serveur en drainage refusé ; suppression de la base annoncée sans sauvegarde (CWE-404).
-<!-- Q18a -->
-- [ ] **Borne des opérations sans accusé** (suivi Q07, à venir avec Q18a) : renvoi à délai croissant, clôture en échec après 24 h, « Relancer » limité (30 s) ; messages de l'agent repris seulement s'ils sont dans la liste fixe partagée (CWE-400, CWE-117).
-- [ ] **Digests rafraîchis avant la release** (suivi Q01 M1, Q18a).
-<!-- /Q18a -->
+- [x] **Borne des opérations sans accusé** (suivi Q07, Q18a) : renvoi à délai croissant sous le verrou de la ligne de l'opération, clôture en échec après 24 h (`reason: "no_ack"`), « Relancer » borné à une relance par 30 s de façon atomique et audité seulement s'il part ; messages de l'agent repris seulement s'ils sont dans la liste fixe partagée, sinon « Cause inconnue. » (CWE-400, CWE-117).
+- [x] **Digests rafraîchis avant la release** (suivi Q01 M1, Q18a).
+- [x] **Audits d'échec du step-up nommant la base** (suivi Q11 M2, Q18a) (ASVS V7.1.3).
 - [ ] **Périmètre par projet** : **écart jusqu'à la tranche 6** : un développeur ou un ops (`Databases:Write`) peut révéler les identifiants de **toutes** les bases de l'instance, y compris celles des projets où il n'intervient pas, et relier une base libre à son environnement pour en obtenir l'URL sans step-up (R62, R63). Accroche : `databases::store::project_of` (ASVS V4.2.1 ; CWE-639).
 - [ ] **Quota dur du stockage** : non fait, taille indicative seulement (R69).
 - [ ] **Compte administration de Redis fermé au réseau** : impossible avec Redis (pas de filtre par adresse) ; borné par D9 (R65).

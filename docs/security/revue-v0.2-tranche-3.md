@@ -1,8 +1,8 @@
 # Revue de sécurité — v0.2, tranche 3 (bases de données managées)
 
-- **Statut : squelette.** Ce document reprend les constats des revues par tâche (Q01 à Q17) et leur état. La revue de la tranche avec les skills du kit se fera après le durcissement Q18a ; ses constats seront ajoutés ici.
+- **Statut : squelette.** Ce document reprend les constats des revues par tâche (Q01 à Q17) et leur état. Les suivis traités par le durcissement Q18a sont indiqués. La revue de la tranche avec les skills du kit reste à faire ; ses constats seront ajoutés ici.
 - Date : 2027-01-01 (tâche Q18b)
-- Périmètre : `d1f5b29..f32c5ee` sur `main` (tâches Q01 à Q17, 56 commits, 157 fichiers). Q18a (durcissement du code) est en cours et n'est pas couverte ; les passages qui en dépendent sont marqués.
+- Périmètre : `d1f5b29..f32c5ee` sur `main` (tâches Q01 à Q17, 56 commits, 157 fichiers), puis `f32c5ee..1e68833` (durcissement Q18a, 8 commits, 40 fichiers).
 - Décision : `docs/adr/0006-bases-de-donnees-managees.md` ; modèle de menaces : `docs/security/threat-model.md` § 3.8 et R62 à R73 ; exploitation : `docs/operations/bases.md`.
 - Base : chaque tâche a été relue par un relecteur indépendant, en 1 à 3 tours (mutations comprises pour plusieurs tâches), puis passée en CI (dont `agent-docker` pour `database_it.rs` et `deploy_it.rs` sur vrai Docker). Rapports et revues : `.superpowers/sdd/v0.2-t3/` (non versionné). Suivis ouverts : `.agents/memory/problemes.md`, sections « Suivis de v0.2 T3 … ».
 
@@ -39,7 +39,7 @@ Gravités des revues : **I** important, **M** mineur, **N** note. « Corrigé »
 | Tâche | Constat | État |
 |---|---|---|
 | Q01 | I1 : noms de rôle `public` et `none` acceptés (PostgreSQL les refuse) | Corrigé (b472991, D17 complété) |
-| Q01 | M1 : tags exacts reconstruits par Docker Hub depuis l'épinglage | <!-- Q18a --> Q18a (digests rafraîchis avant la release) <!-- /Q18a --> |
+| Q01 | M1 : tags exacts reconstruits par Docker Hub depuis l'épinglage | Corrigé (Q18a, digests rafraîchis, mêmes tags) |
 | Q01 | M2 : test `url_encodes_user_and_password` ne vérifie que le mot de passe | Suivi ouvert (`problemes.md`, Q01) |
 | Q02 | M1, M2 : contrainte visée par un test de 0054 ; cas de `unique_name` non testés | Suivis ouverts (`problemes.md`, Q02) |
 | Q02 | M4 : `MIN_AGENT_PROTO` non relié à `proto` | Corrigé (Q09, test d'égalité) |
@@ -65,8 +65,8 @@ Gravités des revues : **I** important, **M** mineur, **N** note. « Corrigé »
 | Q06 | Note : détachement de `reenforce` asynchrone ; câblage de `main.rs` sans test | Suivis ouverts (`problemes.md`, Q06) |
 | Q07 | I1 : `ok: false` possible après une tentative d'issue inconnue | Corrigé (tentative persistée avant l'instruction) |
 | Q07 | I2 : redépôt du fichier ACL de Redis jamais rattrapé | Corrigé (marque `secrets_stale`) |
-| Q07 | I3 : aucune borne côté plan de contrôle pour une opération sans accusé | <!-- Q18a --> Q18a (renvoi à délai croissant, 24 h, « Relancer ») <!-- /Q18a --> |
-| Q07 | N1 : lecture en échec de `database_op_done` traitée comme jamais tentée | <!-- Q18a --> Q18a <!-- /Q18a --> |
+| Q07 | I3 : aucune borne côté plan de contrôle pour une opération sans accusé | Corrigé (Q18a : renvoi à délai croissant, clôture à 24 h, « Relancer » ; envois sous verrou de l'opération) |
+| Q07 | N1 : lecture en échec de `database_op_done` traitée comme jamais tentée | Corrigé (Q18a : issue inconnue, rien n'est rejoué) |
 | Q07 | M1, M6 : fenêtre Redis avant `ACL LOAD` ; journal du moteur non relu après une rotation en échec | Suivis ouverts (`problemes.md`, Q07) |
 | Q08 | I1 : slot de réplication orphelin ou perdu | Corrigé (entretien idempotent, invariant slot ↔ conteneur) |
 | Q08 | I2 : attente des réplicas sous le verrou avant le rapport du primaire | Corrigé |
@@ -80,15 +80,15 @@ Gravités des revues : **I** important, **M** mineur, **N** note. « Corrigé »
 | Q10 | I1 : audits de `restart` et `update_image` écrits après la transaction | Corrigé (Q11) |
 | Q10 | M1, M3, M4 : 500 après commit, code non documenté, tests de champ inconnu | Corrigés (Q11) |
 | Q11 | M1 : audit « révélé » commité avant le descellement | Corrigé (Q12) |
-| Q11 | M2 : audit d'échec du step-up sans la base visée | <!-- Q18a --> Q18a <!-- /Q18a --> |
+| Q11 | M2 : audit d'échec du step-up sans la base visée | Corrigé (Q18a) |
 | Q11 | M3 : révélation de l'ancien mot de passe pendant une rotation | Corrigé (Q16, « Afficher » grisé) |
-| Q11 | M4, M5 : opération `INVALID_OP` sans audit de résultat ; bornes absentes d'OpenAPI | <!-- Q18a --> Q18a <!-- /Q18a --> |
+| Q11 | M4, M5 : opération `INVALID_OP` sans audit de résultat ; bornes absentes d'OpenAPI | Corrigé (Q18a : `close_failed` avec `reason`, bornes OpenAPI) |
 | Q11 | Note : corps JSON de la réponse des identifiants non effacé | Risque résiduel R73 |
 | Q12 | M1 : suppression de projet concurrente d'un lien | Corrigé (Q13, verrou des environnements) |
 | Q12 | M2 : mot de passe application seul non masqué dans les journaux | Corrigé (Q13) |
 | Q12 | M3 : réécriture de variable sans effet non signalée | Corrigé (Q13, sans test de journal) |
 | Q12 | Observation : lier une base libre donne l'URL sans step-up | Risque résiduel R63 |
-| Q13 | M1, M2, M4, M5 : échéance depuis la création, dépassement de 30 s, message libre de l'agent, agent trop ancien non signalé aux déploiements en attente | <!-- Q18a --> Q18a <!-- /Q18a --> |
+| Q13 | M1, M2, M4, M5 : échéance depuis la création, dépassement de 30 s, message libre de l'agent, agent trop ancien non signalé aux déploiements en attente | Corrigé (Q18a : `creating_since`, reprise à `min(now + 30 s, échéance)`, liste fixe, `fail_outdated` règle l'attente) |
 | Q13 | M3 : horloges différentes (`now()` PostgreSQL et horloge de l'application) | Suivi ouvert, effet en test seulement |
 | Q14 | I1, I2, M1 à M5, M7 : service de base au moteur inconnu, variable en double, schémas, chemins | Corrigés |
 | Q14 | Notes : `mariadb://` dans un groupe `MYSQL_*`, image d'outil classée base, tests en parallèle | Suivis ouverts (`problemes.md`, Q14) |
@@ -117,7 +117,6 @@ Gravités des revues : **I** important, **M** mineur, **N** note. « Corrigé »
 
 ## À faire à la revue finale
 
-- Vérifier le code de Q18a contre les passages marqués `<!-- Q18a -->` (ADR 0006, `bases.md`, `threat-model.md`, `exigences.md`, `screens.md`, ce document) et retirer les marques.
 - Passer les skills du kit (méthode ci-dessus) sur le diff complet de la tranche, Q18a comprise ; corriger chaque constat confirmé ou le noter dans `problemes.md` et ici.
 - Confirmer en CI Linux : `database_it.rs` (cinq moteurs, rotations, réplicas) et `deploy_it.rs` (réseaux des bases) verts sur le dernier commit.
 - Décider des suites de R66 (réplication limitée aux réplicas), R67 (test des droits du compte application) et R68 (écriture atomique de `pg_hba.conf`).

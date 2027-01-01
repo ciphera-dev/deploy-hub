@@ -1,6 +1,6 @@
 # ADR 0006 — Bases de données managées
 
-- Statut : accepté (2026-12-15) ; implémenté (plan v0.2, tranche 3, tâches Q01 à Q17 ; durcissement Q18a et revue de sécurité de la tranche à suivre)
+- Statut : accepté (2026-12-15) ; implémenté (plan v0.2, tranche 3, tâches Q01 à Q18a ; revue de sécurité de la tranche à suivre)
 - Date : 2027-01-01
 - Plan : `docs/superpowers/plans/2026-12-15-ciphera-v0.2-tranche-3-bases.md`
 - Exploitation : `docs/operations/bases.md` ; modèle de menaces : `docs/security/threat-model.md` § 3.8 ; revue : `docs/security/revue-v0.2-tranche-3.md`
@@ -51,9 +51,7 @@ Migration additive **0054** (`0054_databases.sql`, Q02) :
 - `database_removals` : bases supprimées à retirer de leur serveur, jusqu'à l'accusé ;
 - `project_variables.database_id` : variable gérée par une base, forcément secrète (`project_variables_managed_secret`), supprimée avec sa base.
 
-<!-- Q18a -->
-Migration additive **0055** (`0055_database_ops_retry.sql`, durcissement Q18a, à venir) : `database_ops.attempts`, `last_sent_at`, `next_attempt_at` (renvoi à délai croissant) et `databases.creating_since` (échéance de l'attente d'un déploiement comptée depuis le dernier passage en `creating`).
-<!-- /Q18a -->
+Migration additive **0055** (`0055_database_ops_retry.sql`, durcissement Q18a) : `database_ops.attempts`, `last_sent_at`, `next_attempt_at` (renvoi à délai croissant) et `databases.creating_since` (échéance de l'attente d'un déploiement comptée depuis le dernier passage en `creating`, reprise avec l'horloge de l'application ; les bases existantes reçoivent `created_at`).
 
 Plafonds : 8 bases au plus reliées à un même environnement (`409 too_many_databases`, `proto::MAX_DATABASE_NETWORKS`) ; 5 bases au plus par création de projet ; 3 réplicas par base.
 
@@ -73,7 +71,7 @@ Chaque image contient aussi les paquets de sa distribution, chacun sous sa licen
 
 **Licences non OSI.** Ciphera n'embarque ni ne redistribue ces moteurs : l'agent tire l'image officielle chez l'opérateur, pour son usage. Les obligations de la SSPL (MongoDB, Redis sous SSPL) visent qui offre le moteur **comme service à des tiers** ; l'AGPLv3 (Redis) demande de fournir les sources d'un Redis **modifié** offert par le réseau. Un outil auto-hébergé qui fait tourner l'image inchangée pour ses propres applications n'est pas bloqué, mais l'opérateur qui revend l'accès à ces bases doit vérifier sa situation. Voir `threat-model.md` R70.
 
-**Digests.** Un changement de digest dans un fichier `.digest` pour une même branche fait afficher « Mise à jour disponible » aux bases existantes (D4). Le test `every_version_is_pinned_by_digest` vérifie que le tag suit la branche. <!-- Q18a --> Les digests des huit images sont rafraîchis par Q18a juste avant la release (mêmes tags, index republiés par Docker Hub), ce qui fera afficher « Mise à jour disponible » aux bases déjà créées. <!-- /Q18a -->
+**Digests.** Un changement de digest dans un fichier `.digest` pour une même branche fait afficher « Mise à jour disponible » aux bases existantes (D4). Le test `every_version_is_pinned_by_digest` vérifie que le tag suit la branche. Les digests des huit images ont été rafraîchis par Q18a (mêmes tags, index multi-architecture republiés par Docker Hub ; aucun correctif plus récent au 2027-01-01) : les bases créées avant affichent « Mise à jour disponible ».
 
 ## Protocole v8
 
@@ -133,9 +131,7 @@ Garde « prête » : une connexion authentifiée qui écarte le serveur temporai
 
 Réplicas : le mot de passe de l'application suit par la réplication ; celui du compte de réplication ne tourne pas. La rotation du compte administration est hors tranche.
 
-<!-- Q18a -->
-**Borne (Q18a, à venir).** Une opération sans accusé est renvoyée par le plan de contrôle à délai croissant (1, 2, 5, 10 puis 30 min), et close en échec au bout de 24 h (« Aucune réponse de l'agent en 24 heures : opération abandonnée. », audit `reason: "no_ack"`). Le bouton « Relancer » (`POST /api/databases/{id}/ops/retry`, droit `Write`) la renvoie tout de suite, avec le même `op_id` et le même mot de passe scellé. **Écart assumé à D7** (« jamais figée en échec ») : une rotation appliquée mais jamais accusée, puis close à 24 h, laisse la base avec le nouveau mot de passe alors que le plan de contrôle garde l'ancien ; le remède est une nouvelle rotation, permise dès la clôture. Sans cette borne, une opération sans fin bloquait tout changement de spec (D15).
-<!-- /Q18a -->
+**Borne (Q18a).** Une opération sans accusé est renvoyée par le balayage de 60 s du plan de contrôle (chien de garde des déploiements), à délai croissant compté par envoi réellement parti (1, 2, 5, 10 puis 30 min), avec le même `op_id` et le même mot de passe scellé, si l'agent est connecté en protocole 8 ou plus. Chaque envoi se fait sous le verrou de la ligne de l'opération (`FOR UPDATE … finished_at IS NULL`) : une opération close n'est jamais renvoyée, et un accusé attend la fin de l'envoi. Au bout de 24 h depuis sa demande, elle est close en échec avec l'audit `database.{rotate,restart}.result` (`ok: false`, `reason: "no_ack"`) et le message fixe `OP_EXPIRED` (« Aucune réponse de l'agent en 24 heures : opération abandonnée. ») pour un redémarrage, `OP_EXPIRED_ROTATION` (« … L'agent a peut-être appliqué le nouveau mot de passe : lancez une nouvelle rotation. ») pour une rotation ; un accusé tardif est ignoré. « Relancer » (`POST /api/databases/{id}/ops/retry`, droit `Write`, visible 3 min après la demande) la renvoie tout de suite : `202` si l'ordre est parti, `409 no_pending_op`, `409 agent_offline` (hors ligne ou file pleine, rien d'audité), `409 agent_outdated` (protocole < 8), `409 op_abandoned` (ordre hors limites ou mot de passe illisible : l'opération est close en échec et son résultat audité), `429 retry_too_soon` moins de 30 s après un envoi (borne atomique par `UPDATE` conditionnel) ; seule une relance partie écrit l'audit `database.op.retry`. **Écart assumé à D7** (« jamais figée en échec ») : une rotation appliquée mais jamais accusée, puis close à 24 h, laisse la base avec le nouveau mot de passe alors que le plan de contrôle garde l'ancien ; le remède est une nouvelle rotation, permise dès la clôture. Sans cette borne, une opération sans fin bloquait tout changement de spec (D15).
 
 ## Réplicas PostgreSQL (D8)
 
@@ -158,9 +154,7 @@ Réplicas : le mot de passe de l'application suit par la réplication ; celui du
 - **Détection (Q14)** : familles de variables par préfixe (`POSTGRES_*`, `MYSQL_*`, `MARIADB_*`, `MONGO_*`, `REDIS_*`, générique `DATABASE_*`), moteur d'après le schéma lu (jamais la valeur), une base au plus par moteur, aucune base pour un moteur déjà servi par un service Compose ; `env-analysis` lit le Dockerfile et les modèles `.env.example` (6 fichiers au plus, jamais `.env`).
 - **Création automatique (Q15)** : `POST /api/projects` accepte `databases[]` (5 au plus) et rend `201 ProjectCreated` ; tout se fait dans la transaction du projet ; « J'utilise ma propre base » met la variable dans `variables[]`, jamais dans les deux listes (`422 database_variable_conflict`).
 - **Panneau (Q16, Q17)** : la révélation et la suppression passent par un appel direct, pas par `useMutation` (qui garderait le mot de passe du compte et celui de la base dans son cache) ; le mot de passe révélé vit 60 s au plus dans l'état d'un composant. Dans l'assistant, la variable de la base et ses variables liées sont retirées des variables envoyées.
-<!-- Q18a -->
-- **Messages de l'agent (Q18a, à venir)** : liste fixe partagée (`proto::database_messages`) ; un texte hors liste n'est jamais repris tel quel dans l'interface ni dans un message de déploiement (« cause inconnue »).
-<!-- /Q18a -->
+- **Messages de l'agent (Q18a)** : liste fixe de 16 textes partagée par l'agent et le plan de contrôle (`proto::database_messages`, `known()`) ; un texte hors liste n'est jamais repris tel quel : « Cause inconnue. » pour l'état d'une base ou d'un réplica, « cause inconnue » dans un message de déploiement, `OP_FAILED` pour le résultat d'une opération.
 
 ## Conséquences
 
