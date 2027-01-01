@@ -501,3 +501,9 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - `DATABASE_URL=mariadb://…` qui rejoint un groupe `MYSQL_*` reste MySQL (`database_detect.rs`) ; le schéma certain devrait le faire passer à MariaDB.
 - Une image d'outil classée Database (`mongo-express`, `postgres-exporter`) supprime la base attendue (comme sur main).
 - Tests de base en parallèle complet sur le PostgreSQL local : échecs de connexion au pool ou d'INSERT quand `max_connections` (100) sature, surtout si plusieurs agents testent en même temps ; lancer avec `--test-threads=4` (ou 2). Pas d'effet en CI.
+
+## 2027-01-01 — Suivis de v0.2 T3 Q12
+- M1 (à corriger en Q13) : `delete_project` (`http/projects.rs`) ne verrouille que le projet ; un lien concurrent peut être effacé par la cascade sans `push_unlinked`. Verrouiller `environments … FOR UPDATE` avant `linked_to`.
+- M2 (à corriger en Q13) : le masquage des journaux ne couvre que l'URL entière (`variables.rs` `project_secret_values`) ; ajouter le mot de passe application seul de chaque base liée.
+- M3 (à corriger en Q13) : `rewrite_variable` (`link.rs`) ne signale pas un upsert sans effet ; vérifier `rows_affected() == 1`, sinon `tracing::error!` sans valeur.
+- Observation (T18) : un développeur peut lier une base non liée à son environnement et obtenir l'URL sans step-up (contournement de D13, cohérent avec les rôles globaux) ; à documenter.
