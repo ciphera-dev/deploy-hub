@@ -1703,3 +1703,8 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 - Interface : `engines::rotate(spec, password) -> Option<ExecPlan>`, nouveau mot de passe sur stdin et instruction fixe en argv (écart au plan).
 - Redis : `redis-cli --pipe` (`AUTH`, puis `ACL SETUSER … resetpass #sha256`) ; jamais de mot de passe en argv ni via `-a`.
 - MariaDB : rotation par empreinte (`IDENTIFIED BY PASSWORD '*hash'`), l'instruction ne contient pas le clair.
+
+## 2027-01-01 — Détection des bases attendues (Q14)
+- Un service Redis (ou Valkey, KeyDB, Dragonfly) ne supprime pas la base générique `DATABASE_URL` ; seul un service de rôle base la supprime (un moteur inconnu retire toutes les familles sauf Redis).
+- `env-analysis` lit les modèles d'environnement à côté du Dockerfile et à la racine (6 fichiers au plus, jamais `.env`) ; un `path` donné mais absent d'un arbre complet → 404 `file_not_found`.
+- Variables uniques par base : celle que la base lit, puis `DATABASE_URL` pour le premier groupe, puis un nom par moteur (`POSTGRES_URL`, `MYSQL_URL`, `MARIADB_URL`, `MONGODB_URL`), puis `_N`. MySQL et MariaDB ne donnent qu'une base.

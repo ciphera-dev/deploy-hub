@@ -496,3 +496,8 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - N2 + M1 (Redis) : courte fenêtre avant `ACL LOAD` ; un `EnsureDatabase` portant encore l'ancien mot de passe redépose l'ancien fichier et lève `secrets_stale`.
 - M6 : pas de test que le journal du moteur ne contient pas le mot de passe après une rotation en échec (protection `log_min_error_statement` en place).
 - N3 : un état local v10 issu du premier tour de la branche ne serait pas réparé (jamais publié).
+
+## 2027-01-01 — Suivis de v0.2 T3 Q14, et tests en parallèle
+- `DATABASE_URL=mariadb://…` qui rejoint un groupe `MYSQL_*` reste MySQL (`database_detect.rs`) ; le schéma certain devrait le faire passer à MariaDB.
+- Une image d'outil classée Database (`mongo-express`, `postgres-exporter`) supprime la base attendue (comme sur main).
+- Tests de base en parallèle complet sur le PostgreSQL local : échecs de connexion au pool ou d'INSERT quand `max_connections` (100) sature, surtout si plusieurs agents testent en même temps ; lancer avec `--test-threads=4` (ou 2). Pas d'effet en CI.
