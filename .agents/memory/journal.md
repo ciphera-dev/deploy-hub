@@ -853,3 +853,5 @@ Chaque entrée indique l'agent qui l'a écrite.
 - 2027-01-01 (claude) — Q04 intégrée (PR #42) : socle des bases côté agent (réseau interne `cphd*`, secrets déposés en tar 0400, vérificateur SCRAM, état local v9, pare-feu) et moteur PostgreSQL ; I2 et I4 de la revue Q03 corrigés. Revue : 2 tours, APPROUVÉ. Tests Docker réels (`database_it`) verts en CI au premier passage.
 
 - 2027-01-01 (claude) — PR #44 intégrée : e2e-golden-path ne dépend plus de 127.0.0.2:443 libre (échec intermittent 3 fois sur ~15). Vu aussi une panne passagère de Docker Hub (502 sur auth.docker.io) dans `agent-docker`, réglée par une relance.
+
+- 2027-01-01 (claude) — Q09 intégrée (PR #43) : envoi des ordres des bases (`ops.rs`, `push_locked` en `FOR SHARE`), rotation adoptée à l'accusé avec réécriture et redéploiement, cycle de vie (409 au déplacement et à la révocation, D10, suppression de l'organisation), marque « retirée » côté agent contre un `ensure` tardif. Revue : 2 tours (I1 base recréée après suppression, I2 ancien mot de passe rétabli pendant une rotation), APPROUVÉ. Plan, tâche 7 : le rejeu d'un `op_id` déjà `ok` réapplique l'instruction.

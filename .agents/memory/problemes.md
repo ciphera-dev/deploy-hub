@@ -461,3 +461,9 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - M4 (T5) : commentaire trompeur sur `copy_uidgid` (le propriétaire vient des en-têtes du tar).
 - M5 (T7) : un exec dont le délai expire continue de tourner dans le conteneur.
 - M6 : le faux Docker n'imite pas le refus de supprimer un réseau encore utilisé. M7 : bruit dans les journaux PostgreSQL à chaque sonde de disponibilité.
+
+## 2027-01-01 — Suivis de v0.2 T3 Q09
+- N1 : la vérification de la marque « retirée » faite après l'attente du verrou (`agent/src/database/runner.rs`) n'est pas prouvée par un test (il faudrait un `ensure` réellement bloqué sur le verrou).
+- N2 (T7) : un `DatabaseOp` rejoué doit passer par le même verrou par base que `ensure`, dans l'ordre d'arrivée.
+- Ordre des verrous à garder (T12, T13) : base d'abord, puis environnement.
+- Supprimer l'organisation supprime aussi les bases d'un projet resté faute d'agent joignable ; une réécriture de variable en erreur permanente ferait boucler la rotation.
