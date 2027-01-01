@@ -103,6 +103,32 @@ pub struct NewProject {
     /// drainage) ; defaut : le serveur local.
     #[serde(default)]
     pub server_id: Option<String>,
+    /// Bases a creer et relier a la production avec le projet (D11), d'apres
+    /// l'analyse du depot (`expected_databases`) : 5 au plus, variables
+    /// distinctes et absentes de `variables`. Demande aussi les droits
+    /// d'ecriture des bases et des variables (`403 databases_forbidden`,
+    /// rien n'est cree). Vide : aucune base (« J'utilise ma propre base »
+    /// envoie la variable dans `variables`).
+    #[serde(default)]
+    pub databases: Vec<NewProjectDatabase>,
+}
+
+/// Base creee automatiquement avec le projet : sur le serveur de la
+/// production, 10 Go, nom derive du projet (`<projet>-db`, suffixe
+/// d'unicite), reliee a `production` sous `variable`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewProjectDatabase {
+    /// `postgresql`, `mysql`, `mariadb`, `mongodb` ou `redis`
+    /// (`expected_databases[].engine`).
+    pub engine: String,
+    /// Une des versions de `GET /api/databases/engines` pour ce moteur ;
+    /// defaut : la plus recente.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Variable geree de `production` qui recoit l'URL de connexion
+    /// (`^[A-Z_][A-Z0-9_]{0,127}$`).
+    pub variable: String,
 }
 
 /// Couple (argument de build, variable secrete source) confirme a la
@@ -284,6 +310,15 @@ pub struct Project {
     pub updated_at: String,
 }
 
+/// Reponse de `POST /api/projects` : le projet, et les bases creees avec lui
+/// (`databases` de la demande, dans le meme ordre ; vide sinon).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ProjectCreated {
+    #[serde(flatten)]
+    pub project: Project,
+    pub databases: Vec<crate::databases::DatabaseView>,
+}
+
 /// Projets de l'instance (lecture : viewer et plus).
 #[utoipa::path(
     get,
@@ -306,10 +341,10 @@ pub fn list_projects() {}
     request_body = NewProject,
     params(("X-CSRF-Token" = Option<String>, Header, description = "Jeton CSRF de la session (obligatoire)")),
     responses(
-        (status = 201, description = "Projet cree", body = Project),
-        (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
-        (status = 409, description = "`name_taken` : nom deja utilise ; `server_draining`, `server_revoked` : serveur choisi refuse"),
-        (status = 422, description = "Nom, depot, branche, chemin ou image invalide ; `unknown_server`"),
+        (status = 201, description = "Projet cree, avec ses bases", body = ProjectCreated),
+        (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide ; `databases_forbidden` : `databases` sans les droits d'ecriture des bases et des variables"),
+        (status = 409, description = "`name_taken` : nom deja utilise ; `server_draining`, `server_revoked` : serveur choisi refuse ; `agent_outdated` : agent de la production trop ancien pour une base ; `no_server` : aucun serveur pour la production et ses bases"),
+        (status = 422, description = "Nom, depot, branche, chemin ou image invalide ; `unknown_server` ; `unknown_engine`, `unknown_version`, `invalid_variable`, `database_variable_conflict` (variable aussi dans `variables`), `validation_failed` (plus de 5 bases, variable en double)"),
     )
 )]
 #[allow(dead_code)]

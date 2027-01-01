@@ -2604,3 +2604,357 @@ mod linking {
         assert!(t.audits("database.credentials.failure").await.is_empty());
     }
 }
+
+/// Creation automatique a la creation du projet (tache 15, D11).
+mod auto_creation {
+    use super::*;
+
+    /// Corps de `POST /api/projects` : projet image sur `server`, champs de
+    /// `extra` en plus.
+    fn project_body(name: &str, server: Uuid, extra: Value) -> Value {
+        let mut body = json!({
+            "name": name,
+            "source": { "type": "image", "image": "ghcr.io/acme/app:1" },
+            "internal_port": 8080,
+            "server_id": server,
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        body
+    }
+
+    async fn create_project(
+        t: &Api,
+        session: &(String, String),
+        name: &str,
+        server: Uuid,
+        extra: Value,
+    ) -> Reply {
+        sqlx::query(
+            "UPDATE servers SET public_ipv4 = '198.51.100.9'::inet \
+             WHERE id = $1 AND public_ipv4 IS NULL",
+        )
+        .bind(server)
+        .execute(&t.state.db)
+        .await
+        .unwrap();
+        send(
+            &t.state,
+            session,
+            "POST",
+            "/api/projects",
+            Some(project_body(name, server, extra)),
+        )
+        .await
+    }
+
+    async fn projects(t: &Api) -> i64 {
+        count(&t.state, "SELECT count(*) FROM projects").await
+    }
+
+    async fn databases(t: &Api) -> i64 {
+        count(&t.state, "SELECT count(*) FROM databases").await
+    }
+
+    fn postgres() -> Value {
+        json!({ "databases": [{ "engine": "postgresql", "variable": "DATABASE_URL" }] })
+    }
+
+    #[tokio::test]
+    async fn project_with_expected_postgres_creates_and_links_it() {
+        let t = &mut api().await;
+        let dev = t.developer.clone();
+        let r = create_project(t, &dev.1, "web", t.a, postgres()).await;
+        assert_eq!(r.status, 201, "{}", r.raw);
+        let body = r.json();
+        let project = Uuid::parse_str(body["id"].as_str().unwrap()).unwrap();
+        assert_eq!(body["name"], "web");
+        let list = body["databases"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        let db = &list[0];
+        let id = Uuid::parse_str(db["id"].as_str().unwrap()).unwrap();
+        assert_eq!(db["name"], "web-db");
+        assert_eq!(db["engine"], "postgresql");
+        // Version par defaut : la plus recente du catalogue.
+        assert_eq!(db["version"], Engine::Postgresql.versions()[0].version);
+        assert_eq!(db["storage_gb"], 10);
+        assert_eq!(db["server"]["id"], t.a.to_string());
+        assert_eq!(db["auto_created"], true);
+        assert_eq!(db["state"], "creating");
+        assert_eq!(db["link"]["project_id"], project.to_string());
+        assert_eq!(db["link"]["environment"], "production");
+        assert_eq!(db["link"]["variable"], "DATABASE_URL");
+
+        // Variable secrete geree de la production.
+        let managed: Option<Uuid> = sqlx::query_scalar(
+            "SELECT v.database_id FROM project_variables v \
+             JOIN environments e ON e.id = v.environment_id \
+             WHERE e.project_id = $1 AND e.name = 'production' AND v.key = 'DATABASE_URL' \
+               AND v.secret",
+        )
+        .bind(project)
+        .fetch_one(&t.state.db)
+        .await
+        .unwrap();
+        assert_eq!(managed, Some(id));
+
+        // Aucun mot de passe dans la reponse ni dans les audits.
+        let secrets = t.secrets(id).await;
+        assert!(!r.raw.contains(secrets.app.as_str()));
+        assert!(!r.raw.contains(secrets.admin.as_str()));
+
+        let created = t.audits("database.create").await;
+        assert_eq!(created.len(), 1);
+        let (actor, detail) = &created[0];
+        assert_eq!(*actor, Some(dev.0));
+        assert_eq!(detail["auto"], true);
+        assert_eq!(detail["auto_created"], true);
+        assert_eq!(detail["project_id"], project.to_string());
+        assert_eq!(detail["database_id"], id.to_string());
+        let linked = t.audits("database.link").await;
+        assert_eq!(linked.len(), 1);
+        assert_eq!(linked[0].1["variable"], "DATABASE_URL");
+        for (_, d) in created.iter().chain(linked.iter()) {
+            assert!(!d.to_string().contains(secrets.app.as_str()));
+        }
+
+        // Apres le commit, l'etat voulu part a l'agent, avec le lien.
+        let sent = drain(&mut t.rx_a);
+        assert!(
+            sent.iter().any(|m| matches!(
+                m,
+                ControlToAgent::EnsureDatabase(s) if s.database_id.0 == id && s.link.is_some()
+            )),
+            "EnsureDatabase relie attendu"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_engines_get_distinct_names_and_variables() {
+        let t = &mut api().await;
+        let dev = t.developer.clone();
+        let r = create_project(
+            t,
+            &dev.1,
+            "shop",
+            t.a,
+            json!({ "databases": [
+                { "engine": "postgresql", "version": "16", "variable": "DATABASE_URL" },
+                { "engine": "redis", "variable": "REDIS_URL" },
+            ] }),
+        )
+        .await;
+        assert_eq!(r.status, 201, "{}", r.raw);
+        let list = r.json()["databases"].as_array().unwrap().clone();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["name"], "shop-db");
+        assert_eq!(list[0]["version"], "16");
+        assert_eq!(list[0]["link"]["variable"], "DATABASE_URL");
+        assert_eq!(list[1]["name"], "shop-db-2");
+        assert_eq!(list[1]["engine"], "redis");
+        assert_eq!(list[1]["link"]["variable"], "REDIS_URL");
+    }
+
+    #[tokio::test]
+    async fn own_database_sends_the_variable_and_creates_nothing() {
+        let t = &mut api().await;
+        let dev = t.developer.clone();
+        // « J'utilise ma propre base » : la variable part dans `variables`.
+        let value = [
+            "postgres://ailleurs.example/",
+            &Uuid::new_v4().simple().to_string(),
+        ]
+        .concat();
+        let r = create_project(
+            t,
+            &dev.1,
+            "web",
+            t.a,
+            json!({
+                "variables": [{ "key": "DATABASE_URL", "value": value, "secret": true }],
+                "databases": [],
+            }),
+        )
+        .await;
+        assert_eq!(r.status, 201, "{}", r.raw);
+        assert_eq!(r.json()["databases"], json!([]));
+        assert_eq!(databases(t).await, 0);
+        let managed: Option<Uuid> = sqlx::query_scalar(
+            "SELECT database_id FROM project_variables WHERE key = 'DATABASE_URL'",
+        )
+        .fetch_one(&t.state.db)
+        .await
+        .unwrap();
+        assert_eq!(managed, None);
+        assert!(drain(&mut t.rx_a).is_empty());
+    }
+
+    #[tokio::test]
+    async fn variable_in_both_lists_is_refused() {
+        let t = &mut api().await;
+        let dev = t.developer.clone();
+        let value = [
+            "postgres://ailleurs.example/",
+            &Uuid::new_v4().simple().to_string(),
+        ]
+        .concat();
+        let r = create_project(
+            t,
+            &dev.1,
+            "web",
+            t.a,
+            json!({
+                "variables": [{ "key": "DATABASE_URL", "value": value, "secret": true }],
+                "databases": [{ "engine": "postgresql", "variable": "DATABASE_URL" }],
+            }),
+        )
+        .await;
+        assert_eq!(r.status, 422, "{}", r.raw);
+        assert_eq!(r.code(), "database_variable_conflict");
+        assert_eq!(projects(t).await, 0);
+        assert_eq!(databases(t).await, 0);
+    }
+
+    #[tokio::test]
+    async fn database_list_refusals_have_fixed_codes() {
+        let t = &mut api().await;
+        let dev = t.developer.clone();
+        let cases =
+            [
+                (
+                    json!([{ "engine": "couchdb", "variable": "DATABASE_URL" }]),
+                    422,
+                    "unknown_engine",
+                ),
+                (
+                    json!([{ "engine": "postgresql", "version": "9", "variable": "DATABASE_URL" }]),
+                    422,
+                    "unknown_version",
+                ),
+                (
+                    json!([{ "engine": "postgresql", "variable": "database-url" }]),
+                    422,
+                    "invalid_variable",
+                ),
+                (
+                    json!([
+                        { "engine": "postgresql", "variable": "DATABASE_URL" },
+                        { "engine": "mysql", "variable": "DATABASE_URL" },
+                    ]),
+                    422,
+                    "validation_failed",
+                ),
+                (
+                    json!((0..6)
+                    .map(|i| json!({ "engine": "redis", "variable": format!("REDIS_{i}_URL") }))
+                    .collect::<Vec<_>>()),
+                    422,
+                    "validation_failed",
+                ),
+                (
+                    json!([{ "engine": "postgresql", "variable": "DATABASE_URL", "size": 10 }]),
+                    422,
+                    "validation_failed",
+                ),
+            ];
+        for (list, status, code) in cases {
+            let r = create_project(t, &dev.1, "web", t.a, json!({ "databases": list })).await;
+            assert_eq!(r.status, status, "{list} : {}", r.raw);
+            assert_eq!(r.code(), code, "{list}");
+        }
+        assert_eq!(projects(t).await, 0);
+        assert_eq!(databases(t).await, 0);
+    }
+
+    #[tokio::test]
+    async fn role_without_databases_write_creates_nothing() {
+        let t = &mut api().await;
+        let viewer = t.viewer.clone();
+        let ops = t.ops.clone();
+        let r = create_project(t, &viewer.1, "web", t.a, postgres()).await;
+        assert_eq!(r.status, 403, "{}", r.raw);
+        assert_eq!(r.code(), "forbidden");
+        let r = create_project(t, &ops.1, "web", t.a, postgres()).await;
+        assert_eq!(r.status, 403, "{}", r.raw);
+        assert_eq!(projects(t).await, 0);
+        assert_eq!(databases(t).await, 0);
+        assert!(t.audits("database.create").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn agent_outdated_rolls_back_the_project() {
+        let t = &mut api().await;
+        let old = server(&t.state, "noeud-v7", Some(7)).await;
+        let never = server(&t.state, "noeud-jamais", None).await;
+        let dev = t.developer.clone();
+        for s in [old, never] {
+            let r = create_project(t, &dev.1, "web", s, postgres()).await;
+            assert_eq!(r.status, 409, "{}", r.raw);
+            assert_eq!(r.code(), "agent_outdated");
+        }
+        assert_eq!(projects(t).await, 0);
+        assert_eq!(databases(t).await, 0);
+        assert_eq!(
+            count(&t.state, "SELECT count(*) FROM project_variables").await,
+            0
+        );
+        assert!(t.audits("project.create").await.is_empty());
+        assert!(t.audits("database.create").await.is_empty());
+        // Sans base demandee, le meme serveur accepte le projet.
+        let r = create_project(t, &dev.1, "web", old, json!({})).await;
+        assert_eq!(r.status, 201, "{}", r.raw);
+    }
+
+    #[tokio::test]
+    async fn no_server_for_production_creates_nothing() {
+        let (state, _pg) = common::state().await;
+        let dev = login(&state, "developer").await;
+        let r = send(
+            &state,
+            &dev.1,
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "web",
+                "source": { "type": "image", "image": "ghcr.io/acme/app:1" },
+                "databases": [{ "engine": "postgresql", "variable": "DATABASE_URL" }],
+            })),
+        )
+        .await;
+        assert_eq!(r.status, 409, "{}", r.raw);
+        assert_eq!(r.code(), "no_server");
+        assert_eq!(count(&state, "SELECT count(*) FROM projects").await, 0);
+    }
+
+    #[tokio::test]
+    async fn auto_name_for_reserved_or_numeric_project() {
+        let t = &mut api().await;
+        let dev = t.developer.clone();
+        for (project, expected) in [("pg", "app-pg-db"), ("9lives", "db-9lives-db")] {
+            let r = create_project(t, &dev.1, project, t.a, postgres()).await;
+            assert_eq!(r.status, 201, "{}", r.raw);
+            assert_eq!(r.json()["databases"][0]["name"], expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn name_suffix_when_web_db_exists() {
+        let t = &mut api().await;
+        t.create("web-db", "postgresql", "17").await;
+        let dev = t.developer.clone();
+        let r = create_project(t, &dev.1, "web", t.a, postgres()).await;
+        assert_eq!(r.status, 201, "{}", r.raw);
+        assert_eq!(r.json()["databases"][0]["name"], "web-db-2");
+    }
+
+    #[tokio::test]
+    async fn project_without_databases_answers_an_empty_list() {
+        let t = &mut api().await;
+        let dev = t.developer.clone();
+        let r = create_project(t, &dev.1, "web", t.a, json!({})).await;
+        assert_eq!(r.status, 201, "{}", r.raw);
+        assert_eq!(r.json()["databases"], json!([]));
+        assert!(r.json()["environments"].is_array());
+    }
+}

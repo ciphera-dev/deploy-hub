@@ -3972,23 +3972,23 @@
         },
         "responses": {
           "201": {
-            "description": "Projet cree",
+            "description": "Projet cree, avec ses bases",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Project"
+                  "$ref": "#/components/schemas/ProjectCreated"
                 }
               }
             }
           },
           "403": {
-            "description": "Role insuffisant, ou jeton CSRF absent ou invalide"
+            "description": "Role insuffisant, ou jeton CSRF absent ou invalide ; `databases_forbidden` : `databases` sans les droits d'ecriture des bases et des variables"
           },
           "409": {
-            "description": "`name_taken` : nom deja utilise ; `server_draining`, `server_revoked` : serveur choisi refuse"
+            "description": "`name_taken` : nom deja utilise ; `server_draining`, `server_revoked` : serveur choisi refuse ; `agent_outdated` : agent de la production trop ancien pour une base ; `no_server` : aucun serveur pour la production et ses bases"
           },
           "422": {
-            "description": "Nom, depot, branche, chemin ou image invalide ; `unknown_server`"
+            "description": "Nom, depot, branche, chemin ou image invalide ; `unknown_server` ; `unknown_engine`, `unknown_version`, `invalid_variable`, `database_variable_conflict` (variable aussi dans `variables`), `validation_failed` (plus de 5 bases, variable en double)"
           }
         },
         "security": [
@@ -13064,6 +13064,13 @@
             },
             "description": "Arguments de build (`build.args`, source Compose) a figer dans l'image\nbien que leur valeur vienne d'une variable secrete (64 au plus,\ncouples distincts) : cases « Figer cette valeur secrete dans l'image »\nde l'assistant. Demande aussi le droit d'ecriture des variables."
           },
+          "databases": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NewProjectDatabase"
+            },
+            "description": "Bases a creer et relier a la production avec le projet (D11), d'apres\nl'analyse du depot (`expected_databases`) : 5 au plus, variables\ndistinctes et absentes de `variables`. Demande aussi les droits\nd'ecriture des bases et des variables (`403 databases_forbidden`,\nrien n'est cree). Vide : aucune base (« J'utilise ma propre base »\nenvoie la variable dans `variables`)."
+          },
           "internal_port": {
             "type": [
               "integer",
@@ -13093,6 +13100,32 @@
               "$ref": "#/components/schemas/NewProjectVariable"
             },
             "description": "Variables de l'environnement `production`, ecrites avec le projet\n(200 au plus, cles distinctes). Demande aussi le droit d'ecriture des\nvariables."
+          }
+        },
+        "additionalProperties": false
+      },
+      "NewProjectDatabase": {
+        "type": "object",
+        "description": "Base creee automatiquement avec le projet : sur le serveur de la\nproduction, 10 Go, nom derive du projet (`<projet>-db`, suffixe\nd'unicite), reliee a `production` sous `variable`.",
+        "required": [
+          "engine",
+          "variable"
+        ],
+        "properties": {
+          "engine": {
+            "type": "string",
+            "description": "`postgresql`, `mysql`, `mariadb`, `mongodb` ou `redis`\n(`expected_databases[].engine`)."
+          },
+          "variable": {
+            "type": "string",
+            "description": "Variable geree de `production` qui recoit l'URL de connexion\n(`^[A-Z_][A-Z0-9_]{0,127}$`)."
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Une des versions de `GET /api/databases/engines` pour ce moteur ;\ndefaut : la plus recente."
           }
         },
         "additionalProperties": false
@@ -13703,6 +13736,28 @@
             "type": "string"
           }
         }
+      },
+      "ProjectCreated": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Project"
+          },
+          {
+            "type": "object",
+            "required": [
+              "databases"
+            ],
+            "properties": {
+              "databases": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/DatabaseView"
+                }
+              }
+            }
+          }
+        ],
+        "description": "Reponse de `POST /api/projects` : le projet, et les bases creees avec lui\n(`databases` de la demande, dans le meme ordre ; vide sinon)."
       },
       "ProjectDomains": {
         "type": "object",

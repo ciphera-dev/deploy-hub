@@ -279,6 +279,8 @@ use utoipa::OpenApi;
         projects::Environment,
         projects::Service,
         projects::Project,
+        projects::ProjectCreated,
+        projects::NewProjectDatabase,
         environments::EnvironmentServer,
         environments::MoveView,
         environments::EnvironmentView,

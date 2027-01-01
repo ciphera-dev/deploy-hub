@@ -4328,6 +4328,15 @@ export interface components {
              */
             build_arg_confirmations?: components["schemas"]["NewBuildArgConfirmation"][];
             /**
+             * @description Bases a creer et relier a la production avec le projet (D11), d'apres
+             *     l'analyse du depot (`expected_databases`) : 5 au plus, variables
+             *     distinctes et absentes de `variables`. Demande aussi les droits
+             *     d'ecriture des bases et des variables (`403 databases_forbidden`,
+             *     rien n'est cree). Vide : aucune base (« J'utilise ma propre base »
+             *     envoie la variable dans `variables`).
+             */
+            databases?: components["schemas"]["NewProjectDatabase"][];
+            /**
              * Format: int32
              * @description Port ecoute par le service expose sur le reseau du projet (1 a
              *     65535), enregistre des la creation (sonde de sante, domaines).
@@ -4347,6 +4356,28 @@ export interface components {
              *     variables.
              */
             variables?: components["schemas"]["NewProjectVariable"][];
+        };
+        /**
+         * @description Base creee automatiquement avec le projet : sur le serveur de la
+         *     production, 10 Go, nom derive du projet (`<projet>-db`, suffixe
+         *     d'unicite), reliee a `production` sous `variable`.
+         */
+        NewProjectDatabase: {
+            /**
+             * @description `postgresql`, `mysql`, `mariadb`, `mongodb` ou `redis`
+             *     (`expected_databases[].engine`).
+             */
+            engine: string;
+            /**
+             * @description Variable geree de `production` qui recoit l'URL de connexion
+             *     (`^[A-Z_][A-Z0-9_]{0,127}$`).
+             */
+            variable: string;
+            /**
+             * @description Une des versions de `GET /api/databases/engines` pour ce moteur ;
+             *     defaut : la plus recente.
+             */
+            version?: string | null;
         };
         /** @description Variable ecrite a la creation du projet. Jamais renvoyee ni journalisee. */
         NewProjectVariable: {
@@ -4611,6 +4642,13 @@ export interface components {
             source: components["schemas"]["Source"];
             status: components["schemas"]["ProjectStatus"];
             updated_at: string;
+        };
+        /**
+         * @description Reponse de `POST /api/projects` : le projet, et les bases creees avec lui
+         *     (`databases` de la demande, dans le meme ordre ; vide sinon).
+         */
+        ProjectCreated: components["schemas"]["Project"] & {
+            databases: components["schemas"]["DatabaseView"][];
         };
         /** @description Domaines d'un projet et ce qu'il faut pour configurer le DNS. */
         ProjectDomains: {
@@ -9485,30 +9523,30 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Projet cree */
+            /** @description Projet cree, avec ses bases */
             201: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Project"];
+                    "application/json": components["schemas"]["ProjectCreated"];
                 };
             };
-            /** @description Role insuffisant, ou jeton CSRF absent ou invalide */
+            /** @description Role insuffisant, ou jeton CSRF absent ou invalide ; `databases_forbidden` : `databases` sans les droits d'ecriture des bases et des variables */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
             };
-            /** @description `name_taken` : nom deja utilise ; `server_draining`, `server_revoked` : serveur choisi refuse */
+            /** @description `name_taken` : nom deja utilise ; `server_draining`, `server_revoked` : serveur choisi refuse ; `agent_outdated` : agent de la production trop ancien pour une base ; `no_server` : aucun serveur pour la production et ses bases */
             409: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
             };
-            /** @description Nom, depot, branche, chemin ou image invalide ; `unknown_server` */
+            /** @description Nom, depot, branche, chemin ou image invalide ; `unknown_server` ; `unknown_engine`, `unknown_version`, `invalid_variable`, `database_variable_conflict` (variable aussi dans `variables`), `validation_failed` (plus de 5 bases, variable en double) */
             422: {
                 headers: {
                     [name: string]: unknown;

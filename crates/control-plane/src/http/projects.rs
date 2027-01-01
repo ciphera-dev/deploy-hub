@@ -14,8 +14,8 @@
 use std::collections::HashSet;
 
 use api_types::projects::{
-    Build, NewBuildArgConfirmation, NewProject, NewProjectVariable, Source, UpdateProject,
-    VariableMode,
+    Build, NewBuildArgConfirmation, NewProject, NewProjectVariable, ProjectCreated, Source,
+    UpdateProject, VariableMode,
 };
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -388,6 +388,13 @@ async fn create(
     {
         return Err(forbidden());
     }
+    // Bases attendues (D11) : droits des bases et des variables, rien n'est
+    // cree sans eux.
+    if !input.databases.is_empty() && !super::databases::may_auto_create(auth.role) {
+        return Err(super::databases::databases_forbidden());
+    }
+    let taken: Vec<&str> = input.variables.iter().map(|v| v.key.as_str()).collect();
+    let auto = super::databases::auto_plan(&input.databases, &taken)?;
     let draft = valid_draft(input.name, input.source, input.build)?;
     let server = input
         .server_id
@@ -444,6 +451,19 @@ async fn create(
     crate::domain::domains::ensure_generated(&mut tx, &state.cfg, production, true)
         .await
         .map_err(|e| internal("domaine genere", e))?;
+    // Bases creees et reliees a la production dans la meme transaction : un
+    // refus (agent trop ancien, serveur...) annule tout le projet.
+    let databases = super::databases::create_auto(
+        &state,
+        &mut tx,
+        auth.user.id,
+        id,
+        &draft.name,
+        production,
+        store::PRODUCTION,
+        &auto,
+    )
+    .await?;
     let project = store::get(&mut tx, &state.agents, id)
         .await
         .map_err(|e| internal("lecture du projet", e))?
@@ -451,10 +471,16 @@ async fn create(
     tx.commit()
         .await
         .map_err(|e| internal("transaction des projets", e))?;
-    if !input.variables.is_empty() {
+    if !input.variables.is_empty() || !databases.is_empty() {
         state.logs.invalidate(id);
     }
-    Ok((StatusCode::CREATED, Json(project)).into_response())
+    let ids: Vec<Uuid> = databases.iter().map(|(id, _)| *id).collect();
+    super::databases::push_created(&state, &ids).await;
+    let created = ProjectCreated {
+        project,
+        databases: databases.into_iter().map(|(_, v)| v).collect(),
+    };
+    Ok((StatusCode::CREATED, Json(created)).into_response())
 }
 
 /// `GET /api/projects/{id}`

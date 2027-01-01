@@ -30,6 +30,7 @@ use api_types::databases::{
     EngineView, LinkBody, NewDatabaseBody, ReplicaCredentials, ReplicaView, ReplicasBody,
     RevealBody, RotationStarted, UpdateDatabaseBody,
 };
+use api_types::projects::NewProjectDatabase;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -38,7 +39,8 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde_json::json;
 use shared::databases::{
-    self as catalog, Account, Engine, STORAGE_WARN_PERCENT, account_name, image_for,
+    self as catalog, Account, Engine, STORAGE_CHOICES_GB, STORAGE_WARN_PERCENT, account_name,
+    image_for,
 };
 use shared::error::ApiError;
 use shared::ids::ServerId;
@@ -345,13 +347,7 @@ async fn create(
     body: Result<Json<NewDatabaseBody>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(input) = body.map_err(|_| invalid("Requête invalide."))?;
-    let engine = Engine::parse(&input.engine).ok_or_else(|| {
-        ApiError::new(
-            422,
-            "unknown_engine",
-            "Moteur inconnu : postgresql, mysql, mariadb, mongodb ou redis.",
-        )
-    })?;
+    let engine = Engine::parse(&input.engine).ok_or_else(unknown_engine)?;
     // Relier ecrit une variable : droit `Variables` ecriture en plus, verifie
     // avant tout (rien n'est cree sans lui).
     if input.link.is_some() && !may_link(auth.role) {
@@ -492,6 +488,218 @@ async fn link_in(
         .await?;
     }
     Ok(linked)
+}
+
+/// Bases creees au plus avec un projet (D11).
+pub(super) const MAX_AUTO_DATABASES: usize = 5;
+
+/// Essais d'un nom derive pris entre `unique_name` et l'insertion (course
+/// avec une autre creation).
+const AUTO_NAME_ATTEMPTS: usize = 3;
+
+/// Base demandee avec un projet, validee par [`auto_plan`].
+pub(super) struct AutoDatabase<'a> {
+    engine: Engine,
+    version: &'static str,
+    variable: &'a str,
+}
+
+/// Creer et relier des bases avec un projet : `Databases` ecriture et
+/// `Variables` ecriture (D11).
+pub(super) fn may_auto_create(role: Role) -> bool {
+    allowed(role, Resource::Databases, Level::Write) && may_link(role)
+}
+
+pub(super) fn databases_forbidden() -> ApiError {
+    ApiError::new(
+        403,
+        "databases_forbidden",
+        "Créer une base avec le projet demande aussi les droits de modifier les bases et les variables.",
+    )
+}
+
+/// `databases` de la creation d'un projet : [`MAX_AUTO_DATABASES`] au plus,
+/// moteur et version du catalogue (defaut : la plus recente), variables
+/// valides, distinctes et absentes de `variables` (`taken`).
+pub(super) fn auto_plan<'a>(
+    wanted: &'a [NewProjectDatabase],
+    taken: &[&str],
+) -> Result<Vec<AutoDatabase<'a>>, ApiError> {
+    if wanted.len() > MAX_AUTO_DATABASES {
+        return Err(invalid(&format!(
+            "{MAX_AUTO_DATABASES} bases au plus à la création du projet."
+        )));
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    let mut out = Vec::with_capacity(wanted.len());
+    for w in wanted {
+        let engine = Engine::parse(&w.engine).ok_or_else(unknown_engine)?;
+        let version = match &w.version {
+            None => engine.versions().first().map(|v| v.version),
+            Some(v) => engine
+                .versions()
+                .iter()
+                .find(|c| c.version == v)
+                .map(|c| c.version),
+        }
+        .ok_or_else(|| db_error("bases du projet", DbError::UnknownVersion))?;
+        if !vars::valid_key(&w.variable) {
+            return Err(db_error("bases du projet", DbError::InvalidVariable));
+        }
+        if seen.contains(&w.variable.as_str()) {
+            return Err(invalid(&format!(
+                "Variable {} demandée pour deux bases.",
+                w.variable
+            )));
+        }
+        if taken.contains(&w.variable.as_str()) {
+            return Err(ApiError::new(
+                422,
+                "database_variable_conflict",
+                format!(
+                    "{} est à la fois une variable saisie et celle d'une base créée : choisissez l'une ou l'autre.",
+                    w.variable
+                ),
+            ));
+        }
+        seen.push(&w.variable);
+        out.push(AutoDatabase {
+            engine,
+            version,
+            variable: &w.variable,
+        });
+    }
+    Ok(out)
+}
+
+fn unknown_engine() -> ApiError {
+    ApiError::new(
+        422,
+        "unknown_engine",
+        "Moteur inconnu : postgresql, mysql, mariadb, mongodb ou redis.",
+    )
+}
+
+/// Point de reprise de [`create_auto`] : un nom pris par une creation
+/// concurrente n'annule pas la transaction du projet.
+async fn savepoint(conn: &mut PgConnection, sql_text: &'static str) -> Result<(), ApiError> {
+    sqlx::query(sql_text)
+        .execute(conn)
+        .await
+        .map_err(sql("point de reprise des bases"))?;
+    Ok(())
+}
+
+/// Cree et relie les bases `plan` du projet `project` (nom `project_name`)
+/// a son environnement `environment` (`production`), dans la transaction de
+/// la creation du projet : serveur de l'environnement, 10 Go, nom
+/// `unique_name(derived_name(projet))` (reessaye sur `NameTaken`),
+/// `auto_created`, audits `database.create` (`auto: true`) et
+/// `database.link`. Un refus annule toute la creation. Rend les
+/// identifiants et les vues ; chaque base est a pousser a l'agent apres le
+/// commit ([`push_created`]).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn create_auto(
+    state: &AppState,
+    conn: &mut PgConnection,
+    actor: Uuid,
+    project: Uuid,
+    project_name: &str,
+    environment: Uuid,
+    environment_name: &str,
+    plan: &[AutoDatabase<'_>],
+) -> Result<Vec<(Uuid, DatabaseView)>, ApiError> {
+    if plan.is_empty() {
+        return Ok(Vec::new());
+    }
+    let server = crate::domain::environments::placed_server(conn, environment)
+        .await
+        .map_err(sql("serveur de la production"))?
+        .ok_or_else(|| {
+            ApiError::new(
+                409,
+                "no_server",
+                "Aucun serveur ne peut accueillir la production et ses bases : ajoutez un serveur.",
+            )
+        })?;
+    let base = catalog::derived_name(project_name);
+    let storage_gb = STORAGE_CHOICES_GB[0];
+    let mut views = Vec::with_capacity(plan.len());
+    for p in plan {
+        let mut attempt = 0;
+        let (id, name) = loop {
+            attempt += 1;
+            let name = store::unique_name(conn, &base)
+                .await
+                .map_err(sql("nom d'une base"))?;
+            savepoint(conn, "SAVEPOINT auto_database").await?;
+            let created = store::create(
+                conn,
+                &state.secrets,
+                NewDatabase {
+                    name: &name,
+                    engine: p.engine,
+                    version: p.version,
+                    server,
+                    storage_gb,
+                    auto_created: true,
+                    actor,
+                },
+            )
+            .await;
+            match created {
+                Ok(id) => {
+                    savepoint(conn, "RELEASE SAVEPOINT auto_database").await?;
+                    break (id, name);
+                }
+                Err(DbError::NameTaken) if attempt < AUTO_NAME_ATTEMPTS => {
+                    savepoint(conn, "ROLLBACK TO SAVEPOINT auto_database").await?;
+                }
+                Err(e) => return Err(db_error("creation automatique d'une base", e)),
+            }
+        };
+        audit(
+            conn,
+            actor,
+            "database.create",
+            json!({
+                "database_id": id,
+                "name": name,
+                "engine": p.engine.as_str(),
+                "version": p.version,
+                "server_id": server,
+                "storage_gb": storage_gb,
+                "auto_created": true,
+                "auto": true,
+                "project_id": project,
+            }),
+        )
+        .await?;
+        link_in(
+            state,
+            conn,
+            actor,
+            id,
+            &name,
+            &LinkBody {
+                project_id: project.to_string(),
+                environment: environment_name.to_owned(),
+                variable: Some(p.variable.to_owned()),
+                replace: false,
+            },
+        )
+        .await?;
+        views.push((id, read_view(state, conn, id).await?));
+    }
+    Ok(views)
+}
+
+/// Apres le commit de la creation du projet : l'etat voulu de chaque base
+/// part a l'agent, au mieux.
+pub(super) async fn push_created(state: &AppState, ids: &[Uuid]) {
+    for id in ids {
+        push_after(state, *id).await;
+    }
 }
 
 /// `PUT /api/databases/{id}/link`
@@ -875,6 +1083,32 @@ async fn delete(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D11 : seuls les roles qui ecrivent les bases et les variables creent
+    /// des bases avec un projet (ops ecrit les bases, pas les variables).
+    #[test]
+    fn auto_creation_needs_databases_and_variables_write() {
+        assert!(may_auto_create(Role::Owner));
+        assert!(may_auto_create(Role::Admin));
+        assert!(may_auto_create(Role::Developer));
+        assert!(!may_auto_create(Role::Ops));
+        assert!(!may_auto_create(Role::Viewer));
+    }
+
+    #[test]
+    fn auto_plan_picks_the_latest_version_by_default() {
+        let wanted = [NewProjectDatabase {
+            engine: "postgresql".into(),
+            version: None,
+            variable: "DATABASE_URL".into(),
+        }];
+        let plan = auto_plan(&wanted, &[]).unwrap();
+        assert_eq!(plan[0].engine, Engine::Postgresql);
+        assert_eq!(plan[0].version, Engine::Postgresql.versions()[0].version);
+        assert_eq!(plan[0].variable, "DATABASE_URL");
+        let conflict = auto_plan(&wanted, &["DATABASE_URL"]).err().unwrap();
+        assert_eq!(conflict.code, "database_variable_conflict");
+    }
 
     #[test]
     fn storage_warning_starts_at_85_percent() {

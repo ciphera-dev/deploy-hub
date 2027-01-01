@@ -100,7 +100,11 @@ async fn create_project_creates_production_env() {
     let id = project["id"].as_str().unwrap();
     let got = send(&state, &dev, "GET", &format!("/api/projects/{id}"), None).await;
     assert_eq!(got.status, 200, "{}", got.raw);
-    assert_eq!(got.json(), project);
+    // La creation rend aussi les bases creees avec le projet (aucune ici).
+    let mut created = project.clone();
+    assert_eq!(created["databases"], json!([]));
+    created.as_object_mut().unwrap().remove("databases");
+    assert_eq!(got.json(), created);
 
     let list = send(&state, &dev, "GET", "/api/projects", None)
         .await
