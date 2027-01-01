@@ -3,7 +3,7 @@
 - **Statut : squelette.** Ce document reprend les constats des revues par tâche (Q01 à Q17) et leur état. La revue de la tranche avec les skills du kit se fera après le durcissement Q18a ; ses constats seront ajoutés ici.
 - Date : 2027-01-01 (tâche Q18b)
 - Périmètre : `d1f5b29..f32c5ee` sur `main` (tâches Q01 à Q17, 56 commits, 157 fichiers). Q18a (durcissement du code) est en cours et n'est pas couverte ; les passages qui en dépendent sont marqués.
-- Décision : `docs/adr/0006-bases-de-donnees-managees.md` ; modèle de menaces : `docs/security/threat-model.md` § 3.8 et R30 à R41 ; exploitation : `docs/operations/bases.md`.
+- Décision : `docs/adr/0006-bases-de-donnees-managees.md` ; modèle de menaces : `docs/security/threat-model.md` § 3.8 et R62 à R73 ; exploitation : `docs/operations/bases.md`.
 - Base : chaque tâche a été relue par un relecteur indépendant, en 1 à 3 tours (mutations comprises pour plusieurs tâches), puis passée en CI (dont `agent-docker` pour `database_it.rs` et `deploy_it.rs` sur vrai Docker). Rapports et revues : `.superpowers/sdd/v0.2-t3/` (non versionné). Suivis ouverts : `.agents/memory/problemes.md`, sections « Suivis de v0.2 T3 … ».
 
 ## Méthode prévue pour la revue finale (après Q18a)
@@ -54,10 +54,10 @@ Gravités des revues : **I** important, **M** mineur, **N** note. « Corrigé »
 | Q05 | I1 : MongoDB, restriction de `ciphera_admin` posée après `createUser` et non vérifiée | Corrigé (restriction d'abord, garde « prête » stricte) |
 | Q05 | M1, M2, M3, M5, M7, M9, M10 : capacités, garde MySQL/MariaDB, télémétrie de `mongosh`, X Protocol, stdin vide | Corrigés |
 | Q05 | M4 : `/data/configdb` partage le volume des données (MongoDB) | Accepté, suivi (`problemes.md`, Q05) |
-| Q05 | M6 : MariaDB en `mysql_native_password` | Risque résiduel R40 |
-| Q05 | M8 : droits du compte application non prouvés sur un vrai moteur ; Redis `-@dangerous` retire `INFO` | Risque résiduel R35 ; documenté (`bases.md`) |
+| Q05 | M6 : MariaDB en `mysql_native_password` | Risque résiduel R72 |
+| Q05 | M8 : droits du compte application non prouvés sur un vrai moteur ; Redis `-@dangerous` retire `INFO` | Risque résiduel R67 ; documenté (`bases.md`) |
 | Q05 | Note : PostgreSQL garde `DAC_OVERRIDE` et `FOWNER`, garde « prête » sans contrôle d'initialisation complète | Suivi ouvert (`problemes.md`, Q05) |
-| Q05 | Note : compte administration de Redis joignable par le réseau | Risque résiduel R33 |
+| Q05 | Note : compte administration de Redis joignable par le réseau | Risque résiduel R65 |
 | Q06 | I1 : D18 appliqué aussi au redéploiement d'un ancien ensemble sans base | Corrigé (build, plus déploiement d'un environnement lié seulement) |
 | Q06 | I2 : restauration Compose qui rebranche un réseau de base délié ou supprimé | Corrigé (`database_networks` du déploiement, 404 ignoré, `reenforce`) |
 | Q06 | Tour 3 : conteneur laissé en place quand le démarrage échoue après le branchement | Corrigé (`run` retire le conteneur) |
@@ -71,8 +71,8 @@ Gravités des revues : **I** important, **M** mineur, **N** note. « Corrigé »
 | Q08 | I1 : slot de réplication orphelin ou perdu | Corrigé (entretien idempotent, invariant slot ↔ conteneur) |
 | Q08 | I2 : attente des réplicas sous le verrou avant le rapport du primaire | Corrigé |
 | Q08 | I3 : volume d'un réplica réutilisé avec un slot neuf | Corrigé (volume supprimé avant recréation) |
-| Q08 | M4 : `samenet` laisse les applications liées tenter la réplication | Risque résiduel R34 |
-| Q08 | M8 : `pg_hba.conf` réécrit en place | Risque résiduel R36 (non repris par Q18a : demande un test sous vrai Docker) |
+| Q08 | M4 : `samenet` laisse les applications liées tenter la réplication | Risque résiduel R66 |
+| Q08 | M8 : `pg_hba.conf` réécrit en place | Risque résiduel R68 (non repris par Q18a : demande un test sous vrai Docker) |
 | Q08 | Note : ensemble `synced` en mémoire ; volume des réplicas non mesuré | Suivis ouverts (`problemes.md`, Q08) |
 | Q09 | I1 : `EnsureDatabase` tardif qui recrée une base supprimée | Corrigé (`FOR SHARE` à l'envoi, marque côté agent) |
 | Q09 | I2 : état voulu avec l'ancien mot de passe pendant une rotation | Corrigé (ordre de `send_all`, renvoi après adoption) |
@@ -83,11 +83,11 @@ Gravités des revues : **I** important, **M** mineur, **N** note. « Corrigé »
 | Q11 | M2 : audit d'échec du step-up sans la base visée | <!-- Q18a --> Q18a <!-- /Q18a --> |
 | Q11 | M3 : révélation de l'ancien mot de passe pendant une rotation | Corrigé (Q16, « Afficher » grisé) |
 | Q11 | M4, M5 : opération `INVALID_OP` sans audit de résultat ; bornes absentes d'OpenAPI | <!-- Q18a --> Q18a <!-- /Q18a --> |
-| Q11 | Note : corps JSON de la réponse des identifiants non effacé | Risque résiduel R41 |
+| Q11 | Note : corps JSON de la réponse des identifiants non effacé | Risque résiduel R73 |
 | Q12 | M1 : suppression de projet concurrente d'un lien | Corrigé (Q13, verrou des environnements) |
 | Q12 | M2 : mot de passe application seul non masqué dans les journaux | Corrigé (Q13) |
 | Q12 | M3 : réécriture de variable sans effet non signalée | Corrigé (Q13, sans test de journal) |
-| Q12 | Observation : lier une base libre donne l'URL sans step-up | Risque résiduel R31 |
+| Q12 | Observation : lier une base libre donne l'URL sans step-up | Risque résiduel R63 |
 | Q13 | M1, M2, M4, M5 : échéance depuis la création, dépassement de 30 s, message libre de l'agent, agent trop ancien non signalé aux déploiements en attente | <!-- Q18a --> Q18a <!-- /Q18a --> |
 | Q13 | M3 : horloges différentes (`now()` PostgreSQL et horloge de l'application) | Suivi ouvert, effet en test seulement |
 | Q14 | I1, I2, M1 à M5, M7 : service de base au moteur inconnu, variable en double, schémas, chemins | Corrigés |
@@ -102,25 +102,25 @@ Gravités des revues : **I** important, **M** mineur, **N** note. « Corrigé »
 
 | Risque | Origine | Résumé |
 |---|---|---|
-| R30 | D1, D13 (plan, tâche 18) | Identifiants de toutes les bases révélables par un rôle `Databases:Write` jusqu'à la tranche 6 |
-| R31 | Revue Q12 | Lier une base libre donne l'URL sans step-up |
-| R32 | § 3.8 | Nœud compromis : bases qu'il héberge |
-| R33 | Revue Q05, D6 | Compte administration de Redis joignable par le réseau de la base |
-| R34 | Revue Q08, M4 | Réplication ouverte au réseau de la base (`samenet`) |
-| R35 | Revue Q05, M8 | Droits du compte application non prouvés ; Redis `-@dangerous` |
-| R36 | Revue Q08, M8 | `pg_hba.conf` réécrit en place |
-| R37 | D5 | Pas de quota dur sur le stockage |
-| R38 | Q01 | Licences non OSI de MongoDB et Redis |
-| R39 | § 3.8 (même nature que R29) | Rotation accusée par l'agent, non prouvée |
-| R40 | Revue Q05, M6 | MariaDB en `mysql_native_password` |
-| R41 | Q04, Q05, Q11 | Mots de passe en clair dans le conteneur et copies non effaçables |
+| R62 | D1, D13 (plan, tâche 18) | Identifiants de toutes les bases révélables par un rôle `Databases:Write` jusqu'à la tranche 6 |
+| R63 | Revue Q12 | Lier une base libre donne l'URL sans step-up |
+| R64 | § 3.8 | Nœud compromis : bases qu'il héberge |
+| R65 | Revue Q05, D6 | Compte administration de Redis joignable par le réseau de la base |
+| R66 | Revue Q08, M4 | Réplication ouverte au réseau de la base (`samenet`) |
+| R67 | Revue Q05, M8 | Droits du compte application non prouvés ; Redis `-@dangerous` |
+| R68 | Revue Q08, M8 | `pg_hba.conf` réécrit en place |
+| R69 | D5 | Pas de quota dur sur le stockage |
+| R70 | Q01 | Licences non OSI de MongoDB et Redis |
+| R71 | § 3.8 (même nature que R29) | Rotation accusée par l'agent, non prouvée |
+| R72 | Revue Q05, M6 | MariaDB en `mysql_native_password` |
+| R73 | Q04, Q05, Q11 | Mots de passe en clair dans le conteneur et copies non effaçables |
 
 ## À faire à la revue finale
 
 - Vérifier le code de Q18a contre les passages marqués `<!-- Q18a -->` (ADR 0006, `bases.md`, `threat-model.md`, `exigences.md`, `screens.md`, ce document) et retirer les marques.
 - Passer les skills du kit (méthode ci-dessus) sur le diff complet de la tranche, Q18a comprise ; corriger chaque constat confirmé ou le noter dans `problemes.md` et ici.
 - Confirmer en CI Linux : `database_it.rs` (cinq moteurs, rotations, réplicas) et `deploy_it.rs` (réseaux des bases) verts sur le dernier commit.
-- Décider des suites de R34 (réplication limitée aux réplicas), R35 (test des droits du compte application) et R36 (écriture atomique de `pg_hba.conf`).
+- Décider des suites de R66 (réplication limitée aux réplicas), R67 (test des droits du compte application) et R68 (écriture atomique de `pg_hba.conf`).
 - Suite complète du plan (tâche 18, étape 5) et `security-kit verify` dans un worktree jetable.
 
 ## Non vérifié

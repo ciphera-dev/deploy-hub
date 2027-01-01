@@ -14,7 +14,7 @@ Qui fait quoi (matrice des droits, `authz/matrix.rs`, ressource `Databases`) :
 | Relier, délier (écrit une variable) | développeur, admin, propriétaire (ops n'écrit pas les variables : `403 link_forbidden`) | — |
 | Supprimer | admin, propriétaire | nom exact + mot de passe (+ second facteur) |
 
-Tant que le périmètre par projet n'existe pas (tranche 6), un rôle qui écrit les bases agit sur **toutes** les bases de l'instance, y compris la révélation des identifiants ([threat-model.md](../security/threat-model.md) R30).
+Tant que le périmètre par projet n'existe pas (tranche 6), un rôle qui écrit les bases agit sur **toutes** les bases de l'instance, y compris la révélation des identifiants ([threat-model.md](../security/threat-model.md) R62).
 
 ## 1. Créer une base
 
@@ -82,7 +82,7 @@ Détail › **Ajouter un réplica** / **Retirer un réplica**, ou `PUT /api/data
 
 ## 6. Stockage indicatif et mesure
 
-- La taille choisie (10 à 200 Go) est **indicative** : **aucun quota dur** n'est appliqué (les volumes Docker locaux n'en ont pas sans XFS `pquota`). Une base peut dépasser sa taille et remplir le disque du serveur, ce qui touche toutes ses applications et ses autres bases ([threat-model.md](../security/threat-model.md) R37). Surveiller le disque du serveur (Monitoring).
+- La taille choisie (10 à 200 Go) est **indicative** : **aucun quota dur** n'est appliqué (les volumes Docker locaux n'en ont pas sans XFS `pquota`). Une base peut dépasser sa taille et remplir le disque du serveur, ce qui touche toutes ses applications et ses autres bases ([threat-model.md](../security/threat-model.md) R69). Surveiller le disque du serveur (Monitoring).
 - L'agent mesure les données toutes les **5 minutes** (`du -sb` du dossier des données, dans le conteneur) et les connexions actives chaque minute. À **85 %** de la taille choisie, la base affiche « stockage presque plein ». Le volume des réplicas n'est pas mesuré.
 - Connexions : rapportées au plafond du moteur quand il est fixe (PostgreSQL 100, MySQL et MariaDB 151, Redis 10 000) ; nombre seul pour MongoDB.
 - La taille ne peut qu'**augmenter** (menu **Actions** › **Augmenter le stockage**, `PATCH /api/databases/{id} { storage_gb }` ; `422 storage_shrink` pour une taille plus petite).

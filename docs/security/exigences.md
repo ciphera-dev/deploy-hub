@@ -120,7 +120,7 @@ Décision : `docs/adr/0006-bases-de-donnees-managees.md` ; modèle de menaces : 
 - [x] **Secrets dans le conteneur** : fichiers 0400 déposés par l'API d'archive de Docker avant chaque démarrage, jamais en variable d'environnement, argument ou étiquette ; vérificateurs hachés quand le moteur le permet (SCRAM-SHA-256, `mysql_native_password`, `#sha256`) (ASVS V2.10.4, V6.4 ; CWE-312, CWE-526).
 - [x] **Secrets scellés liés à leur ligne** : `SecretBox::seal_bound` avec `databases|<id>|<compte>` et `database_ops|<op>|password` ; URL de connexion en variable secrète gérée, ni modifiable ni supprimable à la main, jamais copiée vers un autre environnement (ASVS V6.2.1 ; CWE-311).
 - [x] **Réseau au moindre privilège** (D9) : base seule sur un réseau interne sans sortie, pont fermé vers l'hôte, aucun port publié ; seul l'environnement lié le rejoint ; détachement à chaque état voulu et dès le délien ; `staging` ne joint jamais la base de `production` (ASVS V1.4.1, V14.3 ; CWE-668).
-- [x] **Comptes administration fermés au réseau** : PostgreSQL, MySQL, MariaDB et MongoDB ; **sauf Redis** (R33) (ASVS V1.4.4 ; CWE-284).
+- [x] **Comptes administration fermés au réseau** : PostgreSQL, MySQL, MariaDB et MongoDB ; **sauf Redis** (R65) (ASVS V1.4.4 ; CWE-284).
 - [x] **Détournement d'alias** (D18) : nom de service Compose à point refusé au build et au déploiement d'un environnement lié ; réseaux `ciphera-db-*` et alias `.db.internal` refusés dans un fichier Compose (CWE-350).
 - [x] **Images épinglées** : catalogue compilé `dépôt:tag@sha256:<64 hex>`, image hors catalogue refusée par l'agent (ASVS V10.3.2, V14.2.4 ; CWE-494).
 - [x] **Execs sans shell** : argv fixes, mots de passe sur l'entrée standard ou en fichiers déposés, sortie jamais journalisée ni remontée, délai borné (ASVS V5.3.8 ; CWE-78, CWE-88).
@@ -132,13 +132,13 @@ Décision : `docs/adr/0006-bases-de-donnees-managees.md` ; modèle de menaces : 
 - [ ] **Borne des opérations sans accusé** (suivi Q07, à venir avec Q18a) : renvoi à délai croissant, clôture en échec après 24 h, « Relancer » limité (30 s) ; messages de l'agent repris seulement s'ils sont dans la liste fixe partagée (CWE-400, CWE-117).
 - [ ] **Digests rafraîchis avant la release** (suivi Q01 M1, Q18a).
 <!-- /Q18a -->
-- [ ] **Périmètre par projet** : **écart jusqu'à la tranche 6** : un développeur ou un ops (`Databases:Write`) peut révéler les identifiants de **toutes** les bases de l'instance, y compris celles des projets où il n'intervient pas, et relier une base libre à son environnement pour en obtenir l'URL sans step-up (R30, R31). Accroche : `databases::store::project_of` (ASVS V4.2.1 ; CWE-639).
-- [ ] **Quota dur du stockage** : non fait, taille indicative seulement (R37).
-- [ ] **Compte administration de Redis fermé au réseau** : impossible avec Redis (pas de filtre par adresse) ; borné par D9 (R33).
-- [ ] **Réplication limitée aux réplicas** : la ligne `samenet` laisse les applications liées tenter une connexion de réplication (R34).
-- [ ] **Écriture atomique de `pg_hba.conf`** : non faite (R36).
-- [ ] **Droits limités du compte application prouvés sur un vrai moteur** : à ajouter à `database_it.rs` (R35).
-- [ ] **Preuve de la rotation** : accusé rapporté par l'agent, non prouvé (R39).
+- [ ] **Périmètre par projet** : **écart jusqu'à la tranche 6** : un développeur ou un ops (`Databases:Write`) peut révéler les identifiants de **toutes** les bases de l'instance, y compris celles des projets où il n'intervient pas, et relier une base libre à son environnement pour en obtenir l'URL sans step-up (R62, R63). Accroche : `databases::store::project_of` (ASVS V4.2.1 ; CWE-639).
+- [ ] **Quota dur du stockage** : non fait, taille indicative seulement (R69).
+- [ ] **Compte administration de Redis fermé au réseau** : impossible avec Redis (pas de filtre par adresse) ; borné par D9 (R65).
+- [ ] **Réplication limitée aux réplicas** : la ligne `samenet` laisse les applications liées tenter une connexion de réplication (R66).
+- [ ] **Écriture atomique de `pg_hba.conf`** : non faite (R68).
+- [ ] **Droits limités du compte application prouvés sur un vrai moteur** : à ajouter à `database_it.rs` (R67).
+- [ ] **Preuve de la rotation** : accusé rapporté par l'agent, non prouvé (R71).
 
 ### Secrets et données
 - [ ] Variables secrètes, tokens de connecteurs, clés S3/Supabase, clé Tailscale : chiffrement enveloppe age côté serveur, **écriture seule** (l'API ne renvoie jamais la valeur), export `.env` sans les secrets.
