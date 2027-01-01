@@ -4,13 +4,12 @@
 //! <StoredKey>:<ServerKey>` (format de `pg_authid.rolpassword`).
 //!
 //! PBKDF2-HMAC-SHA256 et HMAC par aws-lc-rs (meme bibliotheque que le
-//! fournisseur TLS), SHA-256 par `sha2`, sel tire de `SysRng`.
+//! fournisseur TLS), SHA-256 par `sha2`, sel tire de `aws_lc_rs::rand`.
 
 use std::num::NonZeroU32;
 
+use aws_lc_rs::rand::{self, SystemRandom};
 use aws_lc_rs::{hmac, pbkdf2};
-use rand::TryRng;
-use rand::rngs::SysRng;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -53,11 +52,10 @@ pub fn scram_sha256_verifier(
     out
 }
 
-/// Verificateur avec un sel neuf de `SysRng` et `ITERATIONS` ; `None` si
-/// l'aleatoire du systeme est indisponible.
+/// Verificateur avec un sel neuf de l'aleatoire du systeme et `ITERATIONS` ;
+/// `None` si cet aleatoire est indisponible.
 pub fn new_verifier(password: &str) -> Option<Zeroizing<String>> {
-    let mut salt = [0u8; SALT_LEN];
-    SysRng.try_fill_bytes(&mut salt).ok()?;
+    let salt: [u8; SALT_LEN] = rand::generate(&SystemRandom::new()).ok()?.expose();
     Some(scram_sha256_verifier(password, &salt, ITERATIONS))
 }
 
