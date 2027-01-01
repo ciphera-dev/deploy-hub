@@ -1198,6 +1198,156 @@
         ]
       }
     },
+    "/api/databases/{id}/credentials": {
+      "post": {
+        "tags": [
+          "databases"
+        ],
+        "summary": "Revele les identifiants du compte application (developpeur et plus,\nconfirmation renforcee) : mot de passe, URL de la base et de ses\nreplicas. Jamais ceux des comptes administration et replication. Reponse\n`Cache-Control: no-store`. Audit `database.credentials.reveal` (jamais\nla valeur), echec de confirmation `database.credentials.failure`.",
+        "operationId": "reveal_database_credentials",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant de la base",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Jeton CSRF de la session (obligatoire)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RevealBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Identifiants du compte application",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseCredentials"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`invalid_credentials`, `second_factor_required` ou `invalid_code`"
+          },
+          "403": {
+            "description": "Role insuffisant, ou jeton CSRF absent ou invalide"
+          },
+          "404": {
+            "description": "`database_not_found`"
+          },
+          "409": {
+            "description": "`second_factor_unavailable`"
+          },
+          "422": {
+            "description": "`password_required`, `validation_failed` (corps invalide)"
+          },
+          "429": {
+            "description": "Trop de tentatives de mot de passe"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/api/databases/{id}/replicas": {
+      "put": {
+        "tags": [
+          "databases"
+        ],
+        "summary": "Fixe le nombre de replicas en lecture (PostgreSQL, 3 au plus, developpeur\net plus). Audit `database.replicas` (ancien et nouveau nombre), seulement\nquand le nombre change.",
+        "operationId": "set_database_replicas",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant de la base",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Jeton CSRF de la session (obligatoire)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReplicasBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Replicas demandes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role insuffisant, ou jeton CSRF absent ou invalide"
+          },
+          "404": {
+            "description": "`database_not_found`"
+          },
+          "409": {
+            "description": "`op_pending` (une operation attend l'agent)"
+          },
+          "422": {
+            "description": "`replicas_unsupported` (hors PostgreSQL), `too_many_replicas` (plus de 3), `validation_failed`"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/api/databases/{id}/restart": {
       "post": {
         "tags": [
@@ -1235,6 +1385,65 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/DatabaseView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role insuffisant, ou jeton CSRF absent ou invalide"
+          },
+          "404": {
+            "description": "`database_not_found`"
+          },
+          "409": {
+            "description": "`op_pending` (une operation attend deja l'agent)"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/api/databases/{id}/rotate": {
+      "post": {
+        "tags": [
+          "databases"
+        ],
+        "summary": "Regenere le mot de passe du compte application (developpeur et plus) :\nnouveau mot de passe envoye a l'agent, adopte a son accuse, puis\nenvironnement lie redeploye. Les nouvelles connexions echouent jusqu'au\nredeploiement. Audit `database.rotate`, puis `database.rotate.result`.",
+        "operationId": "rotate_database_password",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant de la base",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Jeton CSRF de la session (obligatoire)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Rotation demandee",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RotationStarted"
                 }
               }
             }
@@ -1306,6 +1515,9 @@
           },
           "409": {
             "description": "`op_pending` (une operation attend l'agent)"
+          },
+          "422": {
+            "description": "`unknown_version` (la version de la base n'est plus au catalogue de cette version de Ciphera)"
           }
         },
         "security": [
@@ -10032,6 +10244,54 @@
           }
         }
       },
+      "DatabaseCredentials": {
+        "type": "object",
+        "description": "Identifiants du compte application d'une base (jamais ceux des comptes\nadministration et replication). Effaces de la memoire a leur liberation ;\n`Debug` masque.",
+        "required": [
+          "user",
+          "password",
+          "host",
+          "port",
+          "database",
+          "url",
+          "replicas"
+        ],
+        "properties": {
+          "database": {
+            "type": "string",
+            "description": "Base (ou numero de base Redis) de l'URL."
+          },
+          "host": {
+            "type": "string",
+            "description": "Alias de la base sur son reseau interne (`<nom>.db.internal`)."
+          },
+          "password": {
+            "type": "string",
+            "format": "password"
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "replicas": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReplicaCredentials"
+            },
+            "description": "Replicas en lecture (PostgreSQL), meme compte."
+          },
+          "url": {
+            "type": "string",
+            "format": "password",
+            "description": "URL de connexion du compte application."
+          },
+          "user": {
+            "type": "string",
+            "description": "Compte application."
+          }
+        }
+      },
       "DatabaseLinkView": {
         "type": "object",
         "description": "Environnement relie a la base et variable geree qui y porte son URL.",
@@ -13546,6 +13806,31 @@
           }
         }
       },
+      "ReplicaCredentials": {
+        "type": "object",
+        "description": "URL d'un replica en lecture.",
+        "required": [
+          "index",
+          "host",
+          "url"
+        ],
+        "properties": {
+          "host": {
+            "type": "string",
+            "description": "Alias du replica (`<nom>-r<n>.db.internal`)."
+          },
+          "index": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Numero, de 1 a 3.",
+            "minimum": 0
+          },
+          "url": {
+            "type": "string",
+            "format": "password"
+          }
+        }
+      },
       "ReplicaView": {
         "type": "object",
         "description": "Replica en lecture (PostgreSQL).",
@@ -13590,6 +13875,22 @@
             "minimum": 0
           }
         }
+      },
+      "ReplicasBody": {
+        "type": "object",
+        "description": "Corps de `PUT /api/databases/{id}/replicas`.",
+        "required": [
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Nombre de replicas voulus, de 0 a 3 (PostgreSQL seulement).",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
       },
       "RequestUpdate": {
         "type": "object",
@@ -13698,6 +13999,28 @@
           }
         }
       },
+      "RevealBody": {
+        "type": "object",
+        "description": "Corps de `POST /api/databases/{id}/credentials` (re-authentification).",
+        "properties": {
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "password",
+            "description": "Code du second facteur : exige si le compte en a un.",
+            "maxLength": 64
+          },
+          "password": {
+            "type": "string",
+            "format": "password",
+            "description": "Mot de passe du compte (sinon `422 password_required`).",
+            "maxLength": 1024
+          }
+        },
+        "additionalProperties": false
+      },
       "RevokeServer": {
         "type": "object",
         "description": "Corps de `DELETE /api/servers/{id}` (confirmation renforcee).",
@@ -13722,6 +14045,18 @@
           }
         },
         "additionalProperties": false
+      },
+      "RotationStarted": {
+        "type": "object",
+        "description": "Rotation demandee : operation envoyee a l'agent, close a son accuse.",
+        "required": [
+          "op_id"
+        ],
+        "properties": {
+          "op_id": {
+            "type": "string"
+          }
+        }
       },
       "SecretFormat": {
         "type": "string",

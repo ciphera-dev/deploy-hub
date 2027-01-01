@@ -5,9 +5,11 @@
 //! (developpeur, ops, admin, proprietaire) ; suppression `Databases`
 //! administration (admin, proprietaire) avec confirmation renforcee.
 //!
-//! Aucune reponse ne contient de mot de passe : les identifiants ne se
-//! revelent qu'apres re-authentification (`POST /api/databases/{id}/credentials`,
-//! tache 11).
+//! Revelation des identifiants, rotation et replicas : `Databases` ecriture
+//! (D1) ; la revelation exige en plus la confirmation renforcee.
+//!
+//! Aucune autre reponse ne contient de mot de passe : les identifiants ne se
+//! revelent qu'apres re-authentification (`POST /api/databases/{id}/credentials`).
 
 use std::fmt;
 
@@ -161,6 +163,99 @@ impl fmt::Debug for DeleteDatabaseBody {
     }
 }
 
+/// Corps de `POST /api/databases/{id}/credentials` (re-authentification).
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RevealBody {
+    /// Mot de passe du compte (sinon `422 password_required`).
+    #[serde(default)]
+    #[schema(value_type = String, format = Password, max_length = 1024)]
+    pub password: Option<Zeroizing<String>>,
+    /// Code du second facteur : exige si le compte en a un.
+    #[serde(default)]
+    #[schema(value_type = Option<String>, format = Password, max_length = 64)]
+    pub code: Option<Zeroizing<String>>,
+}
+
+impl fmt::Debug for RevealBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RevealBody")
+            .field("password", &self.password.as_ref().map(|_| "<masque>"))
+            .field("code", &self.code.as_ref().map(|_| "<masque>"))
+            .finish()
+    }
+}
+
+/// Identifiants du compte application d'une base (jamais ceux des comptes
+/// administration et replication). Effaces de la memoire a leur liberation ;
+/// `Debug` masque.
+#[derive(Serialize, ToSchema)]
+pub struct DatabaseCredentials {
+    /// Compte application.
+    pub user: String,
+    #[schema(value_type = String, format = Password)]
+    pub password: Zeroizing<String>,
+    /// Alias de la base sur son reseau interne (`<nom>.db.internal`).
+    pub host: String,
+    pub port: u16,
+    /// Base (ou numero de base Redis) de l'URL.
+    pub database: String,
+    /// URL de connexion du compte application.
+    #[schema(value_type = String, format = Password)]
+    pub url: Zeroizing<String>,
+    /// Replicas en lecture (PostgreSQL), meme compte.
+    pub replicas: Vec<ReplicaCredentials>,
+}
+
+impl fmt::Debug for DatabaseCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DatabaseCredentials")
+            .field("user", &self.user)
+            .field("password", &"<masque>")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("database", &self.database)
+            .field("url", &"<masque>")
+            .field("replicas", &self.replicas)
+            .finish()
+    }
+}
+
+/// URL d'un replica en lecture.
+#[derive(Serialize, ToSchema)]
+pub struct ReplicaCredentials {
+    /// Numero, de 1 a 3.
+    pub index: u8,
+    /// Alias du replica (`<nom>-r<n>.db.internal`).
+    pub host: String,
+    #[schema(value_type = String, format = Password)]
+    pub url: Zeroizing<String>,
+}
+
+impl fmt::Debug for ReplicaCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReplicaCredentials")
+            .field("index", &self.index)
+            .field("host", &self.host)
+            .field("url", &"<masque>")
+            .finish()
+    }
+}
+
+/// Corps de `PUT /api/databases/{id}/replicas`.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReplicasBody {
+    /// Nombre de replicas voulus, de 0 a 3 (PostgreSQL seulement).
+    pub count: u8,
+}
+
+/// Rotation demandee : operation envoyee a l'agent, close a son accuse.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct RotationStarted {
+    pub op_id: String,
+}
+
 /// Toutes les bases, par nom (lecteur et plus).
 #[utoipa::path(
     get,
@@ -286,10 +381,83 @@ pub fn restart_database() {}
         (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
         (status = 404, description = "`database_not_found`"),
         (status = 409, description = "`op_pending` (une operation attend l'agent)"),
+        (status = 422, description = "`unknown_version` (la version de la base n'est plus au catalogue de cette version de Ciphera)"),
     )
 )]
 #[allow(dead_code)]
 pub fn update_database_image() {}
+
+/// Revele les identifiants du compte application (developpeur et plus,
+/// confirmation renforcee) : mot de passe, URL de la base et de ses
+/// replicas. Jamais ceux des comptes administration et replication. Reponse
+/// `Cache-Control: no-store`. Audit `database.credentials.reveal` (jamais
+/// la valeur), echec de confirmation `database.credentials.failure`.
+#[utoipa::path(
+    post,
+    path = "/api/databases/{id}/credentials",
+    tag = "databases",
+    request_body = RevealBody,
+    params(
+        ("id" = String, Path, description = "Identifiant de la base"),
+        ("X-CSRF-Token" = Option<String>, Header, description = "Jeton CSRF de la session (obligatoire)"),
+    ),
+    responses(
+        (status = 200, description = "Identifiants du compte application", body = DatabaseCredentials),
+        (status = 401, description = "`invalid_credentials`, `second_factor_required` ou `invalid_code`"),
+        (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
+        (status = 404, description = "`database_not_found`"),
+        (status = 409, description = "`second_factor_unavailable`"),
+        (status = 422, description = "`password_required`, `validation_failed` (corps invalide)"),
+        (status = 429, description = "Trop de tentatives de mot de passe"),
+    )
+)]
+#[allow(dead_code)]
+pub fn reveal_database_credentials() {}
+
+/// Regenere le mot de passe du compte application (developpeur et plus) :
+/// nouveau mot de passe envoye a l'agent, adopte a son accuse, puis
+/// environnement lie redeploye. Les nouvelles connexions echouent jusqu'au
+/// redeploiement. Audit `database.rotate`, puis `database.rotate.result`.
+#[utoipa::path(
+    post,
+    path = "/api/databases/{id}/rotate",
+    tag = "databases",
+    params(
+        ("id" = String, Path, description = "Identifiant de la base"),
+        ("X-CSRF-Token" = Option<String>, Header, description = "Jeton CSRF de la session (obligatoire)"),
+    ),
+    responses(
+        (status = 202, description = "Rotation demandee", body = RotationStarted),
+        (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
+        (status = 404, description = "`database_not_found`"),
+        (status = 409, description = "`op_pending` (une operation attend deja l'agent)"),
+    )
+)]
+#[allow(dead_code)]
+pub fn rotate_database_password() {}
+
+/// Fixe le nombre de replicas en lecture (PostgreSQL, 3 au plus, developpeur
+/// et plus). Audit `database.replicas` (ancien et nouveau nombre), seulement
+/// quand le nombre change.
+#[utoipa::path(
+    put,
+    path = "/api/databases/{id}/replicas",
+    tag = "databases",
+    request_body = ReplicasBody,
+    params(
+        ("id" = String, Path, description = "Identifiant de la base"),
+        ("X-CSRF-Token" = Option<String>, Header, description = "Jeton CSRF de la session (obligatoire)"),
+    ),
+    responses(
+        (status = 202, description = "Replicas demandes", body = DatabaseView),
+        (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
+        (status = 404, description = "`database_not_found`"),
+        (status = 409, description = "`op_pending` (une operation attend l'agent)"),
+        (status = 422, description = "`replicas_unsupported` (hors PostgreSQL), `too_many_replicas` (plus de 3), `validation_failed`"),
+    )
+)]
+#[allow(dead_code)]
+pub fn set_database_replicas() {}
 
 /// Supprime la base et efface son volume (administrateur et proprietaire,
 /// confirmation renforcee) : aucune sauvegarde n'existe avant la tranche

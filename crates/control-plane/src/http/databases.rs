@@ -1,34 +1,40 @@
 //! Bases de donnees managees (v0.2, tranche 3, tache 10) :
 //! `GET|POST /api/databases`, `GET /api/databases/engines`,
 //! `GET|PATCH|DELETE /api/databases/{id}`,
-//! `POST /api/databases/{id}/restart`, `POST /api/databases/{id}/update`.
+//! `POST /api/databases/{id}/restart`, `POST /api/databases/{id}/update` ;
+//! tache 11 : `POST /api/databases/{id}/credentials` (revelation apres
+//! confirmation renforcee), `POST /api/databases/{id}/rotate`,
+//! `PUT /api/databases/{id}/replicas`.
 //!
 //! - Droits (D1) : lecture `Databases` lecture ; creation, stockage,
-//!   redemarrage et mise a jour d'image `Databases` ecriture ; suppression
+//!   redemarrage, mise a jour d'image, replicas, rotation et revelation
+//!   (avec confirmation renforcee) `Databases` ecriture ; suppression
 //!   `Databases` administration et confirmation renforcee `{ confirm_name,
 //!   password, code? }`. Les refus de fond (base introuvable, nom different)
 //!   passent avant la confirmation : ils ne coutent aucun essai.
 //! - Les fonctions du store qui verrouillent (`create`, `lock`,
 //!   `set_storage`) sont appelees dans une transaction ouverte ici ; la base
 //!   est verrouillee avant tout environnement.
-//! - Aucune reponse, aucun journal et aucun audit ne contient de mot de
-//!   passe. Les erreurs du domaine (`DbError`) donnent des `ApiError` a
-//!   message fixe : jamais le texte de sqlx. Audits `database.create`,
-//!   `database.update`, `database.restart`, `database.update_image` ;
-//!   `database.delete` est ecrit par le domaine (`ops::delete`) et
-//!   `database.delete.failure` par la confirmation.
+//! - Aucune reponse (hors `credentials`), aucun journal et aucun audit ne
+//!   contient de mot de passe. Les erreurs du domaine (`DbError`) donnent des
+//!   `ApiError` a message fixe : jamais le texte de sqlx. Audits
+//!   `database.create`, `database.update` et `database.credentials.reveal`
+//!   ici ; `database.restart`, `database.rotate`, `database.update_image`,
+//!   `database.replicas` et `database.delete` par le domaine, dans la
+//!   transaction du geste (revue Q10, I1) ; `*.failure` par la confirmation.
 
 use std::collections::HashMap;
 
 use api_types::databases::{
-    DatabaseLinkView, DatabaseServer, DatabaseView, DeleteDatabaseBody, EngineView,
-    NewDatabaseBody, ReplicaView, UpdateDatabaseBody,
+    DatabaseCredentials, DatabaseLinkView, DatabaseServer, DatabaseView, DeleteDatabaseBody,
+    EngineView, NewDatabaseBody, ReplicaCredentials, ReplicaView, ReplicasBody, RevealBody,
+    RotationStarted, UpdateDatabaseBody,
 };
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde_json::json;
 use shared::databases::{
@@ -38,6 +44,7 @@ use shared::error::ApiError;
 use shared::ids::ServerId;
 use sqlx::PgConnection;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use super::client_ip::ClientIp;
 use super::environments::server_refusal;
@@ -59,6 +66,9 @@ pub fn routes() -> Router<AppState> {
         .route("/api/databases/{id}", get(one).patch(update).delete(delete))
         .route("/api/databases/{id}/restart", post(restart))
         .route("/api/databases/{id}/update", post(update_image))
+        .route("/api/databases/{id}/credentials", post(reveal))
+        .route("/api/databases/{id}/rotate", post(rotate))
+        .route("/api/databases/{id}/replicas", put(replicas))
         .layer(DefaultBodyLimit::max(MAX_BODY))
 }
 
@@ -408,76 +418,202 @@ async fn update(
     Ok(Json(view).into_response())
 }
 
-/// `POST /api/databases/{id}/restart`
+/// `POST /api/databases/{id}/restart` : audit `database.restart` ecrit par
+/// le domaine, dans la transaction de l'operation.
 async fn restart(
     State(state): State<AppState>,
     auth: Require<res::Databases, lvl::Write>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let id = parse_id(&id)?;
-    let op = ops::request_restart(&state, id, auth.user.id)
+    ops::request_restart(&state, id, auth.user.id)
         .await
         .map_err(|e| db_error("redemarrage d'une base", e))?;
-    let mut conn = acquire(&state).await?;
-    let view = read_view(&state, &mut conn, id).await?;
-    audit(
-        &mut conn,
-        auth.user.id,
-        "database.restart",
-        json!({
-            "database_id": id,
-            "name": view.name,
-            "engine": view.engine,
-            "version": view.version,
-            "server_id": view.server.id,
-            "op_id": op,
-        }),
-    )
-    .await?;
-    Ok((StatusCode::ACCEPTED, Json(view)).into_response())
+    accepted_view(&state, id).await
 }
 
-/// `POST /api/databases/{id}/update`
+/// `POST /api/databases/{id}/update` : audit `database.update_image` ecrit
+/// par le domaine, seulement quand l'image change.
 async fn update_image(
     State(state): State<AppState>,
     auth: Require<res::Databases, lvl::Write>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let id = parse_id(&id)?;
-    let mut conn = acquire(&state).await?;
-    let before = store::get(&mut conn, id)
-        .await
-        .map_err(sql("lecture d'une base"))?
-        .ok_or_else(not_found)?;
     ops::update_image(&state, id, auth.user.id)
         .await
         .map_err(|e| db_error("mise a jour d'une base", e))?;
-    let after = store::get(&mut conn, id)
+    accepted_view(&state, id).await
+}
+
+/// `202` et la vue de la base lue apres le geste.
+async fn accepted_view(state: &AppState, id: Uuid) -> Result<Response, ApiError> {
+    let mut conn = acquire(state).await?;
+    let view = read_view(state, &mut conn, id).await?;
+    Ok((StatusCode::ACCEPTED, Json(view)).into_response())
+}
+
+/// `POST /api/databases/{id}/rotate` : rotation du compte application (D7),
+/// audit `database.rotate` ecrit par le domaine dans la transaction de
+/// l'operation.
+async fn rotate(
+    State(state): State<AppState>,
+    auth: Require<res::Databases, lvl::Write>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let id = parse_id(&id)?;
+    let op = ops::request_rotation(&state, id, auth.user.id)
+        .await
+        .map_err(|e| db_error("rotation d'une base", e))?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(RotationStarted {
+            op_id: op.to_string(),
+        }),
+    )
+        .into_response())
+}
+
+/// `PUT /api/databases/{id}/replicas` : PostgreSQL, `MAX_REPLICAS` au plus
+/// (D8) ; audit `database.replicas` ecrit par le domaine.
+async fn replicas(
+    State(state): State<AppState>,
+    auth: Require<res::Databases, lvl::Write>,
+    Path(id): Path<String>,
+    body: Result<Json<ReplicasBody>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let id = parse_id(&id)?;
+    let Json(input) = body.map_err(|_| invalid("Requête invalide."))?;
+    ops::set_replicas(&state, id, input.count, auth.user.id)
+        .await
+        .map_err(|e| db_error("replicas d'une base", e))?;
+    accepted_view(&state, id).await
+}
+
+/// Base (ou numero de base Redis) designee par l'URL du compte application.
+fn database_of(engine: Engine, name: &str) -> String {
+    match engine {
+        Engine::Redis => "0".to_owned(),
+        Engine::Postgresql | Engine::Mysql | Engine::Mariadb | Engine::Mongodb => {
+            account_name(name, Account::App)
+        }
+    }
+}
+
+/// Identifiants du compte application de `db`, avec son mot de passe
+/// (deplace ici, sans copie).
+fn credentials(db: &Database, password: Zeroizing<String>) -> DatabaseCredentials {
+    let host = catalog::host(&db.name);
+    let url = catalog::connection_url(db.engine, &db.name, &password, &host);
+    let replicas = db
+        .replicas
+        .iter()
+        .map(|r| {
+            let host = catalog::replica_host(&db.name, r.index);
+            ReplicaCredentials {
+                index: r.index,
+                url: catalog::connection_url(db.engine, &db.name, &password, &host),
+                host,
+            }
+        })
+        .collect();
+    DatabaseCredentials {
+        user: account_name(&db.name, Account::App),
+        password,
+        host,
+        port: db.engine.port(),
+        database: database_of(db.engine, &db.name),
+        url,
+        replicas,
+    }
+}
+
+/// `POST /api/databases/{id}/credentials` (D13) : `Databases` ecriture (D1)
+/// et confirmation renforcee. Compte application seulement.
+///
+/// Ordre : base introuvable (404) et mot de passe absent (422) avant la
+/// confirmation (aucun essai consomme) ; puis `step_up::verify` (essais
+/// comptes, 429, echec audite `database.credentials.failure`) ; puis, dans
+/// une transaction, la preuve, la lecture du chiffre et l'audit
+/// `database.credentials.reveal` (jamais la valeur) ; enfin, apres le
+/// commit, le descellement et la reponse `no-store`. Aucun journal ne
+/// porte le mot de passe ni l'URL.
+async fn reveal(
+    State(state): State<AppState>,
+    auth: Require<res::Databases, lvl::Write>,
+    ClientIp(ip): ClientIp,
+    Path(id): Path<String>,
+    body: Result<Json<RevealBody>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let id = parse_id(&id)?;
+    let Json(input) = body.map_err(|_| invalid("Requête invalide."))?;
+    {
+        let mut conn = acquire(&state).await?;
+        store::get(&mut conn, id)
+            .await
+            .map_err(sql("lecture d'une base"))?
+            .ok_or_else(not_found)?;
+    }
+    let Some(password) = input.password else {
+        return Err(ApiError::new(
+            422,
+            "password_required",
+            "Mot de passe requis pour afficher les identifiants.",
+        ));
+    };
+    let proof = match step_up::verify(
+        &state,
+        &auth.user,
+        ip,
+        password,
+        input.code,
+        "database.credentials.failure",
+    )
+    .await?
+    {
+        StepUp::Verified(proof) => proof,
+        StepUp::Limited(response) => return Ok(response),
+    };
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(sql("transaction de confirmation"))?;
+    proof.commit(&mut tx).await?;
+    let db = store::get(&mut tx, id)
         .await
         .map_err(sql("lecture d'une base"))?
         .ok_or_else(not_found)?;
-    if after.image != before.image {
-        audit(
-            &mut conn,
-            auth.user.id,
-            "database.update_image",
-            json!({
-                "database_id": id,
-                "name": after.name,
-                "engine": after.engine.as_str(),
-                "version": after.version,
-                "server_id": after.server_id,
-                "previous_image": before.image,
-                "image": after.image,
-            }),
-        )
-        .await?;
-    }
-    let names = server_names(&mut conn, &[after.server_id])
+    let sealed = store::app_password_sealed(&mut tx, id)
         .await
-        .map_err(sql("serveur d'une base"))?;
-    let name = names.get(&after.server_id).cloned().unwrap_or_default();
-    Ok((StatusCode::ACCEPTED, Json(view(&state, after, name))).into_response())
+        .map_err(sql("lecture d'une base"))?
+        .ok_or_else(not_found)?;
+    audit(
+        &mut tx,
+        auth.user.id,
+        "database.credentials.reveal",
+        json!({
+            "database_id": id,
+            "name": db.name,
+            "engine": db.engine.as_str(),
+            "server_id": db.server_id,
+            "account": "app",
+            "ip": ip.to_string(),
+        }),
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(sql("transaction de confirmation"))?;
+    // Descellement au dernier moment : le clair ne vit que dans des
+    // `Zeroizing`, effaces avec la reponse.
+    let password = store::open_app_password(&state.secrets, id, &sealed)
+        .map_err(|e| db_error("identifiants d'une base", e))?;
+    let mut res = Json(credentials(&db, password)).into_response();
+    let headers = res.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    Ok(res)
 }
 
 /// `DELETE /api/databases/{id}`

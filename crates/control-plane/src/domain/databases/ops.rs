@@ -746,15 +746,40 @@ async fn request(state: &AppState, id: Uuid, actor: Uuid, kind: OpKind) -> Resul
         }
         Err(e) => return Err(DbError::Db(e)),
     }
+    // Audit dans la transaction du geste : pas d'operation sans sa trace, et
+    // une seule trace par operation (revue Q10, I1). Jamais de valeur.
+    let (action, mut detail) = match kind {
+        OpKind::Rotate => ("database.rotate", json!({ "account": "app" })),
+        OpKind::Restart => ("database.restart", json!({})),
+    };
+    detail["database_id"] = json!(id);
+    detail["name"] = json!(db.name);
+    detail["engine"] = json!(db.engine.as_str());
+    detail["version"] = json!(db.version);
+    detail["server_id"] = json!(db.server_id);
+    detail["op_id"] = json!(op);
+    audit(&mut tx, Some(actor), action, detail).await?;
     tx.commit().await?;
     let order = ControlToAgent::DatabaseOp {
         op_id: op,
         database_id: DatabaseId(id),
         op: order,
     };
-    let mut conn = state.db.acquire().await?;
-    send_op(state, &mut conn, db.server_id, (op, id, order)).await?;
+    // Operation inscrite : le geste reussit. Un envoi en echec est journalise
+    // et l'operation repart au prochain `State` (revue Q10, M1).
+    if let Err(e) = send_committed_op(state, db.server_id, (op, id, order)).await {
+        tracing::warn!(database = %id, op = %op, "operation non envoyee ({}) : renvoyee au prochain etat de l'agent", DbError::Db(e));
+    }
     Ok(op)
+}
+
+async fn send_committed_op(
+    state: &AppState,
+    server: Uuid,
+    order: (Uuid, Uuid, ControlToAgent),
+) -> sqlx::Result<()> {
+    let mut conn = state.db.acquire().await?;
+    send_op(state, &mut conn, server, order).await
 }
 
 /// Rotation du mot de passe du compte application (D7) ; rend l'`op_id`.
@@ -809,18 +834,27 @@ pub async fn delete(state: &AppState, id: Uuid, actor: Uuid) -> Result<(), DbErr
     )
     .await?;
     tx.commit().await?;
-    let mut conn = state.db.acquire().await?;
-    send_removals(state, &mut conn, db.server_id).await?;
+    // Suppression faite : le retrait repart au prochain `State` si son envoi
+    // echoue ici (revue Q10, M1).
+    let sent = match state.db.acquire().await {
+        Ok(mut conn) => send_removals(state, &mut conn, db.server_id).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = sent {
+        tracing::warn!(database = %id, "retrait non envoye ({}) : renvoye au prochain etat de l'agent", DbError::Db(e));
+    }
     Ok(())
 }
 
 /// Nombre de replicas voulus (PostgreSQL, `MAX_REPLICAS` au plus), refuse
-/// pendant une operation (D15) ; l'etat voulu repart ensuite.
+/// pendant une operation (D15) ; l'etat voulu repart ensuite. Meme nombre :
+/// rien a faire. Audit `database.replicas` dans la transaction du
+/// changement (revue Q10, I1).
 pub async fn set_replicas(
     state: &AppState,
     id: Uuid,
     count: u8,
-    _actor: Uuid,
+    actor: Uuid,
 ) -> Result<(), DbError> {
     let mut tx = state.db.begin().await?;
     let db = store::lock(&mut tx, id).await?.ok_or(DbError::NotFound)?;
@@ -831,6 +865,25 @@ pub async fn set_replicas(
         return Err(DbError::TooManyReplicas);
     }
     store::ensure_no_pending_op(&mut tx, id).await?;
+    let previous = db.replicas.len();
+    if previous == usize::from(count) {
+        return Ok(());
+    }
+    audit(
+        &mut tx,
+        Some(actor),
+        "database.replicas",
+        json!({
+            "database_id": id,
+            "name": db.name,
+            "engine": db.engine.as_str(),
+            "version": db.version,
+            "server_id": db.server_id,
+            "previous_count": previous,
+            "count": count,
+        }),
+    )
+    .await?;
     let count = i16::from(count);
     sqlx::query("DELETE FROM database_replicas WHERE database_id = $1 AND replica_index > $2")
         .bind(id)
@@ -852,8 +905,10 @@ pub async fn set_replicas(
 
 /// Passe la base sur l'image du catalogue de sa version (« Mise a jour
 /// disponible », D4), refuse pendant une operation (D15) ; meme image :
-/// rien a faire.
-pub async fn update_image(state: &AppState, id: Uuid, _actor: Uuid) -> Result<(), DbError> {
+/// rien a faire. Audit `database.update_image` dans la transaction du
+/// changement, sous le verrou de la ligne : deux appels simultanes n'en
+/// ecrivent qu'un (revue Q10, I1).
+pub async fn update_image(state: &AppState, id: Uuid, actor: Uuid) -> Result<(), DbError> {
     let mut tx = state.db.begin().await?;
     let db = store::lock(&mut tx, id).await?.ok_or(DbError::NotFound)?;
     store::ensure_no_pending_op(&mut tx, id).await?;
@@ -866,6 +921,21 @@ pub async fn update_image(state: &AppState, id: Uuid, _actor: Uuid) -> Result<()
         .bind(image)
         .execute(&mut *tx)
         .await?;
+    audit(
+        &mut tx,
+        Some(actor),
+        "database.update_image",
+        json!({
+            "database_id": id,
+            "name": db.name,
+            "engine": db.engine.as_str(),
+            "version": db.version,
+            "server_id": db.server_id,
+            "previous_image": db.image,
+            "image": image,
+        }),
+    )
+    .await?;
     tx.commit().await?;
     push_committed(state, id).await;
     Ok(())

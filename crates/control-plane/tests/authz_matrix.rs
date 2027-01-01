@@ -284,6 +284,10 @@ const MATRIX: &[(&str, &str, Guard)] = &[
     ("POST", "/api/databases/{id}/restart", R(Databases, W)),
     ("POST", "/api/databases/{id}/update", R(Databases, W)),
     ("DELETE", "/api/databases/{id}", R(Databases, A)),
+    // Identifiants (confirmation renforcee), rotation et replicas (D1).
+    ("POST", "/api/databases/{id}/credentials", R(Databases, W)),
+    ("POST", "/api/databases/{id}/rotate", R(Databases, W)),
+    ("PUT", "/api/databases/{id}/replicas", R(Databases, W)),
     // Domaines.
     ("GET", "/api/domains", R(Domains, Rd)),
     ("POST", "/api/domains", R(Domains, W)),

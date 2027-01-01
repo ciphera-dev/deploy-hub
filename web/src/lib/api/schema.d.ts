@@ -434,6 +434,50 @@ export interface paths {
         patch: operations["update_database"];
         trace?: never;
     };
+    "/api/databases/{id}/credentials": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Revele les identifiants du compte application (developpeur et plus,
+         *     confirmation renforcee) : mot de passe, URL de la base et de ses
+         *     replicas. Jamais ceux des comptes administration et replication. Reponse
+         *     `Cache-Control: no-store`. Audit `database.credentials.reveal` (jamais
+         *     la valeur), echec de confirmation `database.credentials.failure`.
+         */
+        post: operations["reveal_database_credentials"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/databases/{id}/replicas": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Fixe le nombre de replicas en lecture (PostgreSQL, 3 au plus, developpeur
+         *     et plus). Audit `database.replicas` (ancien et nouveau nombre), seulement
+         *     quand le nombre change.
+         */
+        put: operations["set_database_replicas"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/databases/{id}/restart": {
         parameters: {
             query?: never;
@@ -448,6 +492,28 @@ export interface paths {
          *     envoyee a l'agent, close a son accuse. Audit `database.restart`.
          */
         post: operations["restart_database"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/databases/{id}/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Regenere le mot de passe du compte application (developpeur et plus) :
+         *     nouveau mot de passe envoye a l'agent, adopte a son accuse, puis
+         *     environnement lie redeploye. Les nouvelles connexions echouent jusqu'au
+         *     redeploiement. Audit `database.rotate`, puis `database.rotate.result`.
+         */
+        post: operations["rotate_database_password"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2976,6 +3042,30 @@ export interface components {
             /** Format: int64 */
             projects: number;
         };
+        /**
+         * @description Identifiants du compte application d'une base (jamais ceux des comptes
+         *     administration et replication). Effaces de la memoire a leur liberation ;
+         *     `Debug` masque.
+         */
+        DatabaseCredentials: {
+            /** @description Base (ou numero de base Redis) de l'URL. */
+            database: string;
+            /** @description Alias de la base sur son reseau interne (`<nom>.db.internal`). */
+            host: string;
+            /** Format: password */
+            password: string;
+            /** Format: int32 */
+            port: number;
+            /** @description Replicas en lecture (PostgreSQL), meme compte. */
+            replicas: components["schemas"]["ReplicaCredentials"][];
+            /**
+             * Format: password
+             * @description URL de connexion du compte application.
+             */
+            url: string;
+            /** @description Compte application. */
+            user: string;
+        };
         /** @description Environnement relie a la base et variable geree qui y porte son URL. */
         DatabaseLinkView: {
             /** @description Nom de l'environnement. */
@@ -4588,6 +4678,18 @@ export interface components {
              */
             deleted_invitations: number;
         };
+        /** @description URL d'un replica en lecture. */
+        ReplicaCredentials: {
+            /** @description Alias du replica (`<nom>-r<n>.db.internal`). */
+            host: string;
+            /**
+             * Format: int32
+             * @description Numero, de 1 a 3.
+             */
+            index: number;
+            /** Format: password */
+            url: string;
+        };
         /** @description Replica en lecture (PostgreSQL). */
         ReplicaView: {
             /** @description Alias sur le reseau de la base (`<nom>-r<n>.db.internal`). */
@@ -4606,6 +4708,14 @@ export interface components {
             desired: number;
             /** Format: int32 */
             running: number;
+        };
+        /** @description Corps de `PUT /api/databases/{id}/replicas`. */
+        ReplicasBody: {
+            /**
+             * Format: int32
+             * @description Nombre de replicas voulus, de 0 a 3 (PostgreSQL seulement).
+             */
+            count: number;
         };
         /** @description Corps de `POST /api/system/update`. */
         RequestUpdate: {
@@ -4662,6 +4772,19 @@ export interface components {
             /** @description Deploiement servi dont les conteneurs redemarrent. */
             deployment_id: string;
         };
+        /** @description Corps de `POST /api/databases/{id}/credentials` (re-authentification). */
+        RevealBody: {
+            /**
+             * Format: password
+             * @description Code du second facteur : exige si le compte en a un.
+             */
+            code?: string | null;
+            /**
+             * Format: password
+             * @description Mot de passe du compte (sinon `422 password_required`).
+             */
+            password?: string;
+        };
         /** @description Corps de `DELETE /api/servers/{id}` (confirmation renforcee). */
         RevokeServer: {
             /**
@@ -4674,6 +4797,10 @@ export interface components {
              * @description Mot de passe du compte (re-authentification).
              */
             password: string;
+        };
+        /** @description Rotation demandee : operation envoyee a l'agent, close a son accuse. */
+        RotationStarted: {
+            op_id: string;
         };
         /**
          * @description Alphabet d'une valeur generee.
@@ -6769,6 +6896,136 @@ export interface operations {
             };
         };
     };
+    reveal_database_credentials: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Jeton CSRF de la session (obligatoire) */
+                "X-CSRF-Token"?: string | null;
+            };
+            path: {
+                /** @description Identifiant de la base */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RevealBody"];
+            };
+        };
+        responses: {
+            /** @description Identifiants du compte application */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatabaseCredentials"];
+                };
+            };
+            /** @description `invalid_credentials`, `second_factor_required` ou `invalid_code` */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Role insuffisant, ou jeton CSRF absent ou invalide */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `database_not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `second_factor_unavailable` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `password_required`, `validation_failed` (corps invalide) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Trop de tentatives de mot de passe */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    set_database_replicas: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Jeton CSRF de la session (obligatoire) */
+                "X-CSRF-Token"?: string | null;
+            };
+            path: {
+                /** @description Identifiant de la base */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReplicasBody"];
+            };
+        };
+        responses: {
+            /** @description Replicas demandes */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatabaseView"];
+                };
+            };
+            /** @description Role insuffisant, ou jeton CSRF absent ou invalide */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `database_not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `op_pending` (une operation attend l'agent) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `replicas_unsupported` (hors PostgreSQL), `too_many_replicas` (plus de 3), `validation_failed` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     restart_database: {
         parameters: {
             query?: never;
@@ -6791,6 +7048,53 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DatabaseView"];
+                };
+            };
+            /** @description Role insuffisant, ou jeton CSRF absent ou invalide */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `database_not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `op_pending` (une operation attend deja l'agent) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    rotate_database_password: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Jeton CSRF de la session (obligatoire) */
+                "X-CSRF-Token"?: string | null;
+            };
+            path: {
+                /** @description Identifiant de la base */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Rotation demandee */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RotationStarted"];
                 };
             };
             /** @description Role insuffisant, ou jeton CSRF absent ou invalide */
@@ -6856,6 +7160,13 @@ export interface operations {
             };
             /** @description `op_pending` (une operation attend l'agent) */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `unknown_version` (la version de la base n'est plus au catalogue de cette version de Ciphera) */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

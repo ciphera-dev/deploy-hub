@@ -5,14 +5,20 @@
 
 mod common;
 
-use std::sync::LazyLock;
+use std::io::Write;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
-use api_types::databases::DeleteDatabaseBody;
+use api_types::databases::{
+    DatabaseCredentials, DeleteDatabaseBody, ReplicaCredentials, RevealBody,
+};
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use control_plane::auth::password;
-use control_plane::domain::databases::store;
+use control_plane::domain::databases::{Secrets, ops, store};
 use control_plane::state::AppState;
-use proto::ControlToAgent;
+use proto::{ControlToAgent, DatabaseOpKind};
 use serde_json::{Value, json};
+use shared::databases::{Engine, connection_url};
 use shared::ids::ServerId;
 use tokio::sync::mpsc::Receiver;
 use uuid::Uuid;
@@ -183,6 +189,25 @@ impl Api {
             .fetch_all(&self.state.db)
             .await
             .unwrap()
+    }
+
+    /// Mots de passe en clair de la base (jamais affiches).
+    async fn secrets(&self, id: Uuid) -> Secrets {
+        let mut conn = self.state.db.acquire().await.unwrap();
+        store::open_secrets(&mut conn, &self.state.secrets, id)
+            .await
+            .unwrap()
+    }
+
+    async fn reveal(&self, session: &(String, String), id: Uuid, body: Option<Value>) -> Reply {
+        send(
+            &self.state,
+            session,
+            "POST",
+            &format!("/api/databases/{id}/credentials"),
+            body,
+        )
+        .await
     }
 
     async fn exists(&self, id: Uuid) -> bool {
@@ -539,6 +564,20 @@ async fn views_never_contain_a_password() {
         assert!(r.status < 500, "{method} {path} : {}", r.raw);
         replies.push(r.raw);
     }
+    // Suppression refusee (mauvais mot de passe) : ni la reponse 401 ni
+    // l'audit `database.delete.failure` (revue Q10, M4).
+    let wrong = [PASSWORD.as_str(), "-faux"].concat();
+    let r = send(
+        &t.state,
+        &t.admin.1,
+        "DELETE",
+        &format!("/api/databases/{id}"),
+        Some(delete_body("main", &wrong)),
+    )
+    .await;
+    assert_eq!(r.status, 401, "{}", r.raw);
+    replies.push(r.raw);
+    assert_eq!(t.audits("database.delete.failure").await.len(), 1);
     let audit: Vec<String> = sqlx::query_scalar("SELECT detail::text FROM audit_events")
         .fetch_all(&t.state.db)
         .await
@@ -833,6 +872,17 @@ async fn unknown_database_is_404() {
             ("POST", format!("{path}/restart"), None),
             ("POST", format!("{path}/update"), None),
             ("DELETE", path.clone(), Some(delete_body("main", &PASSWORD))),
+            (
+                "POST",
+                format!("{path}/credentials"),
+                Some(json!({ "password": PASSWORD.as_str() })),
+            ),
+            ("POST", format!("{path}/rotate"), None),
+            (
+                "PUT",
+                format!("{path}/replicas"),
+                Some(json!({ "count": 1 })),
+            ),
         ] {
             let r = send(&t.state, &owner, method, &path, body).await;
             assert_eq!(r.status, 404, "{method} {path} : {}", r.raw);
@@ -885,4 +935,633 @@ async fn view_reports_storage_and_connections() {
     assert_eq!(v["used_bytes"], Value::Null);
     assert_eq!(v["storage_warning"], false);
     assert_eq!(v["port"], 27017);
+}
+
+// --- Tache 11 : identifiants, rotation, replicas ----------------------------
+
+fn reveal_body(password: &str) -> Option<Value> {
+    Some(json!({ "password": password }))
+}
+
+/// Un champ inconnu est refuse par chaque corps (revue Q10, M4 ; la tache 12
+/// s'appuie sur ce refus pour `link`).
+#[tokio::test]
+async fn unknown_fields_are_refused() {
+    let t = &mut api().await;
+    let id = t.create("main", "postgresql", "17").await;
+    let dev = t.developer.1.clone();
+    let path = format!("/api/databases/{id}");
+    let cases = [
+        (
+            "POST",
+            "/api/databases".to_owned(),
+            json!({
+                "name": "other", "engine": "redis", "version": "8",
+                "server_id": t.a, "storage_gb": 10, "owner": "x",
+            }),
+        ),
+        (
+            "PATCH",
+            path.clone(),
+            json!({ "storage_gb": 20, "name": "x" }),
+        ),
+        (
+            "PUT",
+            format!("{path}/replicas"),
+            json!({ "count": 1, "sync": true }),
+        ),
+        (
+            "POST",
+            format!("{path}/credentials"),
+            json!({ "password": PASSWORD.as_str(), "account": "admin" }),
+        ),
+    ];
+    for (method, path, body) in cases {
+        let r = send(&t.state, &dev, method, &path, Some(body)).await;
+        assert_eq!(r.status, 422, "{method} {path} : {}", r.raw);
+        assert_eq!(r.code(), "validation_failed", "{method} {path}");
+    }
+    let r = send(
+        &t.state,
+        &t.owner.1,
+        "DELETE",
+        &path,
+        Some(json!({ "confirm_name": "main", "password": PASSWORD.as_str(), "force": true })),
+    )
+    .await;
+    assert_eq!(r.status, 422, "{}", r.raw);
+    assert_eq!(r.code(), "validation_failed");
+    assert!(t.exists(id).await);
+    assert_eq!(count(&t.state, "SELECT count(*) FROM databases").await, 1);
+    assert_eq!(
+        count(&t.state, "SELECT count(*) FROM database_replicas").await,
+        0
+    );
+    assert_eq!(
+        count(&t.state, "SELECT count(*) FROM mfa_attempts").await,
+        0
+    );
+    assert!(t.audits("database.credentials.reveal").await.is_empty());
+}
+
+#[tokio::test]
+async fn reveal_requires_step_up() {
+    let t = &mut api().await;
+    let id = t.create("main", "postgresql", "17").await;
+    let dev = t.developer.clone();
+
+    // Sans mot de passe : 422, aucun essai.
+    for body in [None, Some(json!({})), Some(json!({ "code": "123456" }))] {
+        let r = t.reveal(&dev.1, id, body).await;
+        assert_eq!(r.status, 422, "{}", r.raw);
+        assert!(
+            ["password_required", "validation_failed"].contains(&r.code().as_str().unwrap()),
+            "{}",
+            r.raw
+        );
+    }
+    let r = t.reveal(&dev.1, id, Some(json!({}))).await;
+    assert_eq!(r.code(), "password_required");
+    assert_eq!(
+        count(&t.state, "SELECT count(*) FROM mfa_attempts").await,
+        0
+    );
+
+    // Mauvais mot de passe : 401, echec audite, rien n'est revele.
+    let wrong = [PASSWORD.as_str(), "-faux"].concat();
+    let r = t.reveal(&dev.1, id, reveal_body(&wrong)).await;
+    assert_eq!(r.status, 401, "{}", r.raw);
+    assert_eq!(r.code(), "invalid_credentials");
+    let failures = t.audits("database.credentials.failure").await;
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].0, Some(dev.0));
+    assert!(t.audits("database.credentials.reveal").await.is_empty());
+    let app = t.secrets(id).await.app;
+    assert!(!r.raw.contains(app.as_str()), "mot de passe dans un refus");
+
+    // Bon mot de passe : 200.
+    let r = t.reveal(&dev.1, id, reveal_body(&PASSWORD)).await;
+    assert_eq!(r.status, 200, "{}", r.code());
+    assert_eq!(t.audits("database.credentials.reveal").await.len(), 1);
+
+    // Base introuvable : 404 avant la confirmation, aucun essai de plus.
+    let before = count(&t.state, "SELECT count(*) FROM mfa_attempts").await;
+    let r = t.reveal(&dev.1, Uuid::new_v4(), reveal_body(&wrong)).await;
+    assert_eq!(r.status, 404, "{}", r.raw);
+    assert_eq!(
+        count(&t.state, "SELECT count(*) FROM mfa_attempts").await,
+        before
+    );
+    assert_eq!(t.audits("database.credentials.failure").await.len(), 1);
+}
+
+#[tokio::test]
+async fn viewer_cannot_reveal() {
+    let t = &mut api().await;
+    let id = t.create("main", "postgresql", "17").await;
+    let r = t.reveal(&t.viewer.1, id, reveal_body(&PASSWORD)).await;
+    assert_eq!(r.status, 403, "{}", r.raw);
+    assert_eq!(r.code(), "forbidden");
+    assert_eq!(
+        count(&t.state, "SELECT count(*) FROM mfa_attempts").await,
+        0
+    );
+    assert!(t.audits("database.credentials.reveal").await.is_empty());
+    assert!(t.audits("database.credentials.failure").await.is_empty());
+}
+
+/// D1 : ops et developpeur (`Databases` ecriture) revelent aussi.
+#[tokio::test]
+async fn writers_reveal_with_step_up() {
+    let t = &mut api().await;
+    let id = t.create("main", "redis", "8").await;
+    for session in [&t.owner, &t.admin, &t.ops, &t.developer] {
+        let r = t.reveal(&session.1, id, reveal_body(&PASSWORD)).await;
+        assert_eq!(r.status, 200, "{}", r.code());
+    }
+    assert_eq!(t.audits("database.credentials.reveal").await.len(), 4);
+}
+
+#[tokio::test]
+async fn reveal_is_audited_without_values() {
+    let t = &mut api().await;
+    let id = t.create("main", "postgresql", "17").await;
+    let dev = t.developer.clone();
+    let r = t.reveal(&dev.1, id, reveal_body(&PASSWORD)).await;
+    assert_eq!(r.status, 200, "{}", r.code());
+    let audits = t.audits("database.credentials.reveal").await;
+    assert_eq!(audits.len(), 1);
+    let (actor, detail) = &audits[0];
+    assert_eq!(*actor, Some(dev.0));
+    assert_eq!(detail["database_id"], id.to_string());
+    assert_eq!(detail["name"], "main");
+    assert_eq!(detail["account"], "app");
+    let s = t.secrets(id).await;
+    let all: Vec<String> = sqlx::query_scalar("SELECT detail::text FROM audit_events")
+        .fetch_all(&t.state.db)
+        .await
+        .unwrap();
+    let mut passwords = vec![s.app.clone(), s.admin.clone()];
+    passwords.extend(s.replication.clone());
+    for text in &all {
+        for p in &passwords {
+            assert!(!text.contains(p.as_str()), "mot de passe dans l'audit");
+        }
+    }
+}
+
+#[tokio::test]
+async fn reveal_response_is_not_cacheable() {
+    let t = &mut api().await;
+    let id = t.create("main", "mysql", "8.4").await;
+    let r = t.reveal(&t.developer.1, id, reveal_body(&PASSWORD)).await;
+    assert_eq!(r.status, 200, "{}", r.code());
+    assert_eq!(r.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(
+        r.headers.get("pragma").and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+}
+
+#[tokio::test]
+async fn reveal_never_returns_the_admin_password() {
+    let t = &mut api().await;
+    let id = t.create("main", "postgresql", "17").await;
+    let dev = t.developer.1.clone();
+    let r = send(
+        &t.state,
+        &dev,
+        "PUT",
+        &format!("/api/databases/{id}/replicas"),
+        Some(json!({ "count": 2 })),
+    )
+    .await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+
+    let r = t.reveal(&dev, id, reveal_body(&PASSWORD)).await;
+    assert_eq!(r.status, 200, "{}", r.code());
+    let s = t.secrets(id).await;
+    let admin = s.admin.as_str();
+    let replication = s.replication.as_deref().expect("compte de replication");
+    assert!(!r.raw.contains(admin), "mot de passe administration revele");
+    assert!(
+        !r.raw.contains(replication),
+        "mot de passe replication revele"
+    );
+
+    // Compte application, compare a une valeur assemblee a l'execution.
+    let c = r.json();
+    assert_eq!(c["user"], "main");
+    assert_eq!(c["host"], "main.db.internal");
+    assert_eq!(c["port"], 5432);
+    assert_eq!(c["database"], "main");
+    assert!(
+        c["password"].as_str() == Some(s.app.as_str()),
+        "mot de passe revele different de celui de la base"
+    );
+    let url = connection_url(Engine::Postgresql, "main", &s.app, "main.db.internal");
+    assert!(
+        c["url"].as_str() == Some(url.as_str()),
+        "URL revelee differente de celle de la base"
+    );
+    let replicas = c["replicas"].as_array().unwrap();
+    assert_eq!(replicas.len(), 2);
+    for (i, replica) in replicas.iter().enumerate() {
+        let host = format!("main-r{}.db.internal", i + 1);
+        assert_eq!(replica["index"], i + 1);
+        assert_eq!(replica["host"], host.as_str());
+        let url = connection_url(Engine::Postgresql, "main", &s.app, &host);
+        assert!(
+            replica["url"].as_str() == Some(url.as_str()),
+            "URL de replica differente"
+        );
+    }
+
+    // Redis : numero de base 0, aucun replica.
+    let cache = t.create("cache", "redis", "8").await;
+    let r = t.reveal(&dev, cache, reveal_body(&PASSWORD)).await;
+    assert_eq!(r.status, 200, "{}", r.code());
+    let c = r.json();
+    assert_eq!(c["database"], "0");
+    assert_eq!(c["port"], 6379);
+    assert_eq!(c["replicas"], json!([]));
+    let s = t.secrets(cache).await;
+    assert!(
+        !r.raw.contains(s.admin.as_str()),
+        "mot de passe administration revele"
+    );
+}
+
+#[test]
+fn reveal_body_debug_is_masked() {
+    let password = ["essai-", &Uuid::new_v4().simple().to_string()].concat();
+    let code = ["65", "43", "21"].concat();
+    let body = RevealBody {
+        password: Some(Zeroizing::new(password.clone())),
+        code: Some(Zeroizing::new(code.clone())),
+    };
+    let shown = format!("{body:?}");
+    assert!(!shown.contains(&password), "mot de passe visible");
+    assert!(!shown.contains(&code), "code visible");
+
+    let creds = DatabaseCredentials {
+        user: "main".into(),
+        password: Zeroizing::new(password.clone()),
+        host: "main.db.internal".into(),
+        port: 5432,
+        database: "main".into(),
+        url: Zeroizing::new(["postgresql://main:", &password, "@main.db.internal"].concat()),
+        replicas: vec![ReplicaCredentials {
+            index: 1,
+            host: "main-r1.db.internal".into(),
+            url: Zeroizing::new(["postgresql://main:", &password, "@main-r1"].concat()),
+        }],
+    };
+    let shown = format!("{creds:?}");
+    assert!(shown.contains("main.db.internal"));
+    assert!(!shown.contains(&password), "mot de passe visible");
+}
+
+/// Operation `RotatePassword` envoyee a l'agent : (op_id, mot de passe).
+fn sent_rotation(sent: &[ControlToAgent], id: Uuid) -> Option<(Uuid, Zeroizing<String>)> {
+    sent.iter().find_map(|m| match m {
+        ControlToAgent::DatabaseOp {
+            op_id,
+            database_id,
+            op: DatabaseOpKind::RotatePassword { password },
+        } if database_id.0 == id => Some((*op_id, Zeroizing::new(password.expose().to_owned()))),
+        _ => None,
+    })
+}
+
+#[tokio::test]
+async fn rotate_returns_an_op_and_audits() {
+    let t = &mut api().await;
+    let id = t.create("main", "postgresql", "17").await;
+    let ops_user = t.ops.clone();
+    let path = format!("/api/databases/{id}/rotate");
+    let r = send(&t.state, &ops_user.1, "POST", &path, None).await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    let op = Uuid::parse_str(r.json()["op_id"].as_str().unwrap()).unwrap();
+    let sent = drain(&mut t.rx_a);
+    let (sent_op, _) = sent_rotation(&sent, id).expect("rotation envoyee");
+    assert_eq!(sent_op, op);
+
+    let audits = t.audits("database.rotate").await;
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].0, Some(ops_user.0));
+    assert_eq!(audits[0].1["op_id"], op.to_string());
+    assert_eq!(audits[0].1["account"], "app");
+
+    // Une seule a la fois (D15), sans second audit.
+    let r = send(&t.state, &ops_user.1, "POST", &path, None).await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.code(), "op_pending");
+    assert_eq!(t.audits("database.rotate").await.len(), 1);
+    let r = send(
+        &t.state,
+        &ops_user.1,
+        "GET",
+        &format!("/api/databases/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(r.json()["pending_op"], "rotate");
+}
+
+#[tokio::test]
+async fn viewer_cannot_rotate() {
+    let t = &mut api().await;
+    let id = t.create("main", "postgresql", "17").await;
+    let r = send(
+        &t.state,
+        &t.viewer.1,
+        "POST",
+        &format!("/api/databases/{id}/rotate"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 403, "{}", r.raw);
+    assert_eq!(r.code(), "forbidden");
+    assert_eq!(
+        count(&t.state, "SELECT count(*) FROM database_ops").await,
+        0
+    );
+    assert!(drain(&mut t.rx_a).is_empty());
+    assert!(t.audits("database.rotate").await.is_empty());
+}
+
+#[tokio::test]
+async fn replicas_only_for_postgresql() {
+    let t = &mut api().await;
+    let pg = t.create("main", "postgresql", "17").await;
+    let cache = t.create("cache", "redis", "8").await;
+    let dev = t.developer.clone();
+    let put = |id: Uuid, count: Value| {
+        let session = dev.1.clone();
+        let state = t.state.clone();
+        async move {
+            send(
+                &state,
+                &session,
+                "PUT",
+                &format!("/api/databases/{id}/replicas"),
+                Some(json!({ "count": count })),
+            )
+            .await
+        }
+    };
+
+    let r = put(cache, json!(1)).await;
+    assert_eq!(r.status, 422, "{}", r.raw);
+    assert_eq!(r.code(), "replicas_unsupported");
+    let r = put(pg, json!(4)).await;
+    assert_eq!(r.status, 422, "{}", r.raw);
+    assert_eq!(r.code(), "too_many_replicas");
+    for bad in [json!(-1), json!(256), json!("2")] {
+        let r = put(pg, bad).await;
+        assert_eq!(r.status, 422, "{}", r.raw);
+        assert_eq!(r.code(), "validation_failed");
+    }
+    assert!(t.audits("database.replicas").await.is_empty());
+
+    let r = put(pg, json!(2)).await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    let view = r.json();
+    assert_eq!(view["replicas"].as_array().unwrap().len(), 2);
+    assert_eq!(view["replicas"][1]["host"], "main-r2.db.internal");
+    let sent = drain(&mut t.rx_a);
+    assert!(
+        sent.iter().any(|m| matches!(
+            m,
+            ControlToAgent::EnsureDatabase(s) if s.database_id.0 == pg && s.replicas == [1, 2]
+        )),
+        "etat voulu avec deux replicas"
+    );
+    let audits = t.audits("database.replicas").await;
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].0, Some(dev.0));
+    assert_eq!(audits[0].1["previous_count"], 0);
+    assert_eq!(audits[0].1["count"], 2);
+
+    // Meme nombre : rien ne change, aucun audit.
+    let r = put(pg, json!(2)).await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    assert_eq!(t.audits("database.replicas").await.len(), 1);
+
+    // Operation en attente : refus (D15).
+    let r = send(
+        &t.state,
+        &dev.1,
+        "POST",
+        &format!("/api/databases/{pg}/rotate"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    let r = put(pg, json!(0)).await;
+    assert_eq!(r.status, 409, "{}", r.raw);
+    assert_eq!(r.code(), "op_pending");
+    assert_eq!(
+        count(&t.state, "SELECT count(*) FROM database_replicas").await,
+        2
+    );
+    assert_eq!(t.audits("database.replicas").await.len(), 1);
+}
+
+#[tokio::test]
+async fn viewer_cannot_change_replicas() {
+    let t = &mut api().await;
+    let id = t.create("main", "postgresql", "17").await;
+    let r = send(
+        &t.state,
+        &t.viewer.1,
+        "PUT",
+        &format!("/api/databases/{id}/replicas"),
+        Some(json!({ "count": 1 })),
+    )
+    .await;
+    assert_eq!(r.status, 403, "{}", r.raw);
+    assert_eq!(r.code(), "forbidden");
+    assert_eq!(
+        count(&t.state, "SELECT count(*) FROM database_replicas").await,
+        0
+    );
+    assert!(drain(&mut t.rx_a).is_empty());
+}
+
+/// Revue Q10, I1 : l'audit est ecrit dans la transaction du geste ; deux
+/// appels simultanes n'en ecrivent qu'un.
+#[tokio::test]
+async fn concurrent_gestures_write_one_audit() {
+    let t = &mut api().await;
+    let id = t.create("main", "postgresql", "17").await;
+    let (dev, ops_user) = (t.developer.1.clone(), t.ops.1.clone());
+    let path = format!("/api/databases/{id}");
+
+    sqlx::query("UPDATE databases SET image = $2 WHERE id = $1")
+        .bind(id)
+        .bind(OLD_IMAGE)
+        .execute(&t.state.db)
+        .await
+        .unwrap();
+    let update = format!("{path}/update");
+    let (a, b) = tokio::join!(
+        send(&t.state, &dev, "POST", &update, None),
+        send(&t.state, &ops_user, "POST", &update, None),
+    );
+    assert_eq!((a.status, b.status), (202, 202), "{} / {}", a.raw, b.raw);
+    assert_eq!(t.audits("database.update_image").await.len(), 1);
+
+    let replicas = format!("{path}/replicas");
+    let body = || Some(json!({ "count": 1 }));
+    let (a, b) = tokio::join!(
+        send(&t.state, &dev, "PUT", &replicas, body()),
+        send(&t.state, &ops_user, "PUT", &replicas, body()),
+    );
+    assert_eq!((a.status, b.status), (202, 202), "{} / {}", a.raw, b.raw);
+    assert_eq!(t.audits("database.replicas").await.len(), 1);
+
+    let rotate = format!("{path}/rotate");
+    let (a, b) = tokio::join!(
+        send(&t.state, &dev, "POST", &rotate, None),
+        send(&t.state, &ops_user, "POST", &rotate, None),
+    );
+    let mut statuses = [a.status, b.status];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [202, 409], "{} / {}", a.raw, b.raw);
+    assert_eq!(t.audits("database.rotate").await.len(), 1);
+    assert_eq!(
+        count(
+            &t.state,
+            "SELECT count(*) FROM database_ops WHERE finished_at IS NULL"
+        )
+        .await,
+        1
+    );
+
+    // Redemarrage : l'audit de la rotation close ne compte pas.
+    let op: Uuid = sqlx::query_scalar("SELECT id FROM database_ops WHERE finished_at IS NULL")
+        .fetch_one(&t.state.db)
+        .await
+        .unwrap();
+    ops::on_op_result(&t.state, t.a, op, id, false, None)
+        .await
+        .unwrap();
+    let restart = format!("{path}/restart");
+    let (a, b) = tokio::join!(
+        send(&t.state, &dev, "POST", &restart, None),
+        send(&t.state, &ops_user, "POST", &restart, None),
+    );
+    let mut statuses = [a.status, b.status];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [202, 409], "{} / {}", a.raw, b.raw);
+    assert_eq!(t.audits("database.restart").await.len(), 1);
+}
+
+/// Sortie de tous les journaux `tracing` du binaire de test (comme
+/// `tests/servers.rs`).
+fn captured_logs() -> Arc<Mutex<Vec<u8>>> {
+    static LOGS: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
+    LOGS.get_or_init(|| {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let sink = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || Sink(sink.clone()))
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).expect("abonne tracing");
+        buf
+    })
+    .clone()
+}
+
+struct Sink(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Sink {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Formes d'un mot de passe a chercher dans les journaux : en clair, en
+/// base64 (standard et URL), en hexadecimal.
+fn encodings(p: &str) -> Vec<String> {
+    let hex: String = p.bytes().map(|b| format!("{b:02x}")).collect();
+    vec![
+        p.to_owned(),
+        STANDARD.encode(p),
+        URL_SAFE_NO_PAD.encode(p),
+        hex.to_ascii_uppercase(),
+        hex,
+    ]
+}
+
+/// Point de revue 4, cote plan de controle : creation, revelation, rotation
+/// refusee puis adoptee par le faux agent, sans aucun mot de passe dans les
+/// journaux (niveau `trace`).
+#[tokio::test]
+async fn no_password_in_logs() {
+    let logs = captured_logs();
+    let t = &mut api().await;
+    let dev = t.developer.1.clone();
+    let id = t.create("main", "postgresql", "17").await;
+    let initial = t.secrets(id).await;
+
+    let r = t.reveal(&dev, id, reveal_body(&PASSWORD)).await;
+    assert_eq!(r.status, 200, "{}", r.code());
+    let wrong = [PASSWORD.as_str(), "-faux"].concat();
+    let r = t.reveal(&dev, id, reveal_body(&wrong)).await;
+    assert_eq!(r.status, 401, "{}", r.raw);
+
+    // Rotation refusee par l'agent : l'ancien mot de passe reste.
+    let path = format!("/api/databases/{id}/rotate");
+    let r = send(&t.state, &dev, "POST", &path, None).await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    let (op, refused) = sent_rotation(&drain(&mut t.rx_a), id).expect("rotation envoyee");
+    ops::on_op_result(
+        &t.state,
+        t.a,
+        op,
+        id,
+        false,
+        Some("rotation refusee".into()),
+    )
+    .await
+    .unwrap();
+    assert!(
+        t.secrets(id).await.app == initial.app,
+        "mot de passe change malgre le refus"
+    );
+
+    // Rotation adoptee, puis revelee.
+    let r = send(&t.state, &dev, "POST", &path, None).await;
+    assert_eq!(r.status, 202, "{}", r.raw);
+    let (op, adopted) = sent_rotation(&drain(&mut t.rx_a), id).expect("rotation envoyee");
+    ops::on_op_result(&t.state, t.a, op, id, true, None)
+        .await
+        .unwrap();
+    assert!(
+        t.secrets(id).await.app == adopted,
+        "mot de passe adopte different"
+    );
+    let r = t.reveal(&dev, id, reveal_body(&PASSWORD)).await;
+    assert_eq!(r.status, 200, "{}", r.code());
+
+    let text = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
+    assert!(!text.is_empty(), "aucun journal capture");
+    let mut passwords = vec![initial.app.clone(), initial.admin.clone(), refused, adopted];
+    passwords.extend(initial.replication.clone());
+    for p in &passwords {
+        for form in encodings(p) {
+            assert!(!text.contains(&form), "mot de passe dans les journaux");
+        }
+    }
+    let url = connection_url(Engine::Postgresql, "main", &initial.app, "main.db.internal");
+    assert!(!text.contains(url.as_str()), "URL dans les journaux");
 }

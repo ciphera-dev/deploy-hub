@@ -379,6 +379,32 @@ pub async fn open_secrets(
     })
 }
 
+/// Chiffre du seul compte application de la base `id` (revelation, D13) :
+/// les comptes administration et replication ne sont jamais lus ici.
+pub async fn app_password_sealed(
+    conn: &mut PgConnection,
+    id: Uuid,
+) -> sqlx::Result<Option<Vec<u8>>> {
+    sqlx::query_scalar("SELECT app_password_sealed FROM databases WHERE id = $1")
+        .bind(id)
+        .fetch_optional(conn)
+        .await
+}
+
+/// Mot de passe du compte application, ouvert avec l'etiquette de sa
+/// colonne, au dernier moment (juste avant la reponse).
+pub fn open_app_password(
+    secrets: &SecretBox,
+    id: Uuid,
+    sealed: &[u8],
+) -> Result<Zeroizing<String>, DbError> {
+    open(
+        secrets,
+        &labels::database_password(id, Account::App),
+        sealed,
+    )
+}
+
 /// Refus de tout changement de spec pendant une operation en attente (D15).
 pub async fn ensure_no_pending_op(conn: &mut PgConnection, id: Uuid) -> Result<(), DbError> {
     let pending: bool = sqlx::query_scalar(
