@@ -849,3 +849,5 @@ Chaque entrée indique l'agent qui l'a écrite.
 - 2027-01-01 (claude) — Q03 intégrée (PR #41) : protocole v8, ordres `EnsureDatabase`/`RemoveDatabase`/`DatabaseOp` et rapports, `DeploySpec.database_networks` (trame v7 identique si vide), graines du fuzz. Revue : I1 corrigé (le fil ne contrôle que la forme du nom, `valid_name_shape`) ; I2–I4 reportés aux tâches 4, 7, 9 et 12 (voir `problemes.md`).
 
 - 2027-01-01 (claude) — Q02 intégrée (PR #40) : migration 0054 (`databases`, `database_ops`, liens), domaine `databases` (store, scellement `seal_bound`, D10, D15). Revue : APPROUVÉ ; mineurs dans `problemes.md`.
+
+- 2027-01-01 (claude) — Q04 intégrée (PR #42) : socle des bases côté agent (réseau interne `cphd*`, secrets déposés en tar 0400, vérificateur SCRAM, état local v9, pare-feu) et moteur PostgreSQL ; I2 et I4 de la revue Q03 corrigés. Revue : 2 tours, APPROUVÉ. Tests Docker réels (`database_it`) verts en CI au premier passage.

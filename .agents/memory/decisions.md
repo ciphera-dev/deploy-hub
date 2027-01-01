@@ -1687,3 +1687,7 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 ## 2027-01-01 — js-yaml 4.3.3 (dépendance de build du panneau)
 - `npm audit fix` dans `web/` : js-yaml 4.3.2 → 4.3.3 et @redocly/openapi-core 1.34.24 → 1.34.25, tirés par openapi-typescript (génération des types de l'API, pas dans le paquet livré). Corrige GHSA-2xrw-5p2q-h55j (gravité haute). `npm audit` : 0 vulnérabilité.
 - D17 complété : `public` et `none` réservés (PostgreSQL refuse ces noms de rôle, même entre guillemets).
+
+## 2027-01-01 — `aws-lc-rs` dépendance directe de l'agent (Q04)
+- Même version et mêmes features que `shared` et `control-plane`, déjà dans `Cargo.lock` : aucune crate nouvelle. Sert à PBKDF2/HMAC du vérificateur SCRAM et au tirage du sel (`aws_lc_rs::rand::generate`, choisi à la place de `SysRng` après une alerte CodeQL « hard-coded salt » sur un tableau initialisé à zéro).
+- Mesure des connexions PostgreSQL passée par `psql -c` (requête fixe) ; `exec_stdin` reste réservé aux rotations (tâche 7), pour qu'aucun secret ne passe par l'argv.

@@ -455,3 +455,9 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - M4 : `MIN_AGENT_PROTO` (domaine des bases) n'est relié à aucune valeur de `proto` : un test d'égalité à la tâche 9.
 - À la charge des tâches 9, 10 et 15 : `create`, `lock` et `set_storage` dans une transaction ; réessayer `unique_name` sur `NameTaken` ; traduire `DbError::Db`/`Server` en erreurs d'API fixes.
 - e2e-golden-path intermittent : `golden-path/setup.sh:186` échoue parfois sur « une autre écoute occupe le port 443 » (127.0.0.2:443 déjà en écoute avant le GitHub simulé) ; vu 2 fois (PR #38, PR #40), passe au relancement. À diagnostiquer.
+
+## 2027-01-01 — Suivis de v0.2 T3 Q04, non bloquants
+- M2 (T9) : `remove` efface l'entrée locale de la base pendant qu'il tient son verrou ; un `ensure` tardif pourrait recréer la base.
+- M4 (T5) : commentaire trompeur sur `copy_uidgid` (le propriétaire vient des en-têtes du tar).
+- M5 (T7) : un exec dont le délai expire continue de tourner dans le conteneur.
+- M6 : le faux Docker n'imite pas le refus de supprimer un réseau encore utilisé. M7 : bruit dans les journaux PostgreSQL à chaque sonde de disponibilité.
