@@ -109,6 +109,9 @@ pub struct FakeDocker {
     /// Vrai : un reseau de base verifie (`database_network_exists`)
     /// disparait aussitot apres (base supprimee pendant le deploiement).
     pub vanish_checked_networks: AtomicBool,
+    /// Vrai : `run` cree le conteneur puis echoue (demarrage refuse, par
+    /// exemple sur un reseau de base disparu) en le laissant en place.
+    pub fail_run_after_create: AtomicBool,
 }
 
 /// Fichier depose dans un conteneur simule.
@@ -316,6 +319,12 @@ impl DockerOps for FakeDocker {
                 running: true,
             },
         );
+        if self.fail_run_after_create.load(Ordering::SeqCst) {
+            if let Some(c) = containers.get_mut(&id) {
+                c.running = false;
+            }
+            return Err(DockerError::Api("demarrage refuse".into()));
+        }
         Ok(ContainerId(id))
     }
 

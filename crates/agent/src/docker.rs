@@ -1846,6 +1846,17 @@ impl BollardDocker {
         spec: &ContainerSpec,
     ) -> Result<(), DockerError> {
         for net in &spec.extra_networks {
+            // Docker accepte de brancher un conteneur cree (pas encore
+            // demarre) sur un reseau inconnu : il ne le note que dans sa
+            // configuration, et c'est le demarrage qui echoue. Existence
+            // verifiee d'abord : erreur nette, avant tout demarrage.
+            match self.docker.inspect_network(net, None).await {
+                Ok(_) => {}
+                Err(e) if is_status(&e, 404) => {
+                    return Err(DockerError::Api(format!("reseau {net} absent")));
+                }
+                Err(e) => return Err(api(e)),
+            }
             let request = NetworkConnectRequest {
                 container: id.to_string(),
                 endpoint_config: Some(EndpointSettings::default()),
@@ -1979,10 +1990,12 @@ impl DockerOps for BollardDocker {
             let _ = self.force_remove(&created.id).await;
             return Err(e);
         }
-        self.docker
-            .start_container(&created.id, None)
-            .await
-            .map_err(api)?;
+        // Demarrage refuse (reseau disparu entre-temps, par exemple) :
+        // jamais de conteneur cree laisse derriere.
+        if let Err(e) = self.docker.start_container(&created.id, None).await {
+            let _ = self.force_remove(&created.id).await;
+            return Err(api(e));
+        }
         Ok(ContainerId(created.id))
     }
 

@@ -5741,3 +5741,35 @@ async fn restore_reapplies_the_database_link() {
             .contains(&api)
     );
 }
+
+/// Demarrage refuse apres la creation (reseau de base disparu entre la
+/// verification et le demarrage : Docker accepte le branchement d'un
+/// conteneur cree sur un reseau inconnu) : le deploiement echoue a Start et
+/// aucun conteneur ne reste, ni branche a la base.
+#[tokio::test(start_paused = true)]
+async fn start_refused_after_creation_leaves_no_container() {
+    let bench = Bench::new();
+    bench.sync_routes().await;
+    let (project, web, env) = (ProjectId::new(), ServiceId::new(), EnvironmentId::new());
+    let db = DatabaseId::new();
+    bench.docker.add_network(&database_network(db));
+    bench
+        .docker
+        .fail_run_after_create
+        .store(true, Ordering::SeqCst);
+    let s = linked_spec(project, web, env, &[db]);
+    let (result, messages) = bench.deploy(&s).await;
+    assert!(result.is_err());
+    assert!(matches!(
+        stages(&messages).last(),
+        Some((Stage::Start, StageStatus::Failed { .. }))
+    ));
+    let name = format!("ciphera-d-{}", s.deployment_id);
+    assert!(bench.docker.container(&format!("id-{name}")).is_none());
+    assert!(
+        !bench
+            .docker
+            .attached_to(&database_network(db))
+            .contains(&format!("id-{name}"))
+    );
+}
