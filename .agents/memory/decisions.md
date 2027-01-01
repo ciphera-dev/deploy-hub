@@ -1728,3 +1728,8 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 - `POST /api/projects` accepte `databases: [{engine, version?, variable}]` (5 au plus) et rend `201 ProjectCreated` (`Project` + `databases`). Tout se fait dans la transaction du projet ; le nom dérivé est réessayé 3 fois sous `SAVEPOINT` sur `NameTaken`.
 - « J'utilise ma propre base » : la variable va dans `variables[]`, rien dans `databases[]` ; une même variable dans les deux → `422 database_variable_conflict`. Aucun serveur pour la production → `409 no_server`.
 - Le serveur ne relit pas le dépôt : éviter de recréer une base du Compose repose sur `expected_databases` (Q14) et l'assistant (Q17). `databases_forbidden` est gardé en défense en profondeur (inatteignable avec la matrice actuelle).
+
+## 2027-01-01 — Assistant « Nouveau projet » et bases attendues (Q17)
+- Le bloc « Base de données » prend la variable de la base et ses variables liées, retirées des variables envoyées (jamais de `database_variable_conflict`) ; « J'utilise ma propre base » rend l'adresse obligatoire ; les variables liées ne bloquent jamais quand Ciphera crée la base (M14).
+- `env-analysis` : sans `path` pour `Dockerfile` (cache partagé avec Railpack, quota payé une fois), après 500 ms sans frappe ou à la sortie du champ.
+- Le panneau ne demande plus les variables pour le rôle lecteur (message dans l'onglet).
