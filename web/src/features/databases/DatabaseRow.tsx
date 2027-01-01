@@ -80,6 +80,8 @@ function ResizeModal({ database: d, onClose }: { database: DatabaseView; onClose
   const bigger = STORAGE_SIZES.filter((s) => s > d.storage_gb);
   const [size, setSize] = useState<number | undefined>(bigger[0]);
   const [err, setErr] = useState("");
+  // Opération en attente (D15) : le changement est refusé (`409 op_pending`), la fenêtre le dit.
+  const blocked = blockedReason(d);
   return (
     <Modal
       title={`Augmenter le stockage de ${d.name}`}
@@ -92,7 +94,7 @@ function ResizeModal({ database: d, onClose }: { database: DatabaseView; onClose
           <Button
             variant="inverse"
             icon={resize.isPending ? "Loader" : "HardDrive"}
-            disabled={!size || resize.isPending}
+            disabled={!!blocked || !size || resize.isPending}
             onClick={() =>
               size &&
               resize.mutate(size, {
@@ -110,6 +112,12 @@ function ResizeModal({ database: d, onClose }: { database: DatabaseView; onClose
       }
     >
       <div className="db-form">
+        {blocked && (
+          <p className="db-alert" role="status">
+            <Icon name="Loader" size={14} color="var(--db-warn)" />
+            {blocked}
+          </p>
+        )}
         <div className="db-sizes" role="group" aria-label="Nouvelle taille">
           {bigger.map((c) => (
             <button key={c} type="button" className="db-size" aria-pressed={size === c} onClick={() => setSize(c)}>

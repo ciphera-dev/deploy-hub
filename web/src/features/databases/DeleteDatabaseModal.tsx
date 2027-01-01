@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 
 import { Button, Icon, Modal, TextField } from "@/design-system";
 import { FormError } from "@/features/auth/ui";
@@ -12,6 +12,7 @@ import { useDeleteDatabase, type DatabaseView } from "./api";
 
 export function DeleteDatabaseModal({ database: d, onClose, onDone }: { database: DatabaseView; onClose: () => void; onDone: () => void }) {
   const remove = useDeleteDatabase(d.id);
+  const errorId = useId();
   const stepUp = useStepUp();
   const [confirm, setConfirm] = useState("");
   const [busy, setBusy] = useState(false);
@@ -52,8 +53,10 @@ export function DeleteDatabaseModal({ database: d, onClose, onDone }: { database
           <Icon name="TriangleExclamationPoint" size={14} color="var(--db-warn)" />
           Les données sont effacées définitivement ; aucune sauvegarde n'existe encore.
         </p>
-        <TextField label={`Saisissez ${d.name} pour confirmer`} mono autoComplete="off" value={confirm} onChange={(v) => { setConfirm(v); setErr(""); }} />
-        {confirm && !exact && <p className="db-error">Le nom ne correspond pas.</p>}
+        <TextField label={`Saisissez ${d.name} pour confirmer`} mono autoComplete="off" ariaDescribedBy={errorId} value={confirm} onChange={(v) => { setConfirm(v); setErr(""); }} />
+        <p id={errorId} className="db-error db-live" aria-live="polite">
+          {confirm && !exact ? "Le nom ne correspond pas." : ""}
+        </p>
         {stepUp.fields(() => setErr(""))}
         {err && <FormError>{err}</FormError>}
       </div>

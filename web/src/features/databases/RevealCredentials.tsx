@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 
 import { IconButton, useToast } from "@/design-system";
 import { StepUpModal } from "@/features/settings/StepUpModal";
@@ -46,6 +46,21 @@ export function RevealCredentials({ database: d, variable, canReveal, blocked }:
   const [tab, setTab] = useState<Tab>("URI");
   const [asking, setAsking] = useState(false);
   const [revealed, setRevealed] = useState<DatabaseCredentials | null>(null);
+  // Demande de révélation en cours : remise à zéro quand la fenêtre se ferme (Annuler, Échap) ou
+  // au démontage ; une réponse arrivée ensuite est ignorée, jamais affichée.
+  const requested = useRef(false);
+  useEffect(() => () => void (requested.current = false), []);
+  const ids = useId();
+  const tabId = (t: Tab) => `${ids}-tab-${TABS.indexOf(t)}`;
+  const panelId = `${ids}-panel`;
+  const onTabKey = (e: KeyboardEvent<HTMLButtonElement>) => {
+    const i = TABS.indexOf(tab);
+    const next = e.key === "ArrowRight" ? (i + 1) % TABS.length : e.key === "ArrowLeft" ? (i + TABS.length - 1) % TABS.length : e.key === "Home" ? 0 : e.key === "End" ? TABS.length - 1 : -1;
+    if (next < 0) return;
+    e.preventDefault();
+    setTab(TABS[next]!);
+    document.getElementById(tabId(TABS[next]!))?.focus();
+  };
 
   // Effacé après 60 s.
   useEffect(() => {
@@ -81,7 +96,7 @@ export function RevealCredentials({ database: d, variable, canReveal, blocked }:
       <div className="db-code">
         <div className="db-code__bar" role="tablist" aria-label="Format de connexion">
           {TABS.map((t) => (
-            <button key={t} type="button" role="tab" className="db-tab" aria-selected={tab === t} onClick={() => setTab(t)}>
+            <button key={t} id={tabId(t)} type="button" role="tab" className="db-tab" aria-selected={tab === t} aria-controls={panelId} tabIndex={tab === t ? 0 : -1} onClick={() => setTab(t)} onKeyDown={onTabKey}>
               {t}
             </button>
           ))}
@@ -94,12 +109,16 @@ export function RevealCredentials({ database: d, variable, canReveal, blocked }:
               label={shown ? "Masquer le mot de passe" : "Afficher le mot de passe"}
               disabled={!shown && !!blocked}
               title={!shown && blocked ? blocked : undefined}
-              onClick={() => (shown ? setRevealed(null) : setAsking(true))}
+              onClick={() => {
+                if (shown) return setRevealed(null);
+                requested.current = true;
+                setAsking(true);
+              }}
             />
           )}
           <IconButton size={26} variant="ghost" icon="Copy" label="Copier" onClick={() => void copy()} />
         </div>
-        <p className="db-code__text" data-testid="connection-text" role="tabpanel" aria-label={`Connexion ${tab}`}>
+        <p className="db-code__text" data-testid="connection-text" role="tabpanel" id={panelId} aria-labelledby={tabId(tab)} tabIndex={0}>
           {parts.map(([t, k], i) => (
             <span key={i} data-k={k}>
               {t}
@@ -116,7 +135,9 @@ export function RevealCredentials({ database: d, variable, canReveal, blocked }:
           ))}
         </ul>
       )}
-      {shown && <p className="db-hint">Mot de passe affiché pendant 60 secondes au plus, puis masqué de nouveau.</p>}
+      <p className="db-hint db-live" role="status">
+        {shown ? "Mot de passe affiché pendant 60 secondes au plus, puis masqué de nouveau." : ""}
+      </p>
       {asking && (
         <StepUpModal<DatabaseCredentials>
           title={`Afficher le mot de passe de ${d.name} ?`}
@@ -124,9 +145,14 @@ export function RevealCredentials({ database: d, variable, canReveal, blocked }:
           action="Afficher"
           icon="Eye"
           run={reveal}
-          onClose={() => setAsking(false)}
+          onClose={() => {
+            requested.current = false;
+            setAsking(false);
+          }}
           onDone={(creds) => {
             setAsking(false);
+            if (!requested.current) return;
+            requested.current = false;
             setRevealed(creds);
           }}
         />

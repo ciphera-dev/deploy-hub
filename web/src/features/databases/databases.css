@@ -136,6 +136,8 @@
 .db-size:disabled { opacity: .4; cursor: not-allowed; }
 .db-error { margin: 0; font: 400 12px/1.4 var(--font-sans); color: #f87171; }
 .db-hint { margin: 0; font: 400 11px/1.4 var(--font-sans); color: var(--text-faint); }
+/* Region annoncee (aria-live, role=status) : toujours presente, hors du flux tant qu'elle est vide. */
+.db-live:empty { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); }
 .db-reasons { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; font: 400 11px/1.4 var(--font-sans); color: var(--text-faint); }
 .db-announce { display: flex; align-items: center; gap: 8px; font: 400 12px/1.4 var(--font-sans); color: var(--text-subtle); }
 .db-announce code { font-family: var(--font-mono); color: var(--text-body); }

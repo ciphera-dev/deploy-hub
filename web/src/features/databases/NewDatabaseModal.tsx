@@ -150,8 +150,10 @@ export function NewDatabaseModal({ rights, taken, onClose }: { rights: DatabaseR
         </fieldset>
         <div className="db-two">
           <div className="db-group">
-            <TextField label="Nom" placeholder="prod-main" mono autoComplete="off" value={name} onChange={(v) => { setName(v); setErr(""); }} />
-            {problem && <p className="db-error">{problem}</p>}
+            <TextField label="Nom" placeholder="prod-main" mono autoComplete="off" ariaDescribedBy={`${versionId}-name-error`} value={name} onChange={(v) => { setName(v); setErr(""); }} />
+            <p id={`${versionId}-name-error`} className="db-error db-live" aria-live="polite">
+              {problem ?? ""}
+            </p>
           </div>
           <div className="db-group">
             <span id={versionId} className="db-label">

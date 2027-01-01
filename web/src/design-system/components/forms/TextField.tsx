@@ -12,10 +12,12 @@ export interface TextFieldProps {
   type?: string;
   /** Indication au navigateur et aux gestionnaires de mots de passe (ex. "new-password") */
   autoComplete?: string;
+  /** ids d'elements qui decrivent aussi le champ (message d'erreur), ajoutes a l'indication */
+  ariaDescribedBy?: string;
   style?: CSSProperties;
 }
 
-export function TextField({ label, hint, value, defaultValue, placeholder, onChange, mono = false, type = "text", autoComplete, style }: TextFieldProps) {
+export function TextField({ label, hint, value, defaultValue, placeholder, onChange, mono = false, type = "text", autoComplete, ariaDescribedBy, style }: TextFieldProps) {
   const [fc, setF] = useState(false);
   const id = useId();
   const labelId = id + "-label";
@@ -27,7 +29,7 @@ export function TextField({ label, hint, value, defaultValue, placeholder, onCha
         type={type}
         autoComplete={autoComplete}
         aria-labelledby={label ? labelId : undefined}
-        aria-describedby={hint ? hintId : undefined}
+        aria-describedby={[hint ? hintId : "", ariaDescribedBy ?? ""].filter(Boolean).join(" ") || undefined}
         value={value}
         defaultValue={defaultValue}
         placeholder={placeholder}

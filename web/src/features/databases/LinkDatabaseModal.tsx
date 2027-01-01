@@ -5,6 +5,7 @@ import { Button, Icon, Modal, Select, TextField, useToast } from "@/design-syste
 import { fetchEnvironments, environmentsQueryKey, type EnvironmentView } from "@/features/environments/api";
 import { fetchProjects, PROJECTS_QUERY_KEY } from "@/features/projects/api";
 
+import { blockedReason } from "./DatabaseDetail";
 import { defaultVariable, refusalMessage, useLink, DatabaseRefusal, type DatabaseView, type LinkBody } from "./api";
 
 // Lien d'une base à un environnement (D2) : un seul environnement d'un projet, sur le même
@@ -108,7 +109,9 @@ export function LinkDatabaseModal({ database: d, onClose }: { database: Database
   const [exists, setExists] = useState(false);
   const project = useProjectName(choice.projectId);
   const variableOk = VARIABLE_RE.test(variable);
-  const ready = choice.projectId !== NO_PROJECT && !!choice.environment && variableOk && !link.isPending;
+  // Opération en attente (D15) : le lien est refusé (`409 op_pending`), la fenêtre le dit d'emblée.
+  const blocked = blockedReason(d);
+  const ready = !blocked && choice.projectId !== NO_PROJECT && !!choice.environment && variableOk && !link.isPending;
 
   const submit = () => {
     if (!ready) return;
@@ -142,6 +145,12 @@ export function LinkDatabaseModal({ database: d, onClose }: { database: Database
       }
     >
       <div className="db-form">
+        {blocked && (
+          <p className="db-alert" role="status">
+            <Icon name="Loader" size={14} color="var(--db-warn)" />
+            {blocked}
+          </p>
+        )}
         <LinkFields serverId={d.server.id} value={choice} onChange={(v) => { setChoice(v); setErr(""); setExists(false); }} />
         <TextField label="Variable" mono value={variable} onChange={(v) => { setVariable(v.toUpperCase()); setErr(""); setExists(false); }} hint="Majuscules, chiffres et _ ; DATABASE_URL par défaut (REDIS_URL pour Redis)." />
         {!variableOk && variable && <p className="db-error">Nom de variable invalide.</p>}

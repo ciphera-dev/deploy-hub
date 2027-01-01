@@ -196,12 +196,17 @@ const path = (id: string) => ({ params: { path: { id } } });
 
 /** POST /api/databases/{id}/rotate : nouveau mot de passe du compte application (D7). */
 export function useRotate(id: string): UseMutationResult<void, ApiError, void> {
-  const apply = useApplyView();
+  const client = useQueryClient();
   return useMutation<void, ApiError, void>({
     mutationFn: async () => {
       await orThrow(() => api.POST("/api/databases/{id}/rotate", path(id)));
     },
-    onSuccess: () => apply(),
+    // Opération en attente posée tout de suite (D15) : le mot de passe révélé, désormais périmé,
+    // est effacé et les changements sont grisés sans attendre la relecture de la liste.
+    onSuccess: () => {
+      client.setQueryData<DatabaseView[]>(databasesQueryKey, (list) => list?.map((d) => (d.id === id ? { ...d, pending_op: "rotate" } : d)));
+      void client.invalidateQueries({ queryKey: databasesQueryKey });
+    },
   });
 }
 

@@ -1,4 +1,5 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 
@@ -155,4 +156,69 @@ it("supprimer exige le nom exact", async () => {
   await waitFor(() => expect(state.sent.find((s) => s.method === "DELETE")?.body).toEqual({ confirm_name: "auth", password: ACCOUNT_PASSWORD }));
   await waitFor(() => expect(screen.queryByTestId(`database-${MYSQL_ID}`)).toBeNull());
   expect(await row(PG_ID)).toBeInTheDocument();
+});
+
+it("annuler pendant la confirmation n'affiche jamais le mot de passe", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let answered = false;
+  server.use(
+    http.post("*/api/databases/:id/credentials", async () => {
+      await gate;
+      answered = true;
+      const d = state.databases.find((x) => x.id === PG_ID)!;
+      return HttpResponse.json({ database: d.user, host: d.host, port: d.port, user: d.user, password: state.secret, url: `postgres://${d.user}:${state.secret}@${d.host}:${d.port}/${d.user}`, replicas: [] });
+    }),
+  );
+  mount();
+  const pg = await toggle(PG_ID);
+  fireEvent.click(await within(pg).findByRole("button", { name: "Afficher le mot de passe" }));
+  const dialog = await screen.findByRole("dialog", { name: "Afficher le mot de passe de prod-main ?" });
+  fireEvent.change(within(dialog).getByLabelText("Votre mot de passe"), { target: { value: ACCOUNT_PASSWORD } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Afficher" }));
+  // Fenêtre fermée pendant la requête, puis la réponse arrive : elle est ignorée.
+  fireEvent.click(within(dialog).getByRole("button", { name: "Annuler" }));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Afficher le mot de passe de prod-main ?" })).toBeNull());
+  release();
+  await waitFor(() => expect(answered).toBe(true));
+  await new Promise((r) => setTimeout(r, 50));
+  expect(text(pg)).toHaveTextContent("••••••••");
+  expect(document.body.textContent).not.toContain(state.secret);
+});
+
+it("la rotation réussie efface aussitôt le mot de passe révélé", async () => {
+  // Le serveur a déjà conclu la rotation : la liste relue ne porte aucune opération en attente.
+  server.use(http.post("*/api/databases/:id/rotate", async ({ request, params }) => {
+    state.sent.push({ method: request.method, path: `/api/databases/${String(params.id)}/rotate`, body: null });
+    return HttpResponse.json({ op_id: "00000000-0000-4000-8000-00000000e0d2" }, { status: 202 });
+  }));
+  const { client } = mount();
+  const pg = await reveal();
+  fireEvent.click(within(pg).getByRole("button", { name: "Régénérer le mot de passe" }));
+  const dialog = await screen.findByRole("dialog", { name: "Régénérer le mot de passe de prod-main ?" });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Régénérer" }));
+  await waitFor(() => expect(state.sent.filter((s) => s.path.endsWith("/rotate"))).toHaveLength(1));
+  await waitFor(() => expect(text(pg)).toHaveTextContent("••••••••"));
+  expect(document.body.textContent).not.toContain(state.secret);
+  // L'opération en attente a été posée dans le cache avant la relecture.
+  await waitFor(() => expect(client.getQueryCache().find({ queryKey: ["databases"], exact: true })?.state.dataUpdateCount).toBeGreaterThan(1));
+  expect(document.body.textContent).not.toContain(state.secret);
+});
+
+it("onglets de connexion au clavier", async () => {
+  mount();
+  const pg = await toggle(PG_ID);
+  const uri = await within(pg).findByRole("tab", { name: "URI" });
+  expect(uri).toHaveAttribute("tabindex", "0");
+  expect(within(pg).getByRole("tab", { name: "CLI" })).toHaveAttribute("tabindex", "-1");
+  expect(within(pg).getByRole("tabpanel")).toHaveAttribute("aria-labelledby", uri.id);
+  fireEvent.keyDown(uri, { key: "ArrowRight" });
+  const cli = within(pg).getByRole("tab", { name: "CLI" });
+  expect(cli).toHaveAttribute("aria-selected", "true");
+  expect(cli).toHaveFocus();
+  expect(within(pg).getByRole("tabpanel", { name: "CLI" })).toHaveTextContent(/^psql /);
+  fireEvent.keyDown(cli, { key: "End" });
+  expect(within(pg).getByRole("tab", { name: ".env" })).toHaveAttribute("aria-selected", "true");
+  fireEvent.keyDown(within(pg).getByRole("tab", { name: ".env" }), { key: "ArrowRight" });
+  expect(uri).toHaveAttribute("aria-selected", "true");
 });
