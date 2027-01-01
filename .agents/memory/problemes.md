@@ -516,3 +516,11 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 ## 2027-01-01 — Suivis de v0.2 T3 Q16
 - Pour Q17 : `managed_by` dans la liste des variables, avertissement `managed_by_database` à l'import `.env`, `not_copied_managed` à la création d'un environnement, lecteur en 403 sur les variables ; pas encore d'ancre par base (`/databases?open=<id>` à ajouter si besoin).
 - Contraste : ponctuation et drapeaux CLI (`#6b6b73` sur `#08080a`, ~3,8:1) et `db-reasons` en `--text-faint` sous AA pour 11–12,5 px (repris de la maquette).
+
+## 2027-01-01 — Suivis de v0.2 T3 Q13 (pour T18)
+- M1 : la borne de 10 min part de la création de la base, pas du retour en `creating` (recréation par l'agent) ; ajouter `creating_since`.
+- M2 : la borne peut être dépassée d'environ 30 s ; planifier la reprise à `min(now + 30, since + 600)`.
+- M3 : `databases.created_at` vient de `now()` PostgreSQL, les déploiements de l'horloge de l'app (fragile en test).
+- M4 : le message de l'agent passe tel quel (masqué, borné) dans l'erreur du déploiement ; le comparer aux constantes connues.
+- M5 : `fail_outdated` ne prévient pas les déploiements en attente (ils échouent 30 s plus tard avec `AGENT_OUTDATED_FOR_DATABASES`).
+- Pas de test de M3 de Q12 (journal `tracing`).

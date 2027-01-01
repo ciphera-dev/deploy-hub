@@ -1718,3 +1718,8 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 ## 2027-01-01 — Panneau des bases (Q16)
 - `useRevealCredentials` et `useDeleteDatabase` rendent une fonction, pas un `useMutation` : `useMutation` garderait le mot de passe envoyé et la réponse dans son cache (D13). Le clair ne vit que dans l'état de `RevealCredentials`, remonté (`key`) à chaque rotation réussie.
 - Logo Redis : Simple Icons 16.42.0 (CC0-1.0), crédits dans `web/src/assets/images/db/CREDITS.md`. `TextField` gagne une prop facultative `ariaDescribedBy`.
+
+## 2027-01-01 — Attente de la base avant le déploiement (Q13)
+- Seule une base `creating` reliée fait attendre le plus ancien déploiement en file ; reprise toutes les 30 s (table `jobs`, survit à un redémarrage) et immédiate au passage `running` ; borne de 10 min depuis max(création de la base, mise en file).
+- L'échec est constaté au passage `creating` → `failed` : tous les déploiements en file de l'environnement échouent avec la raison ; une base `failed` ne bloque jamais un déploiement mis en file ensuite (D16).
+- Verrous : base → verrou consultatif de l'environnement → ligne de l'environnement ; `start_next` et `readiness` ne verrouillent jamais `databases`.
