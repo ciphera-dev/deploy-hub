@@ -1,12 +1,12 @@
 # Revue de sécurité — v0.2, tranche 3 (bases de données managées)
 
-- **Statut : squelette.** Ce document reprend les constats des revues par tâche (Q01 à Q17) et leur état. Les suivis traités par le durcissement Q18a sont indiqués. La revue de la tranche avec les skills du kit reste à faire ; ses constats seront ajoutés ici.
-- Date : 2027-01-01 (tâche Q18b)
-- Périmètre : `d1f5b29..f32c5ee` sur `main` (tâches Q01 à Q17, 56 commits, 157 fichiers), puis `f32c5ee..1e68833` (durcissement Q18a, 8 commits, 40 fichiers).
+- **Statut : terminée.** Ce document reprend les constats des revues par tâche (Q01 à Q17) et leur état, les suivis traités par le durcissement Q18a, puis la revue finale de la tranche avec les skills du kit (Q18c) et ses corrections.
+- Date : 2027-01-01 (tâches Q18b et Q18c)
+- Périmètre : `d1f5b29..f32c5ee` sur `main` (tâches Q01 à Q17, 56 commits, 157 fichiers), puis `f32c5ee..1e68833` (durcissement Q18a, 8 commits, 40 fichiers). Revue finale (Q18c) : `d1f5b29..e12403c` relu en entier avec les skills du kit, documentation de Q18b comprise ; corrections de S1 et S2 et de la documentation dans la branche `v02t3/Q18c`.
 - Décision : `docs/adr/0006-bases-de-donnees-managees.md` ; modèle de menaces : `docs/security/threat-model.md` § 3.8 et R62 à R73 ; exploitation : `docs/operations/bases.md`.
 - Base : chaque tâche a été relue par un relecteur indépendant, en 1 à 3 tours (mutations comprises pour plusieurs tâches), puis passée en CI (dont `agent-docker` pour `database_it.rs` et `deploy_it.rs` sur vrai Docker). Rapports et revues : `.superpowers/sdd/v0.2-t3/` (non versionné). Suivis ouverts : `.agents/memory/problemes.md`, sections « Suivis de v0.2 T3 … ».
 
-## Méthode prévue pour la revue finale (après Q18a)
+## Méthode de la revue finale (Q18c)
 
 Skills du kit du projet (`.claude/skills/`), en mode conseil, sans lancer leurs scripts ni aucune commande réseau :
 
@@ -115,9 +115,45 @@ Gravités des revues : **I** important, **M** mineur, **N** note. « Corrigé »
 | R72 | Revue Q05, M6 | MariaDB en `mysql_native_password` |
 | R73 | Q04, Q05, Q11 | Mots de passe en clair dans le conteneur et copies non effaçables |
 
-## À faire à la revue finale
+## Revue finale avec les skills du kit
 
-- Passer les skills du kit (méthode ci-dessus) sur le diff complet de la tranche, Q18a comprise ; corriger chaque constat confirmé ou le noter dans `problemes.md` et ici.
+Mode conseil, lecture seule, au commit `e12403c` : aucun script des skills ni aucune commande réseau. Chaque constat a été confirmé par lecture du code. Bilan : 0 critique, 0 haute, 0 moyenne, 5 basses, 3 notes, et 4 écarts entre la documentation et le code (section suivante). Aucun constat ne touche l'autorisation, la révélation, les execs ni la suppression. Aucune consigne cachée trouvée dans les fichiers lus. Les suivis déjà inscrits et les risques R62 à R73 n'ont pas été repris : aucun n'a paru plus grave qu'indiqué.
+
+### Constats
+
+| Id | Gravité | Skill, catégorie | Constat | État |
+|---|---|---|---|---|
+| S1 | basse | sharp-edges, secrets-management ; CWE-538, CWE-212 | `DATABASE_URL` (variable gérée) pouvait être confirmée comme argument de build secret d'un projet Compose : l'URL, mot de passe compris, restait dans l'historique et les couches de l'image, après une rotation ou un délien, hors de l'audit de révélation. | **Corrigé (Q18c)** : `409 variable_managed_by_database` à la confirmation ; `resolve_build_vars` ne déchiffre jamais une variable gérée, même confirmée avant le lien. Tests `managed_variable_cannot_be_confirmed_as_build_arg`, `confirmation_made_before_the_link_sends_no_value_to_the_build`. |
+| S2 | basse | sharp-edges ; CWE-706 | Une base `shop-r1` avait le même alias (`shop-r1.db.internal`) que le premier réplica de `shop` : un conteneur relié aux deux recevait deux adresses pour ce nom. | **Corrigé (Q18c)** : noms en `-r<chiffres>` refusés à la création (`valid_name`, panneau), nom automatique qui ne prend jamais cette forme ; contrôle sur le fil inchangé (Q03 I1). Tests `replica_alias_names_are_reserved`, `auto_name_never_takes_a_replica_alias` (unitaire et API), cas `main-r1` de `create_refusals_have_fixed_codes`. |
+| S3 | basse | sharp-edges, owasp-top-10-web ; A04, CWE-212 | Supprimer un projet avec « Supprimer aussi les volumes » garde la base créée avec lui (D10), avec ses données et ses identifiants révélables ; la fenêtre ne le dit pas. | Suivi (`problemes.md`) ; décrit au § 3.8. |
+| S4 | basse | sharp-edges ; CWE-1188 | `replace: true` au lien supprime définitivement la variable d'origine ; le délien ne la restaure pas, l'audit ne garde que `replaced: true`. | Suivi. |
+| S5 | basse | api-security API4:2023 ; CWE-770 | Aucun plafond du nombre de bases par serveur ni limite de débit à la création ; chaque moteur peut prendre la moitié de la RAM du nœud. | Suivi (à côté de R69). |
+| S6 | note | secure-code-review ; ASVS 1.4.3, CWE-272 | Le compte application PostgreSQL peut se connecter aux bases `postgres` et `template1` (`CONNECT` de `PUBLIC` non retiré). | Suivi ; § 3.8 et R67 corrigés (« sa seule base » était inexact). |
+| S7 | note | owasp-top-10-web ; A04, CWE-200 | L'URL copiée, mot de passe compris, reste dans le presse-papiers sans limite ; l'effacement à 60 s ne vaut que pour l'écran. | Suivi. |
+| S8 | note | api-security API6:2023, threat-modeling (D) | Une session volée peut délier, enchaîner rotations, redémarrages et mises à jour d'image sans step-up (choix de D7). | Écart assumé, décrit au § 3.8 (D). |
+
+### Ce que chaque skill a vérifié
+
+- **threat-modeling** : les contrôles S, T, R, I, D et E du § 3.8 se retrouvent dans le code (rapport pris du seul serveur de la base, image du catalogue à l'octet près, listes fixes de messages, borne de 24 h et relance atomique, réseau interne et chaîne `database_input`, politique Compose). Manquaient S1, S3 et S8, ajoutés.
+- **api-security** : API1 et API5, chaque route passe par `Require<Databases, …>` avec sa ligne `MATRIX` ; lien et délien exigent aussi `Variables:Write` ; environnement cherché dans le projet donné. API2, API3, API8 : suppression `Admin` avec step-up et nom exact, refus de fond avant le step-up, `deny_unknown_fields`, corps de 4 Kio au plus, CSRF, vues sans secret, messages fixes. API4 (hors S5) : relance bornée (`429`), coût de `env-analysis` prélevé avant GitHub, 5 bases par projet. API7 et API10 : `env-analysis` ne lit jamais `.env` et ne garde qu'un mot de schéma.
+- **secure-code-review** : SQL toujours paramétré (`AssertSqlSafe` sur des constantes seulement) ; noms validés avant toute instruction du moteur, mots de passe vérifiés à la réception ; execs à argv fixes, secrets sur stdin ; secrets scellés avec une étiquette liée à la base et au compte ; verrous dans un ordre constant. Rien d'exploitable hors S6.
+- **sharp-edges** : quotas (R69, S5), Redis (R65, R67), `samenet` (R66) ; `replace: true` jamais implicite et globale de même nom sans effet (voir S4) ; « J'utilise ma propre base » devient un secret ordinaire. Autres pièges : S1, S2, S3.
+- **differential-review** : révélation (descellement avant l'audit et le commit, preuve du step-up consommée dans la transaction, `no-store`) ; suppression (verrou de la base, réveil des déploiements en attente, retrait renvoyé jusqu'à l'accusé, pas d'`EnsureDatabase` tardif, révocation d'un serveur porteur refusée) ; execs (tentative persistée avant l'instruction) ; balayages de l'agent sans effet sur les bases.
+- **secrets-management** : aucun mot de passe dans `tracing`, l'audit, les réponses (hors `credentials`) ni les `Debug` ; empreinte de spec sans les valeurs ; mots de passe des tests et des graines synthétiques ou assemblés ; MSW actifs en développement seulement. Écart relevé : S1.
+- **owasp-top-10-web** : révélation hors du cache de react-query, clair dans l'état du composant, effacement à 60 s, au démontage et quand une opération attend ; réponse tardive ignorée après annulation ; `?open=` validé en UUID ; aucun `dangerouslySetInnerHTML`. Écart relevé : S7.
+
+## Écarts doc/code
+
+Relevés par la revue finale sur la documentation de Q18b, corrigés dans Q18c :
+
+1. `docs/operations/bases.md` § 2 citait les variables « globales » parmi les cas de `409 variable_exists` : seules les variables de projet de l'environnement déclenchent ce refus.
+2. `bases.md` § 4 présentait le délai de 3 min avant **Relancer** comme une règle générale : c'est une règle du panneau ; l'API accepte la relance 30 s après le dernier envoi, ou tout de suite si l'ordre n'est jamais parti.
+3. `threat-model.md` § 3.8 (E) et R67 : « sa seule base » pour le compte application PostgreSQL, qui peut se connecter à `postgres` et `template1` (S6).
+4. `threat-model.md` § 3.8 : rien sur S1, S3 ni S8 ; ajoutés.
+5. Vu pendant Q18b : deux tests (`tests/databases.rs` et `domain/databases/readiness.rs`) envoyaient encore le texte libre « Processeur sans AVX », que l'agent ne produit plus (liste fixe `proto::database_messages` depuis Q18a). Adaptés : l'un passe une constante de la liste, l'autre vérifie qu'un texte libre devient « Cause inconnue. ».
+
+## Reste à faire
+
 - Confirmer en CI Linux : `database_it.rs` (cinq moteurs, rotations, réplicas) et `deploy_it.rs` (réseaux des bases) verts sur le dernier commit.
 - Décider des suites de R66 (réplication limitée aux réplicas), R67 (test des droits du compte application) et R68 (écriture atomique de `pg_hba.conf`).
 - Suite complète du plan (tâche 18, étape 5) et `security-kit verify` dans un worktree jetable.
