@@ -1291,11 +1291,17 @@ impl<D: DockerOps> Databases<D> {
     ) {
         let _one = self.acquire(id, turn).await;
         let rotation = matches!(op, DatabaseOpKind::RotatePassword { .. });
-        let recorded = match self.state.database_op_done(op_id) {
-            Ok(r) => r,
+        // Etat local illisible : l'operation a pu partir avant (issue
+        // inconnue), un echec de cet essai ne prouve donc rien (revue Q07,
+        // N1) ; elle est traitee comme deja tentee.
+        let (recorded, unreadable) = match self.state.database_op_done(op_id) {
+            Ok(r) => (r, false),
             Err(e) => {
-                tracing::warn!("base {id} : operation {op_id} : etat local : {e}");
-                None
+                tracing::warn!(
+                    "base {id} : operation {op_id} : etat local illisible ({e}) : traitee comme \
+                     deja tentee"
+                );
+                (None, true)
             }
         };
         if let Some(done) = &recorded
@@ -1314,9 +1320,9 @@ impl<D: DockerOps> Databases<D> {
             return;
         }
         // Instruction deja partie une fois pour cet `op_id` (issue inconnue,
-        // ou rotation deja accusee `ok`) : un echec de cet essai ne prouve
-        // plus rien.
-        let attempted = recorded.is_some();
+        // rotation deja accusee `ok`, ou etat local illisible) : un echec de
+        // cet essai ne prouve plus rien.
+        let attempted = recorded.is_some() || unreadable;
         let outcome = match &op {
             DatabaseOpKind::RotatePassword { password } => {
                 self.rotate_locked(op_id, id, password.expose()).await

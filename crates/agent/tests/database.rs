@@ -2287,6 +2287,42 @@ async fn rotation_not_applied_is_refused_and_recorded() {
     }
 }
 
+/// Etat local illisible pour cet `op_id` : l'operation a pu partir avant
+/// (issue inconnue) ; un echec de cet essai n'est pas accuse `ok: false`, elle
+/// reste a renvoyer (revue Q07, N1). Un succes reste accuse.
+#[tokio::test(start_paused = true)]
+async fn unreadable_local_record_is_treated_as_attempted() {
+    let b = bench();
+    let op_id = uuid::Uuid::new_v4();
+    // Ligne illisible (message en octets bruts, pas en texte).
+    let raw = rusqlite::Connection::open(&b.path.0).unwrap();
+    raw.execute(
+        "INSERT INTO database_ops_done (op_id, ok, message, at) VALUES (?1, NULL, X'FF00', 0)",
+        rusqlite::params![op_id.to_string()],
+    )
+    .unwrap();
+    assert!(b.state.database_op_done(op_id).is_err());
+    // Base inconnue : certainement pas appliquee d'ordinaire, mais l'histoire
+    // de l'operation est inconnue : pas d'accuse.
+    let msgs = b
+        .op(op_id, DatabaseId::new(), DatabaseOpKind::Restart)
+        .await;
+    assert!(results(&msgs).is_empty(), "{msgs:?}");
+    // Reussite : accusee.
+    let s = spec(None);
+    b.ensure(&s).await;
+    let other = uuid::Uuid::new_v4();
+    raw.execute(
+        "INSERT INTO database_ops_done (op_id, ok, message, at) VALUES (?1, NULL, X'FF00', 0)",
+        rusqlite::params![other.to_string()],
+    )
+    .unwrap();
+    assert_eq!(
+        results(&b.op(other, s.database_id, rotation(&NEW)).await),
+        [OK]
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn reupload_failure_after_apply_still_acks_ok() {
     let b = bench();
