@@ -293,8 +293,10 @@ async fn remove(
     let mut hosts = Vec::new();
     let mut deleted = 0_i64;
     for (id, name) in &projects {
-        // Organisation supprimee : les volumes des projets aussi.
-        match delete_project(&state, actor, *id, true, true).await {
+        // Organisation supprimee : les volumes des projets aussi. Les bases
+        // liees sont supprimees a l'etape 2 : leur etat voulu sans lien ne
+        // part pas (revue Q09, I1).
+        match delete_project(&state, actor, *id, true, true, false).await {
             Ok(Removal::Deleted(h)) => {
                 hosts.extend(h);
                 deleted += 1;

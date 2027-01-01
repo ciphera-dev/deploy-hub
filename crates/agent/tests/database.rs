@@ -965,6 +965,58 @@ async fn remove_failure_is_not_acknowledged() {
     assert_eq!(b.state.databases().unwrap().len(), 1);
 }
 
+/// Revue Q09 I1 : un `EnsureDatabase` arrive apres le retrait (ordres
+/// executes chacun dans leur tache) ne recree rien.
+#[tokio::test(start_paused = true)]
+async fn late_ensure_after_remove_recreates_nothing() {
+    let b = bench();
+    let s = spec(None);
+    let id = s.database_id;
+    b.ensure(&s).await;
+    b.remove(id).await;
+    let created = b.docker.created.lock().unwrap().len();
+    let msgs = b.ensure(&s).await;
+    assert!(msgs.is_empty(), "aucun rapport d'une base retiree");
+    assert_eq!(b.docker.created.lock().unwrap().len(), created);
+    assert!(b.docker.container(&b.primary(id)).is_none());
+    assert!(!b.docker.has_network(&database_network(id)));
+    assert!(b.state.databases().unwrap().is_empty());
+    assert!(b.dbs.statuses().await.is_empty());
+    // Un retrait rejoue est toujours accuse.
+    assert_eq!(
+        b.remove(id).await,
+        [AgentToControl::DatabaseRemoved { database_id: id }]
+    );
+}
+
+/// Un `ensure` qui attend le verrou pendant le retrait ne recree rien.
+#[tokio::test(start_paused = true)]
+async fn ensure_racing_a_remove_recreates_nothing() {
+    let b = bench();
+    let s = spec(None);
+    let id = s.database_id;
+    b.ensure(&s).await;
+    let mut late = s.clone();
+    late.link = Some(DatabaseLink {
+        project_id: ProjectId::new(),
+        environment_id: EnvironmentId::new(),
+    });
+    let (removed, ensured) = tokio::join!(b.remove(id), b.ensure(&late));
+    assert_eq!(
+        removed,
+        [AgentToControl::DatabaseRemoved { database_id: id }]
+    );
+    assert!(
+        !ensured
+            .iter()
+            .any(|m| matches!(m, AgentToControl::DatabaseStatus(_))),
+        "aucun rapport apres le retrait"
+    );
+    assert!(b.docker.container(&b.primary(id)).is_none());
+    assert!(!b.docker.has_network(&database_network(id)));
+    assert!(b.state.databases().unwrap().is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn remove_unknown_database_acks() {
     let b = bench();

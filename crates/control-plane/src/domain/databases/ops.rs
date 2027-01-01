@@ -48,7 +48,8 @@ pub const INVALID_SPEC: &str =
 const INVALID_OP: &str = "Opération refusée avant l'envoi (hors des limites du protocole).";
 /// Issue d'un `ok: false` sans message de l'agent.
 const OP_FAILED: &str = "L'agent n'a pas pu appliquer l'opération.";
-/// Issue d'une rotation accusee dont le nouveau mot de passe est illisible.
+/// Issue d'une rotation dont le nouveau mot de passe est illisible (accusee,
+/// ou a renvoyer).
 const OP_UNREADABLE: &str = "Nouveau mot de passe illisible : rotation abandonnée.";
 
 /// Futur d'un point d'appel ([`RewriteHook`]).
@@ -148,40 +149,85 @@ async fn fail_outdated(conn: &mut PgConnection, server: Uuid) -> sqlx::Result<()
     Ok(())
 }
 
+/// Issue d'un envoi verifie ([`send_ensure`]), appliquee apres le verrou.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    /// Parti, ou renvoye au prochain `State` (agent absent, file pleine).
+    Done,
+    /// Hors des limites du protocole : non envoye.
+    Invalid,
+    /// Agent < 8 : non envoye.
+    Outdated,
+}
+
 /// Envoie `order` (un `EnsureDatabase` de la base `id`) a `server`, apres
-/// l'avoir verifie. Agent absent ou file pleine : renvoye au prochain
-/// `State`.
-async fn send_ensure(
-    state: &AppState,
+/// l'avoir verifie. Un envoi est un `try_send` local (jamais d'attente
+/// reseau) : il se fait sous le verrou partage de la ligne.
+fn send_ensure(state: &AppState, server: Uuid, id: Uuid, order: ControlToAgent) -> Sent {
+    if order.validate().is_err() {
+        tracing::error!(database = %id, %server, "etat voulu de la base hors limites : non envoye");
+        return Sent::Invalid;
+    }
+    match state.agents.send(ServerId(server), order) {
+        Ok(()) => Sent::Done,
+        Err(SendError::Unsupported) => Sent::Outdated,
+        Err(e) => {
+            tracing::warn!(database = %id, %server, "etat voulu de la base non envoye : {e}");
+            Sent::Done
+        }
+    }
+}
+
+/// Suite d'un [`send_ensure`], hors du verrou partage (aucune montee de
+/// verrou, donc aucune attente croisee entre deux envois).
+async fn after_ensure(
     conn: &mut PgConnection,
     server: Uuid,
     id: Uuid,
-    order: ControlToAgent,
+    sent: Sent,
 ) -> sqlx::Result<()> {
-    if order.validate().is_err() {
-        tracing::error!(database = %id, %server, "etat voulu de la base hors limites : non envoye");
-        return set_failed(conn, id, INVALID_SPEC).await;
+    match sent {
+        Sent::Done => Ok(()),
+        Sent::Invalid => set_failed(conn, id, INVALID_SPEC).await,
+        Sent::Outdated => fail_outdated(conn, server).await,
     }
-    match state.agents.send(ServerId(server), order) {
-        Ok(()) => Ok(()),
-        Err(SendError::Unsupported) => fail_outdated(conn, server).await,
-        Err(e) => {
-            tracing::warn!(database = %id, %server, "etat voulu de la base non envoye : {e}");
-            Ok(())
-        }
-    }
+}
+
+/// Serveur de la base `id`, ligne verrouillee en partage (`FOR SHARE`) :
+/// la suppression ([`delete`]) prend le verrou exclusif, donc un etat voulu
+/// lu avant elle part avant son `RemoveDatabase`, et un etat voulu lu apres
+/// elle ne trouve plus la base (revue Q09, I1).
+async fn lock_shared(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query_scalar("SELECT server_id FROM databases WHERE id = $1 FOR SHARE")
+        .bind(id)
+        .fetch_optional(conn)
+        .await
+}
+
+/// Etat voulu de la base `id`, lu et envoye sous le verrou partage de sa
+/// ligne (`server` : serveur attendu, `None` pour celui de la base). Base
+/// absente (ou placee ailleurs) : [`DbError::NotFound`].
+async fn push_locked(state: &AppState, id: Uuid, server: Option<Uuid>) -> Result<(), DbError> {
+    let mut tx = state.db.begin().await?;
+    let placed = lock_shared(&mut tx, id).await?;
+    let server = match (placed, server) {
+        (Some(placed), None) => placed,
+        (Some(placed), Some(wanted)) if placed == wanted => placed,
+        _ => return Err(DbError::NotFound),
+    };
+    let order = ControlToAgent::EnsureDatabase(spec(&mut tx, &state.secrets, id).await?);
+    let sent = send_ensure(state, server, id, order);
+    tx.commit().await?;
+    let mut conn = state.db.acquire().await?;
+    after_ensure(&mut conn, server, id, sent).await?;
+    Ok(())
 }
 
 /// Envoie l'etat voulu de la base `id` a l'agent de son serveur, s'il est
 /// connecte (sinon, il part a la reconnexion). Agent < 8 : la base passe en
 /// echec ([`AGENT_OUTDATED`]).
 pub async fn push(state: &AppState, id: Uuid) -> Result<(), DbError> {
-    let mut conn = state.db.acquire().await?;
-    let db = store::get(&mut conn, id).await?.ok_or(DbError::NotFound)?;
-    let opened = store::open_secrets(&mut conn, &state.secrets, id).await?;
-    let order = ControlToAgent::EnsureDatabase(build_spec(&db, opened));
-    send_ensure(state, &mut conn, db.server_id, id, order).await?;
-    Ok(())
+    push_locked(state, id, None).await
 }
 
 /// Apres le commit d'une suppression d'environnement ou de projet : l'etat
@@ -252,10 +298,12 @@ async fn send_op(
     }
 }
 
-/// A chaque `State` de l'agent `server` (reconnexion comprise) : ses
-/// operations en attente, PUIS l'etat voulu de chacune de ses bases, puis
-/// les retraits pas encore accuses. Agent < 8 : ses bases passent en echec
-/// et rien n'est envoye (D12).
+/// A chaque `State` de l'agent `server` (reconnexion comprise) : l'etat
+/// voulu de chacune de ses bases, PUIS ses operations en attente, puis les
+/// retraits pas encore accuses. L'etat voulu d'une base part avant son
+/// operation : rejoue apres une rotation, il remettrait l'ancien mot de
+/// passe (revue Q09, I2). Agent < 8 : ses bases passent en echec et rien
+/// n'est envoye (D12).
 pub async fn send_all(state: &AppState, server: Uuid) -> sqlx::Result<()> {
     let Some(version) = state.agents.version(ServerId(server)) else {
         return Ok(());
@@ -265,7 +313,26 @@ pub async fn send_all(state: &AppState, server: Uuid) -> sqlx::Result<()> {
         return fail_outdated(&mut conn, server).await;
     }
 
-    // 1. Operations en attente, avec leur `op_id` (point de revue 2).
+    // 1. Etat voulu de chaque base du serveur, chacune sous le verrou
+    // partage de sa ligne (ordonne avec sa suppression).
+    let ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM databases WHERE server_id = $1 ORDER BY created_at, id")
+            .bind(server)
+            .fetch_all(&mut *conn)
+            .await?;
+    for id in ids {
+        match push_locked(state, id, Some(server)).await {
+            Ok(()) => {}
+            // Supprimee entre-temps.
+            Err(DbError::NotFound) => {}
+            Err(DbError::Db(e)) => return Err(e),
+            Err(e) => tracing::error!(database = %id, "etat voulu de la base non envoye ({e})"),
+        }
+    }
+
+    // 2. Operations en attente, avec leur `op_id` (point de revue 2). Une
+    // operation illisible (mot de passe qui ne s'ouvre plus) est close en
+    // echec : renvoyee, elle echouerait toujours (revue Q09, M1).
     let pending: Vec<PendingRow> = sqlx::query_as(
         "SELECT o.id, o.database_id, o.kind, o.password_sealed FROM database_ops o \
          JOIN databases d ON d.id = o.database_id \
@@ -279,33 +346,9 @@ pub async fn send_all(state: &AppState, server: Uuid) -> sqlx::Result<()> {
         match op_order(&state.secrets, row) {
             Ok(order) => send_op(state, &mut conn, server, order).await?,
             Err(e) => {
-                tracing::error!(database = %id, op = %op, "operation de base non envoyee ({e})");
+                tracing::error!(database = %id, op = %op, "operation de base illisible ({e}) : close en echec");
+                finish_op(&mut conn, op, false, OP_UNREADABLE).await?;
             }
-        }
-    }
-
-    // 2. Etat voulu de chaque base du serveur.
-    let ids: Vec<Uuid> =
-        sqlx::query_scalar("SELECT id FROM databases WHERE server_id = $1 ORDER BY created_at, id")
-            .bind(server)
-            .fetch_all(&mut *conn)
-            .await?;
-    for id in ids {
-        match spec(&mut conn, &state.secrets, id).await {
-            Ok(spec) => {
-                send_ensure(
-                    state,
-                    &mut conn,
-                    server,
-                    id,
-                    ControlToAgent::EnsureDatabase(spec),
-                )
-                .await?
-            }
-            // Supprimee entre-temps.
-            Err(DbError::NotFound) => {}
-            Err(DbError::Db(e)) => return Err(e),
-            Err(e) => tracing::error!(database = %id, "etat voulu de la base non envoye ({e})"),
         }
     }
 
@@ -393,6 +436,11 @@ fn split_state(state: &DatabaseState) -> (&'static str, Option<&str>) {
 /// Rapport `DatabaseStatus` de l'agent `server` : etat, mesures (gardees
 /// quand elles ne sont pas mesurees), etat des replicas. Un replica dont le
 /// rang n'est pas dans l'etat voulu est ignore (revue Q03, M3).
+///
+/// L'etat rapporte remplace toujours celui de la ligne, meme un echec pose
+/// par le plan de controle ([`INVALID_SPEC`], [`AGENT_OUTDATED`]) : l'agent
+/// decrit ce qui tourne vraiment (une base creee avant l'echec tourne
+/// toujours). L'echec revient au prochain envoi refuse (revue Q09, M5).
 pub async fn on_status(state: &AppState, server: Uuid, status: DatabaseStatus) -> sqlx::Result<()> {
     let id = status.database_id.0;
     let mut tx = state.db.begin().await?;
@@ -599,6 +647,7 @@ pub async fn on_op_result(
         }
     }
     finish_op(&mut tx, op, done, &outcome_message).await?;
+    let adopted = done && rotate;
     if rotate {
         audit(
             &mut tx,
@@ -613,7 +662,14 @@ pub async fn on_op_result(
         )
         .await?;
     }
-    tx.commit().await
+    tx.commit().await?;
+    // Le nouveau mot de passe est celui de la base : l'etat voulu repart, un
+    // `EnsureDatabase` rejoue avec l'ancien ne peut plus le defaire (revue
+    // Q09, I2). Au mieux : il repart aussi au prochain `State`.
+    if adopted && let Err(e) = push(state, id).await {
+        tracing::warn!(database = %id, "etat voulu apres rotation non envoye ({e}) : renvoye au prochain etat de l'agent");
+    }
+    Ok(())
 }
 
 async fn audit(
@@ -636,6 +692,15 @@ async fn audit(
 }
 
 // --- Gestes -----------------------------------------------------------------
+
+/// Apres le commit d'un changement de l'etat voulu : il part a l'agent, au
+/// mieux. Le changement est fait, le geste reussit : une erreur d'envoi est
+/// journalisee et l'etat repart au prochain `State` (revue Q09, M2).
+async fn push_committed(state: &AppState, id: Uuid) {
+    if let Err(e) = push(state, id).await {
+        tracing::warn!(database = %id, "etat voulu non envoye ({e}) : renvoye au prochain etat de l'agent");
+    }
+}
 
 /// Nouvelle operation `kind` sur la base `id` (une seule en attente :
 /// [`DbError::OpPending`]), scellee et inscrite dans une transaction, puis
@@ -781,7 +846,8 @@ pub async fn set_replicas(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    push(state, id).await
+    push_committed(state, id).await;
+    Ok(())
 }
 
 /// Passe la base sur l'image du catalogue de sa version (« Mise a jour
@@ -801,7 +867,8 @@ pub async fn update_image(state: &AppState, id: Uuid, _actor: Uuid) -> Result<()
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    push(state, id).await
+    push_committed(state, id).await;
+    Ok(())
 }
 
 /// Bases liees aux environnements `environments`, sans doublon, par

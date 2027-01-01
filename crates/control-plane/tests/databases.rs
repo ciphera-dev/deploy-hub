@@ -935,7 +935,7 @@ mod live {
     }
 
     #[tokio::test]
-    async fn state_resends_pending_ops_before_ensures_and_removals() {
+    async fn state_resends_ensures_before_pending_ops_and_removals() {
         let mut l = live().await;
         let gone = l.create("gone").await;
         ops::delete(&l.state, gone, l.owner).await.unwrap();
@@ -961,7 +961,8 @@ mod live {
                 _ => None,
             })
             .collect();
-        assert_eq!(kinds, [0, 1, 1, 2], "{to_a:?}");
+        // L'etat voulu (ancien mot de passe) avant la rotation (revue Q09, I2).
+        assert_eq!(kinds, [1, 1, 0, 2], "{to_a:?}");
         assert_eq!(db_ops(&to_a)[0].0, op);
         let mut sent: Vec<Uuid> = ensures(&to_a).iter().map(|s| s.database_id.0).collect();
         sent.sort();
@@ -1034,6 +1035,18 @@ mod live {
             l.state_of(id).await,
             ("failed".into(), Some("Processeur sans AVX.".into()))
         );
+        // Rapport d'une base inconnue : ignore, rien ne change ni ne part.
+        l.says(
+            l.a,
+            status(Uuid::new_v4(), DatabaseState::Running, Vec::new()),
+        )
+        .await;
+        assert_eq!(
+            l.state_of(id).await,
+            ("failed".into(), Some("Processeur sans AVX.".into()))
+        );
+        assert_eq!(l.count("SELECT count(*) FROM databases").await, 1);
+        assert!(drain(&mut l.rx_b).is_empty());
 
         // Retrait accuse par B : la ligne de A reste.
         ops::delete(&l.state, id, l.owner).await.unwrap();
@@ -1045,14 +1058,6 @@ mod live {
         )
         .await;
         assert_eq!(l.removals(id).await, [l.a]);
-        // Rapport d'une base inconnue : ignore.
-        l.says(
-            l.a,
-            status(Uuid::new_v4(), DatabaseState::Running, Vec::new()),
-        )
-        .await;
-        drain(&mut l.rx_b);
-        assert!(drain(&mut l.rx_b).is_empty());
     }
 
     #[tokio::test]
@@ -1077,6 +1082,12 @@ mod live {
         l.says(l.a, result(op, id, true)).await;
         assert!(l.app_password(id).await == new);
         assert_eq!(l.op_row(op).await, (Some("done".into()), None, true));
+        // L'etat voulu repart aussitot avec le nouveau mot de passe (revue
+        // Q09, I2).
+        let to_a = drain(&mut l.rx_a);
+        let specs = ensures(&to_a);
+        assert_eq!(specs.len(), 1);
+        assert!(specs[0].app_password.expose() == new);
         // Accuse rejoue : rien ne change.
         l.says(l.a, result(op, id, true)).await;
         assert!(l.app_password(id).await == new);
@@ -1092,6 +1103,106 @@ mod live {
     }
 
     #[tokio::test]
+    async fn ensure_and_delete_are_ordered_by_the_row_lock() {
+        let mut l = live().await;
+        let id = l.create("main").await;
+
+        // Un etat voulu en cours d'envoi (verrou partage de la ligne) : la
+        // suppression l'attend, son retrait part apres lui (revue Q09, I1).
+        let mut held = l.state.db.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM databases WHERE id = $1 FOR SHARE")
+            .bind(id)
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let state = l.state.clone();
+        let owner = l.owner;
+        let deleting = tokio::spawn(async move { ops::delete(&state, id, owner).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!deleting.is_finished(), "suppression en attente du verrou");
+        assert!(db_removals(&drain(&mut l.rx_a)).is_empty());
+        held.commit().await.unwrap();
+        deleting.await.unwrap().unwrap();
+        assert_eq!(db_removals(&drain(&mut l.rx_a)), [id]);
+
+        // Une suppression en cours (verrou exclusif) : l'etat voulu l'attend,
+        // puis ne trouve plus la base et ne part pas.
+        let id = l.create("second").await;
+        let mut deleting = l.state.db.begin().await.unwrap();
+        store::lock(&mut deleting, id).await.unwrap().unwrap();
+        let state = l.state.clone();
+        let pushing = tokio::spawn(async move { ops::push(&state, id).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!pushing.is_finished(), "envoi en attente du verrou");
+        sqlx::query("DELETE FROM databases WHERE id = $1")
+            .bind(id)
+            .execute(&mut *deleting)
+            .await
+            .unwrap();
+        deleting.commit().await.unwrap();
+        assert!(matches!(pushing.await.unwrap(), Err(DbError::NotFound)));
+        assert!(ensures(&drain(&mut l.rx_a)).is_empty());
+    }
+
+    #[tokio::test]
+    async fn unreadable_pending_op_is_closed_as_failed() {
+        let mut l = live().await;
+        let id = l.create("main").await;
+        let op = ops::request_rotation(&l.state, id, l.owner).await.unwrap();
+        drain(&mut l.rx_a);
+        // Scelle qui ne s'ouvre plus (cle changee, ligne abimee).
+        sqlx::query("UPDATE database_ops SET password_sealed = '\\x00' WHERE id = $1")
+            .bind(op)
+            .execute(&l.state.db)
+            .await
+            .unwrap();
+        ops::send_all(&l.state, l.a).await.unwrap();
+        assert!(db_ops(&drain(&mut l.rx_a)).is_empty());
+        let (outcome, message, finished) = l.op_row(op).await;
+        assert_eq!(outcome.as_deref(), Some("failed"));
+        assert!(finished);
+        assert!(message.is_some_and(|m| m.contains("illisible")));
+        // Plus en attente : une nouvelle rotation est possible.
+        ops::request_rotation(&l.state, id, l.owner).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn adopted_rotation_queues_one_redeploy_of_the_linked_environment() {
+        let mut l = live().await;
+        let id = l.create("main").await;
+        l.link(id, l.production).await;
+        async fn queued(db: &sqlx::PgPool, env: Uuid) -> Vec<Option<Uuid>> {
+            sqlx::query_scalar(
+                "SELECT created_by FROM deployments WHERE environment_id = $1 \
+                 AND trigger = 'manual' AND status = 'queued'",
+            )
+            .bind(env)
+            .fetch_all(db)
+            .await
+            .unwrap()
+        }
+        let manual = |env| queued(&l.state.db, env);
+        let before = manual(l.production).await.len();
+        let (rotator, _) = login(&l.state, "admin").await;
+        let op = ops::request_rotation(&l.state, id, rotator).await.unwrap();
+        l.says(l.a, result(op, id, true)).await;
+        let queued = manual(l.production).await;
+        assert_eq!(queued.len(), before + 1);
+        assert!(queued.contains(&Some(rotator)), "auteur de la rotation");
+        assert!(
+            manual(l.staging).await.is_empty(),
+            "seul l'environnement lie"
+        );
+
+        // Une seconde rotation : le deploiement en file lira la nouvelle
+        // valeur, aucun autre n'est ajoute.
+        let op = ops::request_rotation(&l.state, id, l.owner).await.unwrap();
+        l.says(l.a, result(op, id, true)).await;
+        assert_eq!(manual(l.production).await.len(), before + 1);
+        drain(&mut l.rx_a);
+    }
+
+    #[tokio::test]
     async fn failed_rotation_keeps_the_old_password() {
         let mut l = live().await;
         let id = l.create("main").await;
@@ -1100,6 +1211,8 @@ mod live {
         drain(&mut l.rx_a);
         l.says(l.a, result(op, id, false)).await;
         assert!(l.app_password(id).await == old);
+        // Rien d'adopte : aucun etat voulu ne repart.
+        assert!(ensures(&drain(&mut l.rx_a)).is_empty());
         let (outcome, message, finished) = l.op_row(op).await;
         assert_eq!(outcome.as_deref(), Some("failed"));
         assert!(finished);
@@ -1472,7 +1585,11 @@ mod live {
         .await;
         assert_eq!(r.status, 200, "{}", r.raw);
         assert_eq!(l.count("SELECT count(*) FROM databases").await, 0);
-        assert!(db_removals(&drain(&mut l.rx_a)).contains(&linked));
+        let to_a = drain(&mut l.rx_a);
+        assert!(db_removals(&to_a).contains(&linked));
+        // Aucun etat voulu sans lien pour une base qui va etre supprimee
+        // (revue Q09, I1).
+        assert!(ensures(&to_a).is_empty(), "{to_a:?}");
         assert_eq!(db_removals(&drain(&mut l.rx_b)), [alone]);
         assert_eq!(l.removals(linked).await, [l.a]);
         assert_eq!(l.removals(alone).await, [l.b]);

@@ -563,7 +563,7 @@ async fn remove(
 ) -> Result<Response, ApiError> {
     let id = parse_id(&id)?;
     let Query(params) = params.map_err(|_| invalid("Paramètre purge_volumes invalide."))?;
-    match delete_project(&state, auth.user.id, id, false, params.purge_volumes).await? {
+    match delete_project(&state, auth.user.id, id, false, params.purge_volumes, true).await? {
         Removal::NotFound => Err(not_found()),
         // Jamais renvoye sans `require_agents`.
         Removal::AgentUnreachable(_) => Err(internal("suppression du projet", "agent")),
@@ -594,12 +594,16 @@ pub(crate) enum Removal {
 /// `RemoveProject` partent apres elle. Sans `require_agents`, un agent absent
 /// est seulement journalise (il recoit `RemoveProject` a sa reconnexion) ;
 /// avec, le projet est garde tant qu'un ordre ne peut pas partir.
+/// `push_unlinked` : l'etat voulu, sans lien, part aux bases liees ; faux a
+/// la suppression de l'organisation, qui supprime ensuite ces bases (aucun
+/// `EnsureDatabase` pour une base qui va etre retiree, revue Q09, I1).
 pub(crate) async fn delete_project(
     state: &AppState,
     actor: Uuid,
     id: Uuid,
     require_agents: bool,
     purge_volumes: bool,
+    push_unlinked: bool,
 ) -> Result<Removal, ApiError> {
     let mut tx = begin(state).await?;
     let Some((name, _, _)) = store::lock(&mut tx, id)
@@ -651,6 +655,8 @@ pub(crate) async fn delete_project(
         .await
         .map_err(|e| internal("transaction des projets", e))?;
     orchestrator::send_project_removals(state, id).await;
-    crate::domain::databases::ops::push_unlinked(state, &linked).await;
+    if push_unlinked {
+        crate::domain::databases::ops::push_unlinked(state, &linked).await;
+    }
     Ok(Removal::Deleted(hosts))
 }

@@ -64,6 +64,16 @@ struct Entry {
     state: Option<DatabaseState>,
     used_bytes: Option<u64>,
     connections: Option<u32>,
+    /// Base retiree (`RemoveDatabase` accuse) : tout `EnsureDatabase`
+    /// ulterieur de cet identifiant est ignore, sans rien recreer (revue
+    /// Q04 M2, Q09 I1). Les ordres tournent chacun dans leur tache : un
+    /// `ensure` parti avant le retrait peut s'executer apres lui. La marque
+    /// n'a pas de donnee (ni spec, ni mot de passe) et dure jusqu'au
+    /// redemarrage de l'agent : le plan de controle ne tire jamais deux fois
+    /// le meme identifiant et cesse d'envoyer une base supprimee (ligne
+    /// effacee avant le `RemoveDatabase`), et les ordres d'avant un
+    /// redemarrage sont perdus avec la connexion.
+    removed: bool,
 }
 
 /// Bases managees du noeud.
@@ -217,6 +227,10 @@ impl<D: DockerOps> Databases<D> {
         let lock = {
             let mut map = self.entries();
             let e = map.entry(id).or_default();
+            if e.removed {
+                tracing::warn!("base {id} : deja retiree de ce serveur, etat voulu ignore");
+                return;
+            }
             if e.pending.as_ref() == Some(&spec) {
                 tracing::debug!("base {id} : ordre identique deja en cours, fusionne");
                 return;
@@ -225,6 +239,11 @@ impl<D: DockerOps> Databases<D> {
             e.lock.clone()
         };
         let _one = lock.lock().await;
+        // Retiree pendant l'attente du verrou : rien n'est recree.
+        if self.entries().get(&id).is_some_and(|e| e.removed) {
+            tracing::warn!("base {id} : retiree pendant l'attente, etat voulu ignore");
+            return;
+        }
         let state = self.ensure_locked(&spec, outbox).await;
         {
             let mut map = self.entries();
@@ -481,8 +500,15 @@ impl<D: DockerOps> Databases<D> {
             tracing::warn!("base {id} : etat local : {e}");
             return;
         }
-        // Mots de passe oublies (effaces de la memoire).
-        self.entries().remove(&id);
+        // Mots de passe oublies (effaces de la memoire) ; seuls restent le
+        // verrou et la marque de retrait.
+        if let Some(e) = self.entries().get_mut(&id) {
+            *e = Entry {
+                lock: e.lock.clone(),
+                removed: true,
+                ..Entry::default()
+            };
+        }
         tracing::info!("base {id} supprimee de ce serveur");
         report(outbox, AgentToControl::DatabaseRemoved { database_id: id }).await;
     }
