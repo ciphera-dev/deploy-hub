@@ -1,6 +1,6 @@
 import { createMemoryHistory } from "@tanstack/react-router";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { http, HttpResponse } from "msw";
+import { delay, http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from "vitest";
 
@@ -203,4 +203,23 @@ it("un développeur ne demande pas la liste des bases", async () => {
   await row("production");
   await new Promise((r) => setTimeout(r, 200));
   expect(databaseGets).toBe(0);
+}, 30_000);
+
+it("« Déplacer » reste grisé tant que la liste des bases n'est pas lue", async () => {
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((r) => (release = r));
+  server.use(
+    http.get("*/api/databases", async () => {
+      await gate;
+      await delay(0);
+      return HttpResponse.json([]);
+    }),
+  );
+  mount();
+  const staging = await row("staging");
+  const move = within(staging).getByRole("button", { name: "Déplacer staging" });
+  expect(move).toBeDisabled();
+  expect(move).toHaveAttribute("title", "Vérification des bases reliées…");
+  release();
+  await waitFor(() => expect(move).toBeEnabled());
 }, 30_000);

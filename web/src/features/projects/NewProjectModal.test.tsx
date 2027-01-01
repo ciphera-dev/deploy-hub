@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { http, HttpResponse } from "msw";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { delay, http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 
@@ -107,11 +107,11 @@ afterEach(() => server.resetHandlers());
  * Fenêtre montée avec le compte déjà chargé par le shell (`role`), posé dans le cache avant le
  * rendu : aucun état intermédiaire « rôle inconnu » à attendre.
  */
-function renderModal(role = "developer") {
+function renderModal(role: string | null = "developer") {
   const onClose = vi.fn();
   const onOpen = vi.fn();
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  client.setQueryData(ME_QUERY_KEY, { id: "u1", name: "Alice Martin", email: "alice@example.com", role, csrf_token: "csrf-1" });
+  if (role) client.setQueryData(ME_QUERY_KEY, { id: "u1", name: "Alice Martin", email: "alice@example.com", role, csrf_token: "csrf-1" });
   render(
     <QueryClientProvider client={client}>
       <ToastProvider>
@@ -890,7 +890,7 @@ const PG_CERTAIN = { engine: "postgresql", engine_certain: true, variable: "DATA
 const OWN_URL = ["postgres://app", "db.example.com:5432/app"].join("@");
 
 /** Dépôt importé depuis la liste, build Railpack (analyse `env-analysis`). */
-async function importRailpack(role = "developer") {
+async function importRailpack(role: string | null = "developer") {
   reposReply = () => HttpResponse.json(GITHUB_REPOS);
   renderModal(role);
   fireEvent.click(await screen.findByRole("button", { name: "Importer acme/web" }));
@@ -1000,6 +1000,8 @@ it("les variables liées peuvent rester vides", async () => {
   expect(block).toHaveTextContent("Valeurs visibles dans Bases de données après création.");
   expect(within(block).getByText("Facultative")).toBeInTheDocument();
   expect(screen.queryByText(/Variables obligatoires à renseigner/)).not.toBeInTheDocument();
+  // Catalogue lu avant l'envoi : la version envoyée ne dépend pas de l'ordre des réponses.
+  expect(await within(block).findByRole("combobox", { name: "Version de DATABASE_URL" })).toHaveTextContent("PostgreSQL 17");
   await clickCreate();
   await waitFor(() => expect(posts).toHaveLength(1));
   expect(posts[0].body.databases).toEqual([{ engine: "postgresql", version: "17", variable: "DATABASE_URL" }]);
@@ -1033,13 +1035,23 @@ it("un service Compose nommé comme un alias de base est signalé", async () => 
   expect(within(adapt).getByRole("alert")).toHaveTextContent("Tel quel, ce fichier sera refusé aujourd'hui");
 });
 
-it("Dockerfile : l'analyse lit le chemin saisi, après une pause de frappe", async () => {
+it("Dockerfile : chemin par défaut sans path (même analyse que Railpack), autre chemin lu à la sortie du champ", async () => {
   envReply = () => HttpResponse.json({ variables: ["REDIS_URL"], expected_databases: [{ engine: "redis", engine_certain: true, variable: "REDIS_URL", related: [] }], truncated: false });
   await importRailpack();
+  await dbBlock("REDIS_URL");
+  expect(envAnalyses).toHaveLength(1);
   fireEvent.click(screen.getByRole("button", { name: /Dockerfile/ }));
   const block = await dbBlock("REDIS_URL");
   expect(block).toHaveTextContent("Ciphera va créer une base Redis");
-  await waitFor(() => expect(envAnalyses.some((q) => q.includes("path=Dockerfile"))).toBe(true));
+  // `Dockerfile` : aucun nouvel appel (cache partagé, quota payé une fois).
+  await new Promise((r) => setTimeout(r, 700));
+  expect(envAnalyses).toHaveLength(1);
+  expect(envAnalyses[0]).not.toContain("path=");
+  const field = screen.getByLabelText("Chemin du Dockerfile");
+  fireEvent.change(field, { target: { value: "docker/Dockerfile.prod" } });
+  fireEvent.blur(field);
+  await waitFor(() => expect(envAnalyses).toHaveLength(2));
+  expect(envAnalyses[1]).toContain("path=docker%2FDockerfile.prod");
 });
 
 it("refus agent trop ancien : rien n'est créé, le message le dit", async () => {
@@ -1050,4 +1062,64 @@ it("refus agent trop ancien : rien n'est créé, le message le dit", async () =>
   await clickCreate();
   expect(await screen.findByRole("alert")).toHaveTextContent("L'agent du serveur de production est trop ancien pour les bases managées");
   expect(screen.getByRole("button", { name: "Créer le projet" })).toBeInTheDocument();
+});
+
+it("analyse hors Compose en échec ou partielle : le panneau le dit", async () => {
+  envReply = () => HttpResponse.json({ error: { code: "github_access_denied", message: "Accès au dépôt refusé." } }, { status: 403 });
+  await importRailpack();
+  expect(await screen.findByText("Analyse des variables indisponible : Accès au dépôt refusé.")).toBeInTheDocument();
+  cleanup();
+  envReply = () => HttpResponse.json({ variables: [], expected_databases: [], truncated: true });
+  await importRailpack();
+  expect(await screen.findByText(/Analyse partielle : dépôt très volumineux/)).toBeInTheDocument();
+});
+
+it("« Connecter à l'existant » choisi en Compose ne coche pas la case d'un autre build", async () => {
+  analysisReply = () => HttpResponse.json({ ...C9_ANALYSIS, expected_databases: [PG_CERTAIN], expects_database: true });
+  envReply = () => HttpResponse.json({ variables: ["DATABASE_URL"], expected_databases: [PG_CERTAIN], truncated: false });
+  await importAndCompose();
+  const fields = await screen.findByRole("region", { name: "Variables à renseigner" });
+  fireEvent.click(within(fields).getByRole("radio", { name: /Connecter à l'existant/ }));
+  expect(ownBox(await dbBlock())).toBeChecked();
+  fireEvent.click(screen.getByRole("button", { name: /Railpack/ }));
+  expect(ownBox(await dbBlock())).not.toBeChecked();
+});
+
+it("seule variable générable devenue variable liée : pas de mode caché qui coche la case", async () => {
+  // Premier fichier : secrets générables, « Connecter à l'existant » choisi. Second fichier : la seule
+  // variable générable (POSTGRES_PASSWORD) est reprise par la base ; le choix du mode disparaît.
+  const only = { ...C9_ANALYSIS, variables: C9_ANALYSIS.variables.filter((v) => v.name === "POSTGRES_PASSWORD"), expected_databases: [{ ...PG_CERTAIN, related: ["POSTGRES_PASSWORD"] }], expects_database: true };
+  analysisReply = () => HttpResponse.json(analyses.at(-1)?.includes("prod") ? only : C9_ANALYSIS);
+  await importAndCompose();
+  const fields = await screen.findByRole("region", { name: "Variables à renseigner" });
+  fireEvent.click(within(fields).getByRole("radio", { name: /Connecter à l'existant/ }));
+  await choose("Fichier Compose", /^deploy\/compose\.prod\.yml/);
+  const block = await dbBlock();
+  expect(screen.queryByRole("radio", { name: /Connecter à l'existant/ })).not.toBeInTheDocument();
+  expect(ownBox(block)).not.toBeChecked();
+});
+
+it("rôle pas encore connu : case grisée, décrite par « Vérification de vos droits… »", async () => {
+  server.use(
+    http.get("*/api/me", async () => {
+      await delay("infinite");
+      return HttpResponse.json({});
+    }),
+  );
+  envReply = () => HttpResponse.json({ variables: ["DATABASE_URL"], expected_databases: [PG_CERTAIN], truncated: false });
+  await importRailpack(null);
+  const block = await dbBlock();
+  const box = ownBox(block);
+  expect(box).toBeDisabled();
+  const note = within(block).getByRole("status");
+  expect(note).toHaveTextContent("Vérification de vos droits…");
+  expect(box).toHaveAttribute("aria-describedby", note.id);
+});
+
+it("rôle sans droit : la case grisée est décrite par son explication", async () => {
+  envReply = () => HttpResponse.json({ variables: ["DATABASE_URL"], expected_databases: [PG_CERTAIN], truncated: false });
+  await importRailpack("ops");
+  const block = await dbBlock();
+  expect(ownBox(block)).toHaveAttribute("aria-describedby", within(block).getByRole("note").id);
+  expect(within(block).getByLabelText("DATABASE_URL")).toHaveAttribute("autocomplete", "new-password");
 });

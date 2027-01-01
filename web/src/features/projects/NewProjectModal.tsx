@@ -12,7 +12,7 @@ import { defaultServer, ServerField, useServerChoices } from "@/features/environ
 import { gridCols } from "@/lib/responsive";
 
 import { createProject, type Build, type NewProject, type Project, type ProjectCreated } from "./api";
-import { AdaptBox, buildArgConfirmations, BuildArgsBox, missingRequired, VariableFields, variablesToSend, type SecretMode, type VarInput } from "./ComposePlan";
+import { AdaptBox, buildArgConfirmations, BuildArgsBox, missingRequired, orderedVariables, VariableFields, variablesToSend, type SecretMode, type VarInput } from "./ComposePlan";
 import { updateServiceSecurity } from "./overview/api";
 import { DeployProgress } from "./DeployProgress";
 import { databaseNames, databasesToSend, databaseVariablesToSend, ExpectedDatabases, missingDatabaseInputs, plannedDatabases, type DatabaseChoice } from "./ExpectedDatabases";
@@ -224,10 +224,14 @@ export function NewProjectModal({ onClose, onOpen, onCreated, onOpenDeployment }
     setDbChoices((all) => Object.fromEntries(Object.entries(all).map(([k, c]) => [k, { engine: c.engine, version: c.version }])));
   };
   // Analyse hors Compose (Dockerfile, Railpack) : bases attendues seulement. Chemin tapé : lu après une pause de frappe.
-  const [scanDockerfile] = useSettled(kind === "dockerfile" ? dockerfilePath.trim() : "", kind === "dockerfile" ? BRANCH_TYPING_MS : 0);
+  const [scanDockerfile, settleDockerfile] = useSettled(kind === "dockerfile" ? dockerfilePath.trim() : "", kind === "dockerfile" ? BRANCH_TYPING_MS : 0);
   const dockerTyping = kind === "dockerfile" && scanDockerfile !== dockerfilePath.trim();
   const envOn = scanOn && kind !== "compose" && scanBranch !== "" && !typing && (kind === "railpack" || scanDockerfile !== "");
-  const envQuery = useQuery({ queryKey: envAnalysisQueryKey(repoName, scanBranch, scanDockerfile), queryFn: () => fetchEnvAnalysis(repoName, scanBranch, scanDockerfile), enabled: envOn && !dockerTyping, retry: false, staleTime: 60_000 });
+  // `Dockerfile` (ou `./Dockerfile`) est le chemin par défaut du serveur : pas de `path`, même
+  // clé de cache que Railpack, et le quota n'est payé qu'une fois. Un autre chemin est envoyé
+  // (404 `file_not_found` s'il manque).
+  const envPath = scanDockerfile.replace(/^(\.\/)+/, "") === "Dockerfile" ? "" : scanDockerfile;
+  const envQuery = useQuery({ queryKey: envAnalysisQueryKey(repoName, scanBranch, envPath), queryFn: () => fetchEnvAnalysis(repoName, scanBranch, envPath), enabled: envOn && !dockerTyping, retry: false, staleTime: 60_000 });
   const envAnalysis = envOn && !dockerTyping ? (envQuery.data ?? null) : null;
   const expected = isImage ? [] : kind === "compose" ? (analysis?.expected_databases ?? []) : (envAnalysis?.expected_databases ?? []);
 
@@ -236,7 +240,11 @@ export function NewProjectModal({ onClose, onOpen, onCreated, onOpenDeployment }
   const canCreateDb = role === null ? null : databaseRights(role).link;
   const engines = useEngines(expected.length > 0);
   const [dbChoices, setDbChoices] = useState<Record<string, DatabaseChoice>>({});
-  const planned = plannedDatabases(expected, dbChoices, secretMode, canCreateDb === true, engines.data);
+  // « Connecter à l'existant » ne vaut qu'en Compose, et seulement quand son choix est affiché
+  // (une variable générable reste dans « Variables à renseigner ») : sinon la case suivrait un
+  // mode invisible, resté d'un autre build ou d'une variable devenue « liée ».
+  const modeShown = kind === "compose" && !!analysis && orderedVariables(analysis, databaseNames(expected)).some((v) => v.class === "generate" && !!v.generate);
+  const planned = plannedDatabases(expected, dbChoices, modeShown ? secretMode : "new", canCreateDb === true, engines.data);
   const skip = databaseNames(expected);
   const composeVar = (name: string) => analysis?.variables.find((v) => v.name === name);
   const secretOf = (name: string) => composeVar(name)?.secret;
@@ -446,7 +454,11 @@ export function NewProjectModal({ onClose, onOpen, onCreated, onOpenDeployment }
                     <RadioCard icon="Boxes" title="Compose" description="compose.yaml" selected={kind === "compose"} onClick={() => setKind("compose")} />
                   </div>
                 </div>
-                {kind === "dockerfile" && <TextField label="Chemin du Dockerfile" mono value={dockerfilePath} onChange={setDockerfilePath} />}
+                {kind === "dockerfile" && (
+                  <div onBlur={settleDockerfile}>
+                    <TextField label="Chemin du Dockerfile" mono value={dockerfilePath} onChange={setDockerfilePath} />
+                  </div>
+                )}
                 {kind === "compose" && (
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 16, alignItems: "flex-start" }}>
                     <ScanField
@@ -496,7 +508,8 @@ export function NewProjectModal({ onClose, onOpen, onCreated, onOpenDeployment }
                 {analyzing && <span style={lbl}>Analyse du fichier…</span>}
                 {analysis && <AdaptBox analysis={analysis} />}
                 {analysis && <VariableFields analysis={analysis} inputs={varInputs} mode={secretMode} onMode={changeSecretMode} onChange={(k, next) => setVarInputs((all) => ({ ...all, [k]: next }))} skip={skip} />}
-                {kind === "dockerfile" && envOn && envQuery.isError && <span style={lbl}>{`Analyse des variables indisponible : ${envQuery.error.message}`}</span>}
+                {kind !== "compose" && envOn && !dockerTyping && envQuery.isError && <span style={lbl}>{`Analyse des variables indisponible : ${envQuery.error.message}`}</span>}
+                {envAnalysis?.truncated && <span style={lbl}>Analyse partielle : dépôt très volumineux, une base attendue peut manquer.</span>}
                 <ExpectedDatabases
                   planned={planned}
                   serverName={chosenServer?.name ?? null}

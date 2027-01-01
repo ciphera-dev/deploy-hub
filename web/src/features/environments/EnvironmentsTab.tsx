@@ -102,7 +102,8 @@ function linkedTo(databases: DatabaseView[] | undefined, projectId: string, env:
 export function EnvironmentsTab({ project }: { project: Project }) {
   const query = useEnvironments(project.id);
   const rights = useProjectRights();
-  // Seul « Déplacer » s'en sert : lu pour l'administration seulement.
+  // Seul « Déplacer » s'en sert : lu pour l'administration seulement. Tant qu'elle n'est pas
+  // lue, « Déplacer » reste grisé (un environnement relié serait refusé par le serveur).
   const databases = useDatabases(rights.admin);
   const [dialog, setDialog] = useState<Dialog>(null);
   const list = query.data;
@@ -173,7 +174,7 @@ export function EnvironmentsTab({ project }: { project: Project }) {
                             </Link>
                           </span>
                         ) : (
-                          <Button size="sm" icon="ArrowRightLeft" aria-label={`Déplacer ${env.name}`} disabled={!!env.moving} aria-describedby={env.moving ? `env-moving-${env.id}` : undefined} onClick={() => setDialog({ kind: "move", env })}>
+                          <Button size="sm" icon="ArrowRightLeft" aria-label={`Déplacer ${env.name}`} disabled={!!env.moving || databases.isPending} title={databases.isPending ? "Vérification des bases reliées…" : undefined} aria-describedby={env.moving ? `env-moving-${env.id}` : undefined} onClick={() => setDialog({ kind: "move", env })}>
                             Déplacer
                           </Button>
                         )}

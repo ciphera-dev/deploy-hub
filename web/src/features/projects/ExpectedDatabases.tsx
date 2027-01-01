@@ -1,4 +1,4 @@
-import type { CSSProperties } from "react";
+import { useId, type CSSProperties } from "react";
 
 import { Badge, Select, TextField } from "@/design-system";
 import type { ExpectedDatabase } from "@/features/connectors/api";
@@ -119,6 +119,7 @@ const label = (engine: string) => ENGINE_LABELS[engine] ?? engine;
 
 function DatabaseBlock({ p, serverName, serverProblem, canCreate, inputs, secretOf, requiredOf, onChoice, onInput }: Omit<ExpectedDatabasesProps, "planned"> & { p: PlannedDatabase }) {
   const v = p.expected.variable;
+  const noteId = useId();
   const choice = (patch: DatabaseChoice) => onChoice(v, { engine: p.engine, version: p.version ?? undefined, own: p.own, ...patch });
   const server = serverName ?? "le serveur de la production";
   return (
@@ -159,15 +160,20 @@ function DatabaseBlock({ p, serverName, serverProblem, canCreate, inputs, secret
         <p role="note" style={body}>{`${server} ne peut pas accueillir de base (${serverProblem}) : la création sera refusée. Choisissez un autre serveur, ou cochez « J'utilise ma propre base ».`}</p>
       )}
       <label style={{ display: "flex", alignItems: "flex-start", gap: 10, cursor: canCreate ? "pointer" : "not-allowed", ...body }}>
-        <input type="checkbox" checked={p.own} disabled={!canCreate} onChange={(e) => choice({ own: e.target.checked })} style={{ accentColor: "#8b7cf6", width: 16, height: 16, marginTop: 1, flex: "none" }} />
+        <input type="checkbox" checked={p.own} disabled={!canCreate} aria-describedby={canCreate ? undefined : noteId} onChange={(e) => choice({ own: e.target.checked })} style={{ accentColor: "#8b7cf6", width: 16, height: 16, marginTop: 1, flex: "none" }} />
         J'utilise ma propre base
       </label>
+      {canCreate === null && (
+        <p id={noteId} role="status" style={lbl}>
+          Vérification de vos droits…
+        </p>
+      )}
       {canCreate === false && (
-        <p role="note" style={lbl}>
+        <p id={noteId} role="note" style={lbl}>
           Votre rôle ne permet pas de créer une base de données : fournissez l'adresse de la vôtre. La création demande d'écrire les bases et les variables (propriétaire, administrateur ou développeur).
         </p>
       )}
-      {p.own && <TextField label={v} mono type="password" autoComplete="off" value={inputs[v]?.value ?? ""} onChange={(value) => onInput(v, { ...inputs[v], value, secret: true })} hint="Adresse de connexion de votre base, enregistrée comme secret." />}
+      {p.own && <TextField label={v} mono type="password" autoComplete="new-password" value={inputs[v]?.value ?? ""} onChange={(value) => onInput(v, { ...inputs[v], value, secret: true })} hint="Adresse de connexion de votre base, enregistrée comme secret." />}
       {p.related.length > 0 && (
         <div style={{ display: "flex", flexDirection: "column", gap: 10, paddingTop: 12, borderTop: hair }}>
           <span style={lbl}>{p.own ? "Variables liées" : "Variables liées, facultatives. Valeurs visibles dans Bases de données après création."}</span>
@@ -180,7 +186,7 @@ function DatabaseBlock({ p, serverName, serverProblem, canCreate, inputs, secret
                   <Badge>À fournir</Badge>
                   <Badge>{required ? "Obligatoire" : "Facultative"}</Badge>
                 </span>
-                <TextField label={r} mono type={secret ? "password" : "text"} autoComplete="off" value={inputs[r]?.value ?? ""} onChange={(value) => onInput(r, { ...inputs[r], value })} />
+                <TextField label={r} mono type={secret ? "password" : "text"} autoComplete={secret ? "new-password" : "off"} value={inputs[r]?.value ?? ""} onChange={(value) => onInput(r, { ...inputs[r], value })} />
               </div>
             );
           })}

@@ -100,7 +100,7 @@ function VarModal({ initial, projects, known, onClose, onSave }: { initial?: Glo
       <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
         <div style={{ display: "flex", flexWrap: "wrap", gap: 12 }}>
           <TextField label="Clé" mono placeholder="API_URL" value={k} onChange={setK} style={{ flex: "1 1 180px" }} />
-          <TextField label="Valeur" mono type={secret ? "password" : "text"} autoComplete="off" placeholder={initial?.secret ? "Laisser vide pour conserver" : "valeur"} value={v} onChange={setV} style={{ flex: "1.4 1 200px" }} />
+          <TextField label="Valeur" mono type={secret ? "password" : "text"} autoComplete={secret ? "new-password" : "off"} placeholder={initial?.secret ? "Laisser vide pour conserver" : "valeur"} value={v} onChange={setV} style={{ flex: "1.4 1 200px" }} />
         </div>
         <Switch
           checked={secret}

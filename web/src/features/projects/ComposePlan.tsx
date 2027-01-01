@@ -246,7 +246,7 @@ function VariableField({ v, input, mode, onChange }: { v: ComposeVariable; input
         </div>
       ) : (
         <>
-          <TextField label={v.name} mono type={secret ? "password" : "text"} autoComplete="off" value={value} onChange={(val) => onChange({ ...input, value: val })} hint={hint} />
+          <TextField label={v.name} mono type={secret ? "password" : "text"} autoComplete={secret ? "new-password" : "off"} value={value} onChange={(val) => onChange({ ...input, value: val })} hint={hint} />
           {proposed && <span style={lbl}>{`Proposée : ${proposed} (envoyée si le champ reste vide)`}</span>}
         </>
       )}

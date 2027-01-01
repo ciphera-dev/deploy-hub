@@ -71,6 +71,13 @@ afterEach(() => {
   server.resetHandlers();
 }, 30_000);
 
+/** « Déplacer staging », une fois actif (grisé tant que la liste des bases n'est pas lue). */
+async function moveButton(row: HTMLElement) {
+  const button = within(row).getByRole("button", { name: "Déplacer staging" });
+  await waitFor(() => expect(button).toBeEnabled());
+  return button;
+}
+
 function mount(url: string) {
   const router = createAppRouter(createMemoryHistory({ initialEntries: [url] }));
   const client = createAppQueryClient(router);
@@ -85,7 +92,7 @@ it("déplacer demande le step-up puis affiche le bandeau", async () => {
   const table = await screen.findByRole("table", { name: "Environnements du projet" }, { timeout: 15_000 });
   const staging = within(table).getByRole("row", { name: /^staging\b/ });
   expect(screen.queryByRole("region", { name: /^Déplacement de/ })).toBeNull();
-  fireEvent.click(within(staging).getByRole("button", { name: "Déplacer staging" }));
+  fireEvent.click(await moveButton(staging));
   const dialog = await screen.findByRole("dialog", { name: "Déplacer staging" }, { timeout: 5000 });
   // Le focus va au mot de passe ; le serveur actuel n'est pas proposé.
   await waitFor(() => expect(within(dialog).getByLabelText("Votre mot de passe")).toHaveFocus());
@@ -119,7 +126,7 @@ it("les gestes visent la ligne ou le bandeau, pas l'environnement choisi en haut
   status = moveStatus("success");
   mount(`/projects/${WEB.id}/environments?env=qa`);
   const table = await screen.findByRole("table", { name: "Environnements du projet" }, { timeout: 15_000 });
-  fireEvent.click(within(within(table).getByRole("row", { name: /^staging\b/ })).getByRole("button", { name: "Déplacer staging" }));
+  fireEvent.click(await moveButton(within(table).getByRole("row", { name: /^staging\b/ })));
   const dialog = await screen.findByRole("dialog", { name: "Déplacer staging" }, { timeout: 5000 });
   fireEvent.change(within(dialog).getByLabelText("Votre mot de passe"), { target: { value: PASSWORD } });
   await waitFor(() => expect(within(dialog).getByRole("button", { name: "Déplacer" })).toBeEnabled());
@@ -207,7 +214,7 @@ it("un refus du déplacement s'explique", async () => {
   moveReply = () => HttpResponse.json({ error: { code: "server_offline", message: "x" } }, { status: 409 });
   mount(`/projects/${WEB.id}/environments`);
   const table = await screen.findByRole("table", { name: "Environnements du projet" }, { timeout: 15_000 });
-  fireEvent.click(within(within(table).getByRole("row", { name: /^staging\b/ })).getByRole("button", { name: "Déplacer staging" }));
+  fireEvent.click(await moveButton(within(table).getByRole("row", { name: /^staging\b/ })));
   const dialog = await screen.findByRole("dialog", { name: "Déplacer staging" }, { timeout: 5000 });
   fireEvent.change(within(dialog).getByLabelText("Votre mot de passe"), { target: { value: PASSWORD } });
   await waitFor(() => expect(within(dialog).getByRole("button", { name: "Déplacer" })).toBeEnabled());
