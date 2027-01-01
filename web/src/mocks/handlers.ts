@@ -1,8 +1,10 @@
 import { http, HttpResponse, ws, type AnyHandler } from "msw";
 
+import type { DatabaseView } from "@/features/databases/api";
 import type { ServerOperation } from "@/features/servers/api";
 
 import { OVERVIEW } from "./fixtures/dashboard";
+import { DATABASES, databaseView, ENGINES } from "./fixtures/databases";
 import { DEPLOYMENTS, queuedDeployment } from "./fixtures/deployments";
 import { liveMetrics, LOCAL_ID, serverMetrics } from "./fixtures/monitoring";
 import { WEB_DOMAINS } from "./fixtures/domains";
@@ -116,7 +118,126 @@ const envParam = (request: Request, name = "env") => new URL(request.url).search
 let workspace = { ...WORKSPACE };
 
 // Les handlers des ecrans sont ajoutes avec chaque ecran ; les donnees factices vivent dans ./fixtures.
+// Bases de la demonstration, modifiables pendant la session. Droits de la matrice de l'API
+// (colonne db, D1) : ecriture pour developpeur et ops, suppression pour l'administration, lien
+// avec `Variables` en ecriture (ops : 403 link_forbidden). Une rotation ou un redemarrage attend
+// 6 s l'« accuse de l'agent ». Le mot de passe revele est tire au hasard a chaque demande.
+let demoDatabases: DatabaseView[] = DATABASES.map((d) => ({ ...d }));
+const demoDbOps = new Map<string, number>();
+const DB_NOT_FOUND = { error: { code: "not_found", message: "Base introuvable." } };
+const OP_PENDING = { error: { code: "op_pending", message: "Une opération est en cours sur cette base." } };
+const canWriteDatabases = (role: MockRole | null) => role !== null && role !== "viewer";
+const canAdministerDatabases = (role: MockRole | null) => role === "owner" || role === "admin";
+
+function databasesNow(): DatabaseView[] {
+  for (const [id, at] of demoDbOps) {
+    if (Date.now() - at < OP_DELAY_MS) continue;
+    demoDbOps.delete(id);
+    demoDatabases = demoDatabases.map((d) => (d.id === id ? { ...d, pending_op: null, state: "running" } : d));
+  }
+  return demoDatabases;
+}
+
+function withDatabase(id: unknown, write: (d: DatabaseView) => DatabaseView | Response): Response {
+  const d = databasesNow().find((x) => x.id === id);
+  if (!d) return HttpResponse.json(DB_NOT_FOUND, { status: 404 });
+  if (!canWriteDatabases(sessionRole())) return HttpResponse.json(FORBIDDEN, { status: 403 });
+  const next = write(d);
+  if (next instanceof Response) return next;
+  demoDatabases = demoDatabases.map((x) => (x.id === d.id ? next : x));
+  return HttpResponse.json(next, { status: 202 });
+}
+
+const databaseHandlers: AnyHandler[] = [
+  http.get("*/api/databases", () => HttpResponse.json(databasesNow())),
+  http.get("*/api/databases/engines", () => HttpResponse.json(ENGINES)),
+  http.get("*/api/databases/:id", ({ params }) => {
+    const d = databasesNow().find((x) => x.id === params.id);
+    return d ? HttpResponse.json(d) : HttpResponse.json(DB_NOT_FOUND, { status: 404 });
+  }),
+  http.post("*/api/databases", async ({ request }) => {
+    const role = sessionRole();
+    if (!canWriteDatabases(role)) return HttpResponse.json(FORBIDDEN, { status: 403 });
+    const body = (await request.json()) as { name: string; engine: string; version: string; server_id: string; storage_gb: number; link?: { project_id: string; environment: string; variable?: string } | null };
+    if (body.link && role === "ops") return HttpResponse.json({ error: { code: "link_forbidden", message: "Droit d'écriture des variables requis." } }, { status: 403 });
+    if (demoDatabases.some((d) => d.name === body.name)) return HttpResponse.json({ error: { code: "name_taken", message: "Une base porte déjà ce nom." } }, { status: 409 });
+    const project = PROJECT_SUMMARIES.find((p) => p.id === body.link?.project_id);
+    const variable = body.link?.variable ?? (body.engine === "redis" ? "REDIS_URL" : "DATABASE_URL");
+    const view = databaseView({ id: crypto.randomUUID(), name: body.name, engine: body.engine, version: body.version, server_id: body.server_id, storage_gb: body.storage_gb, state: "creating", link: body.link && project ? { project_id: project.id, project: project.name, environment: body.link.environment, variable } : null });
+    demoDatabases = [view, ...demoDatabases];
+    demoDbOps.set(view.id, Date.now());
+    return HttpResponse.json(view, { status: 202 });
+  }),
+  http.patch("*/api/databases/:id", async ({ params, request }) => {
+    const { storage_gb } = (await request.json()) as { storage_gb: number };
+    return withDatabase(params.id, (d) => (storage_gb < d.storage_gb ? HttpResponse.json({ error: { code: "storage_shrink", message: "Le stockage ne peut qu'augmenter." } }, { status: 422 }) : d.pending_op ? HttpResponse.json(OP_PENDING, { status: 409 }) : { ...d, storage_gb, storage_warning: d.used_bytes != null && d.used_bytes >= storage_gb * 1e9 * 0.85 }));
+  }),
+  http.post("*/api/databases/:id/restart", ({ params }) =>
+    withDatabase(params.id, (d) => {
+      if (d.pending_op) return HttpResponse.json(OP_PENDING, { status: 409 });
+      demoDbOps.set(d.id, Date.now());
+      return { ...d, pending_op: "restart" };
+    }),
+  ),
+  http.post("*/api/databases/:id/update", ({ params }) => withDatabase(params.id, (d) => (d.pending_op ? HttpResponse.json(OP_PENDING, { status: 409 }) : { ...d, update_available: false }))),
+  http.post("*/api/databases/:id/rotate", ({ params }) => {
+    const res = withDatabase(params.id, (d) => {
+      if (d.pending_op) return HttpResponse.json(OP_PENDING, { status: 409 });
+      demoDbOps.set(d.id, Date.now());
+      return { ...d, pending_op: "rotate" };
+    });
+    return res.status === 202 ? HttpResponse.json({ op_id: crypto.randomUUID() }, { status: 202 }) : res;
+  }),
+  http.put("*/api/databases/:id/replicas", async ({ params, request }) => {
+    const { count } = (await request.json()) as { count: number };
+    return withDatabase(params.id, (d) => {
+      if (d.engine !== "postgresql") return HttpResponse.json({ error: { code: "replicas_unsupported", message: "Réplicas : PostgreSQL seulement." } }, { status: 422 });
+      if (count > 3) return HttpResponse.json({ error: { code: "too_many_replicas", message: "3 réplicas au plus." } }, { status: 422 });
+      if (d.pending_op) return HttpResponse.json(OP_PENDING, { status: 409 });
+      return { ...d, replicas: Array.from({ length: count }, (_, i) => ({ index: i + 1, host: `${d.name}-r${i + 1}.db.internal`, state: i < d.replicas.length ? "running" : "creating" })) };
+    });
+  }),
+  http.put("*/api/databases/:id/link", async ({ params, request }) => {
+    if (sessionRole() === "ops") return HttpResponse.json({ error: { code: "link_forbidden", message: "Droit d'écriture des variables requis." } }, { status: 403 });
+    const body = (await request.json()) as { project_id: string; environment: string; variable?: string };
+    const project = PROJECT_SUMMARIES.find((p) => p.id === body.project_id);
+    if (!project) return HttpResponse.json({ error: { code: "environment_not_found", message: "Environnement introuvable." } }, { status: 404 });
+    const res = withDatabase(params.id, (d) => (d.pending_op ? HttpResponse.json(OP_PENDING, { status: 409 }) : { ...d, link: { project_id: project.id, project: project.name, environment: body.environment, variable: body.variable ?? (d.engine === "redis" ? "REDIS_URL" : "DATABASE_URL") } }));
+    return res.status === 202 ? HttpResponse.json(await res.json()) : res;
+  }),
+  http.delete("*/api/databases/:id/link", ({ params }) => {
+    if (sessionRole() === "ops") return HttpResponse.json({ error: { code: "link_forbidden", message: "Droit d'écriture des variables requis." } }, { status: 403 });
+    const res = withDatabase(params.id, (d) => ({ ...d, link: null }));
+    return res.status === 202 ? new HttpResponse(null, { status: 204 }) : res;
+  }),
+  http.post("*/api/databases/:id/credentials", async ({ params, request }) => {
+    const { password } = (await request.json()) as { password?: string };
+    const d = databasesNow().find((x) => x.id === params.id);
+    if (!d) return HttpResponse.json(DB_NOT_FOUND, { status: 404 });
+    if (!canWriteDatabases(sessionRole())) return HttpResponse.json(FORBIDDEN, { status: 403 });
+    if (!password) return HttpResponse.json({ error: { code: "password_required", message: "Mot de passe requis." } }, { status: 422 });
+    const secret = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(36).padStart(2, "0")).join("").slice(0, 32);
+    const database = d.engine === "redis" ? "0" : d.user;
+    const scheme = { postgresql: "postgres", mysql: "mysql", mariadb: "mysql", mongodb: "mongodb", redis: "redis" }[d.engine] ?? d.engine;
+    const url = (host: string) => `${scheme}://${d.user}:${secret}@${host}:${d.port}/${database}${d.engine === "mongodb" ? `?authSource=${d.user}` : ""}`;
+    return HttpResponse.json(
+      { database, host: d.host, port: d.port, user: d.user, password: secret, url: url(d.host), replicas: d.replicas.map((r) => ({ index: r.index, host: r.host, url: url(r.host) })) },
+      { headers: { "Cache-Control": "no-store" } },
+    );
+  }),
+  http.delete("*/api/databases/:id", async ({ params, request }) => {
+    const d = databasesNow().find((x) => x.id === params.id);
+    if (!d) return HttpResponse.json(DB_NOT_FOUND, { status: 404 });
+    if (!canAdministerDatabases(sessionRole())) return HttpResponse.json(FORBIDDEN, { status: 403 });
+    const { confirm_name } = (await request.json()) as { confirm_name?: string };
+    if (confirm_name !== d.name) return HttpResponse.json({ error: { code: "confirm_name_mismatch", message: "Le nom saisi ne correspond pas." } }, { status: 422 });
+    demoDatabases = demoDatabases.filter((x) => x.id !== d.id);
+    return new HttpResponse(null, { status: 202 });
+  }),
+];
+
 export const handlers: AnyHandler[] = [
+  ...databaseHandlers,
   http.get("*/api/metrics", ({ request }) => {
     const q = new URL(request.url).searchParams;
     const range = q.get("range") ?? "1h";

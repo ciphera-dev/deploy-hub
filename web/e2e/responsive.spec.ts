@@ -254,6 +254,26 @@ const SCENARIOS: Scenario[] = [
   { name: "deploiement", path: `/deployments/${D1}`, ready: text("Clonage") },
   { name: "monitoring", path: "/monitoring", ready: heading("Monitoring") },
   { name: "serveurs", path: "/servers", ready: text("srv-fra-01") },
+  // Bases de donnees : liste, base depliee (Connexion, Sauvegardes), fenetre de creation.
+  { name: "bases", path: "/databases", ready: text("prod-main") },
+  {
+    name: "base-depliee",
+    path: "/databases",
+    ready: text("prod-main"),
+    act: async (page) => {
+      await page.getByRole("button", { name: "prod-main", exact: true }).click();
+      await expect(page.getByRole("region", { name: "Connexion" })).toBeVisible();
+    },
+  },
+  {
+    name: "nouvelle-base",
+    path: "/databases",
+    ready: text("prod-main"),
+    act: async (page) => {
+      await page.getByRole("button", { name: "Nouvelle base" }).first().click();
+      await expect(page.getByRole("dialog", { name: "Nouvelle base de données" })).toBeVisible();
+    },
+  },
   {
     // Fenetre d'ajout a l'etape de la commande (compte a rebours, sondage de l'etat).
     name: "ajouter-un-serveur",

@@ -154,7 +154,19 @@ function HostedEnvironments({ server }: { server: Server }) {
           ))}
         </ul>
       )}
-      <p className="srv-sub">Un serveur qui héberge des environnements ne se révoque pas : déplacez-les ou supprimez-les d'abord.</p>
+      <p className="srv-sub">
+        {server.databases === 0 ? (
+          "Aucune base de données managée sur ce serveur."
+        ) : (
+          <>
+            {server.databases === 1 ? "1 base de données managée" : `${server.databases} bases de données managées`} sur ce serveur :{" "}
+            <Link to="/databases" className="srv-link">
+              voir les bases
+            </Link>
+          </>
+        )}
+      </p>
+      <p className="srv-sub">Un serveur qui héberge des environnements ou des bases de données ne se révoque pas : déplacez ou supprimez les environnements, et supprimez les bases d'abord.</p>
     </section>
   );
 }

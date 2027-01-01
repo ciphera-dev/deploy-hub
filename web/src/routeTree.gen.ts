@@ -14,6 +14,7 @@ import { Route as AuthRouteImport } from './routes/_auth'
 import { Route as SetupRouteImport } from './routes/_setup'
 import { Route as AppIndexRouteImport } from './routes/_app/index'
 import { Route as AppConnectorsRouteImport } from './routes/_app/connectors'
+import { Route as AppDatabasesRouteImport } from './routes/_app/databases'
 import { Route as AppDeploymentsRouteImport } from './routes/_app/deployments'
 import { Route as AppMonitoringRouteImport } from './routes/_app/monitoring'
 import { Route as AppProfileRouteImport } from './routes/_app/profile'
@@ -67,6 +68,11 @@ const AppIndexRoute = AppIndexRouteImport.update({
 const AppConnectorsRoute = AppConnectorsRouteImport.update({
   id: '/connectors',
   path: '/connectors',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppDatabasesRoute = AppDatabasesRouteImport.update({
+  id: '/databases',
+  path: '/databases',
   getParentRoute: () => AppRoute,
 } as any)
 const AppDeploymentsRoute = AppDeploymentsRouteImport.update({
@@ -241,6 +247,7 @@ const AppProjectsProjectIdVariablesRoute =
 export interface FileRoutesByFullPath {
   '/': typeof AppIndexRoute
   '/connectors': typeof AppConnectorsRoute
+  '/databases': typeof AppDatabasesRoute
   '/deployments': typeof AppDeploymentsRouteWithChildren
   '/monitoring': typeof AppMonitoringRoute
   '/profile': typeof AppProfileRoute
@@ -277,6 +284,7 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/': typeof AppIndexRoute
   '/connectors': typeof AppConnectorsRoute
+  '/databases': typeof AppDatabasesRoute
   '/monitoring': typeof AppMonitoringRoute
   '/profile': typeof AppProfileRoute
   '/shortcuts': typeof AppShortcutsRoute
@@ -314,6 +322,7 @@ export interface FileRoutesById {
   '/_auth': typeof AuthRouteWithChildren
   '/_setup': typeof SetupRouteWithChildren
   '/_app/connectors': typeof AppConnectorsRoute
+  '/_app/databases': typeof AppDatabasesRoute
   '/_app/deployments': typeof AppDeploymentsRouteWithChildren
   '/_app/monitoring': typeof AppMonitoringRoute
   '/_app/profile': typeof AppProfileRoute
@@ -353,6 +362,7 @@ export interface FileRouteTypes {
   fullPaths:
     | '/'
     | '/connectors'
+    | '/databases'
     | '/deployments'
     | '/monitoring'
     | '/profile'
@@ -389,6 +399,7 @@ export interface FileRouteTypes {
   to:
     | '/'
     | '/connectors'
+    | '/databases'
     | '/monitoring'
     | '/profile'
     | '/shortcuts'
@@ -425,6 +436,7 @@ export interface FileRouteTypes {
     | '/_auth'
     | '/_setup'
     | '/_app/connectors'
+    | '/_app/databases'
     | '/_app/deployments'
     | '/_app/monitoring'
     | '/_app/profile'
@@ -501,6 +513,13 @@ declare module '@tanstack/react-router' {
       path: '/connectors'
       fullPath: '/connectors'
       preLoaderRoute: typeof AppConnectorsRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/databases': {
+      id: '/_app/databases'
+      path: '/databases'
+      fullPath: '/databases'
+      preLoaderRoute: typeof AppDatabasesRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/deployments': {
@@ -771,6 +790,7 @@ const AppProjectsProjectIdRouteWithChildren =
 
 interface AppRouteChildren {
   AppConnectorsRoute: typeof AppConnectorsRoute
+  AppDatabasesRoute: typeof AppDatabasesRoute
   AppDeploymentsRoute: typeof AppDeploymentsRouteWithChildren
   AppMonitoringRoute: typeof AppMonitoringRoute
   AppProfileRoute: typeof AppProfileRoute
@@ -787,6 +807,7 @@ interface AppRouteChildren {
 
 const AppRouteChildren: AppRouteChildren = {
   AppConnectorsRoute: AppConnectorsRoute,
+  AppDatabasesRoute: AppDatabasesRoute,
   AppDeploymentsRoute: AppDeploymentsRouteWithChildren,
   AppMonitoringRoute: AppMonitoringRoute,
   AppProfileRoute: AppProfileRoute,

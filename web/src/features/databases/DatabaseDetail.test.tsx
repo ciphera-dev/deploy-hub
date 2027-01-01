@@ -1,0 +1,158 @@
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { setupServer } from "msw/node";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
+
+import { setCsrfToken } from "@/lib/api/csrf";
+import { MYSQL_ID, PG_ID } from "@/mocks/fixtures/databases";
+
+import { REVEAL_MS } from "./api";
+import { ACCOUNT_PASSWORD, handlers, mount, openMenu, resetState, row, state, toggle } from "./testkit";
+
+const server = setupServer(...handlers);
+const writeText = vi.fn<(text: string) => Promise<void>>();
+
+beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
+afterAll(() => server.close());
+beforeEach(() => {
+  setCsrfToken("csrf-1");
+  resetState();
+  writeText.mockReset().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+  localStorage.clear();
+  sessionStorage.clear();
+});
+afterEach(() => {
+  vi.useRealTimers();
+  server.resetHandlers();
+});
+
+const text = (r: HTMLElement) => within(r).getByTestId("connection-text");
+
+/** Déplie prod-main et passe la confirmation renforcée de « Afficher ». */
+async function reveal() {
+  const pg = await toggle(PG_ID);
+  fireEvent.click(await within(pg).findByRole("button", { name: "Afficher le mot de passe" }));
+  const dialog = await screen.findByRole("dialog", { name: "Afficher le mot de passe de prod-main ?" });
+  fireEvent.change(within(dialog).getByLabelText("Votre mot de passe"), { target: { value: ACCOUNT_PASSWORD } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Afficher" }));
+  await waitFor(() => expect(text(pg).textContent).toContain(state.secret));
+  return pg;
+}
+
+it("le mot de passe reste masqué sans step-up", async () => {
+  mount();
+  const pg = await toggle(PG_ID);
+  await within(pg).findByRole("region", { name: "Connexion" });
+  expect(text(pg)).toHaveTextContent("postgres://prod_main:••••••••@prod-main.db.internal:5432/prod_main");
+  // .env : variable gérée du lien, toujours masquée.
+  fireEvent.click(within(pg).getByRole("tab", { name: ".env" }));
+  expect(text(pg)).toHaveTextContent("DATABASE_URL=postgres://prod_main:••••••••@");
+  // Copier avant la révélation : forme masquée, avec l'avertissement.
+  fireEvent.click(within(pg).getByRole("button", { name: "Copier" }));
+  await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+  expect(writeText.mock.calls[0]![0]).toContain("••••••••");
+  expect(await screen.findByText(/révélez d'abord le mot de passe/i)).toBeInTheDocument();
+  // CLI : le mot de passe n'y figure jamais.
+  fireEvent.click(within(pg).getByRole("tab", { name: "CLI" }));
+  expect(text(pg)).toHaveTextContent("psql -h prod-main.db.internal -p 5432 -U prod_main -d prod_main");
+  // « Afficher » ouvre la confirmation ; l'annuler ne révèle rien.
+  fireEvent.click(within(pg).getByRole("button", { name: "Afficher le mot de passe" }));
+  const dialog = await screen.findByRole("dialog", { name: "Afficher le mot de passe de prod-main ?" });
+  expect(within(dialog).getByRole("button", { name: "Afficher" })).toBeDisabled();
+  fireEvent.click(within(dialog).getByRole("button", { name: "Annuler" }));
+  expect(state.sent.filter((s) => s.path.endsWith("/credentials"))).toHaveLength(0);
+  expect(document.body.textContent).not.toContain(state.secret);
+});
+
+it("révèle après step-up puis efface au repli", async () => {
+  mount();
+  const pg = await reveal();
+  const sent = state.sent.find((s) => s.path.endsWith("/credentials"))!;
+  expect((sent.body as { password: string }).password).toBe(ACCOUNT_PASSWORD);
+  // Copier après la révélation : l'URL complète.
+  fireEvent.click(within(pg).getByRole("button", { name: "Copier" }));
+  await waitFor(() => expect(writeText).toHaveBeenCalledWith(expect.stringContaining(state.secret)));
+  // Repli du détail : le clair disparaît, et ne revient pas au dépli suivant.
+  await toggle(PG_ID);
+  await waitFor(() => expect(within(pg).queryByTestId("connection-text")).toBeNull());
+  expect(document.body.textContent).not.toContain(state.secret);
+  await toggle(PG_ID);
+  expect(await within(pg).findByTestId("connection-text")).toHaveTextContent("••••••••");
+  expect(document.body.textContent).not.toContain(state.secret);
+});
+
+it("le mot de passe révélé est effacé après 60 s", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  mount();
+  const pg = await reveal();
+  vi.advanceTimersByTime(REVEAL_MS + 100);
+  await waitFor(() => expect(text(pg)).toHaveTextContent("••••••••"));
+  expect(document.body.textContent).not.toContain(state.secret);
+});
+
+it("aucun mot de passe dans le cache de requêtes ni le stockage du navigateur", async () => {
+  const { client, router } = mount();
+  await reveal();
+  const caches = JSON.stringify([client.getQueryCache().getAll().map((q) => [q.queryKey, q.state]), client.getMutationCache().getAll().map((m) => m.state)]);
+  const storage = JSON.stringify([Object.entries(localStorage), Object.entries(sessionStorage)]);
+  for (const secret of [state.secret, ACCOUNT_PASSWORD]) {
+    expect(caches.includes(secret)).toBe(false);
+    expect(storage.includes(secret)).toBe(false);
+    expect(window.location.href.includes(secret)).toBe(false);
+    expect(router.state.location.href.includes(secret)).toBe(false);
+  }
+  expect(client.getQueryCache().getAll().some((q) => JSON.stringify(q.queryKey).includes("credentials"))).toBe(false);
+});
+
+it("régénérer demande confirmation et grise les changements pendant la rotation", async () => {
+  mount();
+  const pg = await toggle(PG_ID);
+  fireEvent.click(await within(pg).findByRole("button", { name: "Régénérer le mot de passe" }));
+  const dialog = await screen.findByRole("dialog", { name: "Régénérer le mot de passe de prod-main ?" });
+  expect(dialog).toHaveTextContent("Les nouvelles connexions échoueront jusqu'au redéploiement de ciphera-web / production, lancé automatiquement.");
+  expect(state.sent.filter((s) => s.path.endsWith("/rotate"))).toHaveLength(0);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Régénérer" }));
+  await waitFor(() => expect(state.sent.filter((s) => s.path.endsWith("/rotate"))).toHaveLength(1));
+  // La liste relue porte l'opération en attente : « rotation en cours », changements grisés (D15).
+  expect(await within(pg).findByText(/Rotation en cours/)).toBeInTheDocument();
+  expect(within(pg).getByText(/· rotation en cours/)).toBeInTheDocument();
+  for (const name of ["Afficher le mot de passe", "Régénérer le mot de passe", "Ajouter un réplica", "Délier"]) expect(within(pg).getByRole("button", { name })).toBeDisabled();
+  const menu = await openMenu(PG_ID, "prod-main");
+  for (const name of ["Augmenter le stockage", "Redémarrer", "Délier"]) expect(within(menu).getByRole("menuitem", { name })).toHaveAttribute("data-disabled");
+  // La suppression reste possible pour l'administration.
+  expect(within(menu).getByRole("menuitem", { name: "Supprimer" })).not.toHaveAttribute("data-disabled");
+});
+
+it("ajouter un réplica absent hors PostgreSQL", async () => {
+  mount();
+  const mysql = await toggle(MYSQL_ID);
+  await within(mysql).findByRole("region", { name: "Connexion" });
+  expect(within(mysql).queryByRole("button", { name: "Ajouter un réplica" })).toBeNull();
+  expect(within(mysql).getByRole("button", { name: "Régénérer le mot de passe" })).toBeInTheDocument();
+  await toggle(MYSQL_ID);
+  const pg = await toggle(PG_ID);
+  fireEvent.click(await within(pg).findByRole("button", { name: "Ajouter un réplica" }));
+  await waitFor(() => expect(state.sent.find((s) => s.path.endsWith("/replicas"))?.body).toEqual({ count: 2 }));
+});
+
+it("supprimer exige le nom exact", async () => {
+  mount();
+  const menu = await openMenu(MYSQL_ID, "auth");
+  fireEvent.click(within(menu).getByRole("menuitem", { name: "Supprimer" }));
+  const dialog = await screen.findByRole("dialog", { name: "Supprimer auth ?" });
+  expect(dialog).toHaveTextContent("Les données sont effacées définitivement ; aucune sauvegarde n'existe encore.");
+  const confirm = within(dialog).getByRole("textbox", { name: "Saisissez auth pour confirmer" });
+  const go = within(dialog).getByRole("button", { name: "Supprimer" });
+  fireEvent.change(within(dialog).getByLabelText("Votre mot de passe"), { target: { value: ACCOUNT_PASSWORD } });
+  fireEvent.change(confirm, { target: { value: "aut" } });
+  expect(within(dialog).getByText("Le nom ne correspond pas.")).toBeInTheDocument();
+  expect(go).toBeDisabled();
+  fireEvent.change(confirm, { target: { value: "Auth" } });
+  expect(go).toBeDisabled();
+  fireEvent.change(confirm, { target: { value: "auth" } });
+  expect(go).toBeEnabled();
+  fireEvent.click(go);
+  await waitFor(() => expect(state.sent.find((s) => s.method === "DELETE")?.body).toEqual({ confirm_name: "auth", password: ACCOUNT_PASSWORD }));
+  await waitFor(() => expect(screen.queryByTestId(`database-${MYSQL_ID}`)).toBeNull());
+  expect(await row(PG_ID)).toBeInTheDocument();
+});

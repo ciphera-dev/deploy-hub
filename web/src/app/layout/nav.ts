@@ -36,7 +36,7 @@ export const NAV: NavGroup[] = [
     items: [
       { icon: "Server", label: "Serveurs", to: "/servers" },
       { icon: "Container", label: "Conteneurs", since: "v0.2" },
-      { icon: "Database", label: "Bases de données", since: "v0.2" },
+      { icon: "Database", label: "Bases de données", to: "/databases" },
       { icon: "Plug", label: "Connecteurs", to: "/connectors" },
       { icon: "Globe", label: "Domaines", since: "v0.2" },
     ],

@@ -234,6 +234,8 @@ export function ServerActions({
         run={async (stepUp) => {
           const result = await revokeServer(s.id, stepUp);
           if (result.ok) return null;
+          // Bases encore présentes (nommées par le serveur) : supprimées depuis la page Bases de données.
+          if (result.code === "server_has_databases") return { ...result, message: `${result.message} Supprimez-les depuis la page Bases de données avant de révoquer ce serveur.` };
           if (result.code !== "server_has_environments") return result;
           // Environnements encore placés : la liste à jour, nommée projet par projet.
           const hosted = await fetchServerEnvironments(s.id).catch(() => null);
