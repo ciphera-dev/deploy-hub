@@ -20,6 +20,7 @@ Panneau › un projet › sélecteur d'environnement (en haut de la page) › **
 - **Branche** (projet Git) : obligatoire, différente de celle de la production et de tout autre environnement du projet (`409 branch_in_use`). Un projet image n'a pas de branche.
 - **Copier depuis** : services et variables publiques sont copiés depuis un environnement du projet (production par défaut). Domaines, confirmations d'arguments de build et marques d'arrêt ne sont pas copiés.
 - **Secrets** : **non copiés par défaut** (D3). Leurs clés sont rendues « à fournir » après la création (`secrets_to_provide`, jamais de valeur) : les saisir dans l'onglet Variables de l'environnement avant le premier déploiement. La case « Copier aussi les secrets » n'est proposée qu'à l'admin et au propriétaire (`403 copy_secrets_forbidden` pour un autre rôle) ; les secrets sont alors déchiffrés et rechiffrés côté serveur pour le nouvel environnement, jamais envoyés au navigateur, et l'audit `environment.create` compte les secrets copiés (nombre seulement).
+- **Variables gérées par une base** (`DATABASE_URL`, `REDIS_URL`… d'une base reliée, [bases.md](bases.md) § 2) : **jamais copiées**, même avec « Copier aussi les secrets ». Une base n'est reliée qu'à un seul environnement : le nouvel environnement n'y a pas accès. Après la création, « Variables fournies par une base » les liste (`not_copied_managed`, noms seulement) ; créer une autre base pour ce nouvel environnement et la relier.
 
 À la création, l'environnement reçoit son **domaine généré** `<env>.<projet>.<ip>.sslip.io` (IP publique de son serveur ; certificat demandé tout de suite) et les routes sont renvoyées aux serveurs.
 
@@ -35,6 +36,8 @@ Panneau › un projet › sélecteur d'environnement (en haut de la page) › **
 
 Chaque environnement a ses propres variables (onglet Variables, sélecteur d'environnement en haut). Les secrets ne sont jamais relus par l'API. Les variables résolues ne partent qu'à l'agent du serveur de l'environnement, au moment du déploiement. Après une modification, l'environnement affiche « variables non appliquées » jusqu'au prochain déploiement réussi sur le serveur qui le sert.
 
+Une variable **gérée par une base** (« Fournie par la base <nom> ») ne se modifie ni ne se supprime (`409 variable_managed_by_database`) ; l'import d'un `.env` la laisse intacte. Elle disparaît quand on délie la base, et elle est réécrite par Ciphera à chaque rotation du mot de passe ([bases.md](bases.md) § 2 et § 4).
+
 ## 4. Deploy hooks par environnement
 
 Un deploy hook déploie **l'environnement choisi à sa création** (onglet Git › Deploy hooks, propriétaire ou admin, avec confirmation renforcée). L'URL du hook et le corps de l'appel ne choisissent jamais l'environnement : le secret d'un hook ne peut pas servir à déployer un autre environnement. Les hooks créés avant la v0.2 visent la production.
@@ -47,7 +50,7 @@ Un deploy hook déploie **l'environnement choisi à sa création** (onglet Git �
 
 Onglet **Environnements** › **Déplacer** (admin, propriétaire), choix du serveur de destination, confirmation renforcée. Un déplacement se fait en deux temps (D1) :
 
-1. **Démarrer** : l'environnement est placé sur le nouveau serveur et un déploiement y est mis en file. **L'ancien serveur continue de servir** les domaines. Refusé si un déplacement est déjà en cours (`409 move_in_progress`), si c'est le même serveur (`409 same_server`), si un déploiement de l'environnement est en file ou en cours (`409 deployment_in_progress`), si la destination est hors ligne, en drainage ou révoquée, ou si ce serveur n'a pas encore confirmé un retrait précédent de cet environnement (`409 removal_pending`).
+1. **Démarrer** : l'environnement est placé sur le nouveau serveur et un déploiement y est mis en file. **L'ancien serveur continue de servir** les domaines. Refusé si un déplacement est déjà en cours (`409 move_in_progress`), si c'est le même serveur (`409 same_server`), si un déploiement de l'environnement est en file ou en cours (`409 deployment_in_progress`), si la destination est hors ligne, en drainage ou révoquée, si ce serveur n'a pas encore confirmé un retrait précédent de cet environnement (`409 removal_pending`), ou si l'environnement est **relié à une base managée** (`409 environment_has_database` : une base reste sur son serveur ; le panneau remplace alors « Déplacer » par l'explication). Pour déplacer un tel environnement, délier d'abord la base (l'application perd l'accès) : elle reste sur l'ancien serveur, et ses données ne suivent pas.
 2. **Bandeau de déplacement** (sur toutes les pages du projet) : état du déploiement sur le nouveau serveur et, pour chaque domaine personnalisé, où vise son DNS — « vise le nouveau serveur », « vise encore l'ancien serveur », « ne vise ni l'un ni l'autre », ou « inconnu » (résolution impossible pour le moment). Le domaine généré n'est pas résolu : il garde l'IP de l'ancien serveur jusqu'à la fin.
 3. **Faire pointer les DNS** des domaines personnalisés vers les IP publiques du nouveau serveur (affichées dans la fenêtre de déplacement et sur la page du serveur). Tant qu'un DNS vise encore l'ancien serveur, même en partie, le domaine reste « en attente » : aucun verdict DNS négatif n'est compté, et le nouveau serveur ne demande pas son certificat.
 4. **Terminer le déplacement** : actif seulement après un déploiement **réussi** sur le nouveau serveur depuis le début du déplacement (`409 move_not_ready` sinon). Le nouveau serveur prend alors toutes les routes, l'ancien reçoit l'ordre de retirer l'environnement (conteneurs, puis certificats), et le domaine généré est recréé avec l'IP du nouveau serveur, certificat demandé tout de suite.
@@ -70,7 +73,9 @@ Onglet **Environnements** › **Déplacer** (admin, propriétaire), choix du ser
 
 Onglet **Environnements** › **Supprimer** (admin, propriétaire) : saisir le nom exact de l'environnement, choisir pour les volumes (case **décochée** par défaut), confirmer par mot de passe (+ second facteur). Absent pour `production` (`409 production_environment` : supprimer le projet).
 
-L'environnement est retiré de **tous les serveurs** où il a tourné (serveur courant, ancien serveur d'un déplacement, serveurs où des volumes sont restés), ses domaines et ses certificats sont retirés, ses variables et ses **deploy hooks** sont supprimés. Un serveur hors ligne reçoit l'ordre à sa reconnexion. Refusé pendant un déploiement (`409 deployment_in_progress`).
+L'environnement est retiré de **tous les serveurs** où il a tourné (serveur courant, ancien serveur d'un déplacement, serveurs où des volumes sont restés), ses domaines et ses certificats sont retirés, ses variables et ses **deploy hooks** sont supprimés. Un serveur hors ligne reçoit l'ordre à sa reconnexion. Refusé pendant un déploiement (`409 deployment_in_progress`), et pendant une rotation ou un redémarrage en attente sur une base reliée (`409 op_pending`).
+
+Une base managée reliée à l'environnement est **déliée, pas supprimée** : ses conteneurs sont détachés aussitôt, sa variable gérée disparaît avec l'environnement, la base et ses données restent (« non liée », [bases.md](bases.md) § 2). Supprimer le projet fait de même pour les bases de tous ses environnements.
 
 ## 7. Dépannage
 
@@ -87,4 +92,6 @@ L'environnement est retiré de **tous les serveurs** où il a tourné (serveur c
 | `409 removal_pending` en déplaçant vers un serveur | Ce serveur n'a pas encore confirmé le retrait précédent de cet environnement (hors ligne depuis). | Attendre qu'il revienne en ligne (l'ordre repart à la reconnexion), puis réessayer. |
 | `409 move_not_ready` | Aucun déploiement n'a réussi sur le nouveau serveur depuis le début du déplacement. | Voir le déploiement dans le bandeau ; corriger l'échec et redéployer. |
 | Révocation refusée : `409 server_has_environments` | Le serveur héberge ou quitte des environnements (liste dans le message). | Les déplacer ou les supprimer, puis révoquer ([serveurs.md](serveurs.md) § 8). |
+| `409 environment_has_database` en déplaçant | L'environnement est relié à une base managée, qui ne change pas de serveur. | Délier la base ([bases.md](bases.md) § 2), ou garder l'environnement sur ce serveur. |
+| `409 op_pending` en supprimant | Une rotation ou un redémarrage attend sur une base reliée. | Attendre la fin de l'opération ([bases.md](bases.md) § 4). |
 | L'état DNS du bandeau reste « inconnu » | Résolveur en panne, délai dépassé (6 s par lecture), plus de 20 domaines (les suivants ne sont pas résolus), ou plafond de résolutions simultanées atteint sur le panneau. Le résultat d'une lecture complète est gardé 10 s. | Recharger dans quelques secondes ; vérifier le DNS avec `dig` depuis une autre machine. |

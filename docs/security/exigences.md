@@ -111,6 +111,35 @@ Revue de sécurité de la tranche (P13c, 2026-12-11) ; décision : `docs/adr/000
 - [ ] **Globales par nom d'environnement** : un environnement nouvellement créé reçoit les globales de sa portée, secrets compris, sans `Variables:Admin` (R24) : règle gardée ; « Nouvel environnement » l'annonce (compteurs seulement, jamais de clé ni de valeur), pas de garde.
 - [ ] **Politique root fermée par défaut** : non faite (choix de l'utilisateur, tout permis par défaut) ; `--no-root-access-ops` à l'installation (R22).
 
+### Bases managées (v0.2, tranche 3)
+
+Décision : `docs/adr/0006-bases-de-donnees-managees.md` ; modèle de menaces : `docs/security/threat-model.md` § 3.8 ; exploitation : `docs/operations/bases.md` ; constats : `docs/security/revue-v0.2-tranche-3.md` (revue de sécurité de la tranche à faire après le durcissement Q18a : les cases cochées ci-dessous le sont d'après le code et les tests des tâches Q01 à Q17).
+
+- [x] **Identifiants après re-auth** (anti-objectif de la spec) : `POST /api/databases/{id}/credentials`, `Databases:Write` + step-up (mot de passe + second facteur), refus de fond sans consommer d'essai, compte application seul, descellement avant l'audit et le commit, réponse `no-store` ; audit `database.credentials.reveal` / `.failure` sans valeur (ASVS V2.8, V4.3.1, V8.3.1 ; CWE-306, CWE-525).
+- [x] **Aucun mot de passe dans un journal** : ni `tracing` (plan de contrôle et agent, tests par capture au niveau `trace`), ni audit, ni `ApiError`, ni `Debug`, ni message d'état (liste fixe de l'agent), ni argv, environnement ou étiquette de conteneur ou d'exec ; journaux d'un projet masqués (URL gérée et mot de passe seul) (ASVS V7.1.1, V8.3.4 ; CWE-532, CWE-214).
+- [x] **Secrets dans le conteneur** : fichiers 0400 déposés par l'API d'archive de Docker avant chaque démarrage, jamais en variable d'environnement, argument ou étiquette ; vérificateurs hachés quand le moteur le permet (SCRAM-SHA-256, `mysql_native_password`, `#sha256`) (ASVS V2.10.4, V6.4 ; CWE-312, CWE-526).
+- [x] **Secrets scellés liés à leur ligne** : `SecretBox::seal_bound` avec `databases|<id>|<compte>` et `database_ops|<op>|password` ; URL de connexion en variable secrète gérée, ni modifiable ni supprimable à la main, jamais copiée vers un autre environnement (ASVS V6.2.1 ; CWE-311).
+- [x] **Réseau au moindre privilège** (D9) : base seule sur un réseau interne sans sortie, pont fermé vers l'hôte, aucun port publié ; seul l'environnement lié le rejoint ; détachement à chaque état voulu et dès le délien ; `staging` ne joint jamais la base de `production` (ASVS V1.4.1, V14.3 ; CWE-668).
+- [x] **Comptes administration fermés au réseau** : PostgreSQL, MySQL, MariaDB et MongoDB ; **sauf Redis** (R33) (ASVS V1.4.4 ; CWE-284).
+- [x] **Détournement d'alias** (D18) : nom de service Compose à point refusé au build et au déploiement d'un environnement lié ; réseaux `ciphera-db-*` et alias `.db.internal` refusés dans un fichier Compose (CWE-350).
+- [x] **Images épinglées** : catalogue compilé `dépôt:tag@sha256:<64 hex>`, image hors catalogue refusée par l'agent (ASVS V10.3.2, V14.2.4 ; CWE-494).
+- [x] **Execs sans shell** : argv fixes, mots de passe sur l'entrée standard ou en fichiers déposés, sortie jamais journalisée ni remontée, délai borné (ASVS V5.3.8 ; CWE-78, CWE-88).
+- [x] **Ordres et rapports bornés** (protocole v8) : noms, mots de passe et réplicas validés à la réception, refus à message fixe, rapports bornés par l'agent (ASVS V5.1 ; CWE-20).
+- [x] **Rotation en deux temps** (D7) : mot de passe scellé sur l'opération, adopté à l'accusé `ok: true` seulement, `ok: false` = certainement pas appliqué, issue inconnue rejouée avec le même `op_id`, spec gelée pendant l'opération (D15) ; audit `database.rotate` et `.result` (ASVS V2.10.4 ; CWE-324).
+- [x] **Droits** (D1) : ressource `Databases`, suppression `Admin` + step-up + nom exact, lien `Databases:Write` + `Variables:Write`, création à la détection avec les deux droits ; chaque route dans `MATRIX`, tests 403 nommés et test croisé par rôle (ASVS V4.1.3, V4.2.1 ; CWE-862, CWE-863).
+- [x] **Cycle de vie** (D10) : supprimer un environnement ou un projet délie sans effacer ; déplacement d'un environnement lié et révocation d'un serveur porteur refusés ; serveur en drainage refusé ; suppression de la base annoncée sans sauvegarde (CWE-404).
+<!-- Q18a -->
+- [ ] **Borne des opérations sans accusé** (suivi Q07, à venir avec Q18a) : renvoi à délai croissant, clôture en échec après 24 h, « Relancer » limité (30 s) ; messages de l'agent repris seulement s'ils sont dans la liste fixe partagée (CWE-400, CWE-117).
+- [ ] **Digests rafraîchis avant la release** (suivi Q01 M1, Q18a).
+<!-- /Q18a -->
+- [ ] **Périmètre par projet** : **écart jusqu'à la tranche 6** : un développeur ou un ops (`Databases:Write`) peut révéler les identifiants de **toutes** les bases de l'instance, y compris celles des projets où il n'intervient pas, et relier une base libre à son environnement pour en obtenir l'URL sans step-up (R30, R31). Accroche : `databases::store::project_of` (ASVS V4.2.1 ; CWE-639).
+- [ ] **Quota dur du stockage** : non fait, taille indicative seulement (R37).
+- [ ] **Compte administration de Redis fermé au réseau** : impossible avec Redis (pas de filtre par adresse) ; borné par D9 (R33).
+- [ ] **Réplication limitée aux réplicas** : la ligne `samenet` laisse les applications liées tenter une connexion de réplication (R34).
+- [ ] **Écriture atomique de `pg_hba.conf`** : non faite (R36).
+- [ ] **Droits limités du compte application prouvés sur un vrai moteur** : à ajouter à `database_it.rs` (R35).
+- [ ] **Preuve de la rotation** : accusé rapporté par l'agent, non prouvé (R39).
+
 ### Secrets et données
 - [ ] Variables secrètes, tokens de connecteurs, clés S3/Supabase, clé Tailscale : chiffrement enveloppe age côté serveur, **écriture seule** (l'API ne renvoie jamais la valeur), export `.env` sans les secrets.
 - [ ] Jetons API `cph_*` stockés en hash (argon2/sha-256 + sel), affichés une seule fois. Préfixe et 4 derniers caractères seulement en liste, avec permissions, expiration et liste d'IP autorisées.
@@ -126,6 +155,7 @@ Revue de sécurité de la tranche (P13c, 2026-12-11) ; décision : `docs/adr/000
   - État v0.1 : step-up mot de passe + second facteur pour la suppression de l'organisation, la création d'un deploy hook et la prolongation de son expiration, la modification des réglages SMTP et les changements d'équipe privilégiés (invitation, changement de rôle, retrait d'un membre, lien de réinitialisation du mot de passe et remise à zéro du second facteur d'un membre, R56) ; chaque changement d'équipe est notifié aux autres propriétaires quand SMTP est configuré. Les autres actions de la liste n'existent pas encore en v0.1.
   - État v0.2 (tranche 1) : step-up aussi pour la création d'un jeton de jonction, la révocation d'un serveur, chaque action serveur (redémarrage, mises à jour, renouvellement du certificat, mot de passe root), le dépôt des clés SSH sur un serveur et la suppression d'une clé SSH de l'instance ; réservés au propriétaire : jeton de jonction, révocation, mot de passe root, dépôt des clés SSH.
   - État v0.2 (tranche 2) : step-up aussi pour déplacer un environnement, terminer ou annuler un déplacement et supprimer un environnement (admin et propriétaire).
+  - État v0.2 (tranche 3) : step-up aussi pour la **révélation des identifiants d'une base** (`Databases:Write` : développeur, ops, admin, propriétaire) et la suppression d'une base (admin et propriétaire, nom exact en plus). La rotation du mot de passe d'une base ne révèle rien : confirmation dans le panneau et audit, sans step-up (D7).
 
 ### Livraison
 - [ ] `install.sh` (ADR 0003) :

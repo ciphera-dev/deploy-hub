@@ -144,6 +144,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://get.ciphera.ch/install.sh | sudo s
 La liste des serveurs signale « agent à mettre à jour » dès que la version du protocole d'un agent est plus basse que celle du plan de contrôle.
 
 - **Nœud installé avant la tranche 2 (P09)** : le fichier root `/etc/systemd/system/ciphera-proxy.service.d/10-node.conf` (`CIPHERA_PROXY_PANEL_REDIRECT=off` : le proxy d'un nœud ne redirige plus les hôtes IP vers le panneau, qu'un nœud n'a pas) est posé par `install.sh` et par l'updater. Sur un nœud installé avant, l'updater de la version installée calcule la mise à jour : le fichier n'arrive qu'à la **mise à jour suivante** (aucune version publiée n'a encore de mode nœud, donc aucune installation réelle n'est concernée à ce jour). Vérifier sur le nœud : `systemctl cat ciphera-proxy.service`.
+- **Bases managées : protocole 8 exigé.** Une base ne se crée que sur un serveur dont l'agent a déjà annoncé le protocole 8 (`409 agent_outdated` sinon, y compris pour un serveur jamais connecté). Un agent redescendu sous 8 fait passer ses bases « en échec » (« Agent trop ancien : mettez à jour ce serveur. ») ; un déploiement d'un environnement relié à une base y est refusé. Voir [bases.md](bases.md).
 - **Un nœud en protocole 6 ou 7 ne reçoit jamais `RemoveEnvironment`** : à la fin d'un déplacement ou à la suppression d'un environnement, le panneau retire ses conteneurs un par un, sans toucher aux volumes, et l'environnement affiche « volumes restés sur `<serveur>` » ([environnements.md](environnements.md)).
 ## 4. Gérer un serveur
 
@@ -155,6 +156,8 @@ Page Serveurs › un serveur. Les informations système (nom d'hôte, OS, noyau,
 | Modifier les IP publiques | owner, admin, ops | mot de passe (+ second facteur) ; changement audité `server.public_ip` |
 | Redémarrer, mettre à jour le système, mettre à jour l'agent, renouveler le certificat | owner, admin, ops | mot de passe (+ second facteur) |
 | Déposer les clés SSH, réinitialiser le mot de passe root, révoquer | propriétaire seulement | mot de passe (+ second facteur) |
+
+La page du serveur affiche aussi le **nombre de bases managées** qu'il porte, avec un lien vers Bases de données ([bases.md](bases.md)). Un serveur en drainage ne reçoit pas de nouvelle base (`409 server_draining`) ; ses bases existantes continuent de tourner.
 
 Le serveur `local` ne se révoque, ne se draine ni ne se renomme (`409 local_server`), et n'a pas d'assistant root : ni redémarrage, ni mises à jour, ni clés SSH, ni mot de passe root depuis le panneau. Seul le renouvellement de son certificat y est possible.
 
@@ -224,6 +227,7 @@ Dans tous ces cas : relancer la réinitialisation. Pour l'interdire sur un serve
 Propriétaire seulement : page du serveur › **Révoquer** (mot de passe et second facteur), ou sur le plan de contrôle `sudo ciphera admin revoke-agent <id>` (`ciphera admin list-servers` donne l'identifiant).
 
 - **Refusée tant que le serveur héberge un environnement**, ou qu'un environnement le quitte (déplacement en cours) : `409 server_has_environments`, avec la liste `projet/environnement` (dix noms au plus, puis le nombre restant), dans le panneau comme dans la CLI. Les déplacer ([environnements.md](environnements.md) § 5) ou les supprimer d'abord. Le contrôle est refait sous le verrou du serveur : un déplacement vers ce serveur lancé au même moment attend ou est vu.
+- **Refusée tant que le serveur porte une base managée** : `409 server_has_databases`, avec la liste des bases (dix noms au plus, puis le nombre restant), dans le panneau comme dans la CLI. Une base ne change pas de serveur : la supprimer d'abord, après avoir exporté ses données (aucune sauvegarde avant la tranche 4). Contrôlé sous le même verrou que les environnements.
 - Les retraits d'environnement encore en attente sur ce serveur sont abandonnés : un serveur révoqué ne se reconnecte jamais. Les volumes qui y sont restés y restent (« volumes restés sur `<serveur>` ») jusqu'à `uninstall.sh --purge`.
 
 - La connexion de l'agent est fermée tout de suite (en quelques secondes depuis la CLI), et le lien refuse ensuite cet agent, juste après la poignée de main TLS. **Le certificat n'est pas révoqué cryptographiquement** (pas de CRL) : le refus repose sur la ligne `servers` du plan de contrôle.
@@ -251,6 +255,7 @@ Propriétaire seulement : page du serveur › **Révoquer** (mot de passe et sec
 | « Version du protocole incompatible … Mettez à jour Ciphera sur ce serveur » sous le serveur | Agent plus ancien que la version minimale, ou plus récent qu'un plan de contrôle d'avant la négociation. | Mettre à jour le plus ancien des deux, plan de contrôle d'abord (§ 3). |
 | `409 agent_outdated` | Agent en protocole 6 ou 7 : il ne lit pas les ordres signés (actions root seulement ; le renouvellement du certificat reste possible). | `sudo ciphera-cli updater --version vX.Y.Z` sur le nœud (§ 3). |
 | Révocation refusée : `409 server_has_environments` | Le serveur héberge ou quitte des environnements (liste dans le message). | Les déplacer ou les supprimer, puis révoquer (§ 8). |
+| Révocation refusée : `409 server_has_databases` | Le serveur porte des bases managées (liste dans le message). | Exporter leurs données, les supprimer, puis révoquer (§ 8, [bases.md](bases.md) § 8). |
 | IP publique refusée : `422 ip_not_public` | Adresse privée, réservée ou de boucle locale : le DNS ne peut pas la viser depuis Internet. | Donner l'IP publique (celle du routeur ou de l'équipement NAT, avec redirection des ports 80 et 443 vers le nœud). |
 | Un nœud redirige encore `http://<IP du nœud>/` vers `:8443` | Nœud installé avant la tranche 2 : `10-node.conf` manque jusqu'à la mise à jour suivante (§ 3). | Mettre à jour le nœud. |
 | `409 already_on_version` | L'agent rapporte déjà la version demandée. | Rien à faire, ou choisir une autre version. |
