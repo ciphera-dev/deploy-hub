@@ -477,3 +477,7 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 ## 2027-01-01 — Suivis de v0.2 T3 Q06, non bloquants
 - M6 (T18) : `links` et `extra_hosts` restent permis dans Compose (effet local au conteneur) : à écrire dans `docs/operations/compose.md`, avec le refus du point dans un nom de service (au build, et au déploiement seulement avec une base).
 - Le détachement par `reenforce` après une restauration est asynchrone (fenêtre très courte) ; le câblage de `main.rs` n'a pas de test ; le 404 ignoré dans `recreate` n'est prouvé que par le faux Docker.
+
+## 2027-01-01 — Suivis de v0.2 T3 Q10
+- I1 (à corriger en Q11) : l'audit de `restart` et `update_image` est écrit après la transaction du geste (`http/databases.rs`) ; un échec d'audit donne un 500 alors que le geste est fait, et deux `update_image` simultanés écrivent deux audits. Écrire l'audit dans la transaction du domaine, comme `ops::delete`.
+- M1 : 500 si l'envoi à l'agent échoue après le commit (`ops.rs`). M3 : `422 unknown_version` non documenté sur `POST /api/databases/{id}/update`. M4 : aucun test qu'un champ inconnu est refusé (Q12 en dépend pour `link`), et la réponse 401 d'une suppression refusée n'est pas couverte par `views_never_contain_a_password`.
