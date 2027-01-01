@@ -5309,3 +5309,250 @@ async fn remove_environment_keeps_linked_database() {
     assert!(bench.docker.container(&app).is_none());
     assert_database_intact(&bench, id, &cid);
 }
+
+// --- bases managees : applications de l'environnement lie (D9) ------------------
+
+/// Application simple de l'environnement `env`, liee aux bases `databases`.
+fn linked_spec(
+    project: ProjectId,
+    service: ServiceId,
+    env: EnvironmentId,
+    databases: &[DatabaseId],
+) -> DeploySpec {
+    let mut s = spec(project, service, "ciphera.invalid/web-production:v1");
+    s.environment_id = Some(env);
+    s.database_networks = databases.to_vec();
+    s
+}
+
+#[tokio::test(start_paused = true)]
+async fn linked_simple_app_joins_the_database_network_before_start() {
+    let bench = Bench::new();
+    bench.sync_routes().await;
+    let (project, web, env) = (ProjectId::new(), ServiceId::new(), EnvironmentId::new());
+    let (a, b) = (DatabaseId::new(), DatabaseId::new());
+    for id in [a, b] {
+        bench.docker.add_network(&database_network(id));
+    }
+    let s = linked_spec(project, web, env, &[a, b]);
+    deploy_ok(&bench, &s).await;
+    let name = format!("ciphera-d-{}", s.deployment_id);
+    let runs = bench.docker.runs.lock().unwrap().clone();
+    let app = runs.iter().find(|r| r.name() == name).unwrap();
+    assert_eq!(
+        app.extra_networks(),
+        [database_network(a), database_network(b)]
+    );
+    // Reseau du projet toujours le reseau principal, alias compris ; aucun
+    // alias sur le reseau d'une base.
+    assert_eq!(app.network(), project_network(project));
+    let body = ciphera_agent::docker::create_body(app);
+    let endpoints = body.networking_config.unwrap().endpoints_config.unwrap();
+    assert_eq!(
+        endpoints.keys().collect::<Vec<_>>(),
+        [&project_network(project)]
+    );
+    // Reseaux verifies avant la creation, branches avant le demarrage (le
+    // faux Docker les branche dans `run`, avant d'y rendre le conteneur).
+    let calls = bench.docker.calls();
+    let pos = |c: &str| calls.iter().position(|x| x == c).unwrap();
+    let run = pos(&format!("run:{name}"));
+    for id in [a, b] {
+        assert!(pos(&format!("network?:{}", database_network(id))) < run);
+        assert!(pos(&format!("connect:{}:{name}", database_network(id))) > run);
+        assert_eq!(
+            bench.docker.attached_to(&database_network(id)),
+            [format!("id-{name}")]
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_database_network_fails_the_deploy() {
+    let bench = Bench::new();
+    bench.sync_routes().await;
+    let (project, web, env) = (ProjectId::new(), ServiceId::new(), EnvironmentId::new());
+    let db = DatabaseId::new();
+    let s = linked_spec(project, web, env, &[db]);
+    let (result, messages) = bench.deploy(&s).await;
+    let want = format!("base {db} absente de ce serveur");
+    assert_eq!(result.unwrap_err(), want);
+    assert_eq!(
+        stages(&messages).last(),
+        Some(&(Stage::Start, StageStatus::Failed { message: want }))
+    );
+    // Rien n'est cree.
+    assert!(
+        !bench.docker.calls().iter().any(|c| c.starts_with("run:")),
+        "{:?}",
+        bench.docker.calls()
+    );
+
+    // Compose : meme refus, avant tout `docker compose up`.
+    let build = DeploymentId::new();
+    bench
+        .db
+        .put_bundle(build, &built_as(&compose_bundle(), build).to_string())
+        .unwrap();
+    let mut c = compose_deploy_spec(project, web, build);
+    c.environment_id = Some(env);
+    c.database_networks = vec![db];
+    let (result, _) = bench.deploy(&c).await;
+    assert_eq!(
+        result.unwrap_err(),
+        format!("base {db} absente de ce serveur")
+    );
+    assert!(bench.compose.ups.lock().unwrap().is_empty());
+}
+
+#[test]
+fn compose_services_get_the_database_network() {
+    let (project, deployment) = (ProjectId::new(), DeploymentId::new());
+    let db = DatabaseId::new();
+    let mut plan =
+        ComposePlan::new(&compose_bundle(), "web", project, deployment, bundle_id()).unwrap();
+    plan.join_databases(&[db]).unwrap();
+    let key = format!("db-{}", db.0.simple());
+    assert_eq!(
+        plan.file["networks"],
+        json!({
+            "default": {"name": project_network(project), "external": true},
+            (key.clone()): {"name": database_network(db), "external": true}
+        })
+    );
+    // Chaque service, expose compris, a cote de `default` (alias gardes sur
+    // `default` seul).
+    for (name, svc) in plan.file["services"].as_object().unwrap() {
+        assert_eq!(
+            svc["networks"],
+            json!({
+                "default": {"aliases": [format!("{name}.internal")]},
+                (key.clone()): null
+            }),
+            "{name}"
+        );
+    }
+    // Service sans alias (nom hors DNS) : `default` reste explicite.
+    let mut odd = compose_bundle();
+    let cache = odd["services"]
+        .as_object_mut()
+        .unwrap()
+        .remove("cache")
+        .unwrap();
+    odd["services"]["Cache_1"] = cache;
+    odd["services"]["api"]["depends_on"] =
+        json!({"Cache_1": {"condition": "service_started", "required": true}});
+    let mut plan = ComposePlan::new(&odd, "web", project, deployment, bundle_id()).unwrap();
+    assert!(plan.file["services"]["Cache_1"].get("networks").is_none());
+    plan.join_databases(&[db]).unwrap();
+    assert_eq!(
+        plan.file["services"]["Cache_1"]["networks"],
+        json!({"default": null, (key): null})
+    );
+}
+
+/// Non-regression : sans base liee, ni verification de reseau, ni
+/// branchement, et le fichier Compose est identique (aucune recreation des
+/// services ni des conteneurs a la mise a jour de l'agent).
+#[tokio::test(start_paused = true)]
+async fn deploy_without_database_networks_is_unchanged() {
+    let bench = Bench::new();
+    bench.sync_routes().await;
+    let (project, web) = (ProjectId::new(), ServiceId::new());
+    let s = spec(project, web, "ciphera.invalid/web-production:v1");
+    deploy_ok(&bench, &s).await;
+    let runs = bench.docker.runs.lock().unwrap().clone();
+    assert!(runs.iter().all(|r| r.extra_networks().is_empty()));
+    let calls = bench.docker.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("network?:") || c.starts_with("connect:")),
+        "{calls:?}"
+    );
+
+    let deployment = DeploymentId::new();
+    let before = ComposePlan::new(&compose_bundle(), "web", project, deployment, bundle_id())
+        .unwrap()
+        .file;
+    let mut plan =
+        ComposePlan::new(&compose_bundle(), "web", project, deployment, bundle_id()).unwrap();
+    plan.join_databases(&[]).unwrap();
+    assert_eq!(plan.file, before);
+    assert!(!plan.file.to_string().contains("ciphera-db-"));
+}
+
+/// Bout en bout, sur le meme Docker simule : l'application de
+/// l'environnement lie rejoint la base au deploiement, y reste a chaque
+/// `EnsureDatabase` lie, et la quitte des qu'un `EnsureDatabase` sans lien
+/// arrive, sans redeploiement. Un redeploiement sans base ne la rejoint plus.
+#[tokio::test(start_paused = true)]
+async fn unlink_disconnects_the_linked_app_without_redeploy() {
+    use ciphera_agent::database::{DatabaseConfig, Databases};
+    use proto::{DatabaseLink, DatabaseSpec};
+    use shared::databases::{Engine, image_for};
+
+    let bench = Bench::new();
+    bench.sync_routes().await;
+    let (project, web, env) = (ProjectId::new(), ServiceId::new(), EnvironmentId::new());
+    let dbs = Databases::new(
+        bench.docker.clone(),
+        bench.db.clone(),
+        bench.deployer.ops().clone(),
+    )
+    .with_config(DatabaseConfig {
+        ready_timeout: Duration::from_secs(180),
+        ready_poll: Duration::from_secs(2),
+        exec_timeout: Duration::from_secs(30),
+    });
+    // Mots de passe d'essai assembles a l'execution (aucun litteral).
+    let pass = |p: &str| EnvValue::new([p, "Essai", "Base"].concat().repeat(3));
+    let mut db = DatabaseSpec {
+        database_id: DatabaseId::new(),
+        engine: Engine::Postgresql,
+        image: ImageRef(image_for(Engine::Postgresql, "17").unwrap().to_string()),
+        name: "prod-main".into(),
+        link: Some(DatabaseLink {
+            project_id: project,
+            environment_id: env,
+        }),
+        replicas: Vec::new(),
+        app_password: pass("Appli"),
+        admin_password: pass("Admin"),
+        replication_password: Some(pass("Repli")),
+    };
+    let id = db.database_id;
+    let network = database_network(id);
+    let ensure = |spec: DatabaseSpec| {
+        let dbs = &dbs;
+        async move {
+            let (tx, mut rx) = mpsc::channel(64);
+            dbs.ensure(spec, &tx).await;
+            drop(tx);
+            while rx.recv().await.is_some() {}
+        }
+    };
+    ensure(db.clone()).await;
+    assert!(bench.docker.has_network(&network));
+
+    let s = linked_spec(project, web, env, &[id]);
+    deploy_ok(&bench, &s).await;
+    let app = format!("id-ciphera-d-{}", s.deployment_id);
+    assert!(bench.docker.attached_to(&network).contains(&app));
+
+    // Lien inchange : l'application reste.
+    ensure(db.clone()).await;
+    assert!(bench.docker.attached_to(&network).contains(&app));
+
+    // Delien : detachee aussitot.
+    db.link = None;
+    ensure(db.clone()).await;
+    assert!(!bench.docker.attached_to(&network).contains(&app));
+
+    // Redeploiement sans base : le nouveau conteneur ne la rejoint pas.
+    let mut next = linked_spec(project, web, env, &[]);
+    next.deployment_id = DeploymentId::new();
+    deploy_ok(&bench, &next).await;
+    let fresh = format!("id-ciphera-d-{}", next.deployment_id);
+    assert!(!bench.docker.attached_to(&network).contains(&fresh));
+}

@@ -742,7 +742,8 @@ fn file_text_in_messages_is_cleaned_and_bounded() {
         "services:\n  \"{key}\":\n    image: nginx\n    privileged: true\n  {long}:\n    image: nginx\n    pid: host\n"
     );
     let err = compose_policy::check(&repo(&text)).unwrap_err();
-    assert_eq!(err.violations.len(), 2);
+    // Deux cles refusees, plus le nom avec des points (D18).
+    assert_eq!(err.violations.len(), 3);
     for v in &err.violations {
         assert!(!v.path.contains(['\n', '\r', ';', '\u{202e}']), "{v:?}");
         assert!(v.path.len() <= compose_policy::MAX_SHOWN_BYTES, "{v:?}");
@@ -750,10 +751,10 @@ fn file_text_in_messages_is_cleaned_and_bounded() {
     }
     let message = err.to_string();
     assert!(!message.contains('\n'), "{message}");
-    // Deux points exactement, separes une seule fois.
+    // Trois points exactement, separes deux fois.
     assert_eq!(
         message.matches(compose_policy::SEPARATOR).count(),
-        1,
+        2,
         "{message}"
     );
 
@@ -1135,4 +1136,106 @@ fn build_args_accepted_in_both_forms_reserved_and_oversized_refused() {
     let text = format!("services:\n  web:\n    build:\n      context: .\n      args:\n{many}");
     let err = compose_policy::check(&repo(&text)).unwrap_err();
     assert_eq!(sorted(&err), ["services.web.build.args"], "{err:?}");
+}
+
+// --- bases managees (D9, D18) ---------------------------------------------------
+
+/// Un nom de service avec un point prendrait, sur le reseau d'une base,
+/// l'alias `<nom>.db.internal` de cette base (Compose donne a chaque service
+/// son nom comme alias) : refuse. Sans point, `api-internal` et `internal`
+/// restent permis.
+#[test]
+fn compose_service_named_like_a_database_alias_is_refused() {
+    for bad in ["web-db.db.internal", "a.b"] {
+        let text = format!("services:\n  '{bad}':\n    image: nginx\n");
+        let err = compose_policy::check(&repo(&text)).unwrap_err();
+        assert_eq!(err.paths(), [format!("services.{bad}")], "{bad}");
+        assert!(err.to_string().contains("point"), "{err}");
+    }
+    for ok in ["api-internal", "internal"] {
+        let text = format!("services:\n  {ok}:\n    image: nginx\n");
+        compose_policy::check(&repo(&text)).unwrap_or_else(|e| panic!("{ok} : {e}"));
+    }
+}
+
+/// Le refus s'applique au build (fichier du depot et forme normalisee, par
+/// `compose_policy::check`), au service construit comme au service d'image,
+/// et de nouveau au deploiement d'un ensemble enregistre.
+#[test]
+fn dotted_service_name_is_refused_at_build() {
+    let text = "services:\n  web.app:\n    build: .\n  cache.v1:\n    image: redis:7\n";
+    let err = compose_policy::check(&repo(text)).unwrap_err();
+    assert_eq!(sorted(&err), ["services.cache.v1", "services.web.app"]);
+
+    let norm = json!({
+        "name": PROJECT,
+        "services": {
+            "web.app": {"build": {"context": root().to_string_lossy(), "dockerfile": "Dockerfile"},
+                        "networks": {"default": null}},
+            "cache.v1": {"image": "redis:7", "networks": {"default": null}}
+        },
+        "networks": {"default": {"name": format!("{PROJECT}_default")}}
+    });
+    let err = compose_policy::check(&normalized(&norm)).unwrap_err();
+    assert!(err.paths().contains(&"services.web.app"), "{err}");
+    assert!(err.paths().contains(&"services.cache.v1"), "{err}");
+
+    let saved = json!({
+        "name": PROJECT,
+        "services": {"cache.v1": {"image": "redis:7", "networks": {"default": null}}}
+    });
+    let err = compose_policy::check_bundle(&normalized(&saved), DeploymentId::new()).unwrap_err();
+    assert_eq!(err.paths(), ["services.cache.v1"]);
+}
+
+/// Un fichier qui declare ou rejoint lui-meme un reseau `ciphera-db-*` (par
+/// sa cle ou son `name`), ou un alias qui imite celui d'une base, est
+/// refuse : seul l'agent rattache l'environnement lie a sa base.
+#[test]
+fn compose_file_cannot_declare_a_database_network() {
+    let db = "ciphera-db-0123456789abcdef0123456789abcdef";
+    let by_name = format!(
+        "services:\n  api:\n    image: nginx\n    networks: [data]\nnetworks:\n  data:\n    name: {db}\n    external: true\n"
+    );
+    let err = compose_policy::check(&repo(&by_name)).unwrap_err();
+    assert_eq!(err.paths(), ["networks.data"]);
+    assert!(err.to_string().contains("ciphera-db-"), "{err}");
+
+    let by_key = format!(
+        "services:\n  api:\n    image: nginx\n    networks:\n      {db}:\nnetworks:\n  {db}:\n    external: true\n"
+    );
+    let err = compose_policy::check(&repo(&by_key)).unwrap_err();
+    assert_eq!(
+        sorted(&err),
+        [
+            format!("networks.{db}"),
+            format!("services.api.networks.{db}")
+        ]
+    );
+
+    let listed = format!("services:\n  api:\n    image: nginx\n    networks: [{db}]\n");
+    let err = compose_policy::check(&repo(&listed)).unwrap_err();
+    assert_eq!(err.paths(), ["services.api.networks[0]"]);
+
+    // Forme normalisee : le nom prefixe du projet reste reconnu.
+    let norm = json!({
+        "name": PROJECT,
+        "services": {"api": {"image": "nginx", "networks": {"data": null}}},
+        "networks": {"data": {"name": format!("{PROJECT}_{db}")}}
+    });
+    let err = compose_policy::check(&normalized(&norm)).unwrap_err();
+    assert_eq!(err.paths(), ["networks.data"]);
+
+    // Alias qui imitent une base : deja hors des alias permis.
+    for alias in ["shop.db.internal", db] {
+        let text = format!(
+            "services:\n  api:\n    image: nginx\n    networks:\n      default:\n        aliases: ['{alias}']\n"
+        );
+        let err = compose_policy::check(&repo(&text)).unwrap_err();
+        assert_eq!(
+            err.paths(),
+            ["services.api.networks.default.aliases[0]"],
+            "{alias}"
+        );
+    }
 }

@@ -1562,3 +1562,244 @@ async fn restored_container_keeps_compose_labels() {
         "{text}"
     );
 }
+
+// --- bases managees : environnement lie (D9) ------------------------------------
+
+/// Base PostgreSQL 17 du catalogue liee a l'environnement `env` de `project`,
+/// avec ses propres mots de passe assembles a l'execution (aucun litteral).
+fn linked_database(project: ProjectId, env: EnvironmentId) -> proto::DatabaseSpec {
+    use shared::databases::{Engine, image_for};
+    let pass = |p: &str| EnvValue::new([p, "Lien", "Base"].concat().repeat(3));
+    proto::DatabaseSpec {
+        database_id: shared::ids::DatabaseId::new(),
+        engine: Engine::Postgresql,
+        image: ImageRef(image_for(Engine::Postgresql, "17").unwrap().into()),
+        name: format!("it{}", &DeploymentId::new().to_string()[..8]),
+        link: Some(proto::DatabaseLink {
+            project_id: project,
+            environment_id: env,
+        }),
+        replicas: Vec::new(),
+        app_password: pass("Appli"),
+        admin_password: pass("Admin"),
+        replication_password: Some(pass("Repli")),
+    }
+}
+
+type RealDatabases = ciphera_agent::database::Databases<BollardDocker>;
+
+/// Bases de l'agent sur le meme Docker, le meme etat local et le meme
+/// registre des operations que le `Deployer` (comme `main`).
+fn databases(bench: &Bench) -> RealDatabases {
+    ciphera_agent::database::Databases::new(
+        bench.docker.clone(),
+        bench.db.clone(),
+        bench.deployer.ops().clone(),
+    )
+}
+
+async fn ensure_database(dbs: &RealDatabases, spec: &proto::DatabaseSpec) -> proto::DatabaseState {
+    let (tx, mut rx) = mpsc::channel(16);
+    dbs.ensure(spec.clone(), &tx).await;
+    drop(tx);
+    let mut last = None;
+    while let Some(m) = rx.recv().await {
+        if let AgentToControl::DatabaseStatus(s) = m {
+            last = Some(s.state);
+        }
+    }
+    last.expect("rapport de la base")
+}
+
+async fn remove_database(dbs: &RealDatabases, spec: &proto::DatabaseSpec) {
+    let (tx, mut rx) = mpsc::channel(4);
+    dbs.remove(spec.database_id, &tx).await;
+    drop(tx);
+    assert!(matches!(
+        rx.recv().await,
+        Some(AgentToControl::DatabaseRemoved { .. })
+    ));
+}
+
+/// Reseaux du conteneur `name`.
+async fn networks_of(name: &str) -> Vec<String> {
+    let api = Docker::connect_with_socket_defaults().unwrap();
+    let info = api.inspect_container(name, None).await.unwrap();
+    let mut nets: Vec<String> = info
+        .network_settings
+        .and_then(|n| n.networks)
+        .unwrap_or_default()
+        .into_keys()
+        .collect();
+    nets.sort();
+    nets
+}
+
+/// Depuis le conteneur `name` : le nom `host` se resout-il, et le port
+/// 5432 de la base repond-il (busybox de l'image nginx:alpine) ?
+fn reaches(name: &str, host: &str) -> (bool, bool) {
+    let run = |args: &[&str]| {
+        std::process::Command::new("docker")
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    let resolves = run(&["exec", name, "getent", "hosts", host]);
+    let connects = run(&["exec", name, "nc", "-z", "-w", "3", host, "5432"]);
+    (resolves, connects)
+}
+
+/// Application simple et services Compose de l'environnement lie : sur le
+/// reseau de la base, a cote de celui du projet, et la base leur repond.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "Docker reel et docker compose : job agent-docker de la CI"]
+async fn linked_env_containers_join_the_database_network() {
+    for image in [APP_IMAGE, CACHE_IMAGE] {
+        pull(image).await;
+    }
+    let mut bench = Bench::new();
+    let (project, web, env) = (ProjectId::new(), ServiceId::new(), EnvironmentId::new());
+    bench.networks.push(docker::project_network(project));
+    bench
+        .deployer
+        .apply_routes(vec![route("app.example.test", web)])
+        .await
+        .unwrap();
+    let dbs = databases(&bench);
+    let db = linked_database(project, env);
+    let network = docker::database_network(db.database_id);
+    let host = shared::databases::host(&db.name);
+    assert_eq!(
+        ensure_database(&dbs, &db).await,
+        proto::DatabaseState::Running
+    );
+
+    let mut simple = app(project, web, APP_IMAGE, 30);
+    simple.environment_id = Some(env);
+    simple.database_networks = vec![db.database_id];
+    let name = format!("ciphera-d-{}", simple.deployment_id);
+    bench.containers.push(name.clone());
+    let (result, stages) = bench.deploy(&simple).await;
+    result.unwrap_or_else(|e| panic!("application : {e} ({stages:?})"));
+    let mut want = vec![docker::project_network(project), network.clone()];
+    want.sort();
+    assert_eq!(networks_of(&name).await, want);
+    assert_eq!(reaches(&name, &host), (true, true));
+    // L'application sort toujours par le reseau du projet (la base, interne,
+    // ne donne aucune passerelle) : le healthcheck et les routes l'y joignent.
+    let addr = bench.routes.upstreams("app.example.test")[0];
+    TcpProbe::default().check(addr, "/").await.unwrap();
+
+    // Compose : chaque service de l'environnement, expose compris.
+    let stable = docker::compose_project_name(project, env);
+    bench.compose_projects.push(stable.clone());
+    let bundle = json!({
+        "name": stable,
+        "services": {
+            "web": {
+                "image": APP_IMAGE,
+                "depends_on": {"cache": {"condition": "service_started", "required": true}},
+                "networks": {"default": null}
+            },
+            "cache": {"image": CACHE_IMAGE, "networks": {"default": null}}
+        },
+        "networks": {"default": {"name": format!("{stable}_default")}}
+    });
+    let mut compose = compose_spec(&mut bench, project, web, &bundle, 30);
+    compose.environment_id = Some(env);
+    compose.database_networks = vec![db.database_id];
+    let (result, stages) = bench.deploy(&compose).await;
+    result.unwrap_or_else(|e| panic!("compose : {e} ({stages:?})"));
+    let cache = service_container(&bench, &stable, "cache").await.unwrap();
+    assert!(networks_of(&cache).await.contains(&network));
+    let exposed = format!("ciphera-d-{}", compose.deployment_id);
+    let web_id = service_container(&bench, &exposed, "web").await.unwrap();
+    assert!(networks_of(&web_id).await.contains(&network));
+    assert_eq!(reaches(&web_id, &host), (true, true));
+
+    // L'invariant de la base (`EnsureDatabase` lie) les garde tous.
+    ensure_database(&dbs, &db).await;
+    assert!(networks_of(&cache).await.contains(&network));
+    assert!(networks_of(&web_id).await.contains(&network));
+    remove_database(&dbs, &db).await;
+}
+
+/// `staging` du meme projet, sur le meme noeud, sans lien : ni le nom de
+/// la base ni sa connexion ne lui sont accessibles.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "Docker reel : job agent-docker de la CI"]
+async fn other_environment_cannot_reach_the_database() {
+    pull(APP_IMAGE).await;
+    let mut bench = Bench::new();
+    let (project, web) = (ProjectId::new(), ServiceId::new());
+    let (production, staging) = (EnvironmentId::new(), EnvironmentId::new());
+    bench.networks.push(docker::project_network(project));
+    bench
+        .deployer
+        .apply_routes(vec![route("app.example.test", web)])
+        .await
+        .unwrap();
+    let dbs = databases(&bench);
+    let db = linked_database(project, production);
+    let host = shared::databases::host(&db.name);
+    assert_eq!(
+        ensure_database(&dbs, &db).await,
+        proto::DatabaseState::Running
+    );
+    let mut other = app(project, web, APP_IMAGE, 30);
+    other.environment_id = Some(staging);
+    let name = format!("ciphera-d-{}", other.deployment_id);
+    bench.containers.push(name.clone());
+    let (result, stages) = bench.deploy(&other).await;
+    result.unwrap_or_else(|e| panic!("staging : {e} ({stages:?})"));
+    assert_eq!(networks_of(&name).await, [docker::project_network(project)]);
+    assert_eq!(reaches(&name, &host), (false, false));
+    remove_database(&dbs, &db).await;
+}
+
+/// Delien : un `EnsureDatabase` sans lien detache l'application en marche,
+/// sans redeploiement ; la connexion echoue aussitot.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "Docker reel : job agent-docker de la CI"]
+async fn unlink_disconnects_app_containers() {
+    pull(APP_IMAGE).await;
+    let mut bench = Bench::new();
+    let (project, web, env) = (ProjectId::new(), ServiceId::new(), EnvironmentId::new());
+    bench.networks.push(docker::project_network(project));
+    bench
+        .deployer
+        .apply_routes(vec![route("app.example.test", web)])
+        .await
+        .unwrap();
+    let dbs = databases(&bench);
+    let mut db = linked_database(project, env);
+    let network = docker::database_network(db.database_id);
+    let host = shared::databases::host(&db.name);
+    assert_eq!(
+        ensure_database(&dbs, &db).await,
+        proto::DatabaseState::Running
+    );
+    let mut linked = app(project, web, APP_IMAGE, 30);
+    linked.environment_id = Some(env);
+    linked.database_networks = vec![db.database_id];
+    let name = format!("ciphera-d-{}", linked.deployment_id);
+    bench.containers.push(name.clone());
+    let (result, stages) = bench.deploy(&linked).await;
+    result.unwrap_or_else(|e| panic!("application : {e} ({stages:?})"));
+    assert_eq!(reaches(&name, &host), (true, true));
+
+    db.link = None;
+    assert_eq!(
+        ensure_database(&dbs, &db).await,
+        proto::DatabaseState::Running
+    );
+    assert!(!networks_of(&name).await.contains(&network));
+    assert_eq!(reaches(&name, &host), (false, false));
+    // Toujours en marche : aucun redeploiement.
+    let api = Docker::connect_with_socket_defaults().unwrap();
+    let info = api.inspect_container(&name, None).await.unwrap();
+    assert_eq!(info.state.and_then(|s| s.running), Some(true));
+    remove_database(&dbs, &db).await;
+}

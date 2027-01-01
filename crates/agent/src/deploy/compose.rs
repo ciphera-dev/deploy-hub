@@ -22,6 +22,9 @@
 //! - journaux bornes : `json-file` ou `local` avec rotation (`max-size` et
 //!   `max-file` du fichier dans les bornes de la politique, sinon
 //!   `docker::LOG_*`) ;
+//! - environnement lie a une base managee (`DeploySpec.database_networks`) :
+//!   chaque service rejoint aussi le reseau externe `ciphera-db-<uuid>` de
+//!   cette base (`join_databases`) ; sans base, le fichier est inchange ;
 //! - `env_file` retire (deja fusionne dans `environment` par la
 //!   normalisation ; le depot n'existe plus) ;
 //! - variables de Ciphera (`DeploySpec.env`) injectees dans chaque service,
@@ -55,14 +58,14 @@ use std::sync::Arc;
 
 use proto::EnvVar;
 use serde_json::{Map, Value, json};
-use shared::ids::{DeploymentId, ProjectId};
+use shared::ids::{DatabaseId, DeploymentId, ProjectId};
 
 use crate::build::argv::{self, AllowedBin, ValidatedArg};
 use crate::build::compose::{ComposeFile, service_aliases};
 use crate::build::{BuildBackend, ProgressSink, compose_policy, repo_files};
 use crate::docker::{
     APP_CAP_DROP, APP_PIDS_LIMIT, APP_TMP_TMPFS, AppLimits, LOG_DRIVER, LOG_MAX_FILE, LOG_MAX_SIZE,
-    MANAGED_LABEL, SPEC_LABEL, internal_alias, project_network, scope_labels,
+    MANAGED_LABEL, SPEC_LABEL, database_network, internal_alias, project_network, scope_labels,
 };
 
 /// Etiquettes posees par Compose sur ses conteneurs.
@@ -736,6 +739,57 @@ impl ComposePlan {
 }
 
 impl ComposePlan {
+    /// Rattache chaque service de l'ensemble (expose compris) au reseau de
+    /// chacune des bases `databases` (`DeploySpec.database_networks`, deja
+    /// verifiee) : reseau externe `db-<uuid>` = `ciphera-db-<uuid>`, a cote de
+    /// `default`, sans alias (Compose y pose le nom du service, sans point :
+    /// `compose_policy`). Sans base, le fichier reste identique (aucune
+    /// recreation des services).
+    pub fn join_databases(&mut self, databases: &[DatabaseId]) -> Result<(), String> {
+        if databases.is_empty() {
+            return Ok(());
+        }
+        let doc = self
+            .file
+            .as_object_mut()
+            .ok_or_else(|| err("ensemble Compose invalide"))?;
+        let keys: Vec<String> = databases
+            .iter()
+            .map(|id| format!("db-{}", id.0.simple()))
+            .collect();
+        let networks = doc
+            .get_mut("networks")
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| err("reseaux du plan absents"))?;
+        for (key, id) in keys.iter().zip(databases) {
+            networks.insert(
+                key.clone(),
+                json!({ "name": database_network(*id), "external": true }),
+            );
+        }
+        let services = doc
+            .get_mut("services")
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| err("ensemble Compose sans services"))?;
+        for (name, svc) in services.iter_mut() {
+            let svc = svc
+                .as_object_mut()
+                .ok_or_else(|| format!("service {name} invalide"))?;
+            // Reseau `default` explicite : sans section `networks`, Compose
+            // ne le rattacherait plus qu'aux reseaux nommes.
+            let nets = svc
+                .entry("networks")
+                .or_insert_with(|| json!({ "default": null }));
+            let nets = nets
+                .as_object_mut()
+                .ok_or_else(|| format!("service {name} : reseaux invalides"))?;
+            for key in &keys {
+                nets.insert(key.clone(), Value::Null);
+            }
+        }
+        Ok(())
+    }
+
     /// Variables `keys` (cles deja validees) dans chaque service : reference
     /// `${CIPHERA_VAR_<CLE>}`, qui remplace une valeur du fichier de meme nom.
     pub fn inject_env<'a>(

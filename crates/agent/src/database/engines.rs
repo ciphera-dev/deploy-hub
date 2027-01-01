@@ -289,6 +289,7 @@ pub fn container_spec(spec: &DatabaseSpec, replica: Option<u8>) -> ContainerSpec
         labels,
         aliases: vec![host(&spec.name)],
         read_only_rootfs: false,
+        extra_networks: Vec::new(),
     }
 }
 

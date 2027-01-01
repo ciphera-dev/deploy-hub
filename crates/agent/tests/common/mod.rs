@@ -282,6 +282,23 @@ impl DockerOps for FakeDocker {
             return Err(DockerError::Api(e));
         }
         let id = format!("id-{}", spec.name());
+        // Reseaux des bases branches avant le demarrage ; absent : refus de
+        // Docker (404), aucun conteneur.
+        for net in spec.extra_networks() {
+            if !self.networks.lock().unwrap().contains(net) {
+                return Err(DockerError::Api(format!("reseau {net} absent")));
+            }
+        }
+        for net in spec.extra_networks() {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("connect:{net}:{}", spec.name()));
+            self.attached
+                .lock()
+                .unwrap()
+                .push((id.clone(), net.clone()));
+        }
         let mut containers = self.containers.lock().unwrap();
         let n = containers.len() + 10;
         let mut labels: HashMap<String, String> = spec.labels().iter().cloned().collect();
@@ -385,6 +402,14 @@ impl DockerOps for FakeDocker {
             tokio::time::sleep(delay).await;
         }
         Ok(self.usage.lock().unwrap().get(&id.0).copied())
+    }
+
+    async fn database_network_exists(&self, name: &str) -> Result<bool, DockerError> {
+        self.calls.lock().unwrap().push(format!("network?:{name}"));
+        if network_database(name).is_none() {
+            return Err(DockerError::InvalidName(name.to_string()));
+        }
+        Ok(self.networks.lock().unwrap().contains(name))
     }
 
     async fn ensure_network(&self, name: &str) -> Result<(), DockerError> {

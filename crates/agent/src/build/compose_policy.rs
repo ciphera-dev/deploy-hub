@@ -11,7 +11,9 @@
 //! volumes externes ou avec pilote, montage d'un chemin de l'hote, montage
 //! du depot en ecriture, `include`, `extends` vers un autre fichier,
 //! `env_file` et contexte ou Dockerfile de build hors du depot,
-//! entitlements et reseau du build.
+//! entitlements et reseau du build, nom de service avec un point (il
+//! deviendrait un alias sur le reseau d'une base, D18), reseau declare ou
+//! rejoint `ciphera-db-*` (reseaux des bases managees).
 //!
 //! Acceptes sous condition :
 //! - `cap_add` : seulement `ALLOWED_CAP_ADD` (profil par defaut de Docker,
@@ -200,6 +202,7 @@ use shared::compose_rules::{
 pub use shared::compose_rules::{
     IGNORED_NETWORK_KEYS, LOG_DRIVERS, MAX_ALIASES, MAX_LOG_FILES, MAX_LOG_SIZE, MAX_MEMLOCK,
     MAX_NOFILE, MAX_NPROC, MAX_REPLICAS, allowed_ulimit, parse_size, replica_count, valid_alias,
+    valid_service_name,
 };
 
 /// Capacites qu'un service peut ajouter (`cap_add`, avec ou sans prefixe
@@ -378,6 +381,9 @@ impl Policy<'_> {
         };
         for (name, svc) in services {
             let at = format!("services.{name}");
+            if !valid_service_name(name) {
+                self.deny(&at, DOTTED_SERVICE);
+            }
             let Some(svc) = self.table(svc, &at) else {
                 continue;
             };
@@ -685,15 +691,24 @@ impl Policy<'_> {
             Value::Null => {}
             Value::Array(names) => {
                 for (i, n) in names.iter().enumerate() {
+                    let at = format!("{path}[{i}]");
+                    if n.as_str().is_some_and(rules::reserved_network_name) {
+                        self.deny(at, DATABASE_NETWORK);
+                        continue;
+                    }
                     let ok = n.as_str().is_some_and(|name| !bundle || name == "default");
                     if !ok {
-                        self.deny(format!("{path}[{i}]"), NETWORK_IN_BUNDLE);
+                        self.deny(at, NETWORK_IN_BUNDLE);
                     }
                 }
             }
             Value::Object(nets) => {
                 for (net, cfg) in nets {
                     let at = format!("{path}.{net}");
+                    if rules::reserved_network_name(net) {
+                        self.deny(at, DATABASE_NETWORK);
+                        continue;
+                    }
                     if bundle && net != "default" {
                         self.deny(at, NETWORK_IN_BUNDLE);
                         continue;
@@ -874,6 +889,12 @@ impl Policy<'_> {
         let bundle = matches!(self.mode, Mode::Bundle(_));
         for (key, v) in nets {
             let at = format!("networks.{key}");
+            let named = v.get("name").and_then(Value::as_str);
+            if rules::reserved_network_name(key) || named.is_some_and(rules::reserved_network_name)
+            {
+                self.deny(at, DATABASE_NETWORK);
+                continue;
+            }
             if bundle && key != "default" {
                 self.deny(at, NETWORK_IN_BUNDLE);
                 continue;
@@ -911,6 +932,8 @@ impl Policy<'_> {
     }
 }
 
+const DOTTED_SERVICE: &str = "nom de service avec un point : renommez-le (lettres, chiffres, - et _), le point est reserve aux alias des bases de Ciphera";
+const DATABASE_NETWORK: &str = "reseau reserve aux bases de Ciphera (ciphera-db-*) : retirez-le, Ciphera rattache lui-meme l'environnement lie a sa base";
 const NETWORK_IN_BUNDLE: &str = "reseau declare dans l'ensemble enregistre : refaites le build (les reseaux sont neutralises au build)";
 const BIND_HOST: &str = "chemin de l'hote : utilisez un volume nomme, ou un chemin relatif du depot en lecture seule (./dossier:/cible:ro)";
 const BIND_OUTSIDE: &str =

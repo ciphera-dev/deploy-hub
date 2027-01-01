@@ -884,6 +884,10 @@ pub struct ContainerSpec {
     pub(crate) labels: Vec<(String, String)>,
     /// Alias DNS sur `network` (`<service>.internal` d'une application).
     pub(crate) aliases: Vec<String>,
+    /// Reseaux des bases managees de l'environnement lie
+    /// (`database_network`, application seulement) : branches par
+    /// `connect_network` apres la creation, avant le demarrage, sans alias.
+    pub(crate) extra_networks: Vec<String>,
     /// Racine en lecture seule, avec un `tmpfs` sur `/tmp` (APP_TMP_TMPFS).
     pub(crate) read_only_rootfs: bool,
 }
@@ -897,6 +901,7 @@ impl fmt::Debug for ContainerSpec {
             .field("image", &self.image)
             .field("network", &self.network)
             .field("env_keys", &env)
+            .field("extra_networks", &self.extra_networks)
             .finish_non_exhaustive()
     }
 }
@@ -1000,7 +1005,20 @@ impl ContainerSpec {
                 .collect(),
             aliases: Vec::new(),
             read_only_rootfs: false,
+            extra_networks: Vec::new(),
         }
+    }
+
+    /// Rattache l'application au reseau de chacune des bases `databases`
+    /// (`DeploySpec.database_networks`), en plus du reseau du projet.
+    pub fn with_database_networks(mut self, databases: &[DatabaseId]) -> Self {
+        self.extra_networks = databases.iter().map(|id| database_network(*id)).collect();
+        self
+    }
+
+    /// Reseaux des bases rejoints en plus de `network`.
+    pub fn extra_networks(&self) -> &[String] {
+        &self.extra_networks
     }
 
     /// Utilisateur du conteneur (`uid[:gid]` numerique, deja valide par
@@ -1125,6 +1143,13 @@ impl ContainerSpec {
         if !self.aliases.is_empty() {
             c.list(&self.aliases);
         }
+        // Absent sans base liee : l'empreinte d'un conteneur sans base ne
+        // change pas (aucune recreation a la mise a jour de l'agent) ; une
+        // base reliee ou deliee change l'empreinte.
+        if !self.extra_networks.is_empty() {
+            c.str("extra-networks");
+            c.list(&self.extra_networks);
+        }
         let mut labels = self.labels.clone();
         labels.sort();
         c.count(labels.len());
@@ -1142,6 +1167,13 @@ impl ContainerSpec {
     fn validate(&self) -> Result<(), DockerError> {
         check_name(&self.name)?;
         check_name(&self.network)?;
+        for net in &self.extra_networks {
+            // Reseaux de base seulement : jamais un autre reseau de l'hote.
+            check_name(net)?;
+            if network_database(net).is_none() {
+                return Err(DockerError::InvalidName(net.clone()));
+            }
+        }
         if !valid_image(&self.image) {
             return Err(DockerError::InvalidName(self.image.clone()));
         }
@@ -1309,7 +1341,9 @@ pub trait DockerOps: Send + Sync + 'static {
     /// deja avec la meme spec (demarre s'il est arrete) ; sinon il est
     /// remplace, apres le telechargement de l'image (un echec laisse l'ancien
     /// en marche). Un conteneur du meme nom non gere par Ciphera n'est pas
-    /// touche (`NotManaged`).
+    /// touche (`NotManaged`). Les reseaux de base (`extra_networks`) sont
+    /// branches entre la creation et le demarrage ; un echec retire le
+    /// conteneur cree.
     fn run(
         &self,
         spec: &ContainerSpec,
@@ -1431,6 +1465,13 @@ pub trait DockerOps: Send + Sync + 'static {
         &self,
         snap: &ContainerSnapshot,
     ) -> impl Future<Output = Result<ContainerId, DockerError>> + Send;
+    /// Le reseau de base `name` (`database_network`) existe-t-il, cree par
+    /// l'agent (interne, pont `cphd<hex>`) ? Absent : `false` ; present sans
+    /// `MANAGED_LABEL` : `NotManaged` ; autre reglage : `NetworkMismatch`.
+    fn database_network_exists(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = Result<bool, DockerError>> + Send;
     /// Telecharge `image` si elle manque (`PULL_TIMEOUT`, `MAX_PULL_BYTES`) ;
     /// jamais une image interne. Echec : `DockerError::Pull`.
     fn pull_image(&self, image: &str) -> impl Future<Output = Result<(), DockerError>> + Send;
@@ -1800,6 +1841,26 @@ impl BollardDocker {
     /// Suppression forcee ; si Docker n'a pas vu le conteneur sortir apres
     /// son SIGKILL (PID 1 zombie le temps que l'espace de noms des processus
     /// se vide), nouvel essai, `REMOVE_ATTEMPTS` au plus.
+    /// Branche le conteneur cree `id` sur les reseaux de base de `spec`
+    /// (deja valides), sans alias.
+    async fn connect_extra_networks(
+        &self,
+        id: &str,
+        spec: &ContainerSpec,
+    ) -> Result<(), DockerError> {
+        for net in &spec.extra_networks {
+            let request = NetworkConnectRequest {
+                container: id.to_string(),
+                endpoint_config: Some(EndpointSettings::default()),
+            };
+            self.docker
+                .connect_network(net, request)
+                .await
+                .map_err(api)?;
+        }
+        Ok(())
+    }
+
     async fn force_remove(&self, id: &str) -> Result<(), DockerError> {
         self.force_remove_opts(id, false).await
     }
@@ -1912,6 +1973,12 @@ impl DockerOps for BollardDocker {
             .create_container(Some(options), create_body(spec))
             .await
             .map_err(api)?;
+        // Reseaux des bases avant le demarrage : l'application voit sa base
+        // des son premier processus. Un echec retire le conteneur cree.
+        if let Err(e) = self.connect_extra_networks(&created.id, spec).await {
+            let _ = self.force_remove(&created.id).await;
+            return Err(e);
+        }
         self.docker
             .start_container(&created.id, None)
             .await
@@ -2344,6 +2411,28 @@ impl DockerOps for BollardDocker {
         Ok(out)
     }
 
+    async fn database_network_exists(&self, name: &str) -> Result<bool, DockerError> {
+        check_name(name)?;
+        let Some(id) = network_database(name) else {
+            return Err(DockerError::InvalidName(name.to_string()));
+        };
+        match self.docker.inspect_network(name, None).await {
+            Ok(existing) => {
+                check_managed(name, existing.labels.as_ref())?;
+                // Cree par l'agent pour la base : interne, pont `cphd<hex>`.
+                if existing.internal.unwrap_or(false)
+                    && bridge_name_of(&existing) == Some(database_bridge_name(id).as_str())
+                {
+                    Ok(true)
+                } else {
+                    Err(DockerError::NetworkMismatch(name.to_string()))
+                }
+            }
+            Err(e) if is_status(&e, 404) => Ok(false),
+            Err(e) => Err(api(e)),
+        }
+    }
+
     async fn pull_image(&self, image: &str) -> Result<(), DockerError> {
         if !valid_image(image) {
             return Err(DockerError::InvalidName(image.to_string()));
@@ -2362,6 +2451,10 @@ impl DockerOps for BollardDocker {
             .create_container(Some(options), create_body(spec))
             .await
             .map_err(api)?;
+        if let Err(e) = self.connect_extra_networks(&created.id, spec).await {
+            let _ = self.force_remove(&created.id).await;
+            return Err(e);
+        }
         Ok(ContainerId(created.id))
     }
 
@@ -4009,6 +4102,74 @@ mod tests {
         ] {
             assert!(!user_is_root(other), "{other:?}");
         }
+    }
+
+    /// Spec d'application a valeurs fixes (plafonds compris, qui dependent
+    /// sinon du noeud) : empreinte de reference.
+    fn pinned_app() -> ContainerSpec {
+        let deployment: DeploymentId = "6f1c2b3a-4d5e-4f60-8172-a3b4c5d6e7f8".parse().unwrap();
+        let project: ProjectId = "0a1b2c3d-0000-4000-8000-000000000001".parse().unwrap();
+        let mut spec = ContainerSpec::app(
+            deployment,
+            project,
+            &ImageRef("ghcr.io/acme/web:1".into()),
+            vec![("PORT".into(), "8080".into())],
+        )
+        .with_service_alias("web")
+        .with_run_as(Some("1000:1000"));
+        spec.memory = Some(1 << 30);
+        spec.nano_cpus = Some(2_000_000_000);
+        spec
+    }
+
+    /// Non-regression : une application sans base garde exactement
+    /// l'empreinte d'avant les reseaux de base (aucune recreation en masse a
+    /// la mise a jour de l'agent).
+    #[test]
+    fn fingerprint_without_database_networks_is_unchanged() {
+        assert_eq!(
+            pinned_app().fingerprint(),
+            "19c9d5323da55bef833d21410626b0eab33e191cd8cb72f51bb7f6b4e0b285cc"
+        );
+    }
+
+    #[test]
+    fn extra_networks_change_the_fingerprint() {
+        let (a, b) = (DatabaseId::new(), DatabaseId::new());
+        let plain = pinned_app().fingerprint();
+        let linked = pinned_app().with_database_networks(&[a]).fingerprint();
+        assert_ne!(linked, plain);
+        assert_eq!(
+            linked,
+            pinned_app().with_database_networks(&[a]).fingerprint()
+        );
+        assert_ne!(
+            linked,
+            pinned_app().with_database_networks(&[b]).fingerprint()
+        );
+        assert_ne!(
+            linked,
+            pinned_app().with_database_networks(&[a, b]).fingerprint()
+        );
+        // Delie : l'empreinte d'avant revient.
+        assert_eq!(
+            pinned_app().with_database_networks(&[]).fingerprint(),
+            plain
+        );
+        // Jamais un autre reseau que celui d'une base.
+        let mut odd = pinned_app();
+        odd.extra_networks = vec![INFRA_NETWORK.to_string()];
+        assert!(matches!(odd.validate(), Err(DockerError::InvalidName(_))));
+        assert!(pinned_app().with_database_networks(&[a]).validate().is_ok());
+        // Rejoints par `connect_network`, jamais dans la creation (un seul
+        // point d'acces : le reseau du projet, avec son alias).
+        let body = create_body(&pinned_app().with_database_networks(&[a]));
+        let endpoints = body.networking_config.unwrap().endpoints_config.unwrap();
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(
+            body.host_config.unwrap().network_mode,
+            Some(pinned_app().network)
+        );
     }
 
     #[test]

@@ -111,7 +111,7 @@ use proto::{
     AgentState, AgentToControl, BuildSpec, DeploySpec, DeploymentOutcome, LogStream, Route,
     RunningDeployment, Stage, StageStatus,
 };
-use shared::ids::{DeploymentId, EnvironmentId, ProjectId};
+use shared::ids::{DatabaseId, DeploymentId, EnvironmentId, ProjectId};
 use tokio::sync::mpsc;
 
 use self::compose::{
@@ -123,8 +123,8 @@ use crate::build::argv::ValidatedArg;
 use crate::build::{self, BuildBackend, BuildConfig, BuildError, ProgressSink};
 use crate::docker::{
     ContainerId, ContainerSnapshot, ContainerSpec, DEPLOYMENT_LABEL, DockerError, DockerOps,
-    PREPARE_ROLE, ROLE_LABEL, compose_project_name, image_deployment, network_project,
-    project_network,
+    PREPARE_ROLE, ROLE_LABEL, compose_project_name, database_network, image_deployment,
+    network_project, project_network,
 };
 use crate::ops::{Busy, Cancel, OpKind, Operations, Ticket};
 use crate::routes::{RouteError, RouteSink, Router};
@@ -191,6 +191,9 @@ pub enum DeployError {
     Routes(RouteError),
     /// Dossier du deploiement (fichier Compose).
     Workdir(String),
+    /// Base de l'environnement lie (`DeploySpec.database_networks`) sans
+    /// reseau sur ce noeud.
+    MissingDatabase(DatabaseId),
 }
 
 impl std::fmt::Display for DeployError {
@@ -203,6 +206,7 @@ impl std::fmt::Display for DeployError {
             Self::Healthcheck(m) => write!(f, "healthcheck en echec : {m}"),
             Self::Routes(e) => write!(f, "{e}"),
             Self::Workdir(m) => write!(f, "dossier du deploiement : {m}"),
+            Self::MissingDatabase(id) => write!(f, "base {id} absente de ce serveur"),
         }
     }
 }
@@ -799,9 +803,29 @@ where
         {
             return Err(DeployError::Invalid("utilisateur (run_as)".into()));
         }
+        let databases = &spec.database_networks;
+        if databases.len() > proto::MAX_DATABASE_NETWORKS
+            || databases
+                .iter()
+                .enumerate()
+                .any(|(i, id)| databases[..i].contains(id))
+        {
+            return Err(DeployError::Invalid("reseaux des bases".into()));
+        }
         self.docker
             .ensure_network(&project_network(spec.project_id))
             .await?;
+        // Reseau de chaque base liee : cree par la base (`EnsureDatabase`),
+        // jamais ici. Absent : la base n'est pas (encore) sur ce noeud.
+        for id in databases {
+            if !self
+                .docker
+                .database_network_exists(&database_network(*id))
+                .await?
+            {
+                return Err(DeployError::MissingDatabase(*id));
+            }
+        }
         let container = match &spec.compose {
             None => {
                 let env = spec
@@ -812,7 +836,8 @@ where
                 let mut app =
                     ContainerSpec::app(spec.deployment_id, spec.project_id, &spec.image, env)
                         .with_run_as(spec.run_as.as_deref())
-                        .with_read_only_rootfs(spec.read_only_rootfs);
+                        .with_read_only_rootfs(spec.read_only_rootfs)
+                        .with_database_networks(databases);
                 if let Some(name) = &spec.service_name {
                     app = app.with_service_alias(name);
                 }
@@ -867,6 +892,8 @@ where
         )
         .map_err(DeployError::Compose)?;
         plan.secure_exposed(spec.run_as.as_deref(), spec.read_only_rootfs)
+            .map_err(DeployError::Compose)?;
+        plan.join_databases(&spec.database_networks)
             .map_err(DeployError::Compose)?;
         // Cles seules dans le fichier ; valeurs dans l'environnement de
         // `docker compose` (voir `deploy::compose`).

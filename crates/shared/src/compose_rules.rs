@@ -205,6 +205,27 @@ pub fn valid_alias(alias: &str) -> bool {
         && !alias.starts_with(RESERVED_ALIAS_PREFIX)
 }
 
+/// Prefixe des reseaux des bases managees (`ciphera-db-<uuid>`) : reserve a
+/// Ciphera. Un fichier Compose qui declare ou rejoint un reseau de ce nom
+/// est refuse (seuls les services de l'environnement lie y sont rattaches,
+/// par l'agent).
+pub const DATABASE_NETWORK_PREFIX: &str = "ciphera-db-";
+
+/// Nom (cle ou `name`) de reseau Compose reserve aux bases : il contient
+/// `DATABASE_NETWORK_PREFIX` (la forme normalisee prefixe le nom du projet).
+pub fn reserved_network_name(name: &str) -> bool {
+    name.contains(DATABASE_NETWORK_PREFIX)
+}
+
+/// Nom de service Compose accepte par Ciphera : jamais de point (D18).
+/// Compose donne a chaque service son nom comme alias sur chacun de ses
+/// reseaux, reseau d'une base compris : un service `web.db.internal`
+/// prendrait l'alias d'une base. Un alias de base contient forcement un
+/// point ; `api-internal` ou `internal` restent permis.
+pub fn valid_service_name(name: &str) -> bool {
+    !name.contains('.')
+}
+
 #[cfg(feature = "compose")]
 mod build_args;
 #[cfg(feature = "compose")]
@@ -228,5 +249,22 @@ mod tests {
         assert!(!valid_alias("db.internal"));
         assert!(!valid_alias("-db"));
         assert!(!valid_alias(&"a".repeat(64)));
+    }
+
+    #[test]
+    fn dotted_service_names_and_database_networks_are_reserved() {
+        for bad in ["web-db.db.internal", "a.b", ".", "web."] {
+            assert!(!valid_service_name(bad), "{bad}");
+        }
+        for ok in ["api-internal", "internal", "web", "web_1", "Web-2"] {
+            assert!(valid_service_name(ok), "{ok}");
+        }
+        assert!(reserved_network_name("ciphera-db-0123"));
+        assert!(reserved_network_name("shop_ciphera-db-0123"));
+        assert!(!reserved_network_name("ciphera-internal"));
+        assert!(!reserved_network_name("db"));
+        // Un alias de base (`<nom>.db.internal`) est deja refuse comme alias.
+        assert!(!valid_alias("shop.db.internal"));
+        assert!(!valid_alias("ciphera-db-0123"));
     }
 }
