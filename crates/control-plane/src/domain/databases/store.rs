@@ -341,6 +341,37 @@ pub(super) fn open(
     Ok(Zeroizing::new(text.to_owned()))
 }
 
+/// Mot de passe application, seul, de chaque base reliee a un environnement
+/// de `project` (masquage des journaux du projet, revue Q12, M2). Un chiffre
+/// illisible est ignore (jamais injecte), avec un avertissement sans valeur.
+pub(crate) async fn linked_app_passwords(
+    conn: &mut PgConnection,
+    secrets: &SecretBox,
+    project: Uuid,
+) -> sqlx::Result<Vec<Zeroizing<String>>> {
+    let sealed: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
+        "SELECT d.id, d.app_password_sealed FROM databases d \
+         JOIN database_links l ON l.database_id = d.id \
+         JOIN environments e ON e.id = l.environment_id \
+         WHERE e.project_id = $1 ORDER BY d.id",
+    )
+    .bind(project)
+    .fetch_all(conn)
+    .await?;
+    Ok(sealed
+        .into_iter()
+        .filter_map(
+            |(id, b)| match open(secrets, &labels::database_password(id, Account::App), &b) {
+                Ok(clear) => Some(clear),
+                Err(_) => {
+                    tracing::warn!(database = %id, "mot de passe de base illisible ignore pour le masquage");
+                    None
+                }
+            },
+        )
+        .collect())
+}
+
 /// Chiffres des comptes application, administration et replication.
 type SealedRow = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
 

@@ -634,13 +634,17 @@ pub(crate) async fn delete_project(
         .map_err(|e| internal("domaines du projet", e))?;
     // Bases liees aux environnements du projet, relevees avant la cascade
     // qui emporte les liens : elles restent (« non liees », D10) et leur etat
-    // voulu, sans lien, part apres la validation (C1, D9).
-    let environments: Vec<Uuid> =
-        sqlx::query_scalar("SELECT id FROM environments WHERE project_id = $1")
-            .bind(id)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| internal("environnements du projet", e))?;
+    // voulu, sans lien, part apres la validation (C1, D9). Les lignes des
+    // environnements sont verrouillees d'abord (`link` les prend aussi) : un
+    // lien en cours est valide avant la lecture, ou refuse ensuite
+    // (environnement introuvable), jamais efface sans envoi (revue Q12, M1).
+    let environments: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM environments WHERE project_id = $1 ORDER BY id FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| internal("environnements du projet", e))?;
     let linked = crate::domain::databases::ops::linked_to(&mut tx, &environments)
         .await
         .map_err(|e| internal("bases liees au projet", e))?;

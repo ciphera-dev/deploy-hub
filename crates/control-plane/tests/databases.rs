@@ -544,7 +544,7 @@ mod live {
     use std::sync::LazyLock;
 
     use control_plane::auth::password;
-    use control_plane::domain::databases::{DbError, DbState, NewDatabase, ops, store};
+    use control_plane::domain::databases::{DbError, DbState, NewDatabase, link, ops, store};
     use control_plane::domain::deployments::orchestrator::on_agent_message;
     use control_plane::domain::environments::{self as envs, EnvError};
     use control_plane::state::AppState;
@@ -1594,5 +1594,87 @@ mod live {
         assert_eq!(l.removals(linked).await, [l.a]);
         assert_eq!(l.removals(alone).await, [l.b]);
         assert_eq!(l.audits("database.delete").await.len(), 2);
+    }
+
+    // --- Suivis de la revue Q12 (tache 13) --------------------------------
+
+    /// M1 : un lien pose pendant la suppression du projet (transaction pas
+    /// encore validee) n'est jamais efface par la cascade sans que l'etat
+    /// voulu, sans lien, parte a l'agent.
+    #[tokio::test]
+    async fn project_deletion_waits_for_a_concurrent_link() {
+        let mut l = live().await;
+        let id = l.create("main").await;
+        drain(&mut l.rx_a);
+        let mut tx = l.state.db.begin().await.unwrap();
+        link::link(
+            &mut tx,
+            &l.state.secrets,
+            id,
+            l.production,
+            None,
+            false,
+            l.owner,
+            0.0,
+        )
+        .await
+        .unwrap();
+        let (state, session, project) = (l.state.clone(), l.session.clone(), l.project);
+        let deletion = tokio::spawn(async move {
+            send(
+                &state,
+                &session,
+                "DELETE",
+                &format!("/api/projects/{project}"),
+                None,
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        tx.commit().await.unwrap();
+        let r = deletion.await.unwrap();
+        assert_eq!(r.status, 204, "{}", r.raw);
+        let to_a = drain(&mut l.rx_a);
+        let sent: Vec<Uuid> = ensures(&to_a)
+            .iter()
+            .inspect(|s| assert!(s.link.is_none()))
+            .map(|s| s.database_id.0)
+            .collect();
+        assert_eq!(sent, vec![id]);
+        assert_eq!(l.count("SELECT count(*) FROM database_links").await, 0);
+    }
+
+    /// M2 : le mot de passe application seul, et pas seulement l'URL
+    /// entiere, est masque dans les journaux du projet lie.
+    #[tokio::test]
+    async fn app_password_alone_is_redacted_in_the_project_logs() {
+        let l = live().await;
+        let id = l.create("main").await;
+        let mut tx = l.state.db.begin().await.unwrap();
+        link::link(
+            &mut tx,
+            &l.state.secrets,
+            id,
+            l.production,
+            None,
+            false,
+            l.owner,
+            0.0,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let app = l.app_password(id).await;
+        let redactor = l.state.logs.project_redactor(l.project).await.unwrap();
+        let line = redactor.redact_line(&format!("connexion refusee pour {app} ici"));
+        assert!(!line.contains(&app), "mot de passe seul non masque");
+
+        // Base non liee : son mot de passe n'appartient a aucun projet.
+        let other = l.create("other").await;
+        let other_app = l.app_password(other).await;
+        l.state.logs.invalidate(l.project);
+        let redactor = l.state.logs.project_redactor(l.project).await.unwrap();
+        let line = redactor.redact_line(&format!("x {other_app} y"));
+        assert!(line.contains(&other_app), "base non liee masquee a tort");
     }
 }

@@ -23,7 +23,7 @@ use shared::ids::DatabaseId;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::{Database, DbError, store};
+use super::{Database, DbError, DbState, readiness, store};
 use crate::domain::deployments;
 use crate::domain::environments;
 use crate::domain::variables::{self, Owner, VarError};
@@ -250,6 +250,12 @@ pub async fn unlink(
         .execute(&mut *conn)
         .await?;
     variables::touch(conn, current.environment_id, now).await?;
+    // Un deploiement qui attendait la base part sans elle, tout de suite
+    // (tache 13) : sous le verrou de l'environnement, donc jamais entre sa
+    // lecture des liens et sa decision.
+    if db.state == DbState::Creating {
+        readiness::wake(conn, current.environment_id).await?;
+    }
     Ok(Some(Unlinked {
         project_id: current.project_id,
         environment_id: current.environment_id,
@@ -291,7 +297,7 @@ pub async fn rewrite_variable(
     )?;
     // Ligne geree absente (incoherence) : recreee. Une variable non geree du
     // meme nom n'est jamais ecrasee (refusee au lien, point de revue 5).
-    sqlx::query(
+    let written = sqlx::query(
         "INSERT INTO project_variables \
            (id, environment_id, key, secret, value, value_sealed, updated_by, updated_at, \
             database_id) \
@@ -309,7 +315,17 @@ pub async fn rewrite_variable(
     .bind(now)
     .bind(id)
     .execute(&mut *conn)
-    .await?;
+    .await?
+    .rows_affected();
+    if written != 1 {
+        // Variable non geree du meme nom a sa place (incoherence) : rien
+        // n'est ecrase. Identifiants seulement, jamais de valeur.
+        tracing::error!(
+            database = %id,
+            environment = %current.environment_id,
+            "variable geree de la base non reecrite"
+        );
+    }
     variables::touch(conn, current.environment_id, now).await?;
     Ok(Some(current.project_id))
 }

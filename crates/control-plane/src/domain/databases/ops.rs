@@ -28,7 +28,9 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::{Database, DbError, Link, MIN_AGENT_PROTO, OpKind, Secrets, link, store};
+use super::{
+    Database, DbError, DbState, Link, MIN_AGENT_PROTO, OpKind, Secrets, link, readiness, store,
+};
 use crate::agents::registry::SendError;
 use crate::domain::deployments::{self, orchestrator};
 use crate::domain::variables;
@@ -91,13 +93,24 @@ pub async fn spec(
     Ok(build_spec(&db, opened))
 }
 
-async fn set_failed(conn: &mut PgConnection, id: Uuid, message: &str) -> sqlx::Result<()> {
+/// Echec pose par le plan de controle ([`INVALID_SPEC`]) : une base qui se
+/// creait fait echouer les deploiements qui l'attendent (tache 13).
+async fn set_failed(state: &AppState, id: Uuid, message: &str) -> sqlx::Result<()> {
+    let mut tx = state.db.begin().await?;
+    let previous: Option<String> =
+        sqlx::query_scalar("SELECT state FROM databases WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
     sqlx::query("UPDATE databases SET state = 'failed', state_message = $2 WHERE id = $1")
         .bind(id)
         .bind(message)
-        .execute(conn)
+        .execute(&mut *tx)
         .await?;
-    Ok(())
+    if previous.as_deref() == Some("creating") {
+        readiness::settled(&mut tx, state, id, Some(message)).await?;
+    }
+    tx.commit().await
 }
 
 /// Agent de `server` en protocole < 8 : ses bases `creating` ou `running`
@@ -150,16 +163,14 @@ fn send_ensure(state: &AppState, server: Uuid, id: Uuid, order: ControlToAgent) 
 
 /// Suite d'un [`send_ensure`], hors du verrou partage (aucune montee de
 /// verrou, donc aucune attente croisee entre deux envois).
-async fn after_ensure(
-    conn: &mut PgConnection,
-    server: Uuid,
-    id: Uuid,
-    sent: Sent,
-) -> sqlx::Result<()> {
+async fn after_ensure(state: &AppState, server: Uuid, id: Uuid, sent: Sent) -> sqlx::Result<()> {
     match sent {
         Sent::Done => Ok(()),
-        Sent::Invalid => set_failed(conn, id, INVALID_SPEC).await,
-        Sent::Outdated => fail_outdated(conn, server).await,
+        Sent::Invalid => set_failed(state, id, INVALID_SPEC).await,
+        Sent::Outdated => {
+            let mut conn = state.db.acquire().await?;
+            fail_outdated(&mut conn, server).await
+        }
     }
 }
 
@@ -188,8 +199,7 @@ async fn push_locked(state: &AppState, id: Uuid, server: Option<Uuid>) -> Result
     let order = ControlToAgent::EnsureDatabase(spec(&mut tx, &state.secrets, id).await?);
     let sent = send_ensure(state, server, id, order);
     tx.commit().await?;
-    let mut conn = state.db.acquire().await?;
-    after_ensure(&mut conn, server, id, sent).await?;
+    after_ensure(state, server, id, sent).await?;
     Ok(())
 }
 
@@ -417,6 +427,10 @@ pub async fn on_status(state: &AppState, server: Uuid, status: DatabaseStatus) -
     if !owned_by(&mut tx, id, server, "etat").await? {
         return Ok(());
     }
+    let previous: String = sqlx::query_scalar("SELECT state FROM databases WHERE id = $1")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
     let (db_state, message) = split_state(&status.state);
     let used = status
         .used_bytes
@@ -460,6 +474,12 @@ pub async fn on_status(state: &AppState, server: Uuid, status: DatabaseStatus) -
         .bind(message)
         .execute(&mut *tx)
         .await?;
+    }
+    // Sortie de `creating` : les deploiements qui attendaient la base
+    // repartent tout de suite, ou echouent avec la raison (tache 13).
+    if previous == "creating" && db_state != "creating" {
+        let failure = (db_state == "failed").then(|| message.unwrap_or_default());
+        readiness::settled(&mut tx, state, id, failure).await?;
     }
     tx.commit().await
 }
@@ -795,6 +815,10 @@ pub async fn delete(state: &AppState, id: Uuid, actor: Uuid) -> Result<(), DbErr
     // propre suppression (aucune attente croisee sur le lien).
     if let Some(link) = &db.link {
         variables::touch(&mut tx, link.environment_id, orchestrator::now(state)).await?;
+        // Un deploiement qui attendait la base part sans elle (tache 13).
+        if db.state == DbState::Creating {
+            readiness::wake(&mut tx, link.environment_id).await?;
+        }
     }
     sqlx::query("DELETE FROM databases WHERE id = $1")
         .bind(id)

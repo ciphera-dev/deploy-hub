@@ -1487,9 +1487,24 @@ pub async fn check_scope_caps(
 }
 
 /// Valeurs secretes d'un projet (tous environnements, globales comprises),
-/// en clair. Un secret indechiffrable (cle d'instance perdue, chiffre d'une
-/// autre ligne) n'a jamais pu etre injecte : il est ignore.
+/// en clair, plus le mot de passe application seul de chaque base reliee a
+/// un de ses environnements (l'URL geree est deja une variable secrete ;
+/// revue Q12, M2) : tous comptent dans les plafonds de `check_caps`. Un
+/// secret indechiffrable (cle d'instance perdue, chiffre d'une autre ligne)
+/// n'a jamais pu etre injecte : il est ignore.
 async fn project_secret_values(
+    conn: &mut PgConnection,
+    secrets: &SecretBox,
+    project: Uuid,
+) -> sqlx::Result<Vec<Zeroizing<String>>> {
+    let mut values = variable_secret_values(conn, secrets, project).await?;
+    values.extend(
+        crate::domain::databases::store::linked_app_passwords(conn, secrets, project).await?,
+    );
+    Ok(values)
+}
+
+async fn variable_secret_values(
     conn: &mut PgConnection,
     secrets: &SecretBox,
     project: Uuid,

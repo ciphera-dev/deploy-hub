@@ -1013,14 +1013,15 @@ async fn start_next(state: &AppState, environment: Uuid) -> sqlx::Result<Option<
         return Ok(running);
     }
     loop {
-        let next: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
-            "SELECT id, server_id FROM deployments WHERE environment_id = $1 AND status = 'queued' \
+        let next: Option<(Uuid, Option<Uuid>, i64)> = sqlx::query_as(
+            "SELECT id, server_id, (extract(epoch FROM created_at) * 1000000)::int8 \
+             FROM deployments WHERE environment_id = $1 AND status = 'queued' \
              ORDER BY created_at, number LIMIT 1 FOR UPDATE",
         )
         .bind(environment)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((id, server)) = next else {
+        let Some((id, server, queued_us)) = next else {
             tx.commit().await?;
             return Ok(None);
         };
@@ -1029,8 +1030,26 @@ async fn start_next(state: &AppState, environment: Uuid) -> sqlx::Result<Option<
             None => environments::placed_server(&mut tx, environment).await?,
         };
         let at = now(state);
-        let refusal = server_refusal(&mut tx, server).await?;
-        let (Some(server), None) = (server, refusal) else {
+        let mut refusal = server_refusal(&mut tx, server).await?.map(str::to_owned);
+        // Base reliee encore `creating` : le deploiement reste en file,
+        // reevalue par une reprise differee (ou tout de suite a son passage
+        // `running`), jusqu'a la borne (tache 13).
+        if refusal.is_none() {
+            let now_ts =
+                jiff::Timestamp::try_from(state.clock.now()).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+            let queued_at =
+                jiff::Timestamp::from_microsecond(queued_us).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+            match databases::readiness::readiness(&mut tx, environment, queued_at, now_ts).await? {
+                None => {}
+                Some(Ok(())) => {
+                    databases::readiness::schedule_recheck(&mut tx, environment, at).await?;
+                    tx.commit().await?;
+                    return Ok(None);
+                }
+                Some(Err(reason)) => refusal = Some(reason),
+            }
+        }
+        let (Some(server), None) = (server, &refusal) else {
             sqlx::query(
                 "UPDATE deployments SET status = 'failed', started_at = to_timestamp($2::float8), \
                  finished_at = to_timestamp($2::float8), error = $3 WHERE id = $1",
@@ -1057,6 +1076,39 @@ async fn start_next(state: &AppState, environment: Uuid) -> sqlx::Result<Option<
         tx.commit().await?;
         return Ok(Some(id));
     }
+}
+
+/// Fait echouer, avec `message`, les deploiements en file de `environment`
+/// (dont le verrou est tenu par l'appelant, dans sa transaction) : leur
+/// base reliee n'a pas demarre (tache 13). Notification de chaque echec.
+pub(crate) async fn fail_queued(
+    conn: &mut PgConnection,
+    state: &AppState,
+    environment: Uuid,
+    message: &str,
+) -> sqlx::Result<()> {
+    let queued: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT id, project_id FROM deployments WHERE environment_id = $1 AND status = 'queued' \
+         ORDER BY created_at, number FOR UPDATE",
+    )
+    .bind(environment)
+    .fetch_all(&mut *conn)
+    .await?;
+    let at = now(state);
+    for (id, project) in queued {
+        let error = masked_message(state, project, message).await;
+        sqlx::query(
+            "UPDATE deployments SET status = 'failed', started_at = to_timestamp($2::float8), \
+             finished_at = to_timestamp($2::float8), error = $3 WHERE id = $1",
+        )
+        .bind(id)
+        .bind(at)
+        .bind(&error)
+        .execute(&mut *conn)
+        .await?;
+        notifications::enqueue(conn, state, Event::DeployFailed { deployment_id: id }).await?;
+    }
+    Ok(())
 }
 
 /// Ce que le deploiement a besoin de savoir pour construire ses ordres.

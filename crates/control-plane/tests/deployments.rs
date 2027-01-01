@@ -14,6 +14,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use common::api::{Reply, Req, call};
 use control_plane::auth::password;
+use control_plane::domain::databases;
 use control_plane::domain::deployments::{orchestrator, retention};
 use control_plane::domain::environments::{self as envs, NewEnvironment};
 use control_plane::domain::projects::services::{self, Action, Target};
@@ -3576,9 +3577,25 @@ async fn retention_spares_the_old_server_of_a_move() {
 
 // --- Tache 12 : reseaux des bases reliees --------------------------------
 
-/// Base PostgreSQL `main` sur le serveur local (agent v8 en base), reliee a
-/// l'environnement `production` de `project`.
+/// Base PostgreSQL `main` sur le serveur local (agent v8 en base), prete
+/// (`running`), reliee a l'environnement `production` de `project`.
 async fn linked_database(env: &Env, production: Uuid) -> Uuid {
+    let id = linked_creating_database(env, production).await;
+    set_database_state(env, id, "running").await;
+    id
+}
+
+async fn set_database_state(env: &Env, id: Uuid, state: &str) {
+    sqlx::query("UPDATE databases SET state = $2 WHERE id = $1")
+        .bind(id)
+        .bind(state)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+}
+
+/// Comme [`linked_database`], base toute neuve (`creating`).
+async fn linked_creating_database(env: &Env, production: Uuid) -> Uuid {
     use control_plane::domain::databases::{NewDatabase, link, store};
     sqlx::query("UPDATE servers SET proto_version = 8, last_seen_at = now() WHERE id = $1")
         .bind(env.server)
@@ -3687,4 +3704,224 @@ async fn outdated_agent_is_refused_for_a_linked_environment() {
         .await
         .unwrap();
     assert_eq!(error, orchestrator::AGENT_OUTDATED_FOR_DATABASES);
+}
+
+// --- Tache 13 : un deploiement attend sa base -----------------------------
+
+fn database_status(id: Uuid, state: proto::DatabaseState) -> AgentToControl {
+    AgentToControl::DatabaseStatus(proto::DatabaseStatus {
+        database_id: shared::ids::DatabaseId(id),
+        state,
+        replicas: Vec::new(),
+        used_bytes: None,
+        connections: None,
+    })
+}
+
+async fn deployment_error(env: &Env, id: Uuid) -> Option<String> {
+    sqlx::query_scalar("SELECT error FROM deployments WHERE id = $1")
+        .bind(id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap()
+}
+
+/// Taches d'avancement de `environment` en file, echeance comprise.
+async fn delayed_advances(env: &Env, environment: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE kind = 'deploy' AND status = 'queued' \
+         AND payload = $1::jsonb",
+    )
+    .bind(json!({ "environment_id": environment }).to_string())
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn deploy_waits_for_a_creating_database() {
+    let mut env = Env::new().await;
+    let (project, production) = image_project(&env.state, "web").await;
+    linked_creating_database(&env, production).await;
+    let id = deploy(&env.state, project).await;
+    env.run_jobs().await;
+    assert!(
+        builds(&env.orders()).is_empty(),
+        "aucun build avant la base"
+    );
+    assert_eq!(env.status(id).await, "queued");
+    // Reprise differee, une seule meme apres plusieurs passages.
+    assert_eq!(delayed_advances(&env, production).await, 1);
+    env.advance_clock(Duration::from_secs(
+        databases::readiness::READY_RECHECK_SECS as u64 + 1,
+    ));
+    env.run_jobs().await;
+    assert!(builds(&env.orders()).is_empty());
+    assert_eq!(env.status(id).await, "queued");
+    assert_eq!(delayed_advances(&env, production).await, 1);
+}
+
+#[tokio::test]
+async fn deploy_starts_when_the_database_becomes_ready() {
+    let mut env = Env::new().await;
+    let (project, production) = image_project(&env.state, "web").await;
+    let db = linked_creating_database(&env, production).await;
+    let id = deploy(&env.state, project).await;
+    env.run_jobs().await;
+    assert!(builds(&env.orders()).is_empty());
+
+    // Rapport `running` : reprise tout de suite, sans attendre l'echeance.
+    env.agent_says(database_status(db, proto::DatabaseState::Running))
+        .await;
+    env.run_jobs().await;
+    assert_eq!(builds(&env.orders()), vec![id]);
+    assert_eq!(env.status(id).await, "running");
+}
+
+#[tokio::test]
+async fn deploy_fails_when_the_database_failed() {
+    let mut env = Env::new().await;
+    let (project, production) = image_project(&env.state, "web").await;
+    let db = linked_creating_database(&env, production).await;
+    let id = deploy(&env.state, project).await;
+    let second = deploy(&env.state, project).await;
+    env.run_jobs().await;
+
+    env.agent_says(database_status(
+        db,
+        proto::DatabaseState::Failed {
+            message: "processeur sans AVX".into(),
+        },
+    ))
+    .await;
+    env.run_jobs().await;
+    assert!(builds(&env.orders()).is_empty());
+    for d in [id, second] {
+        assert_eq!(env.status(d).await, "failed");
+        assert_eq!(
+            deployment_error(&env, d).await.as_deref(),
+            Some("La base main n'a pas démarré : processeur sans AVX")
+        );
+    }
+}
+
+#[tokio::test]
+async fn deploy_fails_after_ten_minutes_without_any_status() {
+    let mut env = Env::new().await;
+    let (project, production) = image_project(&env.state, "web").await;
+    linked_creating_database(&env, production).await;
+    let id = deploy(&env.state, project).await;
+    env.run_jobs().await;
+
+    env.advance_clock(Duration::from_secs(9 * 60));
+    env.run_jobs().await;
+    assert_eq!(env.status(id).await, "queued");
+
+    // Aucun rapport de l'agent : la reprise differee fait echouer.
+    env.advance_clock(Duration::from_secs(2 * 60));
+    env.run_jobs().await;
+    assert!(builds(&env.orders()).is_empty());
+    assert_eq!(env.status(id).await, "failed");
+    assert_eq!(
+        deployment_error(&env, id).await.as_deref(),
+        Some("La base main n'est pas prête après 10 minutes.")
+    );
+    assert_eq!(delayed_advances(&env, production).await, 0);
+}
+
+#[tokio::test]
+async fn failed_after_running_does_not_block_deploys() {
+    let mut env = Env::new().await;
+    let (project, production) = image_project(&env.state, "web").await;
+    let db = linked_database(&env, production).await;
+    env.agent_says(database_status(
+        db,
+        proto::DatabaseState::Failed {
+            message: "arret inattendu".into(),
+        },
+    ))
+    .await;
+    let id = deploy(&env.state, project).await;
+    env.run_jobs().await;
+    assert_eq!(builds(&env.orders()), vec![id]);
+}
+
+#[tokio::test]
+async fn running_database_adds_no_delay() {
+    let mut env = Env::new().await;
+    let (project, production) = image_project(&env.state, "web").await;
+    linked_database(&env, production).await;
+    let id = deploy(&env.state, project).await;
+    env.run_jobs().await;
+    assert_eq!(builds(&env.orders()), vec![id]);
+    assert_eq!(delayed_advances(&env, production).await, 0);
+}
+
+#[tokio::test]
+async fn unlink_releases_a_waiting_deploy() {
+    use control_plane::domain::databases::link;
+    let mut env = Env::new().await;
+    let (project, production) = image_project(&env.state, "web").await;
+    let db = linked_creating_database(&env, production).await;
+    let id = deploy(&env.state, project).await;
+    env.run_jobs().await;
+    assert!(builds(&env.orders()).is_empty());
+
+    let mut tx = env.state.db.begin().await.unwrap();
+    link::unlink(&mut tx, db, 0.0).await.unwrap().expect("lien");
+    tx.commit().await.unwrap();
+    env.run_jobs().await;
+    assert_eq!(builds(&env.orders()), vec![id]);
+    env.build_ok(id).await;
+    let orders = env.orders();
+    let spec = orders
+        .iter()
+        .find_map(|o| match o {
+            ControlToAgent::Deploy(spec) => Some(spec),
+            _ => None,
+        })
+        .expect("ordre Deploy");
+    assert!(spec.database_networks.is_empty());
+}
+
+#[tokio::test]
+async fn deployment_env_contains_the_url() {
+    use control_plane::domain::databases::store;
+    let mut env = Env::new().await;
+    let (project, production) = image_project(&env.state, "web").await;
+    let db = linked_creating_database(&env, production).await;
+    let id = deploy(&env.state, project).await;
+    env.run_jobs().await;
+    env.agent_says(database_status(db, proto::DatabaseState::Running))
+        .await;
+    env.run_jobs().await;
+    assert_eq!(builds(&env.orders()), vec![id]);
+    env.build_ok(id).await;
+    let orders = env.orders();
+    let spec = orders
+        .iter()
+        .find_map(|o| match o {
+            ControlToAgent::Deploy(spec) => Some(spec),
+            _ => None,
+        })
+        .expect("ordre Deploy");
+    let mut conn = env.state.db.acquire().await.unwrap();
+    let opened = store::open_secrets(&mut conn, &env.state.secrets, db)
+        .await
+        .unwrap();
+    let expected = shared::databases::connection_url(
+        shared::databases::Engine::Postgresql,
+        "main",
+        &opened.app,
+        &shared::databases::host("main"),
+    );
+    let sent = spec
+        .env
+        .iter()
+        .find(|v| v.key == "DATABASE_URL")
+        .expect("variable geree absente du Deploy");
+    assert!(
+        sent.value.expose() == expected.as_str(),
+        "URL de la base differente dans le Deploy"
+    );
 }
