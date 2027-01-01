@@ -847,3 +847,5 @@ Chaque entrée indique l'agent qui l'a écrite.
 - 2027-01-01 (claude) — Q01 intégrée (PR #38) : catalogue des moteurs, noms (D17 avec `public` et `none`), `connection_url`, 8 images épinglées. Revue indépendante : I1 corrigé ; mineurs notés dans `problemes.md`.
 
 - 2027-01-01 (claude) — Q03 intégrée (PR #41) : protocole v8, ordres `EnsureDatabase`/`RemoveDatabase`/`DatabaseOp` et rapports, `DeploySpec.database_networks` (trame v7 identique si vide), graines du fuzz. Revue : I1 corrigé (le fil ne contrôle que la forme du nom, `valid_name_shape`) ; I2–I4 reportés aux tâches 4, 7, 9 et 12 (voir `problemes.md`).
+
+- 2027-01-01 (claude) — Q02 intégrée (PR #40) : migration 0054 (`databases`, `database_ops`, liens), domaine `databases` (store, scellement `seal_bound`, D10, D15). Revue : APPROUVÉ ; mineurs dans `problemes.md`.

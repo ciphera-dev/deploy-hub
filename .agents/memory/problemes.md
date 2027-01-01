@@ -448,3 +448,10 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - I3 (T9/T12) : au plus 8 liens par environnement (409 au neuvième), `database_networks` sans doublon, `validate()` avant envoi.
 - I4 (T4/T7/T9) : le plan de contrôle ferme le lien sur un rapport hors limites ; l'agent doit borner ses rapports, avec un test que tout rapport émis passe `validate()`.
 - M3 (T9) : rang des réplicas non borné dans les rapports.
+
+## 2027-01-01 — Suivis de v0.2 T3 Q02, et test e2e intermittent
+- M1 : `tests/migration_0054.rs` (rotation sans mot de passe) échoue sur l'index d'unicité et non sur la contrainte visée ; la contrainte « réplication seulement pour PostgreSQL » n'est testée qu'indirectement.
+- M2 : `unique_name` : le cas de coupe sur un `-` et le suffixe aléatoire après 99 ne sont pas testés.
+- M4 : `MIN_AGENT_PROTO` (domaine des bases) n'est relié à aucune valeur de `proto` : un test d'égalité à la tâche 9.
+- À la charge des tâches 9, 10 et 15 : `create`, `lock` et `set_storage` dans une transaction ; réessayer `unique_name` sur `NameTaken` ; traduire `DbError::Db`/`Server` en erreurs d'API fixes.
+- e2e-golden-path intermittent : `golden-path/setup.sh:186` échoue parfois sur « une autre écoute occupe le port 443 » (127.0.0.2:443 déjà en écoute avant le GitHub simulé) ; vu 2 fois (PR #38, PR #40), passe au relancement. À diagnostiquer.
