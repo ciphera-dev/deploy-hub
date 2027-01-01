@@ -9,7 +9,7 @@ import redisLogo from "@/assets/images/db/redis.svg";
 import { Badge, Button, Icon, Menu, Modal, StatusDot, useToast, type MenuItem } from "@/design-system";
 import { SERVERS_QUERY_KEY } from "@/features/servers/api";
 
-import { databasesQueryKey, ENGINE_LABELS, formatGb, refusalMessage, storagePercent, STORAGE_SIZES, useRestart, useResize, useRotate, useSetReplicas, useUnlink, useUpdateImage, type DatabaseRights, type DatabaseView } from "./api";
+import { databasesQueryKey, ENGINE_LABELS, formatGb, refusalMessage, storagePercent, STORAGE_SIZES, useRestart, useResize, useRetryOp, useRotate, useSetReplicas, useUnlink, useUpdateImage, type DatabaseRights, type DatabaseView } from "./api";
 import { blockedReason, DatabaseDetail, type DatabaseAction } from "./DatabaseDetail";
 import { DeleteDatabaseModal } from "./DeleteDatabaseModal";
 import { LinkDatabaseModal } from "./LinkDatabaseModal";
@@ -146,6 +146,7 @@ export function DatabaseRow({ database: d, rights, open, onToggle }: { database:
   const update = useUpdateImage(d.id);
   const unlink = useUnlink(d.id);
   const replicas = useSetReplicas(d.id);
+  const retry = useRetryOp(d.id);
   const blocked = blockedReason(d);
   const pct = storagePercent(d);
   const engine = ENGINE_LABELS[d.engine] ?? d.engine;
@@ -160,6 +161,10 @@ export function DatabaseRow({ database: d, rights, open, onToggle }: { database:
     if (a === "replica-add" || a === "replica-remove") {
       const count = d.replicas.length + (a === "replica-add" ? 1 : -1);
       replicas.mutate(count, { onSuccess: () => flash(a === "replica-add" ? "Réplica en lecture demandé." : "Réplica retiré."), onError: fail });
+      return;
+    }
+    if (a === "retry") {
+      if (!retry.isPending) retry.mutate(undefined, { onSuccess: () => flash("Opération renvoyée à l'agent."), onError: fail });
       return;
     }
     setDialog(a);

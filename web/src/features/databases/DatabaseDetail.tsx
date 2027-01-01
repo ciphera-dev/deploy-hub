@@ -4,7 +4,7 @@ import type { ReactNode } from "react";
 import { Button, Icon, type IconName } from "@/design-system";
 import { envSearch } from "@/features/environments/useEnvironment";
 
-import { defaultVariable, ENGINE_LABELS, MAX_REPLICAS, type DatabaseRights, type DatabaseView } from "./api";
+import { canRetry, defaultVariable, ENGINE_LABELS, MAX_REPLICAS, type DatabaseRights, type DatabaseView } from "./api";
 import { RevealCredentials } from "./RevealCredentials";
 
 // Détail déplié de Databases.jsx#Detail, avec D14 : carte Connexion (onglets, mot de passe
@@ -12,7 +12,7 @@ import { RevealCredentials } from "./RevealCredentials";
 // « Requêtes/s » à « — » (tranche 5) ; carte Sauvegardes sans interrupteur actif (tranche 4).
 // Les gestes qui changent la spec sont grisés tant qu'une opération attend (D15).
 
-export type DatabaseAction = "rotate" | "replica-add" | "replica-remove" | "update" | "link" | "unlink";
+export type DatabaseAction = "rotate" | "replica-add" | "replica-remove" | "update" | "link" | "unlink" | "retry";
 
 /** Raison pour laquelle les changements de la base attendent (`null` : aucun). */
 export function blockedReason(d: Pick<DatabaseView, "pending_op" | "state">): string | null {
@@ -60,6 +60,12 @@ export function DatabaseDetail({ database: d, rights, revealKey = 0, onAction }:
   const engine = ENGINE_LABELS[d.engine] ?? d.engine;
   const postgres = d.engine === "postgresql";
   const replicas = d.replicas.length;
+  // Opération sans accusé depuis quelques minutes : l'agent est peut-être injoignable.
+  const retry = rights.write && canRetry(d) && (
+    <Button size="sm" variant="ghost" icon="RotateCw" onClick={() => onAction("retry")}>
+      Relancer
+    </Button>
+  );
 
   return (
     <div className="db-detail" onClick={(e) => e.stopPropagation()}>
@@ -97,13 +103,21 @@ export function DatabaseDetail({ database: d, rights, revealKey = 0, onAction }:
           {d.pending_op === "rotate" && (
             <p className="db-note db-note--warn" role="status">
               <Icon name="Loader" size={13} />
-              Rotation en cours : le nouveau mot de passe est appliqué par l'agent, puis l'environnement relié est redéployé.
+              <span>
+                Rotation en cours : le nouveau mot de passe est appliqué par l'agent, puis l'environnement relié est redéployé.
+                {retry && " L'agent n'a pas encore répondu."}
+              </span>
+              {retry}
             </p>
           )}
           {d.pending_op && d.pending_op !== "rotate" && (
             <p className="db-note db-note--warn" role="status">
               <Icon name="Loader" size={13} />
-              Redémarrage en cours.
+              <span>
+                Redémarrage en cours.
+                {retry && " L'agent n'a pas encore répondu."}
+              </span>
+              {retry}
             </p>
           )}
           {d.state === "failed" && (

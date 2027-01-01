@@ -125,6 +125,42 @@ it("régénérer demande confirmation et grise les changements pendant la rotati
   expect(within(menu).getByRole("menuitem", { name: "Supprimer" })).not.toHaveAttribute("data-disabled");
 });
 
+/** prod-main avec une opération en attente, demandée il y a 10 min et envoyée à `sentAt`. */
+function pendingRestart(sentAt: string | null) {
+  const since = new Date(Date.now() - 10 * 60_000).toISOString();
+  state.databases = state.databases.map((d) => (d.id === PG_ID ? { ...d, pending_op: "restart", pending_op_since: since, pending_op_sent_at: sentAt } : d));
+}
+
+it("« Relancer » n'apparaît pas juste après un envoi", async () => {
+  pendingRestart(new Date().toISOString());
+  mount();
+  const pg = await toggle(PG_ID);
+  expect(await within(pg).findByText(/Redémarrage en cours/)).toBeInTheDocument();
+  expect(within(pg).queryByRole("button", { name: "Relancer" })).toBeNull();
+});
+
+it("« Relancer » renvoie une opération sans accusé depuis quelques minutes", async () => {
+  pendingRestart(new Date(Date.now() - 5 * 60_000).toISOString());
+  mount();
+  const pg = await toggle(PG_ID);
+  expect(await within(pg).findByText(/L'agent n'a pas encore répondu/)).toBeInTheDocument();
+  fireEvent.click(within(pg).getByRole("button", { name: "Relancer" }));
+  await waitFor(() => expect(state.sent.filter((s) => s.path === `/api/databases/${PG_ID}/ops/retry`)).toHaveLength(1));
+  expect(await screen.findByText("Opération renvoyée à l'agent.")).toBeInTheDocument();
+  // Vue rendue par l'API : envoyée à l'instant, le bouton disparaît.
+  await waitFor(() => expect(within(pg).queryByRole("button", { name: "Relancer" })).toBeNull());
+  expect(within(pg).getByText(/Redémarrage en cours/)).toBeInTheDocument();
+});
+
+it("« Relancer » jamais proposé au lecteur", async () => {
+  state.me = { ...state.me, role: "viewer" };
+  pendingRestart(null);
+  mount();
+  const pg = await toggle(PG_ID);
+  expect(await within(pg).findByText(/Redémarrage en cours/)).toBeInTheDocument();
+  expect(within(pg).queryByRole("button", { name: "Relancer" })).toBeNull();
+});
+
 it("ajouter un réplica absent hors PostgreSQL", async () => {
   mount();
   const mysql = await toggle(MYSQL_ID);

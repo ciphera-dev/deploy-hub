@@ -489,6 +489,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/databases/{id}/ops/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Relance tout de suite l'operation en attente de la base (rotation ou
+         *     redemarrage sans accuse de l'agent), avec le meme identifiant
+         *     d'operation (developpeur et plus). Sans accuse, une operation est deja
+         *     renvoyee a delai croissant (1, 2, 5, 10 puis 30 min) et close en echec
+         *     24 h apres sa demande. Audit `database.op.retry`.
+         */
+        post: operations["retry_database_op"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/databases/{id}/replicas": {
         parameters: {
             query?: never;
@@ -3175,6 +3198,18 @@ export interface components {
              *     changements de l'etat voulu sont refuses en attendant (`op_pending`).
              */
             pending_op?: string | null;
+            /**
+             * @description Dernier envoi de l'operation en attente a l'agent (RFC 3339 ; `null` :
+             *     jamais partie, agent hors ligne). « Relancer » :
+             *     `POST /api/databases/{id}/ops/retry`.
+             */
+            pending_op_sent_at?: string | null;
+            /**
+             * @description Demande de l'operation en attente (RFC 3339). Sans accuse, elle est
+             *     renvoyee a delai croissant (1, 2, 5, 10 puis 30 min) et close en
+             *     echec 24 h apres cette date.
+             */
+            pending_op_since?: string | null;
             /** Format: int32 */
             port: number;
             replicas: components["schemas"]["ReplicaView"][];
@@ -7245,6 +7280,60 @@ export interface operations {
             };
             /** @description `op_pending` (une operation attend l'agent) */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    retry_database_op: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Jeton CSRF de la session (obligatoire) */
+                "X-CSRF-Token"?: string | null;
+            };
+            path: {
+                /** @description Identifiant de la base */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Operation renvoyee a l'agent */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatabaseView"];
+                };
+            };
+            /** @description Role insuffisant, ou jeton CSRF absent ou invalide */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `database_not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `no_pending_op` (rien a relancer), `agent_offline` (l'operation repartira a la reconnexion de l'agent) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `retry_too_soon` (operation envoyee il y a moins de 30 s) */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

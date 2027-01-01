@@ -43,6 +43,20 @@ export const defaultVariable = (engine: string) => (engine === "redis" ? "REDIS_
 /** Une base se crée ou une opération (rotation, redémarrage) attend l'accusé de l'agent. */
 export const isBusy = (d: Pick<DatabaseView, "state" | "pending_op">) => d.state === "creating" || !!d.pending_op;
 
+/**
+ * « Relancer » s'affiche quand une opération attend l'agent depuis ce délai, compté depuis son
+ * dernier envoi (ou sa demande). Le serveur la renvoie déjà seul, après 1, 2, 5, 10 puis 30 min,
+ * et la clôt en échec après 24 h ; il refuse une relance moins de 30 s après un envoi.
+ */
+export const RETRY_AFTER_MS = 3 * 60_000;
+
+/** Opération en attente depuis au moins `RETRY_AFTER_MS` (dates RFC 3339 de l'API). */
+export function canRetry(d: Pick<DatabaseView, "pending_op" | "pending_op_since" | "pending_op_sent_at">, now = Date.now()): boolean {
+  if (!d.pending_op) return false;
+  const since = Date.parse(d.pending_op_sent_at ?? d.pending_op_since ?? "");
+  return Number.isFinite(since) && now - since >= RETRY_AFTER_MS;
+}
+
 /** GET /api/databases (lecture : tous les rôles). */
 export async function fetchDatabases(signal?: AbortSignal): Promise<DatabaseView[]> {
   return unwrap(await api.GET("/api/databases", { signal }));
@@ -126,6 +140,9 @@ const MESSAGES: Record<string, string> = {
   agent_outdated: "L'agent de ce serveur est trop ancien pour les bases managées : mettez-le à jour.",
   server_draining: "Ce serveur est en drainage : il ne reçoit plus de nouvelle base.",
   storage_shrink: "Le stockage ne peut qu'augmenter.",
+  retry_too_soon: "L'opération vient d'être renvoyée : attendez 30 secondes avant de relancer.",
+  agent_offline: "L'agent de ce serveur est hors ligne : l'opération repartira à sa reconnexion.",
+  no_pending_op: "Aucune opération n'attend plus l'agent sur cette base.",
 };
 
 function reasonOf(status: number, error: unknown): [string, string | undefined] {
@@ -259,6 +276,17 @@ export function useRestart(id: string): UseMutationResult<DatabaseView, ApiError
   return useMutation<DatabaseView, ApiError, void>({
     mutationFn: () => orThrow(() => api.POST("/api/databases/{id}/restart", path(id))),
     onSuccess: apply,
+  });
+}
+
+/** POST /api/databases/{id}/ops/retry : renvoie tout de suite l'opération en attente (même opération). */
+export function useRetryOp(id: string): UseMutationResult<DatabaseView, ApiError, void> {
+  const apply = useApplyView();
+  return useMutation<DatabaseView, ApiError, void>({
+    mutationFn: () => orThrow(() => api.POST("/api/databases/{id}/ops/retry", path(id))),
+    onSuccess: apply,
+    // Opération close entre-temps (accusée, ou abandonnée après 24 h) : la liste est relue.
+    onError: () => apply(),
   });
 }
 

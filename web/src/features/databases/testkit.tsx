@@ -76,6 +76,10 @@ export const handlers = [
     update(params.id, { pending_op: "rotate" });
     return HttpResponse.json({ op_id: "00000000-0000-4000-8000-00000000e0d1" }, { status: 202 });
   }),
+  http.post("*/api/databases/:id/ops/retry", async ({ request, params }) => {
+    await record(request, `/api/databases/${String(params.id)}/ops/retry`);
+    return HttpResponse.json(update(params.id, { pending_op_sent_at: new Date().toISOString() }), { status: 202 });
+  }),
   http.put("*/api/databases/:id/replicas", async ({ request, params }) => {
     await record(request, `/api/databases/${String(params.id)}/replicas`);
     return HttpResponse.json(find(params.id), { status: 202 });
