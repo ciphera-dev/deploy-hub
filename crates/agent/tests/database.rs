@@ -15,9 +15,11 @@ use ciphera_agent::database::engines::{
     MONGODB_CAPS, MONGODB_GID, MONGODB_INCOMPLETE_EXIT, MONGODB_INIT_FILE, MONGODB_UID,
     MONGOSH_CONF, MONGOSH_CONF_FILE, MYSQL_ADMIN_CNF, MYSQL_CAPS, MYSQL_GID, MYSQL_INIT_FILE,
     MYSQL_UID, POSTGRES_ADMIN_FILE, POSTGRES_CAPS, POSTGRES_GID, POSTGRES_HBA, POSTGRES_INIT_FILE,
-    POSTGRES_ROTATE_ARGV, POSTGRES_UID, REDIS_ACL_FILE, REDIS_CAPS, REDIS_CONF_FILE, REDIS_GID,
-    REDIS_ROTATE_ARGV, REDIS_UID, connections, container_spec, data_dir, parse_connections, ready,
-    rotate, size,
+    POSTGRES_PRIMARY_CMD, POSTGRES_ROTATE_ARGV, POSTGRES_SQL_ARGV, POSTGRES_UID, REDIS_ACL_FILE,
+    REDIS_CAPS, REDIS_CONF_FILE, REDIS_GID, REDIS_ROTATE_ARGV, REDIS_UID, REPLICA_BOOTSTRAP_LOG,
+    REPLICA_ENTRYPOINT, REPLICA_PGDATA, REPLICA_PGPASS_FILE, REPLICA_READY, REPLICA_SCRIPT,
+    REPLICA_SCRIPT_FILE, REPLICA_USER, connections, container_spec, data_dir, parse_connections,
+    ready, replica_slot, replica_slots, replica_spec, rotate, size,
 };
 use ciphera_agent::database::{
     DatabaseConfig, Databases, Failure, message, messages, refusal, scram,
@@ -276,6 +278,7 @@ async fn postgres_init_script_has_verifiers_not_passwords() {
             "local all all trust",
             "host all ciphera_admin all reject",
             "host replication ciphera_replication samenet scram-sha-256",
+            "host all ciphera_replication all reject",
             "host all all all scram-sha-256",
         ]
     );
@@ -1092,7 +1095,7 @@ async fn reports_only_cite_the_replicas_of_the_spec() {
     let indices: Vec<u8> = status.replicas.iter().map(|r| r.index).collect();
     assert_eq!(indices, [1, 2, 3]);
     for r in &status.replicas {
-        assert_eq!(r.state, failed(messages::REPLICAS_UNSUPPORTED));
+        assert_eq!(r.state, DatabaseState::Running);
     }
 }
 
@@ -2352,21 +2355,8 @@ async fn restart_restarts_primary_and_replicas() {
     let mut s = spec(None);
     s.replicas = vec![1, 2];
     let id = s.database_id;
+    // Replicas crees par l'agent (tache 8).
     b.ensure(&s).await;
-    let label = id.to_string();
-    for n in [1, 2] {
-        let name = database_container(id, Some(n));
-        b.docker.add_container(
-            &format!("id-{name}"),
-            &name,
-            &[
-                (DATABASE_LABEL, label.as_str()),
-                (ROLE_LABEL, "database"),
-                (MANAGED_LABEL, "true"),
-            ],
-            None,
-        );
-    }
     let msgs = b
         .op(uuid::Uuid::new_v4(), id, DatabaseOpKind::Restart)
         .await;
@@ -2647,4 +2637,639 @@ async fn after_an_agent_restart_marks_survive_and_base_is_unavailable() {
     assert_eq!(results(&drain(rx).await), [OK]);
     assert_eq!(b.count(&format!("restart:{}", b.primary(id))), restarts + 1);
     assert!(!b.state.database_marks(id).unwrap().stale_exec);
+}
+
+// --- replicas en lecture (PostgreSQL, tache 8) --------------------------------
+
+fn replica_id(id: DatabaseId, n: u8) -> String {
+    format!("id-{}", database_container(id, Some(n)))
+}
+
+/// Replicas du dernier rapport, `(rang, etat)`.
+fn replica_states(msgs: &[AgentToControl]) -> Vec<(u8, DatabaseState)> {
+    msgs.iter()
+        .rev()
+        .find_map(|m| match m {
+            AgentToControl::DatabaseStatus(s) => Some(
+                s.replicas
+                    .iter()
+                    .map(|r| (r.index, r.state.clone()))
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// Instructions des slots envoyees au primaire (stdin de `psql`), dans
+/// l'ordre.
+fn slot_sql(b: &Bench, id: DatabaseId) -> Vec<String> {
+    let primary = b.primary(id);
+    b.docker
+        .execs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| {
+            c.container == primary
+                && c.argv == POSTGRES_SQL_ARGV
+                && String::from_utf8_lossy(&c.stdin).contains("pg_replication_slots")
+        })
+        .map(|c| String::from_utf8(c.stdin.clone()).unwrap())
+        .collect()
+}
+
+/// Position du premier appel `call` (absent : panique).
+fn pos(calls: &[String], call: &str) -> usize {
+    calls
+        .iter()
+        .position(|c| c == call)
+        .unwrap_or_else(|| panic!("appel absent : {call}"))
+}
+
+/// Fichiers deposes dans le conteneur `cid`, par chemin (dernier depot).
+fn uploaded_to(b: &Bench, cid: &str) -> HashMap<String, common::UploadedFile> {
+    let uploads = b.docker.uploads.lock().unwrap().clone();
+    uploads
+        .iter()
+        .rev()
+        .find(|(c, _)| c == cid)
+        .map(|(_, files)| files.iter().map(|f| (f.path.clone(), f.clone())).collect())
+        .unwrap_or_default()
+}
+
+#[tokio::test(start_paused = true)]
+async fn replica_is_created_on_the_database_network_only() {
+    let b = bench();
+    let mut s = spec(None);
+    s.replicas = vec![1];
+    let id = s.database_id;
+    let msgs = b.ensure(&s).await;
+    assert_eq!(states(&msgs).last(), Some(&DatabaseState::Running));
+    assert_eq!(replica_states(&msgs), [(1, DatabaseState::Running)]);
+
+    let net = database_network(id);
+    let created = b.docker.created.lock().unwrap().clone();
+    assert_eq!(created.len(), 2);
+    // Primaire : WAL des slots borne.
+    let primary = created
+        .iter()
+        .find(|c| c.name() == database_container(id, None))
+        .unwrap();
+    assert_eq!(
+        create_body(primary).cmd,
+        Some(POSTGRES_PRIMARY_CMD.iter().map(|c| c.to_string()).collect())
+    );
+    let r = created
+        .iter()
+        .find(|c| c.name() == database_container(id, Some(1)))
+        .unwrap();
+    assert_eq!(r.network(), net);
+    assert_eq!(r.image(), pg17());
+    let body = create_body(r);
+    assert_eq!(body.user.as_deref(), Some(REPLICA_USER));
+    assert_eq!(
+        body.cmd,
+        Some(REPLICA_ENTRYPOINT.iter().map(|c| c.to_string()).collect())
+    );
+    let host = body.host_config.unwrap();
+    assert_eq!(host.network_mode.as_deref(), Some(net.as_str()));
+    assert_eq!(host.publish_all_ports, Some(false));
+    assert!(host.port_bindings.is_none());
+    assert!(body.exposed_ports.is_none());
+    assert_eq!(host.cap_drop, Some(vec!["ALL".to_string()]));
+    // Aucune capacite : ni entrypoint en root, ni `gosu`.
+    assert!(host.cap_add.unwrap_or_default().is_empty());
+    assert_eq!(
+        host.security_opt,
+        Some(vec!["no-new-privileges:true".to_string()])
+    );
+    assert!(host.privileged.is_none() || host.privileged == Some(false));
+    let mounts = host.mounts.unwrap();
+    assert_eq!(mounts.len(), 1);
+    assert_eq!(
+        mounts[0].source.as_deref(),
+        Some(database_volume(id, Some(1)).as_str())
+    );
+    assert_eq!(
+        mounts[0].target.as_deref(),
+        Some("/var/lib/postgresql/data")
+    );
+    let endpoints = body.networking_config.unwrap().endpoints_config.unwrap();
+    assert_eq!(endpoints.len(), 1);
+    assert_eq!(
+        endpoints[&net].aliases,
+        Some(vec!["prod-main-r1.db.internal".to_string()])
+    );
+    let labels = body.labels.unwrap();
+    assert_eq!(labels[ROLE_LABEL], "database");
+    assert_eq!(labels[DATABASE_LABEL], id.to_string());
+    assert_eq!(labels[PROJECT_LABEL], "");
+    assert!(
+        b.docker
+            .volumes
+            .lock()
+            .unwrap()
+            .get(&database_volume(id, Some(1)))
+            .is_some_and(|l| l.get(DATABASE_LABEL) == Some(&id.to_string()))
+    );
+    // Rattaches a ce seul reseau : le primaire et son replica.
+    let mut members = vec![b.primary(id), replica_id(id, 1)];
+    members.sort();
+    assert_eq!(b.docker.attached_to(&net), members);
+
+    // Cree, slot pose sur le primaire, fichiers deposes, puis demarre.
+    let calls = b.docker.calls();
+    let rid = replica_id(id, 1);
+    let create = pos(
+        &calls,
+        &format!("create:{}", database_container(id, Some(1))),
+    );
+    let slots = calls
+        .iter()
+        .position(|c| *c == format!("exec:{}:psql", b.primary(id)))
+        .unwrap();
+    let upload = pos(&calls, &format!("upload:{rid}"));
+    let start = pos(&calls, &format!("start:{rid}"));
+    assert!(create < slots && slots < upload && upload < start);
+    let sql = slot_sql(&b, id);
+    assert_eq!(sql.len(), 1);
+    assert!(sql[0].contains("unnest(ARRAY['ciphera_r1']::text[])"));
+    // Garde « pret » du replica : en attente, flux de WAL etabli.
+    let execs = b.docker.execs.lock().unwrap().clone();
+    let ready: Vec<_> = execs.iter().filter(|c| c.container == rid).collect();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].argv, REPLICA_READY);
+    assert_eq!(ready[0].user, "postgres");
+    assert!(
+        ready[0]
+            .argv
+            .last()
+            .unwrap()
+            .contains("pg_is_in_recovery()")
+    );
+    assert!(ready[0].argv.last().unwrap().contains("'streaming'"));
+}
+
+#[test]
+fn replica_script_and_environment_are_fixed() {
+    // Copie initiale seulement sans donnees, dans un dossier temporaire
+    // renomme a la fin, puis le moteur.
+    let script = REPLICA_SCRIPT;
+    let at = |needle: &str| {
+        script
+            .find(needle)
+            .unwrap_or_else(|| panic!("absent du script : {needle}"))
+    };
+    let test = at("if [ ! -d \"$data/pgdata\" ]; then");
+    let log = at(REPLICA_BOOTSTRAP_LOG);
+    let clean = at("rm -rf \"$data/pgdata.tmp\"");
+    let copy = at("pg_basebackup ");
+    let rename = at("mv \"$data/pgdata.tmp\" \"$data/pgdata\"");
+    let fi = at("\nfi\n");
+    let exec = at("exec postgres -D \"$data/pgdata\"");
+    assert!(test < log && log < clean && clean < copy && copy < rename && rename < fi && fi < exec);
+    for flag in [
+        "--host=\"$CIPHERA_PRIMARY_HOST\"",
+        "--username=ciphera_replication",
+        "--no-password",
+        "--pgdata=\"$data/pgdata.tmp\"",
+        "--write-recovery-conf",
+        "--wal-method=stream",
+        "--slot=\"$CIPHERA_REPLICA_SLOT\"",
+    ] {
+        assert!(script.contains(flag), "{flag}");
+    }
+    assert!(script.starts_with('#'));
+    assert!(script.contains("\nset -eu\n"));
+    assert_eq!(script.matches("pg_basebackup").count(), 1);
+
+    let mut s = spec(None);
+    s.replicas = vec![2];
+    let r = replica_spec(&s, 2);
+    let env: Vec<String> = r.env().iter().map(|(k, v)| format!("{k}={v}")).collect();
+    assert_eq!(
+        env,
+        [
+            format!("PGDATA={REPLICA_PGDATA}"),
+            "PGPASSFILE=/run/ciphera/pgpass".to_string(),
+            "CIPHERA_PRIMARY_HOST=prod-main.db.internal".to_string(),
+            "CIPHERA_REPLICA_SLOT=ciphera_r2".to_string(),
+        ]
+    );
+    assert_eq!(format!("/{REPLICA_PGPASS_FILE}"), "/run/ciphera/pgpass");
+    assert_eq!(format!("/{REPLICA_SCRIPT_FILE}"), REPLICA_ENTRYPOINT[1]);
+    assert_eq!(replica_slot(3), "ciphera_r3");
+}
+
+#[test]
+fn replica_slots_are_aligned_on_the_wanted_replicas() {
+    let plan = replica_slots(&[1, 3]);
+    assert_eq!(plan.user, "postgres");
+    assert_eq!(plan.argv, POSTGRES_SQL_ARGV);
+    let sql = String::from_utf8(plan.stdin.to_vec()).unwrap();
+    let terminate = sql
+        .find("SELECT pg_terminate_backend(active_pid, 5000) FROM pg_replication_slots WHERE slot_name::text = ANY (ARRAY['ciphera_r2']::text[])")
+        .unwrap();
+    let drop = sql
+        .find("SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name::text = ANY (ARRAY['ciphera_r2']::text[])")
+        .unwrap();
+    let create = sql
+        .find("SELECT pg_create_physical_replication_slot(n::name, true) FROM unnest(ARRAY['ciphera_r1', 'ciphera_r3']::text[]) AS n WHERE n NOT IN (SELECT slot_name::text FROM pg_replication_slots)")
+        .unwrap();
+    assert!(terminate < drop && drop < create);
+    // Aucun replica voulu : tout est libere, rien n'est cree.
+    let none = String::from_utf8(replica_slots(&[]).stdin.to_vec()).unwrap();
+    assert!(none.contains("ANY (ARRAY['ciphera_r1', 'ciphera_r2', 'ciphera_r3']::text[])"));
+    assert!(none.contains("unnest(ARRAY[]::text[])"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn replica_bootstraps_only_when_pgdata_is_empty() {
+    // Cote agent : le replica n'est cree qu'une fois, et un redemarrage le
+    // relance sur ses donnees (le script ne copie que sans donnees, voir
+    // `replica_script_and_environment_are_fixed` et `database_it`).
+    let b = bench();
+    let mut s = spec(None);
+    s.replicas = vec![1];
+    let id = s.database_id;
+    let rid = replica_id(id, 1);
+    b.ensure(&s).await;
+    let creates = |b: &Bench| {
+        b.docker
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("create:") && c.ends_with("-r1"))
+            .count()
+    };
+    assert_eq!(creates(&b), 1);
+    // Meme etat voulu : rien n'est recree ni redemarre.
+    let before = b.docker.calls().len();
+    let msgs = b.ensure(&s).await;
+    assert_eq!(replica_states(&msgs), [(1, DatabaseState::Running)]);
+    let after: Vec<String> = b.docker.calls()[before..].to_vec();
+    assert!(
+        after
+            .iter()
+            .all(|c| !c.contains("-r1") || c.starts_with("exec:")),
+        "{after:?}"
+    );
+    // Arrete hors de l'agent : fichiers redeposes, puis redemarre, sur le
+    // meme conteneur (meme volume).
+    ciphera_agent::docker::DockerOps::stop(
+        b.docker.as_ref(),
+        &ciphera_agent::docker::ContainerId(rid.clone()),
+    )
+    .await
+    .unwrap();
+    let before = b.docker.calls().len();
+    let msgs = b.ensure(&s).await;
+    assert_eq!(replica_states(&msgs), [(1, DatabaseState::Running)]);
+    let after: Vec<String> = b.docker.calls()[before..].to_vec();
+    let upload = pos(&after, &format!("upload:{rid}"));
+    let start = pos(&after, &format!("start:{rid}"));
+    assert!(upload < start);
+    assert_eq!(creates(&b), 1);
+    assert!(!after.iter().any(|c| c.starts_with("rmvolume:")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn replica_removed_from_spec_is_deleted_with_its_volume() {
+    let b = bench();
+    let mut s = spec(None);
+    s.replicas = vec![1, 2, 3];
+    let id = s.database_id;
+    let msgs = b.ensure(&s).await;
+    assert_eq!(
+        replica_states(&msgs),
+        [
+            (1, DatabaseState::Running),
+            (2, DatabaseState::Running),
+            (3, DatabaseState::Running)
+        ]
+    );
+
+    // 3 -> 1 : replicas 2 et 3 arretes, slots liberes, puis supprimes avec
+    // leur volume ; le replica 1 n'est pas touche.
+    s.replicas = vec![1];
+    let before = b.docker.calls().len();
+    let msgs = b.ensure(&s).await;
+    assert_eq!(replica_states(&msgs), [(1, DatabaseState::Running)]);
+    let after: Vec<String> = b.docker.calls()[before..].to_vec();
+    let slots = pos(&after, &format!("exec:{}:psql", b.primary(id)));
+    for n in [2, 3] {
+        let rid = replica_id(id, n);
+        let stop = pos(&after, &format!("stop:{rid}"));
+        let remove = pos(&after, &format!("remove-v:{rid}"));
+        let volume = pos(
+            &after,
+            &format!("rmvolume:{}", database_volume(id, Some(n))),
+        );
+        assert!(stop < slots && slots < remove && remove < volume);
+        assert!(b.docker.container(&rid).is_none());
+    }
+    assert!(
+        after
+            .iter()
+            .all(|c| !c.ends_with("-r1") || c.starts_with("exec:"))
+    );
+    let sql = slot_sql(&b, id);
+    let last = sql.last().unwrap();
+    assert!(last.contains("ANY (ARRAY['ciphera_r2', 'ciphera_r3']::text[])"));
+    assert!(last.contains("unnest(ARRAY['ciphera_r1']::text[])"));
+
+    // 1 -> 0, puis le meme ordre rejoue : rien de plus.
+    s.replicas = vec![];
+    let msgs = b.ensure(&s).await;
+    assert!(replica_states(&msgs).is_empty());
+    assert!(b.docker.container(&replica_id(id, 1)).is_none());
+    assert!(
+        !b.docker
+            .volumes
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|v| v.contains("-r"))
+    );
+    assert!(
+        slot_sql(&b, id)
+            .last()
+            .unwrap()
+            .contains("unnest(ARRAY[]::text[])")
+    );
+    let before = b.docker.calls().len();
+    let sql_before = slot_sql(&b, id).len();
+    b.ensure(&s).await;
+    let after: Vec<String> = b.docker.calls()[before..].to_vec();
+    assert!(
+        after
+            .iter()
+            .all(|c| !c.contains("-r") && !c.starts_with("stop:")),
+        "{after:?}"
+    );
+    // Rien a aligner : aucune instruction de slot.
+    assert_eq!(slot_sql(&b, id).len(), sql_before);
+
+    // 0 -> 2 : recrees.
+    s.replicas = vec![1, 2];
+    let msgs = b.ensure(&s).await;
+    assert_eq!(
+        replica_states(&msgs),
+        [(1, DatabaseState::Running), (2, DatabaseState::Running)]
+    );
+    assert!(b.docker.container(&replica_id(id, 2)).is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn replica_removal_waits_for_its_slot() {
+    let b = bench();
+    let mut s = spec(None);
+    s.replicas = vec![1];
+    let id = s.database_id;
+    let rid = replica_id(id, 1);
+    b.ensure(&s).await;
+    // Slot non libere (primaire occupe) : le replica reste, arrete, et son
+    // volume aussi ; le prochain ordre termine le retrait.
+    s.replicas = vec![];
+    b.docker
+        .exec_script
+        .lock()
+        .unwrap()
+        .extend([Scripted::Exit(0), Scripted::Exit(3)]);
+    b.ensure(&s).await;
+    let c = b.docker.container(&rid).expect("replica garde");
+    assert!(!c.running);
+    assert!(
+        b.docker
+            .volumes
+            .lock()
+            .unwrap()
+            .contains_key(&database_volume(id, Some(1)))
+    );
+    b.ensure(&s).await;
+    assert!(b.docker.container(&rid).is_none());
+    assert!(
+        !b.docker
+            .volumes
+            .lock()
+            .unwrap()
+            .contains_key(&database_volume(id, Some(1)))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn new_replica_never_starts_without_its_slot() {
+    let b = bench();
+    let mut s = spec(None);
+    s.replicas = vec![1];
+    let id = s.database_id;
+    let rid = replica_id(id, 1);
+    // Garde « prete » du primaire, puis slots refuses.
+    b.docker
+        .exec_script
+        .lock()
+        .unwrap()
+        .extend([Scripted::Exit(0), Scripted::Exit(1)]);
+    let msgs = b.ensure(&s).await;
+    assert_eq!(states(&msgs).last(), Some(&DatabaseState::Running));
+    assert_eq!(replica_states(&msgs), [(1, failed(messages::START_FAILED))]);
+    let calls = b.docker.calls();
+    assert!(calls.contains(&format!("create:{}", database_container(id, Some(1)))));
+    assert!(!calls.contains(&format!("upload:{rid}")));
+    assert!(!calls.contains(&format!("start:{rid}")));
+    // Prochain ordre : slot pose, puis demarrage du meme conteneur.
+    let msgs = b.ensure(&s).await;
+    assert_eq!(replica_states(&msgs), [(1, DatabaseState::Running)]);
+    let calls = b.docker.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.starts_with("create:") && c.ends_with("-r1"))
+            .count(),
+        1
+    );
+    assert!(calls.contains(&format!("start:{rid}")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn replica_not_synced_is_reported_then_measured() {
+    let b = bench();
+    let mut s = spec(None);
+    s.replicas = vec![1];
+    let id = s.database_id;
+    // Primaire pret, slot pose, puis replica jamais en flux.
+    b.docker
+        .exec_script
+        .lock()
+        .unwrap()
+        .extend([Scripted::Exit(0), Scripted::Exit(0)]);
+    *b.docker.exec_exit.lock().unwrap() = 1;
+    let msgs = b.ensure(&s).await;
+    assert_eq!(states(&msgs).last(), Some(&DatabaseState::Running));
+    assert_eq!(
+        replica_states(&msgs),
+        [(1, failed(messages::REPLICA_NOT_SYNCED))]
+    );
+    // Copie finie entre-temps : la mesure suivante le voit pret.
+    *b.docker.exec_exit.lock().unwrap() = 0;
+    measure_outputs(&b);
+    let (tx, rx) = mpsc::channel(64);
+    b.dbs.measure(false, &tx).await;
+    drop(tx);
+    let msgs = drain(rx).await;
+    assert_eq!(replica_states(&msgs), [(1, DatabaseState::Running)]);
+    // Flux perdu : signale a la mesure suivante.
+    *b.docker.exec_exit.lock().unwrap() = 1;
+    let (tx, rx) = mpsc::channel(64);
+    b.dbs.measure(false, &tx).await;
+    drop(tx);
+    let msgs = drain(rx).await;
+    assert_eq!(
+        replica_states(&msgs),
+        [(1, failed(messages::REPLICA_NOT_SYNCED))]
+    );
+    assert!(b.docker.container(&replica_id(id, 1)).is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn replicas_refused_for_other_engines() {
+    for engine in [
+        Engine::Mysql,
+        Engine::Mariadb,
+        Engine::Mongodb,
+        Engine::Redis,
+    ] {
+        let b = bench();
+        let mut s = spec_for(engine);
+        s.replicas = vec![1, 2];
+        let id = s.database_id;
+        let msgs = b.ensure(&s).await;
+        assert_eq!(
+            states(&msgs).last(),
+            Some(&DatabaseState::Running),
+            "{engine:?}"
+        );
+        assert_eq!(
+            replica_states(&msgs),
+            [
+                (1, failed(messages::REPLICAS_POSTGRES_ONLY)),
+                (2, failed(messages::REPLICAS_POSTGRES_ONLY))
+            ],
+            "{engine:?}"
+        );
+        let created = b.docker.created.lock().unwrap().clone();
+        assert_eq!(created.len(), 1, "{engine:?}");
+        assert_eq!(created[0].name(), database_container(id, None));
+        assert!(
+            b.docker.calls().iter().all(|c| !c.contains("-r")),
+            "{engine:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn replica_password_not_in_argv_or_env() {
+    let b = bench();
+    let mut s = spec(None);
+    s.replicas = vec![1, 2];
+    let id = s.database_id;
+    b.ensure(&s).await;
+    let created = b.docker.created.lock().unwrap().clone();
+    assert_eq!(created.len(), 3);
+    for c in &created {
+        let body = serde_json::to_string(&create_body(c)).unwrap();
+        assert!(
+            !leaks(body.as_bytes()),
+            "secret dans la requete de creation"
+        );
+        assert!(!leaks(format!("{c:?}").as_bytes()));
+    }
+    for call in b.docker.execs.lock().unwrap().iter() {
+        assert!(
+            !leaks(call.argv.join(" ").as_bytes()),
+            "secret dans un argv"
+        );
+        assert!(!leaks(&call.stdin), "secret sur l'entree d'un exec");
+        assert!(!["sh", "bash", "dash"].contains(&call.argv[0].as_str()));
+    }
+    for n in [1, 2] {
+        let rid = replica_id(id, n);
+        let labels = b.docker.container(&rid).unwrap().labels;
+        assert!(!leaks(format!("{labels:?}").as_bytes()));
+        // Deux fichiers, 0400 du compte `postgres` : le script (sans
+        // secret) et le seul mot de passe de replication.
+        let files = uploaded_to(&b, &rid);
+        assert_eq!(files.len(), 2);
+        let script = &files[REPLICA_SCRIPT_FILE];
+        assert_eq!(script.content, REPLICA_SCRIPT.as_bytes());
+        assert!(!leaks(&script.content));
+        let pgpass = &files[REPLICA_PGPASS_FILE];
+        let mut want = b"*:*:*:ciphera_replication:".to_vec();
+        want.extend_from_slice(REPL.as_bytes());
+        want.push(b'\n');
+        assert!(pgpass.content == want, "fichier pgpass inattendu");
+        for f in [script, pgpass] {
+            assert_eq!((f.uid, f.gid), (POSTGRES_UID, POSTGRES_GID));
+        }
+        for other in [APP.as_str(), ADMIN.as_str()] {
+            assert!(
+                !pgpass
+                    .content
+                    .windows(other.len())
+                    .any(|w| w == other.as_bytes()),
+                "autre mot de passe dans le replica"
+            );
+        }
+    }
+    // Sans mot de passe de replication : aucun replica ne demarre.
+    let b = bench();
+    let mut s = spec(None);
+    s.replicas = vec![1];
+    s.replication_password = None;
+    let msgs = b.ensure(&s).await;
+    assert_eq!(replica_states(&msgs), [(1, failed(messages::START_FAILED))]);
+    assert!(
+        !b.docker
+            .calls()
+            .contains(&format!("start:{}", replica_id(s.database_id, 1)))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn rotation_and_restart_keep_the_replicas() {
+    let b = bench();
+    let mut s = spec(None);
+    s.replicas = vec![1];
+    let id = s.database_id;
+    b.ensure(&s).await;
+    let before = b.docker.calls().len();
+    let msgs = b
+        .op(
+            uuid::Uuid::new_v4(),
+            id,
+            DatabaseOpKind::RotatePassword {
+                password: EnvValue::new(NEW.clone()),
+            },
+        )
+        .await;
+    assert_eq!(results(&msgs), [OK]);
+    let msgs = b
+        .op(uuid::Uuid::new_v4(), id, DatabaseOpKind::Restart)
+        .await;
+    assert_eq!(results(&msgs), [OK]);
+    let after: Vec<String> = b.docker.calls()[before..].to_vec();
+    // Le replica n'est que redemarre : ni recree, ni arrete, ni redepose.
+    let touched: Vec<&String> = after.iter().filter(|c| c.contains("-r1")).collect();
+    assert_eq!(touched, [&format!("restart:{}", replica_id(id, 1))]);
+    // Etat voulu adopte (nouveau mot de passe) : replica garde tel quel.
+    s.app_password = EnvValue::new(NEW.clone());
+    let before = b.docker.calls().len();
+    let msgs = b.ensure(&s).await;
+    assert_eq!(replica_states(&msgs), [(1, DatabaseState::Running)]);
+    let after: Vec<String> = b.docker.calls()[before..].to_vec();
+    assert!(
+        after
+            .iter()
+            .all(|c| !c.contains("-r1") || c.starts_with("exec:"))
+    );
 }

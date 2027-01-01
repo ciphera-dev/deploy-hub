@@ -14,7 +14,7 @@
 //! - Redis : `redis-cli --askpass`, mot de passe sur stdin (memoire).
 
 use proto::DatabaseSpec;
-use shared::databases::{Account, Engine, account_name, host};
+use shared::databases::{Account, Engine, account_name, host, replica_host};
 use zeroize::Zeroizing;
 
 use super::scram;
@@ -77,11 +77,21 @@ pub const POSTGRES_INIT_FILE: &str = "docker-entrypoint-initdb.d/10-ciphera.sh";
 pub const POSTGRES_SOCKET_DIR: &str = "/var/run/postgresql";
 /// `pg_hba.conf` entier, dans l'ordre : socket locale sans mot de passe (les
 /// execs de l'agent), compte administration jamais joignable par le reseau,
-/// replication sur le reseau de la base, tout le reste en SCRAM.
+/// replication sur le reseau de la base seulement (`samenet` : le primaire
+/// n'a que ce reseau, D9), compte replication refuse sur toute base (il ne
+/// sert qu'au flux), tout le reste en SCRAM. Copie telle quelle sur les
+/// replicas par `pg_basebackup`.
 pub const POSTGRES_HBA: &str = "local all all trust\n\
 host all ciphera_admin all reject\n\
 host replication ciphera_replication samenet scram-sha-256\n\
+host all ciphera_replication all reject\n\
 host all all all scram-sha-256\n";
+/// WAL garde au plus par un slot de replication (`max_slot_wal_keep_size`)
+/// : un replica arrete ou en retard ne remplit jamais le volume du primaire
+/// (au-dela, son slot est invalide et le replica est a recreer).
+pub const POSTGRES_MAX_SLOT_WAL: &str = "max_slot_wal_keep_size=1GB";
+/// Commande du primaire : le moteur de l'image, WAL des slots borne.
+pub const POSTGRES_PRIMARY_CMD: [&str; 3] = ["postgres", "-c", POSTGRES_MAX_SLOT_WAL];
 
 /// Compte `mysql` des images MySQL (Oracle Linux) et MariaDB (Ubuntu).
 pub const MYSQL_USER: &str = "mysql";
@@ -171,7 +181,8 @@ aclfile /run/ciphera/users.acl\n";
 /// aucun port publie, volume nomme sur le dossier des donnees,
 /// `cap_drop: ALL` puis les capacites de l'entrypoint, `no-new-privileges`,
 /// limites des applications. Environnement public seulement (noms de comptes
-/// et chemins des fichiers deposes) : aucun mot de passe.
+/// et chemins des fichiers deposes) : aucun mot de passe. Un replica part de
+/// cette spec (nom et volume de son rang), completee par `replica_spec`.
 pub fn container_spec(spec: &DatabaseSpec, replica: Option<u8>) -> ContainerSpec {
     let id = spec.database_id;
     let limits = AppLimits::node();
@@ -206,7 +217,7 @@ pub fn container_spec(spec: &DatabaseSpec, replica: Option<u8>) -> ContainerSpec
             ],
             &POSTGRES_CAPS,
             &[POSTGRES_DATA_DIR],
-            &[],
+            &POSTGRES_PRIMARY_CMD,
         ),
         // L'entrypoint de MySQL laisse `MYSQL_ROOT_PASSWORD` et
         // `MYSQL_PASSWORD` dans l'environnement du moteur : aucun n'est
@@ -343,6 +354,167 @@ pub fn postgres_init_script(
     push(&["CIPHERA_SQL\ncat > \"$PGDATA/pg_hba.conf\" <<'CIPHERA_HBA'\n"]);
     push(&[POSTGRES_HBA, "CIPHERA_HBA\n"]);
     s
+}
+
+// --- Replicas en lecture (PostgreSQL) ----------------------------------------
+
+/// Compte du moteur sur un replica, `uid:gid` : le script et le moteur
+/// tournent directement sous `postgres`, sans entrypoint en root ni
+/// capacite.
+pub const REPLICA_USER: &str = "999:999";
+/// Script fixe du replica (depose, lu par `bash` en tant que `postgres`).
+pub const REPLICA_SCRIPT_FILE: &str = "run/ciphera/replica.sh";
+/// Mot de passe du compte replication (`PGPASSFILE`, format `.pgpass`),
+/// lu par `pg_basebackup` puis par le recepteur de WAL.
+pub const REPLICA_PGPASS_FILE: &str = "run/ciphera/pgpass";
+/// Commande fixe d'un replica : le script depose (`REPLICA_SCRIPT`).
+pub const REPLICA_ENTRYPOINT: &[&str] = &["bash", "/run/ciphera/replica.sh"];
+/// Donnees du replica : un sous-dossier du volume, cree d'un coup par
+/// renommage (`REPLICA_SCRIPT`).
+pub const REPLICA_PGDATA: &str = "/var/lib/postgresql/data/pgdata";
+/// Ligne ecrite par le script avant la copie initiale (sans secret) : un
+/// redemarrage ne la repete pas.
+pub const REPLICA_BOOTSTRAP_LOG: &str = "ciphera: copie initiale du primaire";
+/// Script du replica, contenu fixe (hote du primaire et slot lus dans
+/// l'environnement public) :
+/// 1. si les donnees n'existent pas encore, copie du primaire par
+///    `pg_basebackup` en flux (slot du replica, `-R` : `standby.signal` et
+///    `primary_conninfo` sans mot de passe, lu du fichier `PGPASSFILE`) dans
+///    un dossier temporaire renomme a la fin : une copie interrompue est
+///    refaite, jamais demarree ;
+/// 2. puis `exec postgres` sur ces donnees (serveur en attente, lecture
+///    seule).
+pub const REPLICA_SCRIPT: &str = "# Ciphera : replica en lecture seule. Copie initiale du primaire, une\n\
+# seule fois, puis le moteur. Aucun secret : mot de passe dans PGPASSFILE.\n\
+set -eu\n\
+umask 0077\n\
+data=/var/lib/postgresql/data\n\
+if [ ! -d \"$data/pgdata\" ]; then\n\
+\techo \"ciphera: copie initiale du primaire\"\n\
+\trm -rf \"$data/pgdata.tmp\"\n\
+\tpg_basebackup --host=\"$CIPHERA_PRIMARY_HOST\" --port=5432 \\\n\
+\t\t--username=ciphera_replication --no-password \\\n\
+\t\t--pgdata=\"$data/pgdata.tmp\" --write-recovery-conf \\\n\
+\t\t--wal-method=stream --slot=\"$CIPHERA_REPLICA_SLOT\" --checkpoint=fast\n\
+\tmv \"$data/pgdata.tmp\" \"$data/pgdata\"\n\
+fi\n\
+exec postgres -D \"$data/pgdata\"\n";
+
+/// Slot de replication physique du replica `index` sur le primaire.
+pub fn replica_slot(index: u8) -> String {
+    format!("ciphera_r{index}")
+}
+
+/// Conteneur du replica `index` (PostgreSQL seulement) : meme image que le
+/// primaire, **seul reseau** celui de la base (alias `<nom>-r<n>.db.internal`),
+/// aucun port publie, volume `database_volume(id, Some(n))`, compte
+/// `postgres` des le depart (`REPLICA_USER`), `cap_drop: ALL` sans aucun
+/// ajout, `no-new-privileges`. Commande fixe `REPLICA_ENTRYPOINT` ;
+/// environnement public seulement (chemins, hote du primaire, slot).
+pub fn replica_spec(spec: &DatabaseSpec, index: u8) -> ContainerSpec {
+    let mut c = container_spec(spec, Some(index));
+    let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+    c.env = vec![
+        pair("PGDATA", REPLICA_PGDATA),
+        pair("PGPASSFILE", "/run/ciphera/pgpass"),
+        pair("CIPHERA_PRIMARY_HOST", &host(&spec.name)),
+        pair("CIPHERA_REPLICA_SLOT", &replica_slot(index)),
+    ];
+    c.cmd = REPLICA_ENTRYPOINT
+        .iter()
+        .map(|a| (*a).to_string())
+        .collect();
+    c.user = Some(REPLICA_USER.to_string());
+    c.cap_add = Vec::new();
+    c.mounts = vec![MountSpec::Volume {
+        name: database_volume(spec.database_id, Some(index)),
+        target: POSTGRES_DATA_DIR.to_string(),
+    }];
+    c.aliases = vec![replica_host(&spec.name, index)];
+    c
+}
+
+/// Fichiers deposes dans un replica avant chaque demarrage (0400,
+/// `postgres`) : le script, et le mot de passe du compte replication en
+/// format `.pgpass` (compte replication seulement, jamais les autres).
+/// `None` sans mot de passe de replication.
+pub fn replica_secret_files(spec: &DatabaseSpec) -> Option<Vec<SecretFile>> {
+    let password = spec.replication_password.as_ref()?.expose();
+    let mut pgpass = Zeroizing::new(Vec::with_capacity(32 + password.len()));
+    pgpass.extend_from_slice(b"*:*:*:ciphera_replication:");
+    pgpass.extend_from_slice(password.as_bytes());
+    pgpass.push(b'\n');
+    Some(vec![
+        SecretFile {
+            path: REPLICA_SCRIPT_FILE,
+            uid: POSTGRES_UID,
+            gid: POSTGRES_GID,
+            content: Zeroizing::new(REPLICA_SCRIPT.as_bytes().to_vec()),
+        },
+        SecretFile {
+            path: REPLICA_PGPASS_FILE,
+            uid: POSTGRES_UID,
+            gid: POSTGRES_GID,
+            content: pgpass,
+        },
+    ])
+}
+
+/// Garde « pret » d'un replica, par la socket locale : serveur en attente
+/// (`pg_is_in_recovery()`, donc en lecture seule) **et** flux de WAL
+/// etabli depuis le primaire ; sinon une division par zero fait echouer
+/// `psql` (code non nul).
+pub const REPLICA_READY: &[&str] = &[
+    "psql",
+    "-X",
+    "-q",
+    "-A",
+    "-t",
+    "-v",
+    "ON_ERROR_STOP=1",
+    "-h",
+    POSTGRES_SOCKET_DIR,
+    "-U",
+    "ciphera_admin",
+    "-d",
+    "ciphera_admin",
+    "-c",
+    "SELECT 1 / (pg_is_in_recovery() AND EXISTS (SELECT 1 FROM pg_stat_wal_receiver \
+     WHERE status = 'streaming'))::int;",
+];
+
+pub fn replica_ready() -> ExecPlan {
+    plan(POSTGRES_USER, REPLICA_READY)
+}
+
+/// Slots du primaire alignes sur les replicas voulus (`wanted`), en
+/// `ciphera_admin` par la socket ; instructions sur stdin (aucun secret) :
+/// les slots des autres rangs sont liberes (emetteur de WAL arrete) puis
+/// supprimes, ceux des rangs voulus crees s'ils manquent (WAL reserve
+/// aussitot). Idempotent.
+pub fn replica_slots(wanted: &[u8]) -> ExecPlan {
+    let list = |keep: bool| -> String {
+        let names: Vec<String> = (1..=shared::databases::MAX_REPLICAS)
+            .filter(|n| wanted.contains(n) == keep)
+            .map(|n| format!("'{}'", replica_slot(n)))
+            .collect();
+        format!("ARRAY[{}]::text[]", names.join(", "))
+    };
+    let (unwanted, create) = (list(false), list(true));
+    let sql = format!(
+        "SET statement_timeout = '20s';\n\
+         SELECT pg_terminate_backend(active_pid, 5000) FROM pg_replication_slots \
+         WHERE slot_name::text = ANY ({unwanted}) AND active_pid IS NOT NULL;\n\
+         SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots \
+         WHERE slot_name::text = ANY ({unwanted});\n\
+         SELECT pg_create_physical_replication_slot(n::name, true) FROM unnest({create}) AS n \
+         WHERE n NOT IN (SELECT slot_name::text FROM pg_replication_slots);\n"
+    );
+    ExecPlan {
+        user: POSTGRES_USER,
+        argv: POSTGRES_SQL_ARGV,
+        stdin: Zeroizing::new(sql.into_bytes()),
+    }
 }
 
 /// Script d'initialisation de MySQL, source par l'entrypoint (bash, en
@@ -748,7 +920,9 @@ const MONGODB_ROTATE: &str = concat!(
 
 /// Argv des instructions de rotation, par moteur : fixes, sans shell ; le
 /// nom du compte et l'instruction passent par stdin.
-pub const POSTGRES_ROTATE_ARGV: &[&str] = &[
+/// `psql` d'administration (`ciphera_admin`, socket locale), instructions
+/// sur stdin, arret a la premiere erreur (code 3).
+pub const POSTGRES_SQL_ARGV: &[&str] = &[
     "psql",
     "-X",
     "-q",
@@ -761,6 +935,7 @@ pub const POSTGRES_ROTATE_ARGV: &[&str] = &[
     "-d",
     "ciphera_admin",
 ];
+pub const POSTGRES_ROTATE_ARGV: &[&str] = POSTGRES_SQL_ARGV;
 pub const MYSQL_ROTATE_ARGV: &[&str] = &[
     "mysql",
     "--defaults-extra-file=/run/ciphera/admin.cnf",

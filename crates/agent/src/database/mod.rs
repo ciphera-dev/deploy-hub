@@ -16,6 +16,11 @@
 //! est detache (D9) ; `RemoveDatabase` detache tout, puis supprime
 //! conteneurs, volumes et reseau (`runner`).
 //!
+//! Replicas en lecture (PostgreSQL seulement, D8) : etat voulu
+//! `spec.replicas`, applique a chaque `EnsureDatabase` (`runner`,
+//! `engines::replica_spec`) ; un replica copie le primaire une fois, avec son
+//! slot, en compte replication, puis tourne en attente (lecture seule).
+//!
 //! Ordres d'une base executes un a un dans leur ordre d'arrivee (`Turn`,
 //! revue Q09 N2). Rotation et redemarrage (`Databases::op`) : rejouables
 //! avec le meme `op_id` ; `ok: false` seulement quand l'operation n'a
@@ -52,7 +57,11 @@ pub mod messages {
     /// Initialisation interrompue (jamais rejouee par l'image).
     pub const INIT_INCOMPLETE: &str = "Initialisation de la base incomplète.";
     pub const NO_RANDOM: &str = "Aléatoire du système indisponible.";
-    pub const REPLICAS_UNSUPPORTED: &str = "Réplicas pas encore pris en charge par cet agent.";
+    /// Replicas demandes pour un autre moteur que PostgreSQL (D8).
+    pub const REPLICAS_POSTGRES_ONLY: &str = "Réplicas disponibles seulement pour PostgreSQL.";
+    /// Replica demarre, mais pas encore en attente avec un flux de WAL etabli
+    /// (copie initiale en cours, primaire injoignable, slot perdu).
+    pub const REPLICA_NOT_SYNCED: &str = "Réplica pas encore synchronisé avec la base.";
     /// `DatabaseOp` dont le mot de passe est refuse (`valid_password`) :
     /// certainement pas applique.
     pub const PASSWORD_REFUSED: &str = "Mot de passe refusé par l'agent.";
@@ -68,7 +77,7 @@ pub mod messages {
     pub const ENGINE_REFUSED: &str = "Instruction refusée par la base.";
 
     /// Tous les messages (verifies par les tests).
-    pub const ALL: [&str; 15] = [
+    pub const ALL: [&str; 16] = [
         INVALID_ORDER,
         UNSUPPORTED_ENGINE,
         IMAGE_OUTSIDE_CATALOG,
@@ -78,7 +87,8 @@ pub mod messages {
         NOT_READY,
         INIT_INCOMPLETE,
         NO_RANDOM,
-        REPLICAS_UNSUPPORTED,
+        REPLICAS_POSTGRES_ONLY,
+        REPLICA_NOT_SYNCED,
         PASSWORD_REFUSED,
         ENGINE_UNAVAILABLE,
         DATABASE_MISSING,

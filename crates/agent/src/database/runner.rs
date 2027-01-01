@@ -49,8 +49,20 @@
 //! `MAX_KILLS` par heure et par base : au-dela, l'operation reste d'issue
 //! inconnue sans rien lancer (MongoDB et Redis n'ont pas de delai cote
 //! serveur, et un exec peut expirer a chaque essai).
+//!
+//! Replicas (PostgreSQL, D8) : `spec.replicas` est l'etat voulu, applique a
+//! chaque `EnsureDatabase` une fois le primaire pret (`ensure_replicas`).
+//! Chaque replica est un conteneur `database_container(id, Some(n))` sur son
+//! volume, seul sur le reseau de la base, qui copie le primaire une seule
+//! fois par `pg_basebackup` avec son slot (`ciphera_r<n>`), en compte
+//! replication (`REPLICATION` seul, mot de passe dans un fichier 0400), puis
+//! tourne en attente (lecture seule). Un replica hors spec est supprime avec
+//! son volume et son slot. La rotation du compte application et le
+//! redemarrage du primaire n'y touchent pas : le compte suit par la
+//! replication, et le flux reprend seul (slot garde par le primaire, WAL
+//! borne par `max_slot_wal_keep_size`).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -202,6 +214,8 @@ struct Entry {
     /// Derniere spec appliquee (mots de passe en memoire seulement).
     spec: Option<DatabaseSpec>,
     state: Option<DatabaseState>,
+    /// Etat des replicas de `spec` par rang (absent : `Creating`).
+    replicas: BTreeMap<u8, DatabaseState>,
     used_bytes: Option<u64>,
     connections: Option<u32>,
     /// Base retiree (`RemoveDatabase` accuse) : tout `EnsureDatabase`
@@ -368,7 +382,11 @@ impl<D: DockerOps> Databases<D> {
                     .take(usize::from(MAX_REPLICAS))
                     .map(|&index| ReplicaStatus {
                         index,
-                        state: failed(messages::REPLICAS_UNSUPPORTED),
+                        state: e
+                            .replicas
+                            .get(&index)
+                            .cloned()
+                            .unwrap_or(DatabaseState::Creating),
                     })
                     .collect()
             })
@@ -435,6 +453,13 @@ impl<D: DockerOps> Databases<D> {
             return;
         }
         let state = self.ensure_locked(&spec, outbox).await;
+        // Replicas une fois le primaire pret (autre moteur : refuses) ;
+        // sinon, derniers etats connus.
+        let replicas = if state == DatabaseState::Running || !spec.engine.supports_replicas() {
+            Some(self.ensure_replicas(&spec).await)
+        } else {
+            None
+        };
         {
             let mut map = self.entries();
             let e = map.entry(id).or_default();
@@ -443,6 +468,9 @@ impl<D: DockerOps> Databases<D> {
             }
             if state != DatabaseState::Running {
                 e.connections = None;
+            }
+            if let Some(replicas) = replicas {
+                e.replicas = replicas;
             }
             e.state = Some(state);
             e.spec = Some(spec);
@@ -642,6 +670,273 @@ impl<D: DockerOps> Databases<D> {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             tokio::time::sleep(self.cfg.ready_poll.min(left)).await;
         }
+    }
+
+    /// Replicas de la spec (PostgreSQL, primaire pret), etat voulu applique
+    /// tel quel a chaque `EnsureDatabase` (passer de N a M replicas, dans les
+    /// deux sens, est idempotent et rejouable) :
+    /// 1. replicas hors spec arretes ;
+    /// 2. replicas voulus absents (ou a la spec changee) crees sans demarrage,
+    ///    sur leur volume ;
+    /// 3. slots du primaire alignes (`engines::replica_slots`) : un slot
+    ///    n'existe jamais sans le conteneur de son replica (cree avant, retire
+    ///    apres), donc un retrait interrompu est repris au prochain ordre ;
+    /// 4. slots alignes : replicas hors spec supprimes avec leur volume ;
+    /// 5. replicas voulus arretes : fichiers deposes, puis demarrage ;
+    /// 6. attente commune (`ready_timeout`) de chaque replica en attente avec
+    ///    son flux de WAL.
+    ///
+    /// Autre moteur : chaque replica demande est refuse, rien n'est cree.
+    async fn ensure_replicas(&self, spec: &DatabaseSpec) -> BTreeMap<u8, DatabaseState> {
+        let id = spec.database_id;
+        let wanted = &spec.replicas;
+        let every = |text: &str| -> BTreeMap<u8, DatabaseState> {
+            wanted.iter().map(|&n| (n, failed(text))).collect()
+        };
+        if !spec.engine.supports_replicas() {
+            if !wanted.is_empty() {
+                tracing::warn!("base {id} : replicas refuses (PostgreSQL seulement)");
+            }
+            return every(messages::REPLICAS_POSTGRES_ONLY);
+        }
+        let label = id.to_string();
+        let members = match self
+            .docker
+            .list_managed(&[
+                (DATABASE_LABEL, label.as_str()),
+                (ROLE_LABEL, DATABASE_ROLE),
+            ])
+            .await
+        {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!("base {id} : replicas illisibles : {e}");
+                return every(messages::START_FAILED);
+            }
+        };
+        let member = |n: Option<u8>| {
+            let name = database_container(id, n);
+            members
+                .iter()
+                .find(|c| c.name == name && is_member(id, &c.name, &c.labels))
+                .cloned()
+        };
+        let Some(primary) = member(None) else {
+            return every(messages::START_FAILED);
+        };
+        let mut states: BTreeMap<u8, DatabaseState> = BTreeMap::new();
+
+        // 1. Replicas hors spec : arretes (plus d'emetteur de WAL).
+        let mut unwanted: Vec<(u8, ManagedContainer)> = Vec::new();
+        for n in (1..=MAX_REPLICAS).filter(|n| !wanted.contains(n)) {
+            match member(Some(n)) {
+                Some(c) => {
+                    if !c.stopped
+                        && let Err(e) = self.docker.stop(&c.id).await
+                    {
+                        tracing::warn!("base {id} : arret du replica {n} : {e}");
+                    }
+                    unwanted.push((n, c));
+                }
+                // Sans conteneur, aucun slot : seul un volume peut rester.
+                None => {
+                    if let Err(e) = self
+                        .docker
+                        .remove_volume(&database_volume(id, Some(n)))
+                        .await
+                    {
+                        tracing::warn!("base {id} : volume du replica {n} : {e}");
+                    }
+                }
+            }
+        }
+
+        // 2. Replicas voulus : conteneur a jour, cree sans demarrage.
+        let mut targets: Vec<(u8, ContainerId, bool)> = Vec::new();
+        for &n in wanted {
+            let desired = engines::replica_spec(spec, n);
+            let fingerprint = desired.fingerprint();
+            let existing = member(Some(n));
+            if let Some(c) = &existing
+                && c.labels.get(SPEC_LABEL) == Some(&fingerprint)
+            {
+                targets.push((n, c.id.clone(), c.stopped));
+                continue;
+            }
+            match self.create_replica(spec, n, &desired, existing).await {
+                Ok(cid) => targets.push((n, cid, true)),
+                Err(state) => {
+                    states.insert(n, state);
+                }
+            }
+        }
+
+        // 3. Slots du primaire.
+        let slots_ok = if wanted.is_empty() && unwanted.is_empty() {
+            true
+        } else {
+            let plan = engines::replica_slots(wanted);
+            match self
+                .docker
+                .exec_stdin(
+                    &primary.id,
+                    plan.user,
+                    plan.argv,
+                    &plan.stdin,
+                    self.cfg.exec_timeout,
+                )
+                .await
+            {
+                Ok(out) if out.exit_code == 0 => true,
+                Ok(out) => {
+                    tracing::warn!("base {id} : slots des replicas (code {})", out.exit_code);
+                    false
+                }
+                Err(e) => {
+                    tracing::warn!("base {id} : slots des replicas : {e}");
+                    false
+                }
+            }
+        };
+
+        // 4. Replicas hors spec supprimes avec leur volume, slot libere.
+        if slots_ok {
+            for (n, c) in &unwanted {
+                match self.docker.remove_with_volumes(&c.id).await {
+                    Ok(()) => {
+                        if let Err(e) = self
+                            .docker
+                            .remove_volume(&database_volume(id, Some(*n)))
+                            .await
+                        {
+                            tracing::warn!("base {id} : volume du replica {n} : {e}");
+                        } else {
+                            tracing::info!("base {id} : replica {n} supprime");
+                        }
+                    }
+                    Err(e) => tracing::warn!("base {id} : suppression du replica {n} : {e}"),
+                }
+            }
+        }
+
+        // 5. Demarrage des replicas voulus arretes : jamais sans leur slot
+        // ni leurs fichiers.
+        let mut pending: Vec<(u8, ContainerId)> = Vec::new();
+        for (n, cid, stopped) in targets {
+            if stopped {
+                if !slots_ok {
+                    states.insert(n, failed(messages::START_FAILED));
+                    continue;
+                }
+                let Some(files) = engines::replica_secret_files(spec) else {
+                    tracing::warn!("base {id} : replica {n} sans mot de passe de replication");
+                    states.insert(n, failed(messages::START_FAILED));
+                    continue;
+                };
+                if let Err(e) = self.docker.upload_files(&cid, &files).await {
+                    tracing::warn!("base {id} : depot des fichiers du replica {n} : {e}");
+                    states.insert(n, failed(messages::START_FAILED));
+                    continue;
+                }
+                drop(files);
+                if let Err(e) = self.docker.start_container(&cid).await {
+                    tracing::warn!("base {id} : demarrage du replica {n} : {e}");
+                    states.insert(n, failed(messages::START_FAILED));
+                    continue;
+                }
+                tracing::info!("base {id} : replica {n} demarre");
+            }
+            pending.push((n, cid));
+        }
+
+        // 6. Attente commune.
+        states.extend(self.wait_replicas(id, pending).await);
+        states
+    }
+
+    /// Replica `n` cree sans demarrage sur son volume (ancien conteneur a la
+    /// spec perimee retire, volume garde : ses donnees restent).
+    async fn create_replica(
+        &self,
+        spec: &DatabaseSpec,
+        n: u8,
+        desired: &crate::docker::ContainerSpec,
+        old: Option<ManagedContainer>,
+    ) -> Result<ContainerId, DatabaseState> {
+        let id = spec.database_id;
+        let start_failed = |what: &str, e: DockerError| {
+            tracing::warn!("base {id} : replica {n}, {what} : {e}");
+            failed(messages::START_FAILED)
+        };
+        if let Some(old) = old {
+            tracing::info!("base {id} : replica {n} recree sur le meme volume");
+            self.docker
+                .remove(&old.id)
+                .await
+                .map_err(|e| start_failed("retrait de l'ancien conteneur", e))?;
+        }
+        let id_label = id.to_string();
+        self.docker
+            .ensure_volume(
+                &database_volume(id, Some(n)),
+                &[(DATABASE_LABEL, id_label.as_str())],
+            )
+            .await
+            .map_err(|e| start_failed("volume", e))?;
+        self.docker
+            .create_container(desired)
+            .await
+            .map_err(|e| start_failed("creation", e))
+    }
+
+    /// Attente commune des replicas `pending` (`ready_timeout` en tout) :
+    /// `Running` des que `engines::replica_ready` reussit, sinon
+    /// `REPLICA_NOT_SYNCED`.
+    async fn wait_replicas(
+        &self,
+        id: DatabaseId,
+        mut pending: Vec<(u8, ContainerId)>,
+    ) -> BTreeMap<u8, DatabaseState> {
+        let mut out = BTreeMap::new();
+        let plan = engines::replica_ready();
+        let deadline = tokio::time::Instant::now() + self.cfg.ready_timeout;
+        while !pending.is_empty() {
+            let mut left_over = Vec::new();
+            for (n, cid) in pending {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let ready = !left.is_zero()
+                    && matches!(
+                        self.docker
+                            .exec_stdin(
+                                &cid,
+                                plan.user,
+                                plan.argv,
+                                &plan.stdin,
+                                self.cfg.exec_timeout.min(left),
+                            )
+                            .await,
+                        Ok(o) if o.exit_code == 0
+                    );
+                if ready {
+                    out.insert(n, DatabaseState::Running);
+                } else {
+                    left_over.push((n, cid));
+                }
+            }
+            pending = left_over;
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            if !pending.is_empty() {
+                tokio::time::sleep(self.cfg.ready_poll.min(left)).await;
+            }
+        }
+        for (n, _) in pending {
+            tracing::warn!("base {id} : replica {n} pas encore synchronise");
+            out.insert(n, failed(messages::REPLICA_NOT_SYNCED));
+        }
+        out
     }
 
     /// Conteneur de la base (`replica` : `None` pour le primaire), reconnu
@@ -1151,12 +1446,14 @@ impl<D: DockerOps> Databases<D> {
         self.set_stale_exec(id, false);
         for &index in &spec.replicas {
             match self.find_container(id, Some(index)).await {
-                Ok(Some(r)) => {
+                // Un replica arrete (jamais demarre sans son slot ni ses
+                // fichiers) le reste : le prochain etat voulu le demarre.
+                Ok(Some(r)) if !r.stopped => {
                     if let Err(e) = self.docker.restart(&r.id).await {
                         tracing::warn!("base {id} : redemarrage du replica {index} : {e}");
                     }
                 }
-                Ok(None) => {}
+                Ok(_) => {}
                 Err(e) => tracing::warn!("base {id} : replica {index} illisible : {e}"),
             }
         }
@@ -1192,6 +1489,7 @@ impl<D: DockerOps> Databases<D> {
             Engine,
             Arc<tokio::sync::Mutex<()>>,
             Option<engines::ExecPlan>,
+            Vec<u8>,
         );
         let targets: Vec<Target> = self
             .entries()
@@ -1199,10 +1497,16 @@ impl<D: DockerOps> Databases<D> {
             .filter(|(_, e)| e.state == Some(DatabaseState::Running))
             .filter_map(|(id, e)| {
                 let spec = e.spec.as_ref()?;
-                Some((*id, spec.engine, e.lock.clone(), engines::connections(spec)))
+                Some((
+                    *id,
+                    spec.engine,
+                    e.lock.clone(),
+                    engines::connections(spec),
+                    spec.replicas.clone(),
+                ))
             })
             .collect();
-        for (id, engine, lock, connections_plan) in targets {
+        for (id, engine, lock, connections_plan, replicas) in targets {
             let Ok(_one) = lock.try_lock() else {
                 continue;
             };
@@ -1227,6 +1531,11 @@ impl<D: DockerOps> Databases<D> {
             } else {
                 None
             };
+            let replica_states = if engine.supports_replicas() {
+                self.replica_states(id, &replicas).await
+            } else {
+                BTreeMap::new()
+            };
             {
                 let mut map = self.entries();
                 let Some(e) = map.get_mut(&id) else {
@@ -1236,9 +1545,39 @@ impl<D: DockerOps> Databases<D> {
                 if used.is_some() {
                     e.used_bytes = used;
                 }
+                e.replicas.extend(replica_states);
             }
             self.report_status(id, outbox).await;
         }
+    }
+
+    /// Etat courant des replicas `replicas` (un essai de
+    /// `engines::replica_ready` chacun) : un replica qui a fini sa copie
+    /// initiale passe `Running`, un replica qui perd son flux
+    /// `REPLICA_NOT_SYNCED`.
+    async fn replica_states(&self, id: DatabaseId, replicas: &[u8]) -> BTreeMap<u8, DatabaseState> {
+        let plan = engines::replica_ready();
+        let mut out = BTreeMap::new();
+        for &n in replicas {
+            let ready = match self.find_container(id, Some(n)).await {
+                Ok(Some(c)) if !c.stopped => matches!(
+                    self.docker
+                        .exec_stdin(&c.id, plan.user, plan.argv, &plan.stdin, self.cfg.exec_timeout)
+                        .await,
+                    Ok(o) if o.exit_code == 0
+                ),
+                _ => false,
+            };
+            out.insert(
+                n,
+                if ready {
+                    DatabaseState::Running
+                } else {
+                    failed(messages::REPLICA_NOT_SYNCED)
+                },
+            );
+        }
+        out
     }
 
     /// Sortie bornee d'une mesure (jamais journalisee) ; `None` sur un

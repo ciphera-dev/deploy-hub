@@ -695,3 +695,251 @@ async fn mongodb_rotation_holds_across_a_restart() {
 async fn redis_rotation_holds_across_a_restart() {
     rotation_holds_across_a_restart(Engine::Redis).await;
 }
+
+// --- replicas en lecture (PostgreSQL, tache 8) --------------------------------
+
+impl Bench {
+    fn replica(&self, n: u8) -> String {
+        database_container(self.spec.database_id, Some(n))
+    }
+
+    /// `ensure`, puis l'etat de chaque replica du dernier rapport.
+    async fn ensure_replicas(&self) -> (DatabaseState, Vec<(u8, DatabaseState)>) {
+        let (tx, mut rx) = mpsc::channel(16);
+        self.dbs.ensure(self.spec.clone(), &tx).await;
+        drop(tx);
+        let mut last = None;
+        while let Some(m) = rx.recv().await {
+            assert!(m.validate().is_ok());
+            if let AgentToControl::DatabaseStatus(s) = m {
+                last = Some((
+                    s.state,
+                    s.replicas.into_iter().map(|r| (r.index, r.state)).collect(),
+                ));
+            }
+        }
+        last.expect("rapport")
+    }
+
+    /// SQL en local dans le conteneur `container` (socket, `trust`).
+    fn psql_in(&self, container: &str, sql: &str) -> Output {
+        docker(&[
+            "exec",
+            "-u",
+            "postgres",
+            container,
+            "psql",
+            "-X",
+            "-q",
+            "-A",
+            "-t",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-h",
+            "/var/run/postgresql",
+            "-U",
+            "ciphera_admin",
+            "-d",
+            "ciphera_admin",
+            "-c",
+            sql,
+        ])
+    }
+
+    /// `sql` par le compte application sur le replica `n` (son alias), mot
+    /// de passe `password` passe par l'environnement du client.
+    fn app_on_replica(&self, n: u8, password: &str, sql: &str) -> Output {
+        let url = connection_url(
+            self.spec.engine,
+            &self.spec.name,
+            password,
+            &shared::databases::replica_host(&self.spec.name, n),
+        )
+        .to_string();
+        self.client(
+            &[("CIPHERA_IT_URL", &url), ("CIPHERA_IT_SQL", sql)],
+            "psql -X -w -q -A -t \"$CIPHERA_IT_URL\" -c \"$CIPHERA_IT_SQL\"",
+        )
+    }
+
+    /// Le replica `n` finit par lire `want` (requete `sql`, 60 s au plus).
+    async fn replica_reads(&self, n: u8, sql: &str, want: &str) -> bool {
+        for _ in 0..60 {
+            if has_line(&self.psql_in(&self.replica(n), sql), want) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        false
+    }
+}
+
+/// Lignes des journaux d'un conteneur egales a `line`.
+fn log_lines(container: &str, line: &str) -> usize {
+    let logs = docker(&["logs", container]);
+    String::from_utf8_lossy(&logs.stdout)
+        .lines()
+        .chain(String::from_utf8_lossy(&logs.stderr).lines())
+        .filter(|l| l.trim() == line)
+        .count()
+}
+
+/// Replica reel : flux depuis le primaire, lecture seule, compte
+/// replication au moindre privilege, aucun secret expose ; il survit a son
+/// redemarrage sans refaire `pg_basebackup`, ainsi qu'a la rotation et au
+/// redemarrage du primaire ; supprime avec son volume et son slot.
+#[tokio::test]
+#[ignore = "vrai Docker : job agent-docker"]
+async fn postgres_replica_streams_is_read_only_and_survives_restarts() {
+    let mut b = Bench::new();
+    b.spec.replicas = vec![1];
+    let (state, replicas) = b.ensure_replicas().await;
+    assert_eq!(state, DatabaseState::Running);
+    assert_eq!(replicas, [(1, DatabaseState::Running)]);
+    let replica = b.replica(1);
+
+    // Compte replication : `REPLICATION` seul, refuse sur toute base.
+    let role = b.psql(
+        "SELECT rolsuper, rolreplication, rolcreaterole, rolcreatedb FROM pg_roles \
+         WHERE rolname = 'ciphera_replication';",
+    );
+    assert_eq!(String::from_utf8_lossy(&role.stdout).trim(), "f|t|f|f");
+    let target = format!(
+        "host={} user=ciphera_replication dbname=ciphera_admin",
+        host(&b.spec.name)
+    );
+    let out = b.client(
+        &[
+            ("PGPASSWORD", REPL.as_str()),
+            ("CIPHERA_IT_TARGET", &target),
+        ],
+        "psql -X -w \"$CIPHERA_IT_TARGET\" -c 'SELECT 1'",
+    );
+    assert!(!out.status.success(), "compte replication sur une base");
+    assert!(stderr(&out).contains("pg_hba.conf rejects connection"));
+    // Slot du replica, actif.
+    let slots = b.psql("SELECT slot_name || ':' || active FROM pg_replication_slots;");
+    assert_eq!(
+        String::from_utf8_lossy(&slots.stdout).trim(),
+        "ciphera_r1:true"
+    );
+
+    // Flux : une ligne ecrite par l'application sur le primaire arrive.
+    assert!(app_roundtrip(&b, true), "compte application inutilisable");
+    let read = b.app_on_replica(1, &APP, "SELECT x FROM garde;");
+    assert!(
+        has_line(&read, "7") || {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            has_line(&b.app_on_replica(1, &APP, "SELECT x FROM garde;"), "7")
+        }
+    );
+    // Lecture seule.
+    let write = b.app_on_replica(1, &APP, "INSERT INTO garde VALUES (8);");
+    assert!(!write.status.success(), "ecriture acceptee sur le replica");
+    assert!(stderr(&write).contains("read-only"), "refus attendu");
+    let recovery = b.psql_in(&replica, "SELECT pg_is_in_recovery();");
+    assert_eq!(String::from_utf8_lossy(&recovery.stdout).trim(), "t");
+
+    // Aucun secret : configuration, argv et environnement du moteur,
+    // configuration de la replication, journaux ; fichier 0400.
+    let inspect = docker(&["inspect", &replica]);
+    assert!(inspect.status.success());
+    assert!(!leaks(&inspect.stdout), "secret dans docker inspect");
+    let cmdline = docker(&["exec", &replica, "cat", "/proc/1/cmdline"]);
+    assert!(!leaks(&cmdline.stdout), "secret dans l'argv du replica");
+    let environ = docker(&["exec", &replica, "cat", "/proc/1/environ"]);
+    assert!(environ.status.success());
+    assert!(!leaks(&environ.stdout), "secret dans l'environnement");
+    let auto = docker(&[
+        "exec",
+        &replica,
+        "cat",
+        &format!("{}/postgresql.auto.conf", engines::REPLICA_PGDATA),
+    ]);
+    assert!(auto.status.success());
+    assert!(!leaks(&auto.stdout), "secret dans primary_conninfo");
+    assert!(String::from_utf8_lossy(&auto.stdout).contains("primary_slot_name = 'ciphera_r1'"));
+    let mode = docker(&[
+        "exec",
+        &replica,
+        "stat",
+        "-c",
+        "%a %u",
+        "/run/ciphera/pgpass",
+    ]);
+    assert_eq!(String::from_utf8_lossy(&mode.stdout).trim(), "400 999");
+    let uid = docker(&["exec", &replica, "id", "-u"]);
+    assert_eq!(String::from_utf8_lossy(&uid.stdout).trim(), "999");
+
+    // Redemarrage du replica : ses donnees, sans nouvelle copie initiale.
+    assert_eq!(log_lines(&replica, engines::REPLICA_BOOTSTRAP_LOG), 1);
+    assert!(docker(&["restart", &replica]).status.success());
+    let (_, replicas) = b.ensure_replicas().await;
+    assert_eq!(replicas, [(1, DatabaseState::Running)]);
+    assert_eq!(log_lines(&replica, engines::REPLICA_BOOTSTRAP_LOG), 1);
+    assert!(
+        b.psql("CREATE TABLE flux (x int); INSERT INTO flux VALUES (42);")
+            .status
+            .success()
+    );
+    assert!(b.replica_reads(1, "SELECT x FROM flux;", "42").await);
+
+    // Rotation du compte application : suivie par le replica.
+    let rotate = DatabaseOpKind::RotatePassword {
+        password: EnvValue::new(NEW.clone()),
+    };
+    assert_eq!(b.op(rotate).await, Some((true, None)));
+    b.spec.app_password = EnvValue::new(NEW.clone());
+    let mut followed = false;
+    for _ in 0..30 {
+        if has_line(&b.app_on_replica(1, &NEW, "SELECT x FROM garde;"), "7") {
+            followed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(followed, "nouveau mot de passe refuse par le replica");
+    assert!(
+        !b.app_on_replica(1, &APP, "SELECT 1;").status.success(),
+        "ancien mot de passe accepte par le replica"
+    );
+
+    // Redemarrage du primaire par l'agent : le flux reprend.
+    assert_eq!(b.op(DatabaseOpKind::Restart).await, Some((true, None)));
+    assert!(b.psql("INSERT INTO flux VALUES (43);").status.success());
+    assert!(b.replica_reads(1, "SELECT max(x) FROM flux;", "43").await);
+    let (_, replicas) = b.ensure_replicas().await;
+    assert_eq!(replicas, [(1, DatabaseState::Running)]);
+    assert_eq!(log_lines(&replica, engines::REPLICA_BOOTSTRAP_LOG), 1);
+
+    let logs = docker(&["logs", &replica]);
+    assert!(
+        !leaks(&logs.stdout) && !leaks(&logs.stderr),
+        "secret dans les journaux du replica"
+    );
+
+    // 1 -> 2 -> 0 : un second replica copie le primaire, puis les deux
+    // sont supprimes avec leur volume et leur slot.
+    b.spec.replicas = vec![1, 2];
+    let (_, replicas) = b.ensure_replicas().await;
+    assert_eq!(
+        replicas,
+        [(1, DatabaseState::Running), (2, DatabaseState::Running)]
+    );
+    assert!(b.replica_reads(2, "SELECT max(x) FROM flux;", "43").await);
+    b.spec.replicas = vec![];
+    let (state, replicas) = b.ensure_replicas().await;
+    assert_eq!(state, DatabaseState::Running);
+    assert!(replicas.is_empty());
+    for n in [1, 2] {
+        assert!(!docker(&["inspect", &b.replica(n)]).status.success());
+        let volume = ciphera_agent::docker::database_volume(b.spec.database_id, Some(n));
+        assert!(!docker(&["volume", "inspect", &volume]).status.success());
+    }
+    let slots = b.psql("SELECT count(*) FROM pg_replication_slots;");
+    assert_eq!(String::from_utf8_lossy(&slots.stdout).trim(), "0");
+    // Rejoue : rien a faire.
+    assert_eq!(b.ensure().await, DatabaseState::Running);
+
+    b.cleanup().await;
+}
