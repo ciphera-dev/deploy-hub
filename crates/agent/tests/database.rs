@@ -2288,7 +2288,7 @@ async fn invalid_password_is_refused_without_echo() {
     let execs = b.docker.execs.lock().unwrap().len();
     // Forme refusee : trop court, ou caractere hors de `[A-Za-z0-9]`.
     let short: String = NEW.chars().take(12).collect();
-    let dashed = format!("{}-{}", *NEW, "x");
+    let dashed = format!("{}-{}", *NEW, &NEW[..1]);
     for bad in [short, dashed] {
         let msgs = b
             .op(uuid::Uuid::new_v4(), s.database_id, rotation(&bad))
