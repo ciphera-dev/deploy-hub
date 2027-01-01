@@ -46,6 +46,8 @@ pub mod messages {
     pub const NETWORK_FAILED: &str = "Réseau de la base indisponible.";
     pub const START_FAILED: &str = "Démarrage de la base impossible.";
     pub const NOT_READY: &str = "La base n'a pas démarré à temps.";
+    /// Initialisation interrompue (jamais rejouee par l'image).
+    pub const INIT_INCOMPLETE: &str = "Initialisation de la base incomplète.";
     pub const NO_RANDOM: &str = "Aléatoire du système indisponible.";
     pub const REPLICAS_UNSUPPORTED: &str = "Réplicas pas encore pris en charge par cet agent.";
     /// `DatabaseOp` dont le mot de passe est refuse (`valid_password`) :
@@ -56,7 +58,7 @@ pub mod messages {
     pub const OP_UNSUPPORTED: &str = "Opération pas encore prise en charge par cet agent.";
 
     /// Tous les messages (verifies par les tests).
-    pub const ALL: [&str; 11] = [
+    pub const ALL: [&str; 12] = [
         INVALID_ORDER,
         UNSUPPORTED_ENGINE,
         IMAGE_OUTSIDE_CATALOG,
@@ -64,6 +66,7 @@ pub mod messages {
         NETWORK_FAILED,
         START_FAILED,
         NOT_READY,
+        INIT_INCOMPLETE,
         NO_RANDOM,
         REPLICAS_UNSUPPORTED,
         PASSWORD_REFUSED,

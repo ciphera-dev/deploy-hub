@@ -87,11 +87,14 @@ host all all all scram-sha-256\n";
 pub const MYSQL_USER: &str = "mysql";
 pub const MYSQL_UID: u32 = 999;
 pub const MYSQL_GID: u32 = 999;
-/// Capacites de l'entrypoint de MySQL et de MariaDB : `find` et `chown` des
-/// dossiers du moteur en root (dont `/var/lib/mysql-files`, 0750, d'ou
-/// DAC_OVERRIDE, qui sert aussi a MariaDB pour lire les empreintes
-/// deposees avant `gosu`), puis `gosu mysql`.
-pub const MYSQL_CAPS: [&str; 4] = ["CHOWN", "DAC_OVERRIDE", "SETGID", "SETUID"];
+/// Capacites de l'entrypoint de MySQL et de MariaDB, en root avant
+/// `gosu mysql` :
+/// - CHOWN : `chown` des dossiers du moteur ;
+/// - DAC_READ_SEARCH : `find` dans des dossiers 0750/0700 de `mysql` (dont
+///   `/var/lib/mysql-files`), et lecture des empreintes deposees (0400) par
+///   MariaDB ; lecture seule, aucun contournement en ecriture ;
+/// - SETGID, SETUID : `gosu mysql`.
+pub const MYSQL_CAPS: [&str; 4] = ["CHOWN", "DAC_READ_SEARCH", "SETGID", "SETUID"];
 /// Dossier des donnees de MySQL et de MariaDB (`VOLUME` des images).
 pub const MYSQL_DATA_DIR: &str = "/var/lib/mysql";
 /// Fichier d'options du compte administration (`root`, local seulement),
@@ -109,11 +112,12 @@ pub const MARIADB_APP_HASH_FILE: &str = "run/ciphera/app_hash";
 pub const MONGODB_USER: &str = "mongodb";
 pub const MONGODB_UID: u32 = 999;
 pub const MONGODB_GID: u32 = 999;
-/// Capacites de l'entrypoint de MongoDB : `find -exec chown` des dossiers
-/// des donnees en root (au redemarrage, ils contiennent des dossiers 0700
-/// de `mongodb`, d'ou DAC_READ_SEARCH : sans elle, `find` echoue et le
-/// conteneur s'arrete), puis `gosu mongodb` (les fichiers deposes sont lus
-/// apres `gosu`, par leur proprietaire).
+/// Capacites de l'entrypoint de MongoDB, en root avant `gosu mongodb` :
+/// - CHOWN : `find -exec chown` des dossiers des donnees ;
+/// - DAC_READ_SEARCH : au redemarrage, ces dossiers contiennent des dossiers
+///   0700 de `mongodb` ; sans elle, `find` echoue et le conteneur s'arrete ;
+/// - SETGID, SETUID : `gosu mongodb` (les fichiers deposes sont lus apres,
+///   par leur proprietaire).
 pub const MONGODB_CAPS: [&str; 4] = ["CHOWN", "DAC_READ_SEARCH", "SETGID", "SETUID"];
 /// Dossiers de MongoDB (`VOLUME` de l'image) : les donnees et celui d'un
 /// serveur de configuration, tous deux sur le volume nomme.
@@ -122,16 +126,31 @@ pub const MONGODB_CONFIG_DIR: &str = "/data/configdb";
 /// Script d'initialisation de MongoDB (lu par `mongosh` au premier
 /// demarrage seulement).
 pub const MONGODB_INIT_FILE: &str = "docker-entrypoint-initdb.d/10-ciphera.js";
+/// Configuration globale de `mongosh` (execs de l'agent et de
+/// l'entrypoint) : telemetrie coupee (`DO_NOT_TRACK` n'est pas reconnu), et
+/// aucun journal (sinon ecrit dans `$HOME`, c'est-a-dire `/data/db`, et
+/// compte dans la taille mesuree). Sans secret.
+pub const MONGOSH_CONF_FILE: &str = "etc/mongosh.conf";
+pub const MONGOSH_CONF: &str = "mongosh:\n  forceDisableTelemetry: true\n  disableLogging: true\n";
+/// Code de sortie de `ready` chez MongoDB : serveur final, mais
+/// initialisation incomplete (restriction de `ciphera_admin` ou compte
+/// application manquant) ; elle ne sera jamais rejouee, la base echoue.
+pub const MONGODB_INCOMPLETE_EXIT: i64 = 3;
 
 /// Compte `redis` de l'image Redis.
 pub const REDIS_USER: &str = "redis";
 pub const REDIS_UID: u32 = 999;
 pub const REDIS_GID: u32 = 999;
-/// Capacites de l'entrypoint de Redis : correction des droits du dossier
-/// des donnees (`chown`, `chmod`) en root, puis `setpriv --reuid redis
-/// --bounding-set=-all` (SETPCAP pour vider l'ensemble limitant ; sans
-/// SETUID et SETGID, l'entrypoint laisserait Redis tourner en root).
-pub const REDIS_CAPS: [&str; 5] = ["CHOWN", "FOWNER", "SETGID", "SETPCAP", "SETUID"];
+/// Capacites de l'entrypoint de Redis, en root avant `setpriv --reuid
+/// redis --bounding-set=-all` (apres quoi le moteur n'en a plus aucune) :
+/// - CHOWN : `chown` du dossier des donnees ;
+/// - SETPCAP : vider l'ensemble limitant (`--bounding-set=-all`) ;
+/// - SETGID, SETUID : descente vers `redis` (sans elles, l'entrypoint
+///   laisserait Redis tourner en root).
+///
+/// FOWNER ne servirait qu'au `chmod` d'un fichier de `redis` illisible par
+/// lui (restauration a la main) : retiree.
+pub const REDIS_CAPS: [&str; 4] = ["CHOWN", "SETGID", "SETPCAP", "SETUID"];
 /// Dossier des donnees de Redis (`dir`).
 pub const REDIS_DATA_DIR: &str = "/data";
 /// Configuration fixe de Redis et sa liste d'acces (empreintes).
@@ -202,7 +221,8 @@ pub fn container_spec(spec: &DatabaseSpec, replica: Option<u8>) -> ContainerSpec
             ]),
             &MYSQL_CAPS,
             &[MYSQL_DATA_DIR],
-            &[],
+            // X Protocol (33060) coupe : un seul protocole sur le reseau.
+            &["mysqld", "--mysqlx=OFF"],
         ),
         // MariaDB cree ses comptes a partir d'empreintes, et retire toutes
         // ses variables de mots de passe avant de lancer le moteur.
@@ -329,17 +349,22 @@ pub fn postgres_init_script(
 /// nom du compte (deja valide : `[a-z0-9_]`). Les mots de passe sont lus des
 /// fichiers deposes et passes au client `mysql` de l'entrypoint par un tube
 /// (`printf`, commande interne) : ni le script, ni l'environnement du
-/// moteur ne les contiennent. root reste `root@localhost`.
+/// moteur ne les contiennent. root reste `root@localhost`, et son mot de
+/// passe est pose en premier (la session reste ouverte pour la suite) :
+/// interrompue, l'initialisation n'est jamais rejouee, et `ready` refuse
+/// une base sans compte application.
 pub fn mysql_init_script(app: &str) -> Zeroizing<Vec<u8>> {
     // `_` est un joker dans le nom de base d'un GRANT : echappe (`\_`).
     let grant_db = app.replace('_', "\\\\_");
     let mut s = Zeroizing::new(Vec::with_capacity(1024));
     for part in [
-        "# Ciphera : compte application et mot de passe de root@localhost, lus\n\
+        "# Ciphera : mot de passe de root@localhost et compte application, lus\n\
          # des fichiers deposes. Lu une seule fois, a l'initialisation.\n\
          export -n MYSQL_ROOT_PASSWORD\n\
          {\n\
          \tprintf '%s\\n' \"SET @@SESSION.SQL_LOG_BIN=0;\"\n\
+         \tprintf \"ALTER USER 'root'@'localhost' IDENTIFIED BY '%s';\\n\" \
+         \"$(< /run/ciphera/admin_password)\"\n\
          \tprintf \"CREATE USER '",
         app,
         "'@'%%' IDENTIFIED BY '%s';\\n\" \"$(< /run/ciphera/app_password)\"\n\
@@ -348,8 +373,6 @@ pub fn mysql_init_script(app: &str) -> Zeroizing<Vec<u8>> {
         "\\`.* TO '",
         app,
         "'@'%';\"\n\
-         \tprintf \"ALTER USER 'root'@'localhost' IDENTIFIED BY '%s';\\n\" \
-         \"$(< /run/ciphera/admin_password)\"\n\
          } | docker_process_sql --database=mysql\n\
          # Pour l'arret du serveur temporaire, sans export vers le moteur.\n\
          MYSQL_ROOT_PASSWORD=\"$(< /run/ciphera/admin_password)\"\n",
@@ -360,15 +383,19 @@ pub fn mysql_init_script(app: &str) -> Zeroizing<Vec<u8>> {
 }
 
 /// Script d'initialisation de MongoDB, lu par `mongosh` au premier
-/// demarrage seulement : cree le compte application (`readWrite` sur sa
-/// base, mot de passe lu du fichier depose) et restreint `ciphera_admin` a
-/// la boucle locale. Contenu fixe hormis le nom du compte.
+/// demarrage seulement : restreint d'abord `ciphera_admin` a la boucle
+/// locale (interrompue, l'initialisation n'est jamais rejouee : le compte
+/// administration ne reste jamais joignable par le reseau), puis cree le
+/// compte application (`readWrite` sur sa base, mot de passe lu du fichier
+/// depose). `ready` verifie les deux. Contenu fixe hormis le nom du compte.
 pub fn mongodb_init_script(app: &str) -> Zeroizing<Vec<u8>> {
     let mut s = Zeroizing::new(Vec::with_capacity(1024));
     for part in [
-        "// Ciphera : compte application, et compte administration limite a la\n\
-         // boucle locale. Lu une seule fois, a l'initialisation.\n\
+        "// Ciphera : compte administration limite a la boucle locale, puis\n\
+         // compte application. Lu une seule fois, a l'initialisation.\n\
          const fs = require('fs');\n\
+         db.getSiblingDB('admin').updateUser('ciphera_admin', { \
+         authenticationRestrictions: [{ clientSource: ['127.0.0.1'] }] });\n\
          db.getSiblingDB('",
         app,
         "').createUser({ user: '",
@@ -376,9 +403,7 @@ pub fn mongodb_init_script(app: &str) -> Zeroizing<Vec<u8>> {
         "', pwd: fs.readFileSync('/run/ciphera/app_password', 'utf8'), roles: [{ role: \
          'readWrite', db: '",
         app,
-        "' }] });\n\
-         db.getSiblingDB('admin').updateUser('ciphera_admin', { \
-         authenticationRestrictions: [{ clientSource: ['127.0.0.1'] }] });\n",
+        "' }] });\n",
     ] {
         s.extend_from_slice(part.as_bytes());
     }
@@ -543,6 +568,12 @@ pub fn secret_files(spec: &DatabaseSpec) -> Option<Vec<SecretFile>> {
                 MONGODB_GID,
                 mongodb_init_script(&app),
             ),
+            file(
+                MONGOSH_CONF_FILE,
+                MONGODB_UID,
+                MONGODB_GID,
+                bytes(MONGOSH_CONF),
+            ),
         ]),
         Engine::Redis => Some(vec![
             file(REDIS_CONF_FILE, REDIS_UID, REDIS_GID, bytes(REDIS_CONF)),
@@ -569,12 +600,19 @@ macro_rules! mongo_admin {
 }
 
 /// Prete : le serveur final repond et applique l'authentification (le
-/// serveur temporaire de l'initialisation tourne sans `--auth`).
+/// serveur temporaire de l'initialisation tourne sans `--auth`), sinon
+/// code 1 (on attend) ; initialisation complete (`ciphera_admin` limite a
+/// la boucle locale, compte application cree : deux comptes en tout),
+/// sinon `MONGODB_INCOMPLETE_EXIT` (la base echoue).
 const MONGODB_READY: &str = concat!(
     mongo_admin!(),
     "const o = a.adminCommand({ getCmdLineOpts: 1 }); \
-     if (!(o.parsed && o.parsed.security && o.parsed.security.authorization === 'enabled')) \
-     { quit(1); }"
+     if (!(o.parsed && o.parsed.security && o.parsed.security.authorization === \
+     'enabled')) { quit(1); } \
+     const u = a.getUser('ciphera_admin', { showAuthenticationRestrictions: true }); \
+     if (!u || JSON.stringify(u.authenticationRestrictions) !== \
+     '[{\"clientSource\":[\"127.0.0.1\"]}]' || \
+     a.getCollection('system.users').countDocuments({}) !== 2) { quit(3); }"
 );
 
 /// Connexions des clients, la mesure exclue (par son `appName`).
@@ -603,11 +641,30 @@ fn plan(user: &'static str, argv: &'static [&'static str]) -> ExecPlan {
     }
 }
 
+/// Garde « prete » de MySQL : root authentifie par la socket (son mot de
+/// passe est la premiere operation du script), serveur en reseau (le
+/// serveur temporaire tourne en `--skip-networking`) et compte application
+/// cree (seul compte `%` : root est local, les comptes internes aussi).
+/// Sinon, une sous-requete a deux lignes fait echouer le client.
+const MYSQL_READY: &str = "--execute=DO IF(@@skip_networking = 0 AND (SELECT COUNT(*) FROM \
+     mysql.user WHERE host = '%') = 1, 0, (SELECT 1 UNION SELECT 2))";
+/// Meme garde chez MariaDB, qui n'evalue pas cette sous-requete : `SIGNAL`
+/// dans un bloc anonyme (`--delimiter=//` pour garder les `;` du bloc).
+const MARIADB_READY: &str = "--execute=BEGIN NOT ATOMIC IF NOT (@@skip_networking = 0 AND \
+     (SELECT COUNT(*) FROM mysql.user WHERE host = '%') = 1) THEN SIGNAL SQLSTATE '45000'; \
+     END IF; END";
+
+/// Code de sortie de `ready` qui signale une initialisation incomplete :
+/// elle ne sera jamais rejouee, la base echoue sans attendre.
+pub fn init_incomplete(engine: Engine, exit_code: i64) -> bool {
+    engine == Engine::Mongodb && exit_code == MONGODB_INCOMPLETE_EXIT
+}
+
 /// Base prete, et jamais le serveur temporaire de l'initialisation :
-/// - PostgreSQL et MySQL/MariaDB : connexion TCP acceptee (le serveur
-///   temporaire n'ecoute que sur la socket). `mysqladmin ping` rend 0 des
-///   que le serveur repond, acces refuse compris (root est local) ;
-/// - MongoDB : authentification appliquee ;
+/// - PostgreSQL : connexion TCP acceptee (le serveur temporaire n'ecoute
+///   que sur la socket) ;
+/// - MySQL et MariaDB : `MYSQL_READY`, `MARIADB_READY` ;
+/// - MongoDB : `MONGODB_READY` ;
 /// - Redis : `PING` en `ciphera_admin` ; `-e` donne un code de sortie non
 ///   nul sur une erreur (chargement, mot de passe refuse).
 pub fn ready(spec: &DatabaseSpec) -> Option<ExecPlan> {
@@ -630,25 +687,24 @@ pub fn ready(spec: &DatabaseSpec) -> Option<ExecPlan> {
         Engine::Mysql => plan(
             MYSQL_USER,
             &[
-                "mysqladmin",
+                "mysql",
                 "--defaults-extra-file=/run/ciphera/admin.cnf",
-                "--protocol=TCP",
-                "--host=127.0.0.1",
-                "--port=3306",
+                "--batch",
+                "--skip-column-names",
                 "--connect-timeout=5",
-                "ping",
+                MYSQL_READY,
             ],
         ),
         Engine::Mariadb => plan(
             MYSQL_USER,
             &[
-                "mariadb-admin",
+                "mariadb",
                 "--defaults-extra-file=/run/ciphera/admin.cnf",
-                "--protocol=TCP",
-                "--host=127.0.0.1",
-                "--port=3306",
+                "--batch",
+                "--skip-column-names",
                 "--connect-timeout=5",
-                "ping",
+                "--delimiter=//",
+                MARIADB_READY,
             ],
         ),
         Engine::Mongodb => plan(

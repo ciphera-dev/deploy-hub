@@ -50,6 +50,14 @@ impl Default for DatabaseConfig {
     }
 }
 
+/// Issue de l'attente d'une base prete.
+enum Ready {
+    Yes,
+    /// Initialisation interrompue : l'image ne la rejouera jamais.
+    Incomplete,
+    TimedOut,
+}
+
 /// Sortie d'une mesure gardee au plus (un entier et un chemin).
 const MAX_MEASURE_OUTPUT: usize = 256;
 
@@ -320,9 +328,16 @@ impl<D: DockerOps> Databases<D> {
                 }
             }
         };
-        if !self.wait_ready(spec, &container).await {
-            tracing::warn!("base {id} : pas prete apres {:?}", self.cfg.ready_timeout);
-            return failed(messages::NOT_READY);
+        match self.wait_ready(spec, &container).await {
+            Ready::Yes => {}
+            Ready::Incomplete => {
+                tracing::warn!("base {id} : initialisation incomplete");
+                return failed(messages::INIT_INCOMPLETE);
+            }
+            Ready::TimedOut => {
+                tracing::warn!("base {id} : pas prete apres {:?}", self.cfg.ready_timeout);
+                return failed(messages::NOT_READY);
+            }
         }
         let record = DatabaseRecord {
             database_id: id,
@@ -390,16 +405,17 @@ impl<D: DockerOps> Databases<D> {
         Ok(cid)
     }
 
-    /// `engines::ready` reussit avant `ready_timeout`.
-    async fn wait_ready(&self, spec: &DatabaseSpec, container: &ContainerId) -> bool {
+    /// `engines::ready` reussit avant `ready_timeout` ; un code
+    /// d'initialisation incomplete arrete l'attente.
+    async fn wait_ready(&self, spec: &DatabaseSpec, container: &ContainerId) -> Ready {
         let Some(plan) = engines::ready(spec) else {
-            return false;
+            return Ready::TimedOut;
         };
         let deadline = tokio::time::Instant::now() + self.cfg.ready_timeout;
         loop {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             if left.is_zero() {
-                return false;
+                return Ready::TimedOut;
             }
             let ran = self
                 .docker
@@ -411,8 +427,12 @@ impl<D: DockerOps> Databases<D> {
                     self.cfg.exec_timeout.min(left),
                 )
                 .await;
-            if matches!(ran, Ok(out) if out.exit_code == 0) {
-                return true;
+            match ran {
+                Ok(out) if out.exit_code == 0 => return Ready::Yes,
+                Ok(out) if engines::init_incomplete(spec.engine, out.exit_code) => {
+                    return Ready::Incomplete;
+                }
+                _ => {}
             }
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             tokio::time::sleep(self.cfg.ready_poll.min(left)).await;

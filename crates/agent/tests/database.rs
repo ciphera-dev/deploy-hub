@@ -12,10 +12,11 @@ use std::time::Duration;
 
 use ciphera_agent::database::engines::{
     ADMIN_PASSWORD_FILE, APP_PASSWORD_FILE, MARIADB_ADMIN_HASH_FILE, MARIADB_APP_HASH_FILE,
-    MONGODB_CAPS, MONGODB_GID, MONGODB_INIT_FILE, MONGODB_UID, MYSQL_ADMIN_CNF, MYSQL_CAPS,
-    MYSQL_GID, MYSQL_INIT_FILE, MYSQL_UID, POSTGRES_ADMIN_FILE, POSTGRES_CAPS, POSTGRES_GID,
-    POSTGRES_HBA, POSTGRES_INIT_FILE, POSTGRES_UID, REDIS_ACL_FILE, REDIS_CAPS, REDIS_CONF_FILE,
-    REDIS_GID, REDIS_UID, connections, container_spec, data_dir, parse_connections, ready, size,
+    MONGODB_CAPS, MONGODB_GID, MONGODB_INCOMPLETE_EXIT, MONGODB_INIT_FILE, MONGODB_UID,
+    MONGOSH_CONF, MONGOSH_CONF_FILE, MYSQL_ADMIN_CNF, MYSQL_CAPS, MYSQL_GID, MYSQL_INIT_FILE,
+    MYSQL_UID, POSTGRES_ADMIN_FILE, POSTGRES_CAPS, POSTGRES_GID, POSTGRES_HBA, POSTGRES_INIT_FILE,
+    POSTGRES_UID, REDIS_ACL_FILE, REDIS_CAPS, REDIS_CONF_FILE, REDIS_GID, REDIS_UID, connections,
+    container_spec, data_dir, parse_connections, ready, size,
 };
 use ciphera_agent::database::{DatabaseConfig, Databases, messages, refusal, unsupported_op};
 use ciphera_agent::docker::{
@@ -1420,6 +1421,13 @@ async fn mysql_root_is_local_only() {
     assert!(init.contains("CREATE USER 'prod_main'@'%%' IDENTIFIED BY '%s';"));
     assert!(init.contains("\"$(< /run/ciphera/app_password)\""));
     assert!(init.contains("GRANT ALL ON \\`prod\\\\_main\\`.* TO 'prod_main'@'%';"));
+    // Mot de passe de root pose avant toute autre operation : une
+    // initialisation interrompue ne laisse jamais root sans mot de passe
+    // avec le compte application deja cree.
+    let alter = init.find("ALTER USER 'root'@'localhost'").unwrap();
+    assert!(init.find("SQL_LOG_BIN=0").unwrap() < alter);
+    assert!(alter < init.find("CREATE USER").unwrap());
+    assert!(alter < init.find("GRANT ALL").unwrap());
     // Jamais exporte vers le moteur.
     assert!(init.starts_with("# ") && init.contains("\nexport -n MYSQL_ROOT_PASSWORD\n"));
     assert!(init.ends_with("MYSQL_ROOT_PASSWORD=\"$(< /run/ciphera/admin_password)\"\n"));
@@ -1501,7 +1509,19 @@ async fn mongodb_init_script_reads_the_deposited_files() {
     paths.sort_unstable();
     assert_eq!(
         paths,
-        [MONGODB_INIT_FILE, ADMIN_PASSWORD_FILE, APP_PASSWORD_FILE]
+        [
+            MONGODB_INIT_FILE,
+            MONGOSH_CONF_FILE,
+            ADMIN_PASSWORD_FILE,
+            APP_PASSWORD_FILE
+        ]
+    );
+    // `mongosh` sans telemetrie ni journaux (sinon ecrits dans `/data/db`).
+    assert_eq!(MONGOSH_CONF_FILE, "etc/mongosh.conf");
+    assert_eq!(text(&files[MONGOSH_CONF_FILE]), MONGOSH_CONF);
+    assert_eq!(
+        MONGOSH_CONF,
+        "mongosh:\n  forceDisableTelemetry: true\n  disableLogging: true\n"
     );
     for f in files.values() {
         assert_eq!((f.uid, f.gid), (MONGODB_UID, MONGODB_GID));
@@ -1516,11 +1536,15 @@ async fn mongodb_init_script_reads_the_deposited_files() {
          fs.readFileSync('/run/ciphera/app_password', 'utf8'), roles: [{ role: \
          'readWrite', db: 'prod_main' }] });"
     ));
-    // Compte administration joignable depuis la boucle locale seulement.
-    assert!(init.contains(
-        "db.getSiblingDB('admin').updateUser('ciphera_admin', { \
-         authenticationRestrictions: [{ clientSource: ['127.0.0.1'] }] });"
-    ));
+    // Compte administration limite a la boucle locale avant toute autre
+    // operation (I1) : une initialisation interrompue ne le laisse jamais
+    // joignable par le reseau.
+    let restrict = "db.getSiblingDB('admin').updateUser('ciphera_admin', { \
+         authenticationRestrictions: [{ clientSource: ['127.0.0.1'] }] });\n";
+    assert!(init.contains(&format!(
+        "const fs = require('fs');\n{restrict}db.getSiblingDB('prod_main')"
+    )));
+    assert!(init.find(restrict).unwrap() < init.find("createUser").unwrap());
 }
 
 #[test]
@@ -1553,6 +1577,14 @@ fn engine_accounts_and_capabilities() {
         assert!(host.port_bindings.is_none() && body.exposed_ports.is_none());
         assert_eq!(data_dir(engine), size(engine).unwrap().argv[2]);
     }
+    // Capacites minimales, prouvees par `database_it` : aucun contournement
+    // des droits en ecriture (DAC_OVERRIDE, FOWNER) hors PostgreSQL.
+    assert_eq!(MYSQL_CAPS, ["CHOWN", "DAC_READ_SEARCH", "SETGID", "SETUID"]);
+    assert_eq!(
+        MONGODB_CAPS,
+        ["CHOWN", "DAC_READ_SEARCH", "SETGID", "SETUID"]
+    );
+    assert_eq!(REDIS_CAPS, ["CHOWN", "SETGID", "SETPCAP", "SETUID"]);
     // Comptes des images epinglees : 999 partout (releve sur les images).
     assert_eq!((MYSQL_UID, MYSQL_GID), (999, 999));
     assert_eq!((MONGODB_UID, MONGODB_GID), (999, 999));
@@ -1667,4 +1699,143 @@ fn invalid_op_gets_ok_false() {
         op: proto::ServerOp::Reboot,
     }));
     assert!(refusal(&ControlToAgent::RemoveDatabase { database_id }).is_none());
+}
+
+// --- gardes « prete » (I1, M3, M10) ------------------------------------------
+
+/// `ready` de chaque moteur, fixe mot pour mot : ce sont les gardes qui
+/// ecartent le serveur temporaire de l'initialisation (sans reseau pour
+/// PostgreSQL, MySQL et MariaDB ; sans `--auth` pour MongoDB) et une
+/// initialisation incomplete.
+#[test]
+fn ready_guards_reject_the_init_server_and_an_incomplete_init() {
+    let argv = |engine| ready(&spec_for(engine)).unwrap().argv.to_vec();
+    assert_eq!(
+        argv(Engine::Postgresql),
+        [
+            "pg_isready",
+            "-q",
+            "-h",
+            "127.0.0.1",
+            "-p",
+            "5432",
+            "-U",
+            "ciphera_admin",
+            "-d",
+            "ciphera_admin"
+        ]
+    );
+    // MySQL : root authentifie (mot de passe pose : premiere operation du
+    // script), serveur en reseau (le temporaire tourne en
+    // `--skip-networking`), compte application cree (seul compte `%`) ;
+    // sinon, une sous-requete a deux lignes fait echouer le client.
+    assert_eq!(
+        argv(Engine::Mysql),
+        [
+            "mysql",
+            "--defaults-extra-file=/run/ciphera/admin.cnf",
+            "--batch",
+            "--skip-column-names",
+            "--connect-timeout=5",
+            "--execute=DO IF(@@skip_networking = 0 AND (SELECT COUNT(*) FROM mysql.user \
+             WHERE host = '%') = 1, 0, (SELECT 1 UNION SELECT 2))"
+        ]
+    );
+    // MariaDB evalue la sous-requete paresseusement : `SIGNAL`.
+    assert_eq!(
+        argv(Engine::Mariadb),
+        [
+            "mariadb",
+            "--defaults-extra-file=/run/ciphera/admin.cnf",
+            "--batch",
+            "--skip-column-names",
+            "--connect-timeout=5",
+            "--delimiter=//",
+            "--execute=BEGIN NOT ATOMIC IF NOT (@@skip_networking = 0 AND (SELECT COUNT(*) \
+             FROM mysql.user WHERE host = '%') = 1) THEN SIGNAL SQLSTATE '45000'; END IF; END"
+        ]
+    );
+    let mongo = argv(Engine::Mongodb);
+    assert_eq!(
+        mongo[..5],
+        ["mongosh", "--quiet", "--nodb", "--norc", "--eval"]
+    );
+    assert_eq!(mongo.len(), 6);
+    let script = mongo[5];
+    // Serveur final (authentification appliquee), sinon on attend.
+    assert!(script.contains(
+        "if (!(o.parsed && o.parsed.security && o.parsed.security.authorization === \
+         'enabled')) { quit(1); }"
+    ));
+    // Initialisation complete : restriction posee et compte application
+    // cree ; sinon, code distinct, echec immediat.
+    assert_eq!(MONGODB_INCOMPLETE_EXIT, 3);
+    assert!(script.contains(
+        "const u = a.getUser('ciphera_admin', { showAuthenticationRestrictions: true }); \
+         if (!u || JSON.stringify(u.authenticationRestrictions) !== \
+         '[{\"clientSource\":[\"127.0.0.1\"]}]' || \
+         a.getCollection('system.users').countDocuments({}) !== 2) { quit(3); }"
+    ));
+    assert!(script.find("quit(1)").unwrap() < script.find("quit(3)").unwrap());
+    assert_eq!(
+        argv(Engine::Redis),
+        [
+            "redis-cli",
+            "-e",
+            "--no-auth-warning",
+            "--user",
+            "ciphera_admin",
+            "--askpass",
+            "PING"
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn incomplete_mongodb_init_fails_at_once_with_a_fixed_message() {
+    let b = bench();
+    *b.docker.exec_exit.lock().unwrap() = MONGODB_INCOMPLETE_EXIT;
+    let started = tokio::time::Instant::now();
+    let msgs = b.ensure(&spec_for(Engine::Mongodb)).await;
+    assert_eq!(
+        states(&msgs).last(),
+        Some(&failed(messages::INIT_INCOMPLETE))
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(messages::ALL.contains(&messages::INIT_INCOMPLETE));
+    // Ce code ne veut rien dire chez les autres moteurs : on attend.
+    let b = bench();
+    *b.docker.exec_exit.lock().unwrap() = MONGODB_INCOMPLETE_EXIT;
+    let msgs = b.ensure(&spec_for(Engine::Mysql)).await;
+    assert_eq!(states(&msgs).last(), Some(&failed(messages::NOT_READY)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn mysql_runs_without_the_x_protocol() {
+    let b = bench();
+    b.ensure(&spec_for(Engine::Mysql)).await;
+    let created = b.docker.created.lock().unwrap().clone();
+    assert_eq!(
+        create_body(&created[0]).cmd,
+        Some(vec!["mysqld".to_string(), "--mysqlx=OFF".to_string()])
+    );
+}
+
+#[test]
+fn mongosh_conf_goes_into_the_image_etc() {
+    // `/etc` de l'image n'est jamais recree (droits et proprietaire gardes).
+    let files = vec![SecretFile {
+        path: MONGOSH_CONF_FILE,
+        uid: MONGODB_UID,
+        gid: MONGODB_GID,
+        content: zeroize::Zeroizing::new(MONGOSH_CONF.as_bytes().to_vec()),
+    }];
+    let archive = secret_archive(&files);
+    let mut ar = tar::Archive::new(archive.as_slice());
+    let paths: Vec<String> = ar
+        .entries()
+        .unwrap()
+        .map(|e| e.unwrap().path().unwrap().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(paths, [MONGOSH_CONF_FILE]);
 }

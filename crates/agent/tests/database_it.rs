@@ -511,6 +511,35 @@ async fn engine_is_usable_and_hides_its_secrets(engine: Engine) {
         !leaks(&logs.stdout) && !leaks(&logs.stderr),
         "secret dans les journaux du moteur"
     );
+    if engine == Engine::Mongodb {
+        // `mongosh` (execs de l'agent et de l'entrypoint) : ni journal dans
+        // `/data/db`, ni telemetrie.
+        let found = docker(&[
+            "exec",
+            &b.container(),
+            "find",
+            "/data/db/.mongodb",
+            "-name",
+            "*_log",
+        ]);
+        assert!(found.stdout.is_empty(), "journaux de mongosh dans /data/db");
+        let telemetry = docker(&[
+            "exec",
+            "-u",
+            "mongodb",
+            &b.container(),
+            "mongosh",
+            "--quiet",
+            "--nodb",
+            "--norc",
+            "--eval",
+            "print(config.get('enableTelemetry'), config.get('disableLogging'))",
+        ]);
+        assert_eq!(
+            String::from_utf8_lossy(&telemetry.stdout).trim(),
+            "false true"
+        );
+    }
 
     b.cleanup().await;
     assert!(!docker(&["inspect", &b.container()]).status.success());

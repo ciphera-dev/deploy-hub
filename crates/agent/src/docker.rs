@@ -734,7 +734,7 @@ pub fn secret_archive(files: &[SecretFile]) -> zeroize::Zeroizing<Vec<u8>> {
 /// Dossiers deja presents dans les images des moteurs : jamais recrees
 /// (leur proprietaire et leurs droits restent ceux de l'image).
 fn keep_dirs(dir: &str) -> bool {
-    dir == "docker-entrypoint-initdb.d"
+    matches!(dir, "docker-entrypoint-initdb.d" | "etc")
 }
 
 /// Issue d'un exec : son code de sortie seulement. La sortie n'est jamais
@@ -2555,7 +2555,9 @@ impl BollardDocker {
         let target = info.id.unwrap_or_else(|| id.0.clone());
         let run = async {
             let config = bollard::models::ExecConfig {
-                attach_stdin: Some(true),
+                // Entree vide : rien d'attache, le processus lit une fin de
+                // fichier sans dependre de la fermeture du flux.
+                attach_stdin: Some(!stdin.is_empty()),
                 attach_stdout: Some(true),
                 attach_stderr: Some(true),
                 tty: Some(false),
@@ -2582,14 +2584,16 @@ impl BollardDocker {
             else {
                 return Err(DockerError::Api("exec detache".into()));
             };
-            input
-                .write_all(stdin)
-                .await
-                .map_err(|e| DockerError::Api(format!("entree de l'exec : {e}")))?;
-            input
-                .shutdown()
-                .await
-                .map_err(|e| DockerError::Api(format!("entree de l'exec : {e}")))?;
+            if !stdin.is_empty() {
+                input
+                    .write_all(stdin)
+                    .await
+                    .map_err(|e| DockerError::Api(format!("entree de l'exec : {e}")))?;
+                input
+                    .shutdown()
+                    .await
+                    .map_err(|e| DockerError::Api(format!("entree de l'exec : {e}")))?;
+            }
             drop(input);
             let mut out = Vec::new();
             while let Some(chunk) = output.next().await {
