@@ -536,3 +536,11 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - Q13 M3 : comparaisons d'horloges entre nœud et plan de contrôle (toujours ouvert).
 - M5 : à la mise à jour, tout ordre de plus de 24 h est clos dès le premier balayage (à documenter).
 - Texte `op_abandoned` du panneau « Relancez-la » trompeur (corrigé dans Q18b) ; `retry_op` tient le verrou de la base pendant l'envoi local (sans attente).
+
+## 2027-01-01 — Revue de sécurité finale de v0.2 T3 (Q18c), suivis
+- S3 : supprimer un projet avec « supprimer les volumes » laisse vivre sa base créée automatiquement (fenêtre muette, `DeleteProjectModal.tsx`).
+- S4 : `replace: true` supprime définitivement la variable d'origine, non restaurée au délien (`link.rs`) ; le panneau ne le dit pas.
+- S5 : aucune limite de nombre de bases ni de rythme de création (`POST /api/databases`).
+- S6 : le compte application PostgreSQL peut se connecter à `postgres` et `template1` (piste : `host sameuser all all scram-sha-256` dans `pg_hba`).
+- S7 : l'URL copiée reste dans le presse-papiers sans limite.
+- S8 : une session volée peut délier ou enchaîner les rotations sans step-up (disponibilité, choix D7).
