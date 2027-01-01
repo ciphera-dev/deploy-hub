@@ -4362,6 +4362,9 @@
           "404": {
             "description": "Projet ou environnement introuvable"
           },
+          "409": {
+            "description": "`variable_managed_by_database` : variable geree par une base reliee (son URL resterait dans l'image)"
+          },
           "422": {
             "description": "Projet qui ne se construit pas avec Compose, nom d'argument ou de variable invalide, argument reserve, ou trop de confirmations"
           }

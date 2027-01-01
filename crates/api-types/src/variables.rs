@@ -379,6 +379,7 @@ pub fn list_build_arg_confirmations() {}
         (status = 200, description = "Confirmations de l'environnement apres l'ecriture", body = Vec<BuildArgConfirmation>),
         (status = 403, description = "Role insuffisant, ou jeton CSRF absent ou invalide"),
         (status = 404, description = "Projet ou environnement introuvable"),
+        (status = 409, description = "`variable_managed_by_database` : variable geree par une base reliee (son URL resterait dans l'image)"),
         (status = 422, description = "Projet qui ne se construit pas avec Compose, nom d'argument ou de variable invalide, argument reserve, ou trop de confirmations"),
     )
 )]

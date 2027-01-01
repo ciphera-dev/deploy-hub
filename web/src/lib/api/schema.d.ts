@@ -9865,6 +9865,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description `variable_managed_by_database` : variable geree par une base reliee (son URL resterait dans l'image) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Projet qui ne se construit pas avec Compose, nom d'argument ou de variable invalide, argument reserve, ou trop de confirmations */
             422: {
                 headers: {

@@ -101,7 +101,8 @@ fn db_error(context: &str, e: DbError) -> ApiError {
         DbError::InvalidName => unprocessable(
             "invalid_name",
             "Nom invalide : 2 à 31 caractères, lettres minuscules, chiffres et tirets, \
-             commençant par une lettre ; les noms réservés des moteurs et de Ciphera sont refusés.",
+             commençant par une lettre ; les noms réservés des moteurs et de Ciphera, et ceux \
+             qui finissent par « -r » suivi de chiffres (adresses des réplicas), sont refusés.",
         ),
         DbError::NameTaken => conflict("name_taken", "Ce nom de base est déjà utilisé."),
         DbError::UnknownVersion => unprocessable(

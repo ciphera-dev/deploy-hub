@@ -735,6 +735,11 @@ async fn create_refusals_have_fixed_codes() {
             "invalid_name",
         ),
         (
+            body("main-r1", "postgresql", "17", a.clone(), 10),
+            422,
+            "invalid_name",
+        ),
+        (
             body("none", "redis", "8", a.clone(), 10),
             422,
             "invalid_name",
@@ -2002,6 +2007,107 @@ mod linking {
         assert!(variable(&t.state, production, "RENAMED").await.is_none());
     }
 
+    /// Passe le projet en Compose (les arguments de build ne valent que la).
+    async fn make_compose(t: &Api, project: Uuid) {
+        sqlx::query(
+            "UPDATE projects SET source_kind = 'git', image_ref = NULL, build_kind = 'compose', \
+             build_path = 'compose.yaml', build_service = 'web' WHERE id = $1",
+        )
+        .bind(project)
+        .execute(&t.state.db)
+        .await
+        .unwrap();
+    }
+
+    async fn confirm_build_arg(t: &Api, project: Uuid, variable: &str) -> Reply {
+        send(
+            &t.state,
+            &t.developer.1,
+            "PUT",
+            &format!("/api/projects/{project}/build-args/DB_URL/{variable}?env=production"),
+            None,
+        )
+        .await
+    }
+
+    async fn confirmations(t: &Api) -> i64 {
+        count(&t.state, "SELECT count(*) FROM build_arg_confirmations").await
+    }
+
+    /// Q18c S1 : la variable geree ne devient jamais un argument de build
+    /// (elle serait figee dans l'image, hors rotation et hors audit).
+    #[tokio::test]
+    async fn managed_variable_cannot_be_confirmed_as_build_arg() {
+        let t = &mut api().await;
+        let id = t.create("main", "postgresql", "17").await;
+        let (project, _) = t.project("web").await;
+        make_compose(t, project).await;
+        let r = t.link(&t.developer.1, id, project, json!({})).await;
+        assert_eq!(r.status, 200, "{}", r.raw);
+
+        let r = confirm_build_arg(t, project, "DATABASE_URL").await;
+        assert_eq!(r.status, 409, "{}", r.raw);
+        assert_eq!(r.code(), "variable_managed_by_database");
+        let app = t.secrets(id).await.app;
+        assert!(
+            !r.raw.contains(app.as_str()),
+            "mot de passe dans la reponse"
+        );
+        assert_eq!(confirmations(t).await, 0);
+        assert!(t.audits("build_arg.confirm").await.is_empty());
+
+        // Une variable ordinaire se confirme toujours.
+        let other = json!({ "key": "OTHER", "value": public_value(), "secret": true });
+        assert_eq!(put_var(t, project, other).await.status, 200);
+        let r = confirm_build_arg(t, project, "OTHER").await;
+        assert_eq!(r.status, 200, "{}", r.raw);
+    }
+
+    /// Q18c S1 : une confirmation enregistree avant le lien ne fait pas
+    /// dechiffrer la variable geree pour le build.
+    #[tokio::test]
+    async fn confirmation_made_before_the_link_sends_no_value_to_the_build() {
+        let t = &mut api().await;
+        let id = t.create("main", "postgresql", "17").await;
+        let (project, production) = t.project("web").await;
+        make_compose(t, project).await;
+        let r = confirm_build_arg(t, project, "DATABASE_URL").await;
+        assert_eq!(r.status, 200, "{}", r.raw);
+        let r = t.link(&t.developer.1, id, project, json!({})).await;
+        assert_eq!(r.status, 200, "{}", r.raw);
+        assert_eq!(confirmations(t).await, 1);
+
+        let sent: std::collections::HashSet<&str> = ["DATABASE_URL"].into_iter().collect();
+        let mut conn = t.state.db.acquire().await.unwrap();
+        let build = vars::resolve_build_vars(
+            &mut conn,
+            &t.state.secrets,
+            project,
+            production,
+            "production",
+            &sent,
+        )
+        .await
+        .unwrap();
+        drop(conn);
+        let managed = build
+            .iter()
+            .find(|v| v.key == "DATABASE_URL")
+            .expect("variable geree annoncee");
+        assert!(
+            managed.secret && managed.value.is_none(),
+            "variable geree dechiffree pour le build"
+        );
+        let app = t.secrets(id).await.app;
+        assert!(
+            build.iter().all(|v| v
+                .value
+                .as_ref()
+                .is_none_or(|x| !x.expose().contains(app.as_str()))),
+            "mot de passe dans les variables du build"
+        );
+    }
+
     #[tokio::test]
     async fn dotenv_import_keeps_the_managed_variable() {
         let t = &mut api().await;
@@ -2944,6 +3050,23 @@ mod auto_creation {
             assert_eq!(r.status, 201, "{}", r.raw);
             assert_eq!(r.json()["databases"][0]["name"], expected);
         }
+    }
+
+    /// Q18c S2 : un nom de projet long qui ferait finir le nom derive en
+    /// `-r<n>` (alias d'un replica) donne un autre nom, sans echec.
+    #[tokio::test]
+    async fn auto_name_never_takes_a_replica_alias() {
+        let t = &mut api().await;
+        let dev = t.developer.clone();
+        let project = format!("{}-r1", "a".repeat(25));
+        let r = create_project(t, &dev.1, &project, t.a, postgres()).await;
+        assert_eq!(r.status, 201, "{}", r.raw);
+        let name = r.json()["databases"][0]["name"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(shared::databases::valid_name(&name), "{name}");
+        assert!(!name.ends_with("-r1"), "{name}");
     }
 
     #[tokio::test]

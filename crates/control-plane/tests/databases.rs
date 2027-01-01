@@ -1042,7 +1042,7 @@ mod live {
             status(
                 id,
                 DatabaseState::Failed {
-                    message: "Processeur sans AVX.".into(),
+                    message: "Texte libre hors de la liste fixe.".into(),
                 },
                 vec![ReplicaStatus {
                     index: 1,

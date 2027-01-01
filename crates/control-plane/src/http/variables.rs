@@ -498,7 +498,8 @@ async fn list_build_args(
 /// `PUT /api/projects/{id}/build-args/{arg}/{variable}?env=` : figer dans
 /// l'image l'argument `arg` quand sa valeur vient de la variable secrete
 /// `variable` (idempotent : qui et quand restent ceux de la premiere
-/// confirmation). Projet Compose seulement (422 sinon).
+/// confirmation). Projet Compose seulement (422 sinon) ; jamais une
+/// variable geree par une base (409 `variable_managed_by_database`).
 async fn confirm_build_arg(
     State(state): State<AppState>,
     auth: Require<res::Variables, lvl::Write>,
@@ -520,6 +521,19 @@ async fn confirm_build_arg(
     {
         return Err(unprocessable(
             "Arguments de build à figer : projet construit avec Compose seulement.",
+        ));
+    }
+    // Variable geree par une base (Q18c S1) : l'URL, mot de passe compris,
+    // resterait dans l'image apres une rotation ou un delien.
+    if vars::managed_keys(&mut tx, environment)
+        .await
+        .map_err(db("lecture des variables gerees"))?
+        .contains(&variable)
+    {
+        return Err(ApiError::new(
+            409,
+            "variable_managed_by_database",
+            vars::MANAGED_BUILD_ARG_MESSAGE,
         ));
     }
     match build_args::confirm(

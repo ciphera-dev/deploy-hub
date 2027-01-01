@@ -104,6 +104,9 @@ impl From<sqlx::Error> for VarError {
 /// Message de `VarError::Managed`.
 pub const MANAGED_MESSAGE: &str = "Cette variable est gérée par une base de données reliée : déliez la base pour la modifier ou la supprimer.";
 
+/// Refus de confirmer une variable geree comme argument de build.
+pub const MANAGED_BUILD_ARG_MESSAGE: &str = "Cette variable est gérée par une base de données reliée : elle ne peut pas devenir un argument de build, car son URL resterait dans l'image.";
+
 /// Avertissement d'une variable geree laissee intacte par un import `.env`.
 pub const MANAGED_KEPT: &str = "managed_by_database";
 
@@ -1339,7 +1342,8 @@ pub async fn resolve_env(
 /// valeur, jamais dechiffres (vides compris) : l'agent les traite comme
 /// renseignes et refuse toute branche qui recopierait leur valeur. Le plan
 /// de controle ne lit pas le fichier Compose : il ne sait pas quels secrets
-/// le fichier cite, d'ou ce choix plutot qu'un dechiffrement de tous.
+/// le fichier cite, d'ou ce choix plutot qu'un dechiffrement de tous. Une
+/// variable geree par une base part toujours sans valeur.
 pub async fn resolve_build_vars(
     conn: &mut PgConnection,
     secrets: &SecretBox,
@@ -1363,7 +1367,10 @@ pub async fn resolve_build_vars(
             }
         };
         let (value, secret) = match (r.secret, r.value, r.value_sealed) {
-            (true, _, Some(sealed)) if sent.contains(key.as_str()) => {
+            // Variable geree par une base (Q18c S1) : jamais dechiffree pour
+            // le build, meme confirmee avant le lien (l'URL serait figee
+            // dans l'image, hors rotation).
+            (true, _, Some(sealed)) if sent.contains(key.as_str()) && r.database_id.is_none() => {
                 // Memoire du texte clair effacee a la liberation.
                 let clear = owner
                     .open(secrets, &sealed)

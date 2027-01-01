@@ -115,6 +115,7 @@ export function nameProblem(name: string, taken: (n: string) => boolean): string
   if (name.startsWith("ciphera") || name.startsWith("pg-")) return "Les noms qui commencent par « ciphera » ou « pg- » sont réservés.";
   if (RESERVED_NAMES.includes(name)) return `« ${name} » est un nom réservé par les moteurs de bases de données.`;
   if (!/^[a-z][a-z0-9-]{1,30}$/.test(name) || name.endsWith("-") || name.includes("--")) return "Nom invalide : 2 à 31 caractères, minuscules, chiffres et tirets, en commençant par une lettre, sans tiret final ni double tiret.";
+  if (/.-r[0-9]+$/.test(name)) return "Les noms qui finissent par « -r » suivi de chiffres sont réservés aux réplicas (par exemple « shop-r1 », l'adresse du premier réplica de « shop »).";
   if (taken(name)) return "Une base porte déjà ce nom.";
   return null;
 }

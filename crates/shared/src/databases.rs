@@ -236,7 +236,21 @@ pub fn in_catalog(image: &str) -> bool {
 }
 
 fn is_reserved(name: &str) -> bool {
-    RESERVED_PREFIXES.iter().any(|p| name.starts_with(p)) || RESERVED_NAMES.contains(&name)
+    RESERVED_PREFIXES.iter().any(|p| name.starts_with(p))
+        || RESERVED_NAMES.contains(&name)
+        || is_replica_alias(name)
+}
+
+/// `<nom>-r<chiffres>` : forme de l'alias d'un replica ([`replica_host`]).
+/// Une base de ce nom prendrait l'adresse d'un replica d'une autre base sur
+/// un reseau partage : nom reserve a la creation (Q18c S2).
+fn is_replica_alias(name: &str) -> bool {
+    name.rsplit_once('-').is_some_and(|(head, tail)| {
+        !head.is_empty()
+            && tail
+                .strip_prefix('r')
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 /// Forme d'un nom de base : `^[a-z][a-z0-9-]{1,30}$`, sans `-` final ni
@@ -255,7 +269,7 @@ pub fn valid_name_shape(name: &str) -> bool {
 }
 
 /// Nom acceptable a la creation : [`valid_name_shape`], hors prefixes et
-/// noms reserves (D17).
+/// noms reserves (D17) et hors alias de replica (`<nom>-r<chiffres>`).
 pub fn valid_name(name: &str) -> bool {
     valid_name_shape(name) && !is_reserved(name)
 }
@@ -263,7 +277,8 @@ pub fn valid_name(name: &str) -> bool {
 /// Nom automatique d'une base creee pour un projet, toujours accepte par
 /// [`valid_name`] et de 28 caracteres au plus : `<projet>-db`, prefixe de
 /// `db-` s'il ne commence pas par une lettre, puis de `app-` s'il est
-/// reserve, `--` reduit a `-`, coupe a 28 caracteres sans `-` final. Un
+/// reserve, `--` reduit a `-`, coupe a 28 caracteres sans `-` final (ni
+/// chiffres finaux qui en feraient un alias de replica, `-r<chiffres>`). Un
 /// caractere hors `[a-z0-9-]` (nom de projet deja valide en pratique)
 /// devient `-`.
 pub fn derived_name(project: &str) -> String {
@@ -289,7 +304,7 @@ pub fn derived_name(project: &str) -> String {
         name = name.replace("--", "-");
     }
     name.truncate(MAX_DERIVED_LEN);
-    while name.ends_with('-') {
+    while name.ends_with('-') || is_replica_alias(&name) {
         name.pop();
     }
     name
@@ -569,6 +584,34 @@ mod tests {
         assert!(valid_name("postgres-main"));
         assert!(valid_name("my-admin"));
         assert!(valid_name("pgx"));
+    }
+
+    /// Q18c S2 : `<nom>-r<chiffres>` est l'alias d'un replica de `<nom>` :
+    /// refuse a la creation, mais pas sur le fil (compatibilite Q03).
+    #[test]
+    fn replica_alias_names_are_reserved() {
+        for taken in ["shop-r1", "a-r12", "prod-main-r3", "ab-r0"] {
+            assert!(!valid_name(taken), "{taken} accepte");
+            assert!(valid_name_shape(taken), "{taken} refuse sur le fil");
+        }
+        for ok in ["shop-r", "shop-rx1", "r1", "shop-r1x", "shop-1", "shopr1"] {
+            assert!(valid_name(ok), "{ok} refuse");
+        }
+        assert_eq!(replica_host("shop", 1), host("shop-r1"));
+    }
+
+    #[test]
+    fn auto_name_never_takes_a_replica_alias() {
+        // `<projet>-db` coupe a 28 caracteres pourrait finir en `-r<n>`.
+        for project in [
+            format!("{}-r1", "a".repeat(25)),
+            format!("{}-r12", "a".repeat(24)),
+            format!("{}-r1-x", "b".repeat(23)),
+        ] {
+            let derived = derived_name(&project);
+            assert!(valid_name(&derived), "{project:?} -> {derived:?}");
+            assert!(derived.len() <= 28, "{project:?} -> {derived:?}");
+        }
     }
 
     #[test]

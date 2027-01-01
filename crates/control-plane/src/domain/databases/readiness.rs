@@ -186,9 +186,10 @@ mod tests {
 
     #[test]
     fn messages_name_the_database() {
+        // Le message vient de la liste fixe des messages d'etat.
         assert_eq!(
-            not_started("main", Some("processeur sans AVX")),
-            "La base main n'a pas démarré : processeur sans AVX"
+            not_started("main", Some(proto::database_messages::START_FAILED)),
+            "La base main n'a pas démarré : Démarrage de la base impossible."
         );
         assert_eq!(
             not_started("main", Some("  ")),

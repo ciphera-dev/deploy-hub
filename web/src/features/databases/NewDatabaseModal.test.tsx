@@ -46,6 +46,11 @@ it("nouvelle base : nom réservé refusé et version suivant le moteur", async (
   expect(within(dialog).getByText(/commencent par « ciphera » ou « pg- » sont réservés/)).toBeInTheDocument();
   fireEvent.change(nameField(dialog), { target: { value: "prod-main" } });
   expect(within(dialog).getByText("Une base porte déjà ce nom.")).toBeInTheDocument();
+  fireEvent.change(nameField(dialog), { target: { value: "shop-r1" } });
+  expect(within(dialog).getByText(/réservés aux réplicas/)).toBeInTheDocument();
+  expect(create).toBeDisabled();
+  fireEvent.change(nameField(dialog), { target: { value: "shop-rx1" } });
+  expect(within(dialog).queryByText(/réservé|invalide|déjà/)).toBeNull();
   fireEvent.change(nameField(dialog), { target: { value: "ma--base" } });
   expect(within(dialog).getByText(/^Nom invalide/)).toBeInTheDocument();
   expect(create).toBeDisabled();
