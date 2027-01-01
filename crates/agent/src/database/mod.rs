@@ -45,57 +45,8 @@ pub const MEASURE_EVERY: std::time::Duration = std::time::Duration::from_secs(60
 pub const SIZE_EVERY: u32 = 5;
 
 /// Messages des rapports des bases : liste fixe, jamais la sortie d'un exec
-/// ni d'un moteur (`proto::MAX_DATABASE_MESSAGE` octets au plus chacun).
-pub mod messages {
-    pub const INVALID_ORDER: &str = "Ordre refusé par l'agent : valeurs hors limites.";
-    pub const UNSUPPORTED_ENGINE: &str = "Moteur pas encore pris en charge par cet agent.";
-    pub const IMAGE_OUTSIDE_CATALOG: &str = "Image hors catalogue.";
-    pub const IMAGE_NOT_FOUND: &str = "Image introuvable.";
-    pub const NETWORK_FAILED: &str = "Réseau de la base indisponible.";
-    pub const START_FAILED: &str = "Démarrage de la base impossible.";
-    pub const NOT_READY: &str = "La base n'a pas démarré à temps.";
-    /// Initialisation interrompue (jamais rejouee par l'image).
-    pub const INIT_INCOMPLETE: &str = "Initialisation de la base incomplète.";
-    pub const NO_RANDOM: &str = "Aléatoire du système indisponible.";
-    /// Replicas demandes pour un autre moteur que PostgreSQL (D8).
-    pub const REPLICAS_POSTGRES_ONLY: &str = "Réplicas disponibles seulement pour PostgreSQL.";
-    /// Replica demarre, mais pas encore en attente avec un flux de WAL etabli
-    /// (copie initiale en cours, primaire injoignable, slot perdu).
-    pub const REPLICA_NOT_SYNCED: &str = "Réplica pas encore synchronisé avec la base.";
-    /// `DatabaseOp` dont le mot de passe est refuse (`valid_password`) :
-    /// certainement pas applique.
-    pub const PASSWORD_REFUSED: &str = "Mot de passe refusé par l'agent.";
-    /// Moteur indisponible avant l'instruction (conteneur arrete, garde
-    /// « prete » en echec) : certainement pas appliquee.
-    pub const ENGINE_UNAVAILABLE: &str = "Base indisponible.";
-    /// Base inconnue de ce serveur (ni spec, ni conteneur).
-    pub const DATABASE_MISSING: &str = "Base absente de ce serveur.";
-    /// Garde « prete » sans reponse avant l'instruction.
-    pub const TIMEOUT: &str = "Délai dépassé.";
-    /// Instruction refusee par le moteur, sans ambiguite (PostgreSQL :
-    /// erreur du script, jamais une connexion perdue).
-    pub const ENGINE_REFUSED: &str = "Instruction refusée par la base.";
-
-    /// Tous les messages (verifies par les tests).
-    pub const ALL: [&str; 16] = [
-        INVALID_ORDER,
-        UNSUPPORTED_ENGINE,
-        IMAGE_OUTSIDE_CATALOG,
-        IMAGE_NOT_FOUND,
-        NETWORK_FAILED,
-        START_FAILED,
-        NOT_READY,
-        INIT_INCOMPLETE,
-        NO_RANDOM,
-        REPLICAS_POSTGRES_ONLY,
-        REPLICA_NOT_SYNCED,
-        PASSWORD_REFUSED,
-        ENGINE_UNAVAILABLE,
-        DATABASE_MISSING,
-        TIMEOUT,
-        ENGINE_REFUSED,
-    ];
-}
+/// ni d'un moteur, commune avec le plan de controle (`proto`).
+pub use proto::database_messages as messages;
 
 /// Operation (`DatabaseOp`) certainement pas appliquee : accusee
 /// `ok: false` avec le message fixe `message(f)`, et enregistree. Une issue

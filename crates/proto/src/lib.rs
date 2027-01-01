@@ -2,6 +2,7 @@
 //! mTLS. L'agent local passe aussi par ce protocole, comme s'il etait distant.
 
 pub mod codec;
+pub mod database_messages;
 pub mod messages;
 
 pub use messages::*;
