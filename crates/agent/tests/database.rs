@@ -1909,6 +1909,12 @@ impl Bench {
     }
 }
 
+/// Operation enregistree : `None` absente, `Some(None)` tentee sans issue,
+/// `Some(Some(ok))` issue definitive.
+fn attempted(b: &Bench, op_id: uuid::Uuid) -> Option<Option<bool>> {
+    b.state.database_op_done(op_id).unwrap().map(|d| d.ok)
+}
+
 fn sha256_hex(p: &str) -> String {
     hex(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, p.as_bytes()).as_ref())
 }
@@ -2103,7 +2109,10 @@ async fn rotation_replay_returns_the_recorded_result() {
         [OK]
     );
     assert_eq!(b.count(&format!("restart:{}", b.primary(id))), 1);
-    assert!(b.state.database_op_done(restart).unwrap().unwrap().ok);
+    assert_eq!(
+        b.state.database_op_done(restart).unwrap().unwrap().ok,
+        Some(true)
+    );
 }
 
 /// Point de revue 2 et revue Q09 I2 : rotation appliquee, accuse perdu,
@@ -2151,8 +2160,8 @@ async fn rotation_with_unknown_outcome_is_not_recorded() {
     let id = s.database_id;
     b.ensure(&s).await;
     let restart = format!("restart:{}", b.primary(id));
-    // Instruction sans issue dans son delai : ni accuse ni enregistrement,
-    // et le conteneur est redemarre pour tuer l'exec.
+    // Instruction sans issue dans son delai : pas d'accuse, tentative notee
+    // (sans issue), et le conteneur est redemarre pour tuer l'exec.
     let op_id = uuid::Uuid::new_v4();
     b.docker
         .exec_script
@@ -2160,7 +2169,7 @@ async fn rotation_with_unknown_outcome_is_not_recorded() {
         .unwrap()
         .extend([Scripted::Exit(0), Scripted::Timeout]);
     assert!(b.op(op_id, id, rotation(&NEW)).await.is_empty());
-    assert_eq!(b.state.database_op_done(op_id).unwrap(), None);
+    assert_eq!(attempted(&b, op_id), Some(None));
     assert_eq!(b.count(&restart), 1);
     // Code de sortie non nul (refus ou connexion perdue) : inconnu aussi,
     // sans redemarrage.
@@ -2170,7 +2179,7 @@ async fn rotation_with_unknown_outcome_is_not_recorded() {
         .unwrap()
         .extend([Scripted::Exit(0), Scripted::Exit(2)]);
     assert!(b.op(op_id, id, rotation(&NEW)).await.is_empty());
-    assert_eq!(b.state.database_op_done(op_id).unwrap(), None);
+    assert_eq!(attempted(&b, op_id), Some(None));
     assert_eq!(b.count(&restart), 1);
     // Exec coupe, redemarrage refuse : base marquee. L'essai suivant
     // recommence par le redemarrage et ne lance rien tant qu'il echoue.
@@ -2194,10 +2203,15 @@ async fn rotation_with_unknown_outcome_is_not_recorded() {
     b.docker
         .fail_restart
         .store(false, std::sync::atomic::Ordering::SeqCst);
-    // Rejoue ensuite : appliquee.
+    // Trois redemarrages dans l'heure (M2) : plus aucun, rien ne part.
+    assert!(b.op(op_id, id, rotation(&NEW)).await.is_empty());
+    assert_eq!(b.count(&restart), 3);
+    assert_eq!(b.docker.execs.lock().unwrap().len(), execs);
+    // Une heure plus tard : redemarrage, puis rotation appliquee.
+    tokio::time::advance(Duration::from_secs(3600)).await;
     assert_eq!(results(&b.op(op_id, id, rotation(&NEW)).await), [OK]);
     assert_eq!(b.count(&restart), 4);
-    assert!(b.state.database_op_done(op_id).unwrap().unwrap().ok);
+    assert_eq!(attempted(&b, op_id), Some(Some(true)));
     assert_eq!(b.rotations(Engine::Postgresql).len(), 4);
 }
 
@@ -2212,7 +2226,7 @@ async fn rotation_not_applied_is_refused_and_recorded() {
         results(&b.op(unknown, DatabaseId::new(), rotation(&NEW)).await),
         [refused(Failure::DatabaseMissing)]
     );
-    assert!(!b.state.database_op_done(unknown).unwrap().unwrap().ok);
+    assert_eq!(attempted(&b, unknown), Some(Some(false)));
     b.ensure(&s).await;
     // Garde « prete » en echec, puis sans issue : moteur indisponible avant
     // l'instruction.
@@ -2263,7 +2277,7 @@ async fn rotation_not_applied_is_refused_and_recorded() {
 #[tokio::test(start_paused = true)]
 async fn reupload_failure_after_apply_still_acks_ok() {
     let b = bench();
-    let s = spec_for(Engine::Mariadb);
+    let s = spec_for(Engine::Redis);
     b.ensure(&s).await;
     b.docker
         .fail_upload
@@ -2277,7 +2291,7 @@ async fn reupload_failure_after_apply_still_acks_ok() {
         b.count(&format!("upload:{}", b.primary(s.database_id))) - uploads,
         4
     );
-    assert!(b.state.database_op_done(op_id).unwrap().unwrap().ok);
+    assert_eq!(attempted(&b, op_id), Some(Some(true)));
 }
 
 #[tokio::test(start_paused = true)]
@@ -2390,7 +2404,7 @@ async fn restart_restarts_primary_and_replicas() {
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let op_id = uuid::Uuid::new_v4();
     assert!(results(&b.op(op_id, id, DatabaseOpKind::Restart).await).is_empty());
-    assert_eq!(b.state.database_op_done(op_id).unwrap(), None);
+    assert_eq!(attempted(&b, op_id), None);
 }
 
 /// Point de revue 4, cote agent : journaux de l'agent (niveau `trace`)
@@ -2446,4 +2460,191 @@ async fn agent_logs_never_contain_a_password() {
         assert!(!text.contains(&sha256_hex(p)), "empreinte journalisee");
     }
     assert!(!text.contains("IDENTIFIED BY"), "instruction journalisee");
+}
+
+// --- corrections de la revue Q07 ----------------------------------------------
+
+/// Revue Q07 I1 (sonde 1) : apres une issue inconnue, un echec avant
+/// l'instruction au rejeu du meme `op_id` reste une issue inconnue (le
+/// premier essai a pu appliquer le mot de passe), garde « prete » en echec
+/// comme conteneur arrete.
+#[tokio::test(start_paused = true)]
+async fn unknown_then_guard_failure_is_not_refused() {
+    let b = bench();
+    let s = spec(None);
+    let id = s.database_id;
+    b.ensure(&s).await;
+    let op_id = uuid::Uuid::new_v4();
+    b.docker
+        .exec_script
+        .lock()
+        .unwrap()
+        .extend([Scripted::Exit(0), Scripted::Timeout]);
+    assert!(b.op(op_id, id, rotation(&NEW)).await.is_empty());
+    // Apres le redemarrage qui tue l'exec, l'agent a attendu la base prete.
+    let calls = b.docker.calls();
+    let restarted = calls
+        .iter()
+        .rposition(|c| *c == format!("restart:{}", b.primary(id)))
+        .unwrap();
+    assert!(
+        calls[restarted..]
+            .iter()
+            .any(|c| c.ends_with(":pg_isready")),
+        "pas d'attente apres le redemarrage"
+    );
+    b.docker
+        .exec_script
+        .lock()
+        .unwrap()
+        .push_back(Scripted::Exit(1));
+    let r = results(&b.op(op_id, id, rotation(&NEW)).await);
+    assert!(r.is_empty(), "issue inconnue puis ok:false : {r:?}");
+    b.docker.set_running(&b.primary(id), false);
+    let r = results(&b.op(op_id, id, rotation(&NEW)).await);
+    assert!(r.is_empty(), "conteneur arrete au rejeu : {r:?}");
+    assert_eq!(attempted(&b, op_id), Some(None));
+    // Une autre operation, jamais tentee : refus certain, accuse.
+    assert_eq!(
+        results(&b.op(uuid::Uuid::new_v4(), id, rotation(&NEW)).await),
+        [refused(Failure::EngineUnavailable)]
+    );
+}
+
+/// Revue Q07 I2 (sonde 2) : depot en echec apres la rotation ; le prochain
+/// `EnsureDatabase` redepose les fichiers meme conteneur en marche, y
+/// compris apres un redemarrage de l'agent (marque persistante).
+#[tokio::test(start_paused = true)]
+async fn failed_reupload_is_retried_by_next_ensure() {
+    let b = bench();
+    let s = spec_for(Engine::Redis);
+    let id = s.database_id;
+    b.ensure(&s).await;
+    b.docker
+        .fail_upload
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        results(&b.op(uuid::Uuid::new_v4(), id, rotation(&NEW)).await),
+        [OK]
+    );
+    assert!(b.state.database_marks(id).unwrap().secrets_stale);
+    b.docker
+        .fail_upload
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    // Agent redemarre : nouvelle memoire, meme etat local.
+    let dbs = Databases::new(b.docker.clone(), b.state.clone(), b.ops.clone());
+    let before = b.docker.uploads.lock().unwrap().len();
+    let mut adopted = s.clone();
+    adopted.app_password = EnvValue::new(NEW.clone());
+    let (tx, rx) = mpsc::channel(64);
+    dbs.ensure(adopted.clone(), &tx).await;
+    drop(tx);
+    assert_eq!(states(&drain(rx).await), [DatabaseState::Running]);
+    assert!(
+        b.docker.uploads.lock().unwrap().len() > before,
+        "fichier ACL jamais redepose"
+    );
+    let acl = text(&b.last_upload()[REDIS_ACL_FILE]);
+    assert!(acl.contains(&format!("user prod_main on #{}", sha256_hex(&NEW))));
+    assert!(!b.state.database_marks(id).unwrap().secrets_stale);
+    // Marque levee : plus de depot pour un conteneur en marche.
+    let after = b.docker.uploads.lock().unwrap().len();
+    let (tx, rx) = mpsc::channel(64);
+    dbs.ensure(adopted, &tx).await;
+    drop(tx);
+    drain(rx).await;
+    assert_eq!(b.docker.uploads.lock().unwrap().len(), after);
+}
+
+/// Revue Q07 I3, cote agent : code 3 de `psql` (erreur du script) = refus
+/// certain, `ok: false` ; le meme code chez MySQL reste ambigu.
+#[tokio::test(start_paused = true)]
+async fn psql_script_error_is_a_certain_refusal() {
+    let b = bench();
+    let s = spec(None);
+    b.ensure(&s).await;
+    b.docker
+        .exec_script
+        .lock()
+        .unwrap()
+        .extend([Scripted::Exit(0), Scripted::Exit(3)]);
+    let op_id = uuid::Uuid::new_v4();
+    assert_eq!(
+        results(&b.op(op_id, s.database_id, rotation(&NEW)).await),
+        [refused(Failure::EngineRefused)]
+    );
+    assert_eq!(attempted(&b, op_id), Some(Some(false)));
+    let b = bench();
+    let s = spec_for(Engine::Mysql);
+    b.ensure(&s).await;
+    b.docker
+        .exec_script
+        .lock()
+        .unwrap()
+        .extend([Scripted::Exit(0), Scripted::Exit(3)]);
+    assert!(
+        b.op(uuid::Uuid::new_v4(), s.database_id, rotation(&NEW))
+            .await
+            .is_empty()
+    );
+}
+
+/// `Restart` d'une base qui ne redevient pas prete : `ok: false` avec un
+/// message fixe (M7).
+#[tokio::test(start_paused = true)]
+async fn restart_of_a_base_never_ready_is_refused() {
+    let b = bench();
+    let s = spec(None);
+    b.ensure(&s).await;
+    *b.docker.exec_exit.lock().unwrap() = 1;
+    let msgs = b
+        .op(uuid::Uuid::new_v4(), s.database_id, DatabaseOpKind::Restart)
+        .await;
+    assert_eq!(results(&msgs), [refused(Failure::NotReady)]);
+    assert_eq!(states(&msgs), [failed(messages::NOT_READY)]);
+}
+
+/// Agent redemarre, `EnsureDatabase` pas encore recu, conteneur present :
+/// « Base indisponible. », pas « absente » (M4). Marque `stale_exec`
+/// persistante (M3) : le redemarrage qui tue l'exec passe en premier.
+#[tokio::test(start_paused = true)]
+async fn after_an_agent_restart_marks_survive_and_base_is_unavailable() {
+    let b = bench();
+    let s = spec(None);
+    let id = s.database_id;
+    b.ensure(&s).await;
+    b.docker
+        .exec_script
+        .lock()
+        .unwrap()
+        .extend([Scripted::Exit(0), Scripted::Fail]);
+    b.docker
+        .fail_restart
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        b.op(uuid::Uuid::new_v4(), id, rotation(&NEW))
+            .await
+            .is_empty()
+    );
+    assert!(b.state.database_marks(id).unwrap().stale_exec);
+    b.docker
+        .fail_restart
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let dbs = Databases::new(b.docker.clone(), b.state.clone(), b.ops.clone());
+    let (tx, rx) = mpsc::channel(64);
+    dbs.op(uuid::Uuid::new_v4(), id, rotation(&NEW), &tx).await;
+    drop(tx);
+    assert_eq!(
+        results(&drain(rx).await),
+        [refused(Failure::EngineUnavailable)]
+    );
+    // Etat voulu recu : l'exec orphelin est tue avant l'instruction.
+    let restarts = b.count(&format!("restart:{}", b.primary(id)));
+    let (tx, rx) = mpsc::channel(64);
+    dbs.ensure(s.clone(), &tx).await;
+    dbs.op(uuid::Uuid::new_v4(), id, rotation(&NEW), &tx).await;
+    drop(tx);
+    assert_eq!(results(&drain(rx).await), [OK]);
+    assert_eq!(b.count(&format!("restart:{}", b.primary(id))), restarts + 1);
+    assert!(!b.state.database_marks(id).unwrap().stale_exec);
 }

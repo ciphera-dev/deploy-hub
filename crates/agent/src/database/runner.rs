@@ -15,23 +15,40 @@
 //! redemarrage. Accuse (I4, D7) :
 //! - `ok: false` (message fixe de `Failure`) seulement quand l'operation n'a
 //!   certainement pas ete appliquee : mot de passe hors forme, base absente,
-//!   moteur indisponible avant l'instruction. Resultat enregistre
+//!   moteur indisponible avant l'instruction, refus certain du moteur
+//!   (`engines::certainly_refused`). Resultat enregistre
 //!   (`database_ops_done`) et rendu tel quel a chaque rejeu ;
 //! - issue inconnue (instruction sans issue dans son delai, code de sortie
-//!   non nul, exec coupe) : ni accuse ni enregistrement, le plan de controle
-//!   renvoie l'operation et l'instruction, idempotente, est rejouee ;
+//!   non nul ambigu, exec coupe) : pas d'accuse, le plan de controle renvoie
+//!   l'operation et l'instruction, idempotente, est rejouee. La tentative est
+//!   notee dans l'etat local avant l'envoi de l'instruction : pour un
+//!   `op_id` deja tente, un echec avant l'instruction n'est plus un
+//!   « certainement pas applique » (le premier essai a pu l'appliquer) et
+//!   reste une issue inconnue (revue Q07 I1) ;
 //! - rotation appliquee : fichiers secrets redeposes (quatre essais au
 //!   plus), puis `ok: true` dans tous les cas. Un rejeu d'une rotation
 //!   enregistree `ok: true` la reapplique (un `EnsureDatabase` portant
 //!   l'ancien mot de passe a pu passer entre-temps, revue Q09 I2) ; un
-//!   redemarrage enregistre rend son resultat sans rien refaire.
+//!   redemarrage enregistre rend son resultat sans rien refaire ;
+//! - depot en echec apres les quatre essais : marque persistante
+//!   `secrets_stale`, et le prochain `EnsureDatabase` redepose les fichiers
+//!   meme conteneur en marche, y compris apres un redemarrage de l'agent
+//!   (revue Q07 I2) ;
+//! - `Restart` : `ok: true` une fois la base prete, sinon `ok: false` avec
+//!   un message fixe (le redemarrage a eu lieu, mais la base n'est pas
+//!   utilisable ; son etat `Failed` est aussi rapporte).
 //!
 //! Exec de rotation sans issue dans son delai (revue Q04 M5) : Docker n'a
 //! pas d'API pour l'arreter, et le processus pourrait appliquer plus tard un
 //! mot de passe perime (apres une rotation suivante). Le conteneur de la base
-//! est donc redemarre sous le verrou, ce qui tue tout processus ; si ce
-//! redemarrage echoue, la base est marquee et toute operation suivante
-//! recommence par lui, sans jamais lancer d'instruction en parallele.
+//! est donc redemarre sous le verrou, ce qui tue tout processus, puis
+//! l'agent attend qu'elle soit prete ; si ce redemarrage echoue, la base est
+//! marquee (`stale_exec`, persistante : un redemarrage de l'agent ne
+//! l'oublie pas) et toute operation suivante recommence par lui, sans
+//! jamais lancer d'instruction en parallele. Ces redemarrages sont bornes a
+//! `MAX_KILLS` par heure et par base : au-dela, l'operation reste d'issue
+//! inconnue sans rien lancer (MongoDB et Redis n'ont pas de delai cote
+//! serveur, et un exec peut expirer a chaque essai).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -92,6 +109,10 @@ const MAX_MEASURE_OUTPUT: usize = 256;
 const REUPLOAD_RETRIES: u32 = 3;
 /// Pause entre deux essais de ce depot.
 const REUPLOAD_PAUSE: Duration = Duration::from_secs(1);
+/// Redemarrages au plus, par base et par `KILL_WINDOW`, pour tuer un exec
+/// de rotation sans issue.
+const MAX_KILLS: usize = 3;
+const KILL_WINDOW: Duration = Duration::from_secs(3600);
 
 /// File d'arrivee des ordres d'une base : rangs distribues dans l'ordre de
 /// reception, servis dans cet ordre (le rang servi avance quand le precedent
@@ -174,10 +195,8 @@ struct Entry {
     lock: Arc<tokio::sync::Mutex<()>>,
     /// File d'arrivee des ordres (prise du verrou dans cet ordre).
     queue: Arc<Queue>,
-    /// Un exec de rotation a peut-etre survecu a son delai et le
-    /// redemarrage qui devait le tuer a echoue : toute operation suivante
-    /// recommence par ce redemarrage.
-    stale_exec: bool,
+    /// Redemarrages recents faits pour tuer un exec (borne `MAX_KILLS`).
+    kills: std::collections::VecDeque<tokio::time::Instant>,
     /// Spec d'un `ensure` en cours ou en attente (fusion des doublons).
     pending: Option<DatabaseSpec>,
     /// Derniere spec appliquee (mots de passe en memoire seulement).
@@ -465,6 +484,27 @@ impl<D: DockerOps> Databases<D> {
         };
         let container = match existing {
             Some(c) if c.labels.get(SPEC_LABEL) == Some(&fingerprint) => {
+                let stale = match self.state.database_marks(id) {
+                    Ok(m) => m.secrets_stale,
+                    Err(e) => {
+                        tracing::warn!("base {id} : etat local : {e}");
+                        false
+                    }
+                };
+                if stale && !c.stopped {
+                    // Depot en retard apres une rotation (revue Q07 I2) :
+                    // refait, conteneur en marche.
+                    let Some(files) = engines::secret_files(spec) else {
+                        return failed(messages::NO_RANDOM);
+                    };
+                    match self.docker.upload_files(&c.id, &files).await {
+                        Ok(()) => {
+                            tracing::info!("base {id} : secrets en retard redeposes");
+                            self.clear_secrets_stale(id);
+                        }
+                        Err(e) => tracing::warn!("base {id} : depot des secrets en retard : {e}"),
+                    }
+                }
                 if c.stopped {
                     // Secrets redeposes : un arret entre la creation et le
                     // depot ne laisse jamais un conteneur sans eux.
@@ -475,6 +515,7 @@ impl<D: DockerOps> Databases<D> {
                         tracing::warn!("base {id} : depot des secrets : {e}");
                         return failed(messages::START_FAILED);
                     }
+                    self.clear_secrets_stale(id);
                     if let Err(e) = self.docker.start_container(&c.id).await {
                         tracing::warn!("base {id} : demarrage : {e}");
                         return failed(messages::START_FAILED);
@@ -560,6 +601,7 @@ impl<D: DockerOps> Databases<D> {
             return Err(start_failed("depot des secrets", e));
         }
         drop(files);
+        self.clear_secrets_stale(id);
         self.docker
             .start_container(&cid)
             .await
@@ -789,7 +831,8 @@ impl<D: DockerOps> Databases<D> {
             }
         };
         if let Some(done) = &recorded
-            && (!done.ok || !rotation)
+            && let Some(ok) = done.ok
+            && (!ok || !rotation)
         {
             tracing::info!("base {id} : operation {op_id} deja faite, resultat enregistre rendu");
             // Message relu de l'etat local : seulement s'il est de la liste
@@ -799,12 +842,16 @@ impl<D: DockerOps> Databases<D> {
                 .as_deref()
                 .and_then(|m| messages::ALL.iter().find(|f| **f == m))
                 .map(|m| (*m).to_string());
-            report(outbox, op_result(op_id, id, done.ok, text)).await;
+            report(outbox, op_result(op_id, id, ok, text)).await;
             return;
         }
+        // Instruction deja partie une fois pour cet `op_id` (issue inconnue,
+        // ou rotation deja accusee `ok`) : un echec de cet essai ne prouve
+        // plus rien.
+        let attempted = recorded.is_some();
         let outcome = match &op {
             DatabaseOpKind::RotatePassword { password } => {
-                self.rotate_locked(id, password.expose()).await
+                self.rotate_locked(op_id, id, password.expose()).await
             }
             DatabaseOpKind::Restart => self.restart_locked(id, outbox).await,
         };
@@ -818,17 +865,14 @@ impl<D: DockerOps> Databases<D> {
                 return;
             }
         };
-        if recorded.is_some() {
-            // Rotation deja appliquee et accusee `ok`, rejouee : elle n'est
-            // reaccusee qu'une fois reappliquee.
-            if let Err(f) = result {
-                tracing::warn!(
-                    "base {id} : rotation {op_id} non reappliquee ({}) : pas d'accuse",
-                    message(f)
-                );
-                return;
-            }
-        } else if let Err(e) =
+        if attempted && let Err(f) = result {
+            tracing::warn!(
+                "base {id} : operation {op_id} deja tentee, non reappliquee ({}) : pas d'accuse",
+                message(f)
+            );
+            return;
+        }
+        if let Err(e) =
             self.state
                 .put_database_op_done(op_id, result.is_ok(), result.err().map(message))
         {
@@ -850,14 +894,27 @@ impl<D: DockerOps> Databases<D> {
         .await;
     }
 
-    /// Spec en memoire d'une base connue et non retiree.
-    fn known_spec(&self, id: DatabaseId) -> Option<DatabaseSpec> {
-        let map = self.entries();
-        let e = map.get(&id)?;
-        if e.removed {
-            return None;
+    /// Spec en memoire d'une base connue et non retiree ; sinon l'echec :
+    /// base absente, ou indisponible si son conteneur existe (agent
+    /// redemarre, `EnsureDatabase` pas encore recu).
+    async fn known_spec(&self, id: DatabaseId) -> Result<DatabaseSpec, Failure> {
+        let (spec, removed) = {
+            let map = self.entries();
+            match map.get(&id) {
+                Some(e) => (e.spec.clone(), e.removed),
+                None => (None, false),
+            }
+        };
+        if let Some(spec) = spec.filter(|_| !removed) {
+            return Ok(spec);
         }
-        e.spec.clone()
+        if removed {
+            return Err(Failure::DatabaseMissing);
+        }
+        match self.find_container(id, None).await {
+            Ok(None) => Err(Failure::DatabaseMissing),
+            Ok(Some(_)) | Err(_) => Err(Failure::EngineUnavailable),
+        }
     }
 
     /// Conteneur primaire en marche, sinon l'echec certain.
@@ -874,39 +931,100 @@ impl<D: DockerOps> Databases<D> {
     }
 
     /// Redemarre le conteneur `container` pour tuer un exec peut-etre
-    /// encore en cours ; sur un echec, la base est marquee (`stale_exec`).
-    async fn kill_execs(&self, id: DatabaseId, container: &ContainerId) -> bool {
-        let killed = match self.docker.restart(container).await {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::warn!("base {id} : redemarrage apres un exec sans issue : {e}");
-                false
+    /// encore en cours, puis attend la base prete ; sur un echec, ou au-dela
+    /// de `MAX_KILLS` redemarrages dans `KILL_WINDOW`, la base reste marquee
+    /// (`stale_exec`, persistante). `true` si l'exec est certainement mort.
+    async fn kill_execs(&self, spec: &DatabaseSpec, container: &ContainerId) -> bool {
+        let id = spec.database_id;
+        let now = tokio::time::Instant::now();
+        let spent = {
+            let mut map = self.entries();
+            let e = map.entry(id).or_default();
+            while e
+                .kills
+                .front()
+                .is_some_and(|t| now.duration_since(*t) >= KILL_WINDOW)
+            {
+                e.kills.pop_front();
+            }
+            let spent = e.kills.len() >= MAX_KILLS;
+            if !spent {
+                e.kills.push_back(now);
+            }
+            spent
+        };
+        let killed = if spent {
+            tracing::warn!(
+                "base {id} : {MAX_KILLS} redemarrages dans l'heure pour un exec sans issue : \
+                 pas de nouveau redemarrage"
+            );
+            false
+        } else {
+            match self.docker.restart(container).await {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!("base {id} : redemarrage apres un exec sans issue : {e}");
+                    false
+                }
             }
         };
-        self.entries().entry(id).or_default().stale_exec = !killed;
+        self.set_stale_exec(id, !killed);
+        if killed && !matches!(self.wait_ready(spec, container).await, Ready::Yes) {
+            tracing::warn!("base {id} : pas prete apres le redemarrage qui tue l'exec");
+        }
         killed
     }
 
-    fn stale_exec(&self, id: DatabaseId) -> bool {
-        self.entries().get(&id).is_some_and(|e| e.stale_exec)
+    fn set_stale_exec(&self, id: DatabaseId, stale: bool) {
+        match self.state.set_stale_exec(id, stale) {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!("base {id} : marque d'exec non enregistree (base inconnue)")
+            }
+            Err(e) => tracing::warn!("base {id} : etat local : {e}"),
+        }
     }
 
-    async fn rotate_locked(&self, id: DatabaseId, password: &str) -> Outcome {
+    fn stale_exec(&self, id: DatabaseId) -> bool {
+        match self.state.database_marks(id) {
+            Ok(m) => m.stale_exec,
+            Err(e) => {
+                // Dans le doute, l'exec est tue avant l'instruction.
+                tracing::warn!("base {id} : etat local : {e}");
+                true
+            }
+        }
+    }
+
+    fn set_secrets_stale(&self, id: DatabaseId) {
+        if let Err(e) = self.state.set_secrets_stale(id, true) {
+            tracing::warn!("base {id} : etat local : {e}");
+        }
+    }
+
+    fn clear_secrets_stale(&self, id: DatabaseId) {
+        if let Err(e) = self.state.set_secrets_stale(id, false) {
+            tracing::warn!("base {id} : etat local : {e}");
+        }
+    }
+
+    async fn rotate_locked(&self, op_id: uuid::Uuid, id: DatabaseId, password: &str) -> Outcome {
         if !valid_password(password) {
             return Outcome::Done(Err(Failure::Refused));
         }
-        let Some(spec) = self.known_spec(id) else {
-            return Outcome::Done(Err(Failure::DatabaseMissing));
+        let spec = match self.known_spec(id).await {
+            Ok(s) => s,
+            Err(f) => return Outcome::Done(Err(f)),
         };
         let container = match self.running_primary(id).await {
             Ok(c) => c,
             Err(f) => return Outcome::Done(Err(f)),
         };
-        if self.stale_exec(id) && !self.kill_execs(id, &container).await {
+        if self.stale_exec(id) && !self.kill_execs(&spec, &container).await {
             return Outcome::Unknown;
         }
         // Moteur pret avant l'instruction : sinon, certainement pas
-        // appliquee.
+        // appliquee (par cet essai).
         let Some(ready) = engines::ready(&spec) else {
             return Outcome::Done(Err(Failure::EngineUnavailable));
         };
@@ -928,6 +1046,12 @@ impl<D: DockerOps> Databases<D> {
         let Some(plan) = engines::rotate(&spec, password) else {
             return Outcome::Done(Err(Failure::NoRandom));
         };
+        // Tentative notee avant l'envoi (revue Q07 I1) : sans elle, rien ne
+        // part.
+        if let Err(e) = self.state.mark_database_op_attempted(op_id) {
+            tracing::warn!("base {id} : operation {op_id} : etat local : {e}");
+            return Outcome::Done(Err(Failure::EngineUnavailable));
+        }
         let ran = self
             .docker
             .exec_stdin(&container, plan.user, plan.argv, &plan.stdin, left)
@@ -935,6 +1059,10 @@ impl<D: DockerOps> Databases<D> {
         drop(plan);
         match ran {
             Ok(out) if out.exit_code == 0 => {}
+            Ok(out) if engines::certainly_refused(spec.engine, out.exit_code) => {
+                tracing::warn!("base {id} : instruction de rotation refusee par le moteur");
+                return Outcome::Done(Err(Failure::EngineRefused));
+            }
             // Refus du moteur ou connexion perdue apres l'envoi : rien ne
             // permet de les distinguer, l'issue reste inconnue.
             Ok(out) => {
@@ -948,7 +1076,7 @@ impl<D: DockerOps> Databases<D> {
                 // L'exec a pu demarrer et tourner encore : tue avant tout
                 // autre ordre de la base.
                 tracing::warn!("base {id} : instruction de rotation sans issue : {e}");
-                self.kill_execs(id, &container).await;
+                self.kill_execs(&spec, &container).await;
                 return Outcome::Unknown;
             }
         }
@@ -966,8 +1094,9 @@ impl<D: DockerOps> Databases<D> {
 
     /// Fichiers secrets redeposes apres une rotation appliquee, pour qu'un
     /// redemarrage garde le nouveau mot de passe (ACL de Redis, empreintes de
-    /// MariaDB, fichiers de MySQL et MongoDB) : quatre essais au plus, puis
-    /// un avertissement sans valeur (l'operation reste appliquee).
+    /// MariaDB, fichiers de MySQL et MongoDB) : quatre essais au plus ; sinon
+    /// la marque persistante `secrets_stale` fait redeposer les fichiers au
+    /// prochain `EnsureDatabase` (l'operation reste appliquee).
     async fn reupload(&self, id: DatabaseId, container: &ContainerId, spec: &DatabaseSpec) {
         for attempt in 0..=REUPLOAD_RETRIES {
             if attempt > 0 {
@@ -978,28 +1107,34 @@ impl<D: DockerOps> Databases<D> {
                 continue;
             };
             match self.docker.upload_files(container, &files).await {
-                Ok(()) => return,
+                Ok(()) => {
+                    self.clear_secrets_stale(id);
+                    return;
+                }
                 Err(e) => tracing::warn!(
                     "base {id} : depot des secrets apres la rotation, essai {} : {e}",
                     attempt + 1
                 ),
             }
         }
+        self.set_secrets_stale(id);
         tracing::warn!(
             "base {id} : secrets non redeposes apres la rotation ; le mot de passe est applique \
-             au moteur"
+             au moteur, les fichiers seront redeposes au prochain etat voulu"
         );
     }
 
     /// Redemarre le primaire puis les replicas de la spec, et attend que la
-    /// base soit prete (etat rapporte). Tue aussi tout exec reste en cours.
+    /// base soit prete (etat rapporte) : `ok: true` seulement si elle l'est.
+    /// Tue aussi tout exec reste en cours.
     async fn restart_locked(
         &self,
         id: DatabaseId,
         outbox: &mpsc::Sender<AgentToControl>,
     ) -> Outcome {
-        let Some(spec) = self.known_spec(id) else {
-            return Outcome::Done(Err(Failure::DatabaseMissing));
+        let spec = match self.known_spec(id).await {
+            Ok(s) => s,
+            Err(f) => return Outcome::Done(Err(f)),
         };
         let container = match self.find_container(id, None).await {
             Ok(Some(c)) => c.id,
@@ -1013,7 +1148,7 @@ impl<D: DockerOps> Databases<D> {
             tracing::warn!("base {id} : redemarrage : {e}");
             return Outcome::Unknown;
         }
-        self.entries().entry(id).or_default().stale_exec = false;
+        self.set_stale_exec(id, false);
         for &index in &spec.replicas {
             match self.find_container(id, Some(index)).await {
                 Ok(Some(r)) => {
@@ -1026,10 +1161,13 @@ impl<D: DockerOps> Databases<D> {
             }
         }
         tracing::info!("base {id} : redemarree");
-        let state = match self.wait_ready(&spec, &container).await {
-            Ready::Yes => DatabaseState::Running,
-            Ready::Incomplete => failed(messages::INIT_INCOMPLETE),
-            Ready::TimedOut => failed(messages::NOT_READY),
+        let (state, result) = match self.wait_ready(&spec, &container).await {
+            Ready::Yes => (DatabaseState::Running, Ok(())),
+            Ready::Incomplete => (
+                failed(messages::INIT_INCOMPLETE),
+                Err(Failure::InitIncomplete),
+            ),
+            Ready::TimedOut => (failed(messages::NOT_READY), Err(Failure::NotReady)),
         };
         {
             let mut map = self.entries();
@@ -1040,7 +1178,7 @@ impl<D: DockerOps> Databases<D> {
             e.state = Some(state);
         }
         self.report_status(id, outbox).await;
-        Outcome::Done(Ok(()))
+        Outcome::Done(result)
     }
 
     /// Mesures des bases pretes : connexions actives, et taille des donnees

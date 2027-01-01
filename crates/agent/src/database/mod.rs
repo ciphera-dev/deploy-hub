@@ -63,9 +63,12 @@ pub mod messages {
     pub const DATABASE_MISSING: &str = "Base absente de ce serveur.";
     /// Garde « prete » sans reponse avant l'instruction.
     pub const TIMEOUT: &str = "Délai dépassé.";
+    /// Instruction refusee par le moteur, sans ambiguite (PostgreSQL :
+    /// erreur du script, jamais une connexion perdue).
+    pub const ENGINE_REFUSED: &str = "Instruction refusée par la base.";
 
     /// Tous les messages (verifies par les tests).
-    pub const ALL: [&str; 14] = [
+    pub const ALL: [&str; 15] = [
         INVALID_ORDER,
         UNSUPPORTED_ENGINE,
         IMAGE_OUTSIDE_CATALOG,
@@ -80,6 +83,7 @@ pub mod messages {
         ENGINE_UNAVAILABLE,
         DATABASE_MISSING,
         TIMEOUT,
+        ENGINE_REFUSED,
     ];
 }
 
@@ -98,6 +102,12 @@ pub enum Failure {
     Timeout,
     /// Aleatoire du systeme indisponible (sel du verificateur).
     NoRandom,
+    /// Instruction refusee par le moteur (`engines::certainly_refused`).
+    EngineRefused,
+    /// `Restart` : base pas prete a temps apres le redemarrage.
+    NotReady,
+    /// `Restart` : initialisation incomplete constatee apres le redemarrage.
+    InitIncomplete,
 }
 
 /// Message fixe d'un echec d'operation.
@@ -108,6 +118,9 @@ pub fn message(f: Failure) -> &'static str {
         Failure::DatabaseMissing => messages::DATABASE_MISSING,
         Failure::Timeout => messages::TIMEOUT,
         Failure::NoRandom => messages::NO_RANDOM,
+        Failure::EngineRefused => messages::ENGINE_REFUSED,
+        Failure::NotReady => messages::NOT_READY,
+        Failure::InitIncomplete => messages::INIT_INCOMPLETE,
     }
 }
 

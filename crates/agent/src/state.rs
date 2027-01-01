@@ -126,30 +126,61 @@ CREATE TABLE IF NOT EXISTS databases (
 );
 ";
 
-/// Version 10 : issues definitives des operations sur les bases
-/// (`DatabaseOp` : rotation, redemarrage), pour le rejeu d'un meme `op_id`.
-/// Jamais un mot de passe : un resultat et un message de la liste fixe.
+/// Version 10 : operations sur les bases (`DatabaseOp` : rotation,
+/// redemarrage) pour le rejeu d'un meme `op_id` : tentee (`ok` NULL :
+/// instruction partie, issue inconnue) ou issue definitive. Marques des
+/// bases : secrets a redeposer (`secrets_stale`), exec peut-etre encore en
+/// cours (`stale_exec`). Jamais un mot de passe : un resultat et un message
+/// de la liste fixe.
 const MIGRATE_V10: &str = "
 CREATE TABLE IF NOT EXISTS database_ops_done (
     op_id   TEXT PRIMARY KEY,
-    ok      INTEGER NOT NULL CHECK (ok IN (0, 1)),
+    ok      INTEGER CHECK (ok IN (0, 1)),
     message TEXT,
     at      INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS database_ops_done_recent ON database_ops_done (at);
 ";
 
+/// Colonnes des marques de la version 10, ajoutees a `databases` si elles
+/// manquent (la table a pu etre creee par une version plus recente).
+const MIGRATE_V10_COLUMNS: [(&str, &str); 2] = [
+    (
+        "secrets_stale",
+        "ALTER TABLE databases ADD COLUMN secrets_stale INTEGER NOT NULL DEFAULT 0 \
+         CHECK (secrets_stale IN (0, 1))",
+    ),
+    (
+        "stale_exec",
+        "ALTER TABLE databases ADD COLUMN stale_exec INTEGER NOT NULL DEFAULT 0 \
+         CHECK (stale_exec IN (0, 1))",
+    ),
+];
+
 /// Operations des bases gardees au plus (`database_ops_done`).
 pub const MAX_DATABASE_OPS_DONE: i64 = 500;
 /// Duree de garde d'une operation des bases (30 jours).
 pub const DATABASE_OPS_DONE_RETENTION_SECS: i64 = 30 * 24 * 3600;
 
-/// Issue definitive enregistree d'une operation sur une base.
+/// Operation enregistree sur une base.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DatabaseOpDone {
-    pub ok: bool,
+    /// Issue definitive ; `None` : instruction deja partie une fois, issue
+    /// inconnue (jamais accusee).
+    pub ok: Option<bool>,
     /// Message de la liste fixe de l'agent (`database::messages`).
     pub message: Option<String>,
+}
+
+/// Marques persistantes d'une base (survivent a un redemarrage de l'agent).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DatabaseMarks {
+    /// Fichiers secrets en retard sur le mot de passe applique : a
+    /// redeposer au prochain `EnsureDatabase`, meme conteneur en marche.
+    pub secrets_stale: bool,
+    /// Un exec de rotation a peut-etre survecu a son delai : a tuer (par un
+    /// redemarrage) avant toute instruction.
+    pub stale_exec: bool,
 }
 
 /// Base managee enregistree (sans aucun secret).
@@ -274,6 +305,16 @@ impl StateDb {
         }
         if version < 10 {
             tx.execute_batch(MIGRATE_V10)?;
+            for (column, add) in MIGRATE_V10_COLUMNS {
+                let present: bool = tx.query_row(
+                    "SELECT count(*) > 0 FROM pragma_table_info('databases') WHERE name = ?1",
+                    params![column],
+                    |r| r.get(0),
+                )?;
+                if !present {
+                    tx.execute_batch(add)?;
+                }
+            }
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
@@ -346,15 +387,21 @@ impl StateDb {
     }
 
     /// Enregistre l'issue definitive de l'operation `op_id` (la premiere
-    /// fait foi), puis applique la garde : 30 jours,
-    /// `MAX_DATABASE_OPS_DONE` lignes au plus.
+    /// fait foi ; remplace seulement une tentative), puis applique la garde :
+    /// 30 jours, `MAX_DATABASE_OPS_DONE` lignes au plus.
     pub fn put_database_op_done(
         &self,
         op_id: uuid::Uuid,
         ok: bool,
         message: Option<&str>,
     ) -> Result<(), StateError> {
-        self.put_database_op_done_at(op_id, ok, message, now_secs())
+        self.put_database_op_at(op_id, Some(ok), message, now_secs())
+    }
+
+    /// Note que l'instruction de l'operation `op_id` part (issue encore
+    /// inconnue) ; sans effet si l'operation est deja enregistree.
+    pub fn mark_database_op_attempted(&self, op_id: uuid::Uuid) -> Result<(), StateError> {
+        self.put_database_op_at(op_id, None, None, now_secs())
     }
 
     /// Comme `put_database_op_done`, a l'instant `at` (tests de la garde).
@@ -365,11 +412,24 @@ impl StateDb {
         message: Option<&str>,
         at: i64,
     ) -> Result<(), StateError> {
+        self.put_database_op_at(op_id, Some(ok), message, at)
+    }
+
+    fn put_database_op_at(
+        &self,
+        op_id: uuid::Uuid,
+        ok: Option<bool>,
+        message: Option<&str>,
+        at: i64,
+    ) -> Result<(), StateError> {
         let conn = self.conn();
         let tx = conn.unchecked_transaction()?;
         tx.execute(
-            "INSERT OR IGNORE INTO database_ops_done (op_id, ok, message, at)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO database_ops_done (op_id, ok, message, at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (op_id) DO UPDATE SET
+               ok = excluded.ok, message = excluded.message, at = excluded.at
+             WHERE database_ops_done.ok IS NULL AND excluded.ok IS NOT NULL",
             params![op_id.to_string(), ok, message, at],
         )?;
         tx.execute(
@@ -387,6 +447,46 @@ impl StateDb {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Marques de la base `id` (toutes levees si elle n'est pas
+    /// enregistree).
+    pub fn database_marks(&self, id: DatabaseId) -> Result<DatabaseMarks, StateError> {
+        self.conn()
+            .query_row(
+                "SELECT secrets_stale, stale_exec FROM databases WHERE database_id = ?1",
+                params![id.to_string()],
+                |r| {
+                    Ok(DatabaseMarks {
+                        secrets_stale: r.get(0)?,
+                        stale_exec: r.get(1)?,
+                    })
+                },
+            )
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(DatabaseMarks::default()),
+                e => Err(e.into()),
+            })
+    }
+
+    /// Pose ou leve la marque `secrets_stale` ; `false` si la base n'est pas
+    /// enregistree.
+    pub fn set_secrets_stale(&self, id: DatabaseId, stale: bool) -> Result<bool, StateError> {
+        let n = self.conn().execute(
+            "UPDATE databases SET secrets_stale = ?2 WHERE database_id = ?1",
+            params![id.to_string(), stale],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Pose ou leve la marque `stale_exec` ; `false` si la base n'est pas
+    /// enregistree.
+    pub fn set_stale_exec(&self, id: DatabaseId, stale: bool) -> Result<bool, StateError> {
+        let n = self.conn().execute(
+            "UPDATE databases SET stale_exec = ?2 WHERE database_id = ?1",
+            params![id.to_string(), stale],
+        )?;
+        Ok(n > 0)
     }
 
     /// Issue enregistree de l'operation `op_id`.

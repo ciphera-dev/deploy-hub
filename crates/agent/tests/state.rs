@@ -375,11 +375,13 @@ fn version_8_database_is_migrated() {
     assert_eq!(db.databases().unwrap().len(), 1);
 }
 
-/// Base de la version 9 (sans table des operations des bases) : migree en
-/// v10, bases gardees, table creee et utilisable.
+/// Base de la version 9 (sans table des operations des bases ni marques) :
+/// migree en v10 sans perte (deploiements, issues, bases), table et marques
+/// creees et utilisables.
 #[test]
 fn version_9_database_is_migrated() {
-    use ciphera_agent::state::DatabaseRecord;
+    use ciphera_agent::state::{DatabaseMarks, DatabaseRecord};
+    use proto::{Stage, StageStatus};
     use shared::databases::Engine;
     use shared::ids::DatabaseId;
     let path = TempPath::new("ciphera-agent-state-v9");
@@ -389,21 +391,68 @@ fn version_9_database_is_migrated() {
         image: "docker.io/library/redis:8".into(),
         spec_hash: "h".into(),
     };
+    let (project, environment) = (ProjectId::new(), EnvironmentId::new());
+    let web = deployment("ghcr.io/acme/web:1", true);
+    let record = DeploymentRecord {
+        deployment: web.clone(),
+        container: ContainerId("c-web".into()),
+        port: Some(8080),
+        project: Some(project),
+        environment: Some(environment),
+    };
+    let done = DeploymentId::new();
     {
         let db = StateDb::open(&path.0).unwrap();
         db.put_database(&base).unwrap();
-    }
-    {
-        let conn = rusqlite::Connection::open(&path.0).unwrap();
-        conn.execute_batch("DROP TABLE database_ops_done; PRAGMA user_version = 9;")
+        db.put_record(&record).unwrap();
+        db.put_outcome(done, Stage::Switch, &StageStatus::Succeeded)
             .unwrap();
     }
+    {
+        // Retour au schema 9 : sans la table ni les colonnes de la v10.
+        let conn = rusqlite::Connection::open(&path.0).unwrap();
+        conn.execute_batch(
+            "DROP TABLE database_ops_done;
+             ALTER TABLE databases DROP COLUMN secrets_stale;
+             ALTER TABLE databases DROP COLUMN stale_exec;
+             PRAGMA user_version = 9;",
+        )
+        .unwrap();
+    }
     let db = StateDb::open(&path.0).unwrap();
-    assert_eq!(db.databases().unwrap(), [base]);
+    let user_version: i64 = rusqlite::Connection::open(&path.0)
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(user_version, 10);
+    assert_eq!(db.databases().unwrap(), std::slice::from_ref(&base));
+    let kept = db.deployments().unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].deployment, web);
+    assert_eq!(kept[0].environment, Some(environment));
+    let outcome = db.outcome(done).unwrap().expect("issue gardee");
+    assert_eq!(outcome.status, StageStatus::Succeeded);
     let op = uuid::Uuid::new_v4();
     assert_eq!(db.database_op_done(op).unwrap(), None);
     db.put_database_op_done(op, true, None).unwrap();
-    assert!(db.database_op_done(op).unwrap().unwrap().ok);
+    assert_eq!(db.database_op_done(op).unwrap().unwrap().ok, Some(true));
+    assert_eq!(
+        db.database_marks(base.database_id).unwrap(),
+        DatabaseMarks::default()
+    );
+    assert!(db.set_secrets_stale(base.database_id, true).unwrap());
+    assert!(db.set_stale_exec(base.database_id, true).unwrap());
+    assert_eq!(
+        db.database_marks(base.database_id).unwrap(),
+        DatabaseMarks {
+            secrets_stale: true,
+            stale_exec: true,
+        }
+    );
+    // Une spec reposee ne leve pas les marques.
+    db.put_database(&base).unwrap();
+    assert!(db.database_marks(base.database_id).unwrap().secrets_stale);
+    assert!(!db.set_stale_exec(DatabaseId::new(), true).unwrap());
 }
 
 /// Operations des bases : la premiere issue fait foi ; garde de 30 jours et
@@ -426,10 +475,18 @@ fn database_ops_done_keeps_the_first_outcome_and_is_bounded() {
     assert_eq!(
         db.database_op_done(first).unwrap(),
         Some(DatabaseOpDone {
-            ok: false,
+            ok: Some(false),
             message: Some("Base indisponible.".into()),
         })
     );
+    // Tentative (issue inconnue), puis issue : l'issue remplace la
+    // tentative, jamais l'inverse.
+    let tried = uuid::Uuid::new_v4();
+    db.mark_database_op_attempted(tried).unwrap();
+    assert_eq!(db.database_op_done(tried).unwrap().unwrap().ok, None);
+    db.put_database_op_done(tried, true, None).unwrap();
+    db.mark_database_op_attempted(tried).unwrap();
+    assert_eq!(db.database_op_done(tried).unwrap().unwrap().ok, Some(true));
     // Trop vieille : effacee a l'ecriture suivante.
     let old = uuid::Uuid::new_v4();
     db.put_database_op_done_at(old, true, None, now - DATABASE_OPS_DONE_RETENTION_SECS - 10)

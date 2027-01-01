@@ -876,6 +876,16 @@ pub fn rotate(spec: &DatabaseSpec, password: &str) -> Option<ExecPlan> {
     Some(ExecPlan { user, argv, stdin })
 }
 
+/// Code de sortie de l'instruction de rotation qui prouve un refus du
+/// moteur, donc une instruction certainement pas appliquee : `psql -v
+/// ON_ERROR_STOP=1` sort avec 3 sur une erreur du script (instruction
+/// refusee, `lock_timeout` atteint), et avec 2 sur une connexion perdue
+/// (verifie sur l'image epinglee). Les autres clients ne distinguent pas ces
+/// cas : leur code non nul reste une issue inconnue.
+pub fn certainly_refused(engine: Engine, exit_code: i64) -> bool {
+    engine == Engine::Postgresql && exit_code == 3
+}
+
 /// Requete fixe des connexions de MySQL et MariaDB : sessions hors fils
 /// internes (`Daemon`), celle de la mesure comprise.
 const MYSQL_CONNECTIONS: &str =
