@@ -843,3 +843,7 @@ Chaque entrée indique l'agent qui l'a écrite.
 - 2026-12-15 (claude) — Tranche 3 (bases managées) : plan écrit (18 tâches, D1–D18), relu deux fois par un agent indépendant (1 critique, 15 importants, puis 3 importants, tous corrigés ; réseau de la base au moindre privilège). Exécution par sous-agents à partir de la tâche 1.
 
 - 2027-01-01 (claude) — PR #39 intégrée : js-yaml 4.3.3 et @redocly/openapi-core 1.34.25 (avis GHSA-2xrw-5p2q-h55j publié le 2026-12-31, bloquait `npm audit` de la CI). Q01 : correctifs CI (CodeQL, verrou du fuzz) et I1 de la revue (noms de rôle `public` et `none` réservés, D17 complété) ; Q01 rebasée sur `main`. Q02 et Q03 en cours en parallèle.
+
+- 2027-01-01 (claude) — Q01 intégrée (PR #38) : catalogue des moteurs, noms (D17 avec `public` et `none`), `connection_url`, 8 images épinglées. Revue indépendante : I1 corrigé ; mineurs notés dans `problemes.md`.
+
+- 2027-01-01 (claude) — Q03 intégrée (PR #41) : protocole v8, ordres `EnsureDatabase`/`RemoveDatabase`/`DatabaseOp` et rapports, `DeploySpec.database_networks` (trame v7 identique si vide), graines du fuzz. Revue : I1 corrigé (le fil ne contrôle que la forme du nom, `valid_name_shape`) ; I2–I4 reportés aux tâches 4, 7, 9 et 12 (voir `problemes.md`).

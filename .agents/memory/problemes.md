@@ -437,3 +437,14 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - M7 (information) : le compteur de « Nouvel environnement » peut être trop haut quand une variable copiée par « copier depuis » a la même clé qu'une globale ; l'avertissement penche vers la prudence.
 - Report accepté : 8 fichiers de tests du panneau gardent des délais fixes (assertions d'absence) ; à passer sur des horloges simulées.
 - `hooks.lock.json` : `security-kit verify` reste ❌ tant qu'il n'est pas régénéré, ce qui demande l'accord de l'utilisateur (déjà connu). **Résolu le 2026-12-11 : hook de Kosmos 3.2.2 et verrou régénéré, 0 ❌ (voir decisions.md).**
+
+## 2027-01-01 — Suivis de v0.2 T3 Q01, non bloquants
+- M1 : les 8 tags exacts de `deploy/databases/*.digest` ont été reconstruits par Docker Hub depuis le 2026-12-15 (digests épinglés toujours valides). Rafraîchir les digests juste avant la release (tâche 18).
+- M2 : le test `url_encodes_user_and_password` ne vérifie que le mot de passe.
+- M3 : le préfixe `ciphera` refuse aussi `cipherapp` (cohérent avec `validate::project_name`).
+
+## 2027-01-01 — Revue de v0.2 T3 Q03 : points à traiter par les tâches suivantes
+- I2 (T4/T7) : l'agent ignore sans réponse un ordre de base hors limites (`agent/src/transport.rs`) ; à faire passer comme `ServerOp` avec un refus à message fixe, sinon `op_pending` ou `creating` sans fin.
+- I3 (T9/T12) : au plus 8 liens par environnement (409 au neuvième), `database_networks` sans doublon, `validate()` avant envoi.
+- I4 (T4/T7/T9) : le plan de contrôle ferme le lien sur un rapport hors limites ; l'agent doit borner ses rapports, avec un test que tout rapport émis passe `validate()`.
+- M3 (T9) : rang des réplicas non borné dans les rapports.
