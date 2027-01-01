@@ -8177,7 +8177,7 @@ export interface operations {
                 repo: string;
                 /** @description Branche */
                 branch: string;
-                /** @description Chemin du Dockerfile (`Dockerfile` par defaut) ; son nom contient `dockerfile` ou `containerfile` */
+                /** @description Chemin du Dockerfile (`Dockerfile` par defaut, `./` en tete accepte) ; son nom contient `dockerfile` ou `containerfile` */
                 path?: string;
             };
             header?: never;
@@ -8202,7 +8202,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description `github_not_connected`, `github_repo_not_found` ou `github_branch_not_found` */
+            /** @description `github_not_connected`, `github_repo_not_found`, `github_branch_not_found` ou `file_not_found` (Dockerfile demande absent de la branche) */
             404: {
                 headers: {
                     [name: string]: unknown;

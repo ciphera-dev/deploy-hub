@@ -2583,7 +2583,7 @@
           {
             "name": "path",
             "in": "query",
-            "description": "Chemin du Dockerfile (`Dockerfile` par defaut) ; son nom contient `dockerfile` ou `containerfile`",
+            "description": "Chemin du Dockerfile (`Dockerfile` par defaut, `./` en tete accepte) ; son nom contient `dockerfile` ou `containerfile`",
             "required": false,
             "schema": {
               "type": "string"
@@ -2605,7 +2605,7 @@
             "description": "Role insuffisant, ou `github_access_denied` (GitHub refuse l'acces au contenu)"
           },
           "404": {
-            "description": "`github_not_connected`, `github_repo_not_found` ou `github_branch_not_found`"
+            "description": "`github_not_connected`, `github_repo_not_found`, `github_branch_not_found` ou `file_not_found` (Dockerfile demande absent de la branche)"
           },
           "422": {
             "description": "`validation_failed`"

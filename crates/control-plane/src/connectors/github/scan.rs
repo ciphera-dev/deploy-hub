@@ -442,23 +442,38 @@ async fn compose_analysis(
     }
 }
 
-/// Dockerfile de `env-analysis` : `Dockerfile` par defaut, sinon un chemin
-/// valide dont le nom contient `dockerfile` ou `containerfile` (aucun autre
-/// fichier du depot n'est demande par ce parametre).
-fn dockerfile_path_of(q: &ScanQuery) -> Result<String, ApiError> {
-    let path = q
+/// Dockerfile de `env-analysis` et s'il a ete demande : `Dockerfile` par
+/// defaut, sinon un chemin valide (`./` en tete retire) dont le nom contient
+/// `dockerfile` ou `containerfile` (aucun autre fichier du depot n'est
+/// demande par ce parametre).
+fn dockerfile_path_of(q: &ScanQuery) -> Result<(String, bool), ApiError> {
+    let given = q
         .path
         .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .unwrap_or("Dockerfile");
+        .map(|p| {
+            let mut p = p.trim();
+            while let Some(rest) = p.strip_prefix("./") {
+                p = rest;
+            }
+            p
+        })
+        .filter(|p| !p.is_empty());
+    let path = given.unwrap_or("Dockerfile");
     shared::validate::path(path).map_err(invalid)?;
     if !compose_analysis::dockerfile_name_ok(path) {
         return Err(invalid(
             "Nom de Dockerfile attendu (Dockerfile, docker/app.Dockerfile…).",
         ));
     }
-    Ok(path.to_string())
+    Ok((path.to_string(), given.is_some()))
+}
+
+fn dockerfile_not_found() -> ApiError {
+    ApiError::new(
+        404,
+        "file_not_found",
+        "Dockerfile introuvable sur cette branche.",
+    )
 }
 
 /// `GET /api/git/providers/github/env-analysis?repo=&branch=&path=`
@@ -472,7 +487,7 @@ async fn env_analysis(
     let Query(q) = query.map_err(|_| invalid("Paramètres invalides."))?;
     let repository = repo_of(&q)?;
     let branch = branch_of(&q)?;
-    let dockerfile = dockerfile_path_of(&q)?;
+    let (dockerfile, given) = dockerfile_path_of(&q)?;
     if let Some(res) = refused(&state, auth.user.id, public_limit::GITHUB_ENV_ANALYSIS_COST) {
         return Ok(res);
     }
@@ -486,7 +501,8 @@ async fn env_analysis(
     if let Some(found) = state.github.scan.envs.get(&key) {
         return Ok(Json(found.as_ref()).into_response());
     }
-    let (found, bytes) = env_analysis_of(&state, &repository, &dockerfile, &sha, &token).await?;
+    let (found, bytes) =
+        env_analysis_of(&state, &repository, &dockerfile, given, &sha, &token).await?;
     let found = std::sync::Arc::new(found);
     state
         .github
@@ -504,6 +520,7 @@ async fn env_analysis_of(
     state: &AppState,
     repository: &str,
     dockerfile: &str,
+    given: bool,
     sha: &str,
     token: &str,
 ) -> Result<(EnvAnalysis, usize), ApiError> {
@@ -513,6 +530,11 @@ async fn env_analysis_of(
         .await
         .map_err(|e| github_error(e, "arbre Git GitHub", branch_not_found))?;
     let tree: std::collections::HashSet<String> = tree.into_iter().collect();
+    // Dockerfile demande, absent d'un arbre complet : erreur explicite (le
+    // `Dockerfile` par defaut peut manquer, projet Railpack).
+    if given && !tree_truncated && !tree.contains(dockerfile) {
+        return Err(dockerfile_not_found());
+    }
     let mut partial = tree_truncated;
     let mut texts: Vec<(String, String)> = Vec::new();
     let mut budget = env_hints::MAX_HINT_TOTAL_BYTES;

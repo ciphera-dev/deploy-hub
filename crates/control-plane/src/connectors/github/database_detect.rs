@@ -88,12 +88,36 @@ pub fn engine_of_image(image: &str) -> Option<Engine> {
     })
 }
 
+/// Moteur d'une image d'un service de role base de donnees : nom exact
+/// ([`engine_of_image`]), sinon prefixe du dernier segment
+/// (`bitnami/postgresql-repmgr`, `postgres-custom`, `mysql-cluster`…).
+pub fn engine_of_database_image(image: &str) -> Option<Engine> {
+    if let Some(e) = engine_of_image(image) {
+        return Some(e);
+    }
+    let raw = image.trim().split('@').next().unwrap_or("");
+    let last = raw.rsplit('/').next().unwrap_or(raw);
+    let last = last.split(':').next().unwrap_or(last).to_ascii_lowercase();
+    [
+        ("postgres", Engine::Postgresql),
+        ("postgis", Engine::Postgresql),
+        ("timescaledb", Engine::Postgresql),
+        ("pgvector", Engine::Postgresql),
+        ("mariadb", Engine::Mariadb),
+        ("mysql", Engine::Mysql),
+        ("mongo", Engine::Mongodb),
+    ]
+    .iter()
+    .find(|(p, _)| last.starts_with(p))
+    .map(|(_, e)| *e)
+}
+
 /// Moteur d'un schema lu (`postgres`, `postgresql`, `mysql`, `mariadb`,
 /// `mongodb`, `mongodb+srv`, `redis`, `rediss`) ; `None` pour tout autre.
 pub fn engine_of_scheme(scheme: &str) -> Option<Engine> {
     match scheme {
-        "postgres" | "postgresql" | "pgsql" => Some(Engine::Postgresql),
-        "mysql" => Some(Engine::Mysql),
+        "postgres" | "postgresql" | "pgsql" | "postgis" => Some(Engine::Postgresql),
+        "mysql" | "mysql2" => Some(Engine::Mysql),
         "mariadb" => Some(Engine::Mariadb),
         "mongodb" | "mongodb+srv" => Some(Engine::Mongodb),
         "redis" | "rediss" => Some(Engine::Redis),
@@ -158,8 +182,8 @@ pub fn scheme_of(name: &str, value: &str) -> Option<&'static str> {
 
 fn canonical(scheme: &[u8]) -> &'static str {
     match scheme {
-        b"postgres" | b"postgresql" | b"pgsql" => "postgres",
-        b"mysql" => "mysql",
+        b"postgres" | b"postgresql" | b"pgsql" | b"postgis" => "postgres",
+        b"mysql" | b"mysql2" => "mysql",
         b"mariadb" => "mariadb",
         b"mongodb" | b"mongodb+srv" => "mongodb",
         b"redis" | b"rediss" => "redis",
@@ -260,7 +284,9 @@ pub fn dockerfile_env(text: &str) -> DockerfileEnv {
     let mut lines: Vec<String> = Vec::new();
     for raw in text.lines() {
         let trimmed = raw.trim();
-        if logical.is_empty() && trimmed.starts_with('#') {
+        // Commentaire, meme au milieu d'une instruction continuee (Docker
+        // l'ignore aussi).
+        if trimmed.starts_with('#') {
             continue;
         }
         if let Some(head) = trimmed.strip_suffix('\\') {
@@ -330,6 +356,18 @@ fn family(name: &str) -> Option<Family> {
     })
 }
 
+/// Nom de la variable d'un moteur quand le nom par defaut est deja pris
+/// par une autre base attendue.
+fn engine_variable(engine: Engine) -> &'static str {
+    match engine {
+        Engine::Postgresql => "POSTGRES_URL",
+        Engine::Mysql => "MYSQL_URL",
+        Engine::Mariadb => "MARIADB_URL",
+        Engine::Mongodb => "MONGODB_URL",
+        Engine::Redis => "REDIS_URL",
+    }
+}
+
 /// MySQL et MariaDB se valent (meme protocole, memes variables
 /// `MYSQL_*`) : un service de l'un couvre l'autre.
 fn covers(service: Engine, wanted: Engine) -> bool {
@@ -382,14 +420,23 @@ pub fn expected(
             continue;
         }
         match family(name) {
-            Some(Family::Engine(engine)) => match groups.iter().position(|g| g.engine == engine) {
-                Some(g) => groups[g].members.push(i),
-                None => groups.push(Group {
-                    engine,
-                    certain: true,
-                    members: vec![i],
-                }),
-            },
+            // `MYSQL_*` et `MARIADB_*` : une seule base, MariaDB des qu'une
+            // variable la nomme (l'image mariadb lit aussi `MYSQL_*`).
+            Some(Family::Engine(engine)) => {
+                match groups.iter().position(|g| covers(g.engine, engine)) {
+                    Some(g) => {
+                        groups[g].members.push(i);
+                        if engine == Engine::Mariadb {
+                            groups[g].engine = Engine::Mariadb;
+                        }
+                    }
+                    None => groups.push(Group {
+                        engine,
+                        certain: true,
+                        members: vec![i],
+                    }),
+                }
+            }
             Some(Family::Generic) => generic.push(i),
             None => {}
         }
@@ -415,7 +462,7 @@ pub fn expected(
                 .filter(|g| groups[*g].engine != Engine::Redis)
                 .collect();
             let target = if certain {
-                groups.iter().position(|g| g.engine == engine)
+                groups.iter().position(|g| covers(g.engine, engine))
             } else if others.len() == 1 {
                 // Une seule autre famille de base : la generique en est.
                 Some(others[0])
@@ -437,14 +484,54 @@ pub fn expected(
     }
 
     groups.retain(|g| !services.iter().any(|s| covers(*s, g.engine)));
+    // Service de base de moteur inconnu (image variable sans defaut, moteur
+    // non reconnu) : il sert peut-etre n'importe quelle famille de base ;
+    // seul Redis (cache) reste attendu.
+    if generic_service {
+        groups.retain(|g| g.engine == Engine::Redis);
+    }
     groups.sort_by_key(|g| g.members.first().copied());
+
+    // Variables uniques : d'abord celles lues par chaque base, puis le nom
+    // par defaut (`DATABASE_URL`) au premier qui n'en a pas, puis un nom par
+    // moteur (`MONGODB_URL`, `MYSQL_URL`…).
+    let names: Vec<Vec<&str>> = groups
+        .iter()
+        .map(|g| g.members.iter().map(|i| variables[*i]).collect())
+        .collect();
+    let mut taken: Vec<Option<String>> = groups
+        .iter()
+        .zip(&names)
+        .map(|(g, n)| chosen(g.engine, n).map(str::to_string))
+        .collect();
+    for i in 0..groups.len() {
+        if taken[i].is_some() {
+            continue;
+        }
+        let engine = groups[i].engine;
+        let used = |name: &str, taken: &[Option<String>]| {
+            taken.iter().any(|t| t.as_deref() == Some(name))
+                || names.iter().flatten().any(|n| *n == name)
+        };
+        let mut pick = engine.default_variable().to_string();
+        if used(&pick, &taken) {
+            pick = engine_variable(engine).to_string();
+        }
+        let base = pick.clone();
+        let mut n = 2;
+        while used(&pick, &taken) {
+            pick = format!("{base}_{n}");
+            n += 1;
+        }
+        taken[i] = Some(pick);
+    }
+
     groups
         .into_iter()
-        .map(|g| {
-            let names: Vec<&str> = g.members.iter().map(|i| variables[*i]).collect();
-            let variable = chosen(g.engine, &names)
-                .unwrap_or(g.engine.default_variable())
-                .to_string();
+        .zip(names)
+        .zip(taken)
+        .map(|((g, names), variable)| {
+            let variable = variable.unwrap_or_else(|| g.engine.default_variable().to_string());
             let related: Vec<String> = names
                 .iter()
                 .filter(|n| **n != variable)
@@ -707,6 +794,118 @@ mod tests {
         assert!(expected(&["NODE_ENV", "PORT"], &[], false, &none()).is_empty());
     }
 
+    /// Relecture I1 : un service de base de moteur inconnu couvre toutes
+    /// les familles de base, Redis excepte.
+    #[test]
+    fn unknown_database_service_leaves_only_redis() {
+        let got = expected(
+            &[
+                "POSTGRES_PASSWORD",
+                "MYSQL_USER",
+                "DATABASE_URL",
+                "REDIS_URL",
+            ],
+            &[],
+            true,
+            &none(),
+        );
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].engine, Engine::Redis);
+        for (image, engine) in [
+            ("bitnami/postgresql-repmgr", Engine::Postgresql),
+            ("acme/postgres-custom", Engine::Postgresql),
+            ("mysql-cluster", Engine::Mysql),
+            ("mariadb-galera", Engine::Mariadb),
+            ("postgres", Engine::Postgresql),
+        ] {
+            assert_eq!(engine_of_database_image(image), Some(engine), "{image}");
+        }
+        assert_eq!(engine_of_database_image("cockroachdb/cockroach"), None);
+        // Le prefixe ne vaut que pour un service de role base.
+        assert_eq!(engine_of_image("bitnami/postgresql-repmgr"), None);
+    }
+
+    /// Relecture I2 : deux bases ne recoivent jamais la meme variable.
+    #[test]
+    fn expected_variables_are_unique() {
+        for (vars, list) in [
+            (
+                &["DATABASE_URL", "MONGO_INITDB_DATABASE"][..],
+                schemes(&[("DATABASE_URL", "postgres")]),
+            ),
+            (
+                &["MONGO_INITDB_DATABASE", "DATABASE_URL"][..],
+                schemes(&[("DATABASE_URL", "postgres")]),
+            ),
+            (&["POSTGRES_USER", "MYSQL_USER"][..], none()),
+            (
+                &["MONGO_HOST", "POSTGRES_USER", "MYSQL_USER", "REDIS_HOST"][..],
+                none(),
+            ),
+        ] {
+            let got = expected(vars, &[], false, &list);
+            assert!(got.len() >= 2, "{vars:?} : {got:?}");
+            let mut seen: Vec<&str> = got.iter().map(|d| d.variable.as_str()).collect();
+            seen.sort_unstable();
+            seen.dedup();
+            assert_eq!(seen.len(), got.len(), "{vars:?} : {got:?}");
+        }
+        // La base qui lit DATABASE_URL la garde ; l'autre prend un nom par
+        // moteur.
+        let got = expected(
+            &["MONGO_INITDB_DATABASE", "DATABASE_URL"],
+            &[],
+            false,
+            &schemes(&[("DATABASE_URL", "postgres")]),
+        );
+        let by: Vec<(Engine, &str)> = got
+            .iter()
+            .map(|d| (d.engine, d.variable.as_str()))
+            .collect();
+        assert_eq!(
+            by,
+            [
+                (Engine::Mongodb, "MONGODB_URL"),
+                (Engine::Postgresql, "DATABASE_URL")
+            ]
+        );
+        // Sans variable lue : le premier garde le nom par defaut.
+        let got = expected(&["POSTGRES_USER", "MYSQL_USER"], &[], false, &none());
+        let by: Vec<(Engine, &str)> = got
+            .iter()
+            .map(|d| (d.engine, d.variable.as_str()))
+            .collect();
+        assert_eq!(
+            by,
+            [
+                (Engine::Postgresql, "DATABASE_URL"),
+                (Engine::Mysql, "MYSQL_URL")
+            ]
+        );
+    }
+
+    /// Relecture M4 : MySQL et MariaDB ne font qu'une base.
+    #[test]
+    fn mysql_and_mariadb_make_one_database() {
+        let got = expected(
+            &["MYSQL_USER", "MARIADB_ROOT_PASSWORD"],
+            &[],
+            false,
+            &none(),
+        );
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].engine, Engine::Mariadb);
+        let got = expected(
+            &["MYSQL_USER", "DATABASE_URL", "REDIS_HOST"],
+            &[],
+            false,
+            &schemes(&[("DATABASE_URL", "mariadb")]),
+        );
+        let engines: Vec<Engine> = got.iter().map(|d| d.engine).collect();
+        assert_eq!(engines, [Engine::Mysql, Engine::Redis], "{got:?}");
+        assert_eq!(got[0].variable, "DATABASE_URL");
+    }
+
     #[test]
     fn schemes_are_reduced_to_a_fixed_word() {
         for (value, want) in [
@@ -717,6 +916,8 @@ mod tests {
             ("mongodb+srv://u:p@cluster/db", Some("mongodb")),
             ("rediss://h:6380", Some("redis")),
             ("mariadb://h/db", Some("mariadb")),
+            ("mysql2://u:p@h/db", Some("mysql")),
+            ("postgis://u:p@h/db", Some("postgres")),
             ("sqlite:///data.db", Some("other")),
             ("file:./dev.db", Some("other")),
             ("s3cr3t-value://x", Some("other")),
@@ -755,7 +956,8 @@ mod tests {
     fn dockerfile_env_and_arg_lines() {
         let text = "FROM node:22 AS build\nARG NODE_ENV=production\nARG BUILD_ID\n\
                     ENV DATABASE_URL=\"postgres://u:sentinelle@db/app\" \\\n    REDIS_HOST=cache\n\
-                    ENV LEGACY_NAME valeur avec espaces\n# ENV COMMENTED=1\nenv MONGO_URL mongodb://h/x\n\
+                    ENV LEGACY_NAME valeur avec espaces\n# ENV COMMENTED=1\n\
+                    ENV INNER=1 \\\n    # commentaire dans la continuation\n    AFTER=2\nenv MONGO_URL mongodb://h/x\n\
                     RUN echo $DATABASE_URL\nENV bad-name=1\n";
         let got = dockerfile_env(text);
         assert_eq!(
@@ -766,6 +968,8 @@ mod tests {
                 "DATABASE_URL",
                 "REDIS_HOST",
                 "LEGACY_NAME",
+                "INNER",
+                "AFTER",
                 "MONGO_URL"
             ]
         );

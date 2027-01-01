@@ -703,12 +703,12 @@ pub fn github_compose_analysis() {}
     params(
         ("repo" = String, Query, description = "`proprietaire/nom` ou URL GitHub"),
         ("branch" = String, Query, description = "Branche"),
-        ("path" = Option<String>, Query, description = "Chemin du Dockerfile (`Dockerfile` par defaut) ; son nom contient `dockerfile` ou `containerfile`"),
+        ("path" = Option<String>, Query, description = "Chemin du Dockerfile (`Dockerfile` par defaut, `./` en tete accepte) ; son nom contient `dockerfile` ou `containerfile`"),
     ),
     responses(
         (status = 200, description = "Noms des variables et bases attendues, sans valeur", body = EnvAnalysis),
         (status = 403, description = "Role insuffisant, ou `github_access_denied` (GitHub refuse l'acces au contenu)"),
-        (status = 404, description = "`github_not_connected`, `github_repo_not_found` ou `github_branch_not_found`"),
+        (status = 404, description = "`github_not_connected`, `github_repo_not_found`, `github_branch_not_found` ou `file_not_found` (Dockerfile demande absent de la branche)"),
         (status = 422, description = "`validation_failed`"),
         (status = 429, description = "`rate_limited` (`Retry-After`)"),
         (status = 502, description = "`github_unavailable`"),

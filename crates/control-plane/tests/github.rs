@@ -3234,5 +3234,26 @@ async fn env_analysis_ignores_dot_env() {
     )
     .await;
     assert_eq!(r.status, 200, "{}", r.raw);
+    // `./` en tete accepte (meme Dockerfile).
+    let r = send(
+        &state,
+        &dev,
+        "GET",
+        &format!("{base}&path=./Dockerfile"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    // Dockerfile demande mais absent d'un arbre complet : 404 explicite.
+    let r = send(
+        &state,
+        &dev,
+        "GET",
+        &format!("{base}&path=api/Dockerfile"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 404, "{}", r.raw);
+    assert_eq!(r.code(), "file_not_found");
     never_read_dot_env(&server.received_requests().await.unwrap());
 }

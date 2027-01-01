@@ -2601,21 +2601,27 @@ pub fn analyze(
     // Bases attendues sans service dans le fichier (tache 14), moteur par
     // moteur : images des services, schemas lus dans un defaut du fichier
     // puis dans `.env.example`.
-    let engines: Vec<Engine> = detected
-        .iter()
-        .filter_map(|s| {
-            s.image
-                .as_deref()
-                .and_then(database_detect::engine_of_image)
-        })
+    let raw_images: HashMap<&str, &str> = services_of(doc)
+        .into_iter()
+        .filter_map(|(n, s)| Some((n, s.get("image")?.as_str()?)))
         .collect();
-    let generic_service = detected.iter().any(|s| {
-        s.role == Role::Database
-            && s.image
-                .as_deref()
-                .and_then(database_detect::engine_of_image)
-                .is_none()
-    });
+    let mut engines: Vec<Engine> = Vec::new();
+    let mut generic_service = false;
+    for s in &detected {
+        let image = service_image(s.image.as_deref(), raw_images.get(s.name.as_str()).copied());
+        let engine = image.as_deref().and_then(|i| {
+            if s.role == Role::Database {
+                database_detect::engine_of_database_image(i)
+            } else {
+                database_detect::engine_of_image(i)
+            }
+        });
+        match engine {
+            Some(e) => engines.push(e),
+            None if s.role == Role::Database => generic_service = true,
+            None => {}
+        }
+    }
     let mut schemes = compose_schemes(doc);
     for (k, v) in &ctx.env_schemes {
         schemes.entry(k.clone()).or_insert_with(|| v.clone());
@@ -2648,6 +2654,25 @@ pub fn analyze(
         expects_database,
         expected_databases,
     })
+}
+
+/// Image d'un service pour reconnaitre son moteur : celle lue par `detect`,
+/// sinon le defaut d'une image faite d'une seule variable
+/// (`${PG_IMAGE:-postgres:16}`), jamais evaluee autrement.
+fn service_image(detected: Option<&str>, raw: Option<&str>) -> Option<String> {
+    if let Some(image) = detected {
+        return Some(image.to_string());
+    }
+    let raw = raw?;
+    let found = refs(raw);
+    match found.as_slice() {
+        [r] if only_reference(raw, &r.name) => r
+            .default
+            .as_deref()
+            .filter(|d| !d.trim().is_empty() && !d.contains('$'))
+            .map(str::to_string),
+        _ => None,
+    }
 }
 
 /// Schema d'URL (mot de `database_detect::scheme_of`) de chaque variable
@@ -3625,6 +3650,55 @@ mod tests {
             a.expected_databases
         );
         assert!(!a.expects_database);
+    }
+
+    /// Relecture I1 : image faite d'une variable avec defaut, image de base
+    /// derivee, image inconnue : aucune base en double.
+    #[test]
+    fn database_service_with_variable_or_derived_image_expects_nothing() {
+        for image in [
+            "${PG_IMAGE:-postgres:16}",
+            "bitnami/postgresql-repmgr:16",
+            "example.com/acme/postgres-custom:1",
+        ] {
+            let text = format!(
+                "services:
+  app:
+    image: example.com/app:1
+    environment:
+      DATABASE_URL: ${{DATABASE_URL}}
+      POSTGRES_PASSWORD: ${{POSTGRES_PASSWORD}}
+  db:
+    image: {image}
+    environment:
+      POSTGRES_PASSWORD: ${{POSTGRES_PASSWORD}}
+"
+            );
+            let a = analyze_text(&text, "compose.yaml", &Context::default()).unwrap();
+            assert!(
+                a.expected_databases.is_empty(),
+                "{image} : {:?}",
+                a.expected_databases
+            );
+            assert!(!a.expects_database, "{image}");
+        }
+        // Image variable sans defaut : moteur inconnu, seul Redis reste.
+        let text = "services:
+  app:
+    image: example.com/app:1
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      REDIS_URL: ${REDIS_URL}
+  db:
+    image: ${DB_IMAGE}
+";
+        let a = analyze_text(text, "compose.yaml", &Context::default()).unwrap();
+        let engines: Vec<&str> = a
+            .expected_databases
+            .iter()
+            .map(|d| d.engine.as_str())
+            .collect();
+        assert_eq!(engines, ["redis"]);
     }
 
     /// D18 : un service dont le nom a un point est refuse (aperçu), avec le
