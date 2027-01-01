@@ -44,16 +44,17 @@ export const defaultVariable = (engine: string) => (engine === "redis" ? "REDIS_
 export const isBusy = (d: Pick<DatabaseView, "state" | "pending_op">) => d.state === "creating" || !!d.pending_op;
 
 /**
- * « Relancer » s'affiche quand une opération attend l'agent depuis ce délai, compté depuis son
- * dernier envoi (ou sa demande). Le serveur la renvoie déjà seul, après 1, 2, 5, 10 puis 30 min,
- * et la clôt en échec après 24 h ; il refuse une relance moins de 30 s après un envoi.
+ * « Relancer » s'affiche quand une opération attend l'agent depuis ce délai, compté depuis sa
+ * demande (pas depuis son dernier envoi : le bouton ne disparaît pas à chaque renvoi). Le serveur
+ * la renvoie déjà seul, après 1, 2, 5, 10 puis 30 min, et la clôt en échec après 24 h ; il refuse
+ * une relance moins de 30 s après un envoi (`retry_too_soon`).
  */
 export const RETRY_AFTER_MS = 3 * 60_000;
 
-/** Opération en attente depuis au moins `RETRY_AFTER_MS` (dates RFC 3339 de l'API). */
-export function canRetry(d: Pick<DatabaseView, "pending_op" | "pending_op_since" | "pending_op_sent_at">, now = Date.now()): boolean {
+/** Opération demandée il y a au moins `RETRY_AFTER_MS` (dates RFC 3339 de l'API). */
+export function canRetry(d: Pick<DatabaseView, "pending_op" | "pending_op_since">, now = Date.now()): boolean {
   if (!d.pending_op) return false;
-  const since = Date.parse(d.pending_op_sent_at ?? d.pending_op_since ?? "");
+  const since = Date.parse(d.pending_op_since ?? "");
   return Number.isFinite(since) && now - since >= RETRY_AFTER_MS;
 }
 
@@ -142,6 +143,7 @@ const MESSAGES: Record<string, string> = {
   storage_shrink: "Le stockage ne peut qu'augmenter.",
   retry_too_soon: "L'opération vient d'être renvoyée : attendez 30 secondes avant de relancer.",
   agent_offline: "L'agent de ce serveur est hors ligne : l'opération repartira à sa reconnexion.",
+  op_abandoned: "L'opération ne pouvait pas être renvoyée : elle est close en échec. Relancez-la.",
   no_pending_op: "Aucune opération n'attend plus l'agent sur cette base.",
 };
 

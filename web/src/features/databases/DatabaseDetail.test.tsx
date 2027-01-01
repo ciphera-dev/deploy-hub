@@ -6,7 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vite
 import { setCsrfToken } from "@/lib/api/csrf";
 import { MYSQL_ID, PG_ID } from "@/mocks/fixtures/databases";
 
-import { REVEAL_MS } from "./api";
+import { canRetry, REVEAL_MS, RETRY_AFTER_MS } from "./api";
 import { ACCOUNT_PASSWORD, handlers, mount, openMenu, resetState, row, state, toggle } from "./testkit";
 
 const server = setupServer(...handlers);
@@ -125,36 +125,49 @@ it("régénérer demande confirmation et grise les changements pendant la rotati
   expect(within(menu).getByRole("menuitem", { name: "Supprimer" })).not.toHaveAttribute("data-disabled");
 });
 
-/** prod-main avec une opération en attente, demandée il y a 10 min et envoyée à `sentAt`. */
-function pendingRestart(sentAt: string | null) {
-  const since = new Date(Date.now() - 10 * 60_000).toISOString();
-  state.databases = state.databases.map((d) => (d.id === PG_ID ? { ...d, pending_op: "restart", pending_op_since: since, pending_op_sent_at: sentAt } : d));
+/** Horloge figée des tests de « Relancer » (seul `Date` est simulé : les minuteries restent réelles). */
+const NOW = Date.parse("2027-01-01T12:00:00Z");
+const ago = (ms: number) => new Date(NOW - ms).toISOString();
+
+/** prod-main avec une opération en attente demandée il y a `sinceMs` et envoyée à `sentAt`. */
+function pendingRestart(sinceMs: number, sentAt: string | null) {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(NOW);
+  state.databases = state.databases.map((d) => (d.id === PG_ID ? { ...d, pending_op: "restart", pending_op_since: ago(sinceMs), pending_op_sent_at: sentAt } : d));
 }
 
-it("« Relancer » n'apparaît pas juste après un envoi", async () => {
-  pendingRestart(new Date().toISOString());
+it("canRetry compte depuis la demande, pas depuis le dernier envoi", () => {
+  const d = { pending_op: "restart", pending_op_since: ago(RETRY_AFTER_MS) };
+  expect(canRetry(d, NOW)).toBe(true);
+  expect(canRetry(d, NOW - 1)).toBe(false);
+  expect(canRetry({ ...d, pending_op: null }, NOW)).toBe(false);
+  expect(canRetry({ ...d, pending_op_since: null }, NOW)).toBe(false);
+});
+
+it("« Relancer » n'apparaît pas pendant les premières minutes", async () => {
+  pendingRestart(2 * 60_000, ago(2 * 60_000));
   mount();
   const pg = await toggle(PG_ID);
   expect(await within(pg).findByText(/Redémarrage en cours/)).toBeInTheDocument();
   expect(within(pg).queryByRole("button", { name: "Relancer" })).toBeNull();
 });
 
-it("« Relancer » renvoie une opération sans accusé depuis quelques minutes", async () => {
-  pendingRestart(new Date(Date.now() - 5 * 60_000).toISOString());
+it("« Relancer » renvoie une opération sans accusé et reste affiché après le renvoi", async () => {
+  // Renvoyée par le serveur à l'instant : le bouton ne dépend pas du dernier envoi.
+  pendingRestart(10 * 60_000, ago(0));
   mount();
   const pg = await toggle(PG_ID);
   expect(await within(pg).findByText(/L'agent n'a pas encore répondu/)).toBeInTheDocument();
   fireEvent.click(within(pg).getByRole("button", { name: "Relancer" }));
   await waitFor(() => expect(state.sent.filter((s) => s.path === `/api/databases/${PG_ID}/ops/retry`)).toHaveLength(1));
   expect(await screen.findByText("Opération renvoyée à l'agent.")).toBeInTheDocument();
-  // Vue rendue par l'API : envoyée à l'instant, le bouton disparaît.
-  await waitFor(() => expect(within(pg).queryByRole("button", { name: "Relancer" })).toBeNull());
+  expect(within(pg).getByRole("button", { name: "Relancer" })).toBeInTheDocument();
   expect(within(pg).getByText(/Redémarrage en cours/)).toBeInTheDocument();
 });
 
 it("« Relancer » jamais proposé au lecteur", async () => {
   state.me = { ...state.me, role: "viewer" };
-  pendingRestart(null);
+  pendingRestart(10 * 60_000, null);
   mount();
   const pg = await toggle(PG_ID);
   expect(await within(pg).findByText(/Redémarrage en cours/)).toBeInTheDocument();
