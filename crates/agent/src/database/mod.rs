@@ -16,6 +16,12 @@
 //! est detache (D9) ; `RemoveDatabase` detache tout, puis supprime
 //! conteneurs, volumes et reseau (`runner`).
 //!
+//! Ordres d'une base executes un a un dans leur ordre d'arrivee (`Turn`,
+//! revue Q09 N2). Rotation et redemarrage (`Databases::op`) : rejouables
+//! avec le meme `op_id` ; `ok: false` seulement quand l'operation n'a
+//! certainement pas ete appliquee (`Failure`), issue inconnue jamais
+//! accusee (voir `runner`).
+//!
 //! Rapports bornes (I4) : `DatabaseStatus` ne cite que les replicas de la
 //! spec, les messages viennent de la liste fixe `messages`, et tout rapport
 //! est verifie par `AgentToControl::validate` avant l'envoi. La sortie des
@@ -26,10 +32,7 @@ pub mod runner;
 pub mod scram;
 
 use proto::{AgentToControl, ControlToAgent, DatabaseState, DatabaseStatus};
-use shared::ids::DatabaseId;
-use uuid::Uuid;
-
-pub use runner::{DatabaseConfig, Databases};
+pub use runner::{DatabaseConfig, Databases, Turn};
 
 /// Intervalle des mesures (connexions actives), et rapport periodique.
 pub const MEASURE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
@@ -53,12 +56,16 @@ pub mod messages {
     /// `DatabaseOp` dont le mot de passe est refuse (`valid_password`) :
     /// certainement pas applique.
     pub const PASSWORD_REFUSED: &str = "Mot de passe refusé par l'agent.";
-    /// `DatabaseOp` valide que cet agent ne sait pas encore faire :
-    /// certainement pas appliquee.
-    pub const OP_UNSUPPORTED: &str = "Opération pas encore prise en charge par cet agent.";
+    /// Moteur indisponible avant l'instruction (conteneur arrete, garde
+    /// « prete » en echec) : certainement pas appliquee.
+    pub const ENGINE_UNAVAILABLE: &str = "Base indisponible.";
+    /// Base inconnue de ce serveur (ni spec, ni conteneur).
+    pub const DATABASE_MISSING: &str = "Base absente de ce serveur.";
+    /// Garde « prete » sans reponse avant l'instruction.
+    pub const TIMEOUT: &str = "Délai dépassé.";
 
     /// Tous les messages (verifies par les tests).
-    pub const ALL: [&str; 12] = [
+    pub const ALL: [&str; 14] = [
         INVALID_ORDER,
         UNSUPPORTED_ENGINE,
         IMAGE_OUTSIDE_CATALOG,
@@ -70,8 +77,38 @@ pub mod messages {
         NO_RANDOM,
         REPLICAS_UNSUPPORTED,
         PASSWORD_REFUSED,
-        OP_UNSUPPORTED,
+        ENGINE_UNAVAILABLE,
+        DATABASE_MISSING,
+        TIMEOUT,
     ];
+}
+
+/// Operation (`DatabaseOp`) certainement pas appliquee : accusee
+/// `ok: false` avec le message fixe `message(f)`, et enregistree. Une issue
+/// inconnue n'est jamais un `Failure` : ni accuse, ni enregistrement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// Mot de passe hors forme (`valid_password`).
+    Refused,
+    /// Moteur indisponible avant l'instruction.
+    EngineUnavailable,
+    /// Base inconnue de ce serveur.
+    DatabaseMissing,
+    /// Garde « prete » sans reponse avant l'instruction.
+    Timeout,
+    /// Aleatoire du systeme indisponible (sel du verificateur).
+    NoRandom,
+}
+
+/// Message fixe d'un echec d'operation.
+pub fn message(f: Failure) -> &'static str {
+    match f {
+        Failure::Refused => messages::PASSWORD_REFUSED,
+        Failure::EngineUnavailable => messages::ENGINE_UNAVAILABLE,
+        Failure::DatabaseMissing => messages::DATABASE_MISSING,
+        Failure::Timeout => messages::TIMEOUT,
+        Failure::NoRandom => messages::NO_RANDOM,
+    }
 }
 
 /// Reponse a un ordre de base hors limites (I2), pour que le plan de
@@ -104,17 +141,5 @@ pub fn refusal(msg: &ControlToAgent) -> Option<AgentToControl> {
             message: Some(messages::PASSWORD_REFUSED.to_string()),
         }),
         _ => None,
-    }
-}
-
-/// Reponse a une operation valide que cet agent ne sait pas encore faire
-/// (rotation et redemarrage : tache suivante) : `ok: false`, certainement
-/// pas appliquee.
-pub fn unsupported_op(op_id: Uuid, database_id: DatabaseId) -> AgentToControl {
-    AgentToControl::DatabaseOpResult {
-        op_id,
-        database_id,
-        ok: false,
-        message: Some(messages::OP_UNSUPPORTED.to_string()),
     }
 }

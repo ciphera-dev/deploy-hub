@@ -15,7 +15,7 @@ use ciphera_agent::docker::{
 };
 use ciphera_agent::ops::Operations;
 use ciphera_agent::state::StateDb;
-use proto::{AgentToControl, DatabaseSpec, DatabaseState, EnvValue, ImageRef};
+use proto::{AgentToControl, DatabaseOpKind, DatabaseSpec, DatabaseState, EnvValue, ImageRef};
 use shared::databases::{Engine, connection_url, host, image_for};
 use shared::ids::{DatabaseId, DeploymentId};
 use tokio::sync::mpsc;
@@ -24,9 +24,11 @@ use tokio::sync::mpsc;
 static APP: LazyLock<String> = LazyLock::new(|| ["Appli", "Reel", "Base"].concat().repeat(3));
 static ADMIN: LazyLock<String> = LazyLock::new(|| ["Admin", "Reel", "Base"].concat().repeat(3));
 static REPL: LazyLock<String> = LazyLock::new(|| ["Repli", "Reel", "Base"].concat().repeat(3));
+/// Mot de passe d'une rotation.
+static NEW: LazyLock<String> = LazyLock::new(|| ["Neuf", "Reel", "Base"].concat().repeat(4));
 
 fn leaks(hay: &[u8]) -> bool {
-    [APP.as_str(), ADMIN.as_str(), REPL.as_str()]
+    [APP.as_str(), ADMIN.as_str(), REPL.as_str(), NEW.as_str()]
         .iter()
         .any(|s| hay.windows(s.len()).any(|w| w == s.as_bytes()))
 }
@@ -171,15 +173,33 @@ impl Bench {
         cmd.args(&args).output().unwrap()
     }
 
-    /// URL de connexion du compte application (`connection_url`).
-    fn url(&self) -> String {
+    /// URL de connexion du compte application (`connection_url`), avec le
+    /// mot de passe `password`.
+    fn url_with(&self, password: &str) -> String {
         connection_url(
             self.spec.engine,
             &self.spec.name,
-            &APP,
+            password,
             &host(&self.spec.name),
         )
         .to_string()
+    }
+
+    /// `DatabaseOp` de l'agent ; son accuse `(ok, message)`, ou `None`.
+    async fn op(&self, op: DatabaseOpKind) -> Option<(bool, Option<String>)> {
+        let (tx, mut rx) = mpsc::channel(16);
+        self.dbs
+            .op(uuid::Uuid::new_v4(), self.spec.database_id, op, &tx)
+            .await;
+        drop(tx);
+        let mut result = None;
+        while let Some(m) = rx.recv().await {
+            assert!(m.validate().is_ok());
+            if let AgentToControl::DatabaseOpResult { ok, message, .. } = m {
+                result = Some((ok, message));
+            }
+        }
+        result
     }
 
     async fn cleanup(&self) {
@@ -368,8 +388,24 @@ fn mysql_parts(url: &str) -> (String, String, String, String) {
 /// Ecrit (`write`) puis relit une valeur par le compte application, depuis
 /// un conteneur du reseau de la base, a partir de l'URL de connexion.
 fn app_roundtrip(b: &Bench, write: bool) -> bool {
-    let url = b.url();
+    app_roundtrip_with(b, write, &APP)
+}
+
+/// `app_roundtrip` avec le mot de passe `password`.
+fn app_roundtrip_with(b: &Bench, write: bool, password: &str) -> bool {
+    let url = b.url_with(password);
     let out = match b.spec.engine {
+        Engine::Postgresql => {
+            let sql = if write {
+                "CREATE TABLE garde (x int); INSERT INTO garde VALUES (7); SELECT x FROM garde;"
+            } else {
+                "SELECT x FROM garde;"
+            };
+            b.client(
+                &[("CIPHERA_IT_URL", &url), ("CIPHERA_IT_SQL", sql)],
+                "psql -X -w -q -A -t \"$CIPHERA_IT_URL\" -c \"$CIPHERA_IT_SQL\"",
+            )
+        }
         Engine::Mysql => {
             let sql = if write {
                 "CREATE TABLE garde (x int); INSERT INTO garde VALUES (7); SELECT x FROM garde;"
@@ -420,7 +456,6 @@ fn app_roundtrip(b: &Bench, write: bool) -> bool {
             };
             b.client(&[("CIPHERA_IT_URL", &url)], cmd)
         }
-        Engine::Postgresql => unreachable!("teste a part"),
     };
     has_line(&out, "7")
 }
@@ -567,4 +602,96 @@ async fn mongodb_8_0_is_usable_and_hides_its_secrets() {
 #[ignore = "vrai Docker : job agent-docker"]
 async fn redis_8_is_usable_and_hides_its_secrets() {
     engine_is_usable_and_hides_its_secrets(Engine::Redis).await;
+}
+
+/// Rotation du compte application (tache 7) : l'ancien mot de passe est
+/// refuse et le nouveau accepte, y compris apres un `docker restart` (les
+/// fichiers deposes ont suivi : ACL de Redis, empreintes de MariaDB…) et un
+/// redemarrage par l'agent ; ni les journaux du moteur ni sa configuration
+/// ne citent le nouveau mot de passe ; une rotation rejouee reussit encore.
+async fn rotation_holds_across_a_restart(engine: Engine) {
+    let mut b = Bench::of(engine);
+    assert_eq!(b.ensure().await, DatabaseState::Running, "{engine:?}");
+    assert!(app_roundtrip_with(&b, true, &APP), "{engine:?} : avant");
+
+    let rotate = || DatabaseOpKind::RotatePassword {
+        password: EnvValue::new(NEW.clone()),
+    };
+    assert_eq!(b.op(rotate()).await, Some((true, None)), "{engine:?}");
+    assert!(
+        !app_roundtrip_with(&b, false, &APP),
+        "{engine:?} : ancien mot de passe accepte"
+    );
+    assert!(
+        app_roundtrip_with(&b, false, &NEW),
+        "{engine:?} : nouveau mot de passe refuse"
+    );
+    // Instruction idempotente : rejouee, elle reussit encore.
+    assert_eq!(b.op(rotate()).await, Some((true, None)), "{engine:?}");
+
+    // Redemarrage hors de l'agent : le moteur relit ses fichiers.
+    assert!(docker(&["restart", &b.container()]).status.success());
+    // Etat voulu du plan de controle, qui a adopte le nouveau mot de passe.
+    b.spec.app_password = EnvValue::new(NEW.clone());
+    assert_eq!(b.ensure().await, DatabaseState::Running, "{engine:?}");
+    assert!(
+        !app_roundtrip_with(&b, false, &APP),
+        "{engine:?} : ancien mot de passe accepte apres redemarrage"
+    );
+    assert!(
+        app_roundtrip_with(&b, false, &NEW),
+        "{engine:?} : nouveau mot de passe perdu au redemarrage"
+    );
+
+    // Redemarrage par l'agent (`Restart`).
+    assert_eq!(
+        b.op(DatabaseOpKind::Restart).await,
+        Some((true, None)),
+        "{engine:?}"
+    );
+    assert!(
+        app_roundtrip_with(&b, false, &NEW),
+        "{engine:?} : apres Restart"
+    );
+
+    let logs = docker(&["logs", &b.container()]);
+    assert!(
+        !leaks(&logs.stdout) && !leaks(&logs.stderr),
+        "{engine:?} : secret dans les journaux du moteur"
+    );
+    let inspect = docker(&["inspect", &b.container()]);
+    assert!(!leaks(&inspect.stdout), "{engine:?} : secret dans inspect");
+    assert!(!leaks(&b.pid1_environ().await), "{engine:?} : environ");
+
+    b.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "vrai Docker : job agent-docker"]
+async fn postgres_rotation_holds_across_a_restart() {
+    rotation_holds_across_a_restart(Engine::Postgresql).await;
+}
+
+#[tokio::test]
+#[ignore = "vrai Docker : job agent-docker"]
+async fn mysql_rotation_holds_across_a_restart() {
+    rotation_holds_across_a_restart(Engine::Mysql).await;
+}
+
+#[tokio::test]
+#[ignore = "vrai Docker : job agent-docker"]
+async fn mariadb_rotation_holds_across_a_restart() {
+    rotation_holds_across_a_restart(Engine::Mariadb).await;
+}
+
+#[tokio::test]
+#[ignore = "vrai Docker : job agent-docker"]
+async fn mongodb_rotation_holds_across_a_restart() {
+    rotation_holds_across_a_restart(Engine::Mongodb).await;
+}
+
+#[tokio::test]
+#[ignore = "vrai Docker : job agent-docker"]
+async fn redis_rotation_holds_across_a_restart() {
+    rotation_holds_across_a_restart(Engine::Redis).await;
 }

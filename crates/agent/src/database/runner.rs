@@ -1,25 +1,52 @@
 //! Cycle de vie des bases sur le noeud : `ensure` (creation, mise a jour
 //! d'image, invariant de lien), `remove`, mesures et rapports.
 //!
-//! Un verrou par base fait passer `ensure`, `remove` et les mesures une a
-//! une ; un `ensure` identique a celui qui tourne (ou attend) est fusionne
-//! (I5). Les mots de passe ne restent qu'en memoire (`EnvValue`, efface a la
-//! liberation), le temps des mesures et des operations, et reviennent a
-//! chaque `EnsureDatabase`.
+//! Un verrou par base fait passer `ensure`, `remove`, les operations et les
+//! mesures une a une ; un `ensure` identique a celui qui tourne (ou attend)
+//! est fusionne (I5). Les ordres d'une base prennent ce verrou dans leur
+//! ordre d'arrivee (`Turn`, pris dans la boucle de reception avant
+//! `tokio::spawn`) : un `DatabaseOp` rejoue passe toujours apres
+//! l'`EnsureDatabase` qui le precede sur le fil (revue Q09 N2). Les mots de
+//! passe ne restent qu'en memoire (`EnvValue`, efface a la liberation), le
+//! temps des mesures et des operations, et reviennent a chaque
+//! `EnsureDatabase`.
+//!
+//! Operations (`op`) : rotation du mot de passe du compte application et
+//! redemarrage. Accuse (I4, D7) :
+//! - `ok: false` (message fixe de `Failure`) seulement quand l'operation n'a
+//!   certainement pas ete appliquee : mot de passe hors forme, base absente,
+//!   moteur indisponible avant l'instruction. Resultat enregistre
+//!   (`database_ops_done`) et rendu tel quel a chaque rejeu ;
+//! - issue inconnue (instruction sans issue dans son delai, code de sortie
+//!   non nul, exec coupe) : ni accuse ni enregistrement, le plan de controle
+//!   renvoie l'operation et l'instruction, idempotente, est rejouee ;
+//! - rotation appliquee : fichiers secrets redeposes (quatre essais au
+//!   plus), puis `ok: true` dans tous les cas. Un rejeu d'une rotation
+//!   enregistree `ok: true` la reapplique (un `EnsureDatabase` portant
+//!   l'ancien mot de passe a pu passer entre-temps, revue Q09 I2) ; un
+//!   redemarrage enregistre rend son resultat sans rien refaire.
+//!
+//! Exec de rotation sans issue dans son delai (revue Q04 M5) : Docker n'a
+//! pas d'API pour l'arreter, et le processus pourrait appliquer plus tard un
+//! mot de passe perime (apres une rotation suivante). Le conteneur de la base
+//! est donc redemarre sous le verrou, ce qui tue tout processus ; si ce
+//! redemarrage echoue, la base est marquee et toute operation suivante
+//! recommence par lui, sans jamais lancer d'instruction en parallele.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use proto::{
-    AgentToControl, DatabaseLink, DatabaseSpec, DatabaseState, DatabaseStatus, ReplicaStatus,
+    AgentToControl, DatabaseLink, DatabaseOpKind, DatabaseSpec, DatabaseState, DatabaseStatus,
+    EnvValue, ReplicaStatus,
 };
-use shared::databases::{Engine, MAX_REPLICAS};
+use shared::databases::{Engine, MAX_REPLICAS, valid_password};
 use shared::ids::{DatabaseId, DeploymentId};
 use tokio::sync::mpsc;
 
 use super::engines;
-use super::messages;
+use super::{Failure, message, messages};
 use crate::docker::{
     COMPOSE_LABEL, COMPOSE_PROJECT_KEY, ContainerId, DATABASE_LABEL, DATABASE_ROLE,
     DEPLOYMENT_LABEL, DockerError, DockerOps, EndpointOwner, MANAGED_LABEL, ManagedContainer,
@@ -61,10 +88,96 @@ enum Ready {
 /// Sortie d'une mesure gardee au plus (un entier et un chemin).
 const MAX_MEASURE_OUTPUT: usize = 256;
 
+/// Nouveaux essais du depot des secrets apres une rotation appliquee.
+const REUPLOAD_RETRIES: u32 = 3;
+/// Pause entre deux essais de ce depot.
+const REUPLOAD_PAUSE: Duration = Duration::from_secs(1);
+
+/// File d'arrivee des ordres d'une base : rangs distribues dans l'ordre de
+/// reception, servis dans cet ordre (le rang servi avance quand le precedent
+/// a pris le verrou de la base, ou a renonce).
+struct Queue {
+    ranks: Mutex<Ranks>,
+    served: tokio::sync::watch::Sender<u64>,
+}
+
+#[derive(Default)]
+struct Ranks {
+    next: u64,
+    serving: u64,
+    /// Rangs liberes avant leur tour (ordre abandonne ou fusionne).
+    done: BTreeSet<u64>,
+}
+
+impl Default for Queue {
+    fn default() -> Self {
+        Self {
+            ranks: Mutex::new(Ranks::default()),
+            served: tokio::sync::watch::channel(0).0,
+        }
+    }
+}
+
+/// Rang d'un ordre dans la file de sa base (`Databases::turn`), a prendre
+/// dans la boucle de reception, avant `tokio::spawn` : les taches partent
+/// dans n'importe quel ordre, mais prennent le verrou de la base dans
+/// celui-ci. Libere a sa liberation (ordre fusionne ou abandonne compris).
+pub struct Turn {
+    queue: Arc<Queue>,
+    rank: u64,
+}
+
+impl std::fmt::Debug for Turn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Turn").field("rank", &self.rank).finish()
+    }
+}
+
+impl Turn {
+    async fn wait(&self) {
+        let mut rx = self.queue.served.subscribe();
+        // L'emetteur vit dans la file, tenue par ce rang : jamais ferme.
+        let _ = rx.wait_for(|s| *s >= self.rank).await;
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mut r = self
+            .queue
+            .ranks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        r.done.insert(self.rank);
+        loop {
+            let serving = r.serving;
+            if !r.done.remove(&serving) {
+                break;
+            }
+            r.serving += 1;
+        }
+        self.queue.served.send_replace(r.serving);
+    }
+}
+
+/// Issue d'une operation : accusee (`Done`) ou inconnue (ni accuse, ni
+/// enregistrement : le plan de controle la renvoie).
+enum Outcome {
+    Done(Result<(), Failure>),
+    Unknown,
+}
+
 #[derive(Default)]
 struct Entry {
-    /// Verrou de la base : `ensure`, `remove` et mesures passent un a un.
+    /// Verrou de la base : `ensure`, `remove`, operations et mesures passent
+    /// un a un.
     lock: Arc<tokio::sync::Mutex<()>>,
+    /// File d'arrivee des ordres (prise du verrou dans cet ordre).
+    queue: Arc<Queue>,
+    /// Un exec de rotation a peut-etre survecu a son delai et le
+    /// redemarrage qui devait le tuer a echoue : toute operation suivante
+    /// recommence par ce redemarrage.
+    stale_exec: bool,
     /// Spec d'un `ensure` en cours ou en attente (fusion des doublons).
     pending: Option<DatabaseSpec>,
     /// Derniere spec appliquee (mots de passe en memoire seulement).
@@ -110,9 +223,23 @@ pub async fn report(outbox: &mpsc::Sender<AgentToControl>, msg: AgentToControl) 
     let _ = outbox.send(msg).await;
 }
 
-fn failed(message: &str) -> DatabaseState {
+fn failed(text: &str) -> DatabaseState {
     DatabaseState::Failed {
-        message: message.to_string(),
+        message: text.to_string(),
+    }
+}
+
+fn op_result(
+    op_id: uuid::Uuid,
+    database_id: DatabaseId,
+    ok: bool,
+    message: Option<String>,
+) -> AgentToControl {
+    AgentToControl::DatabaseOpResult {
+        op_id,
+        database_id,
+        ok,
+        message,
     }
 }
 
@@ -180,6 +307,32 @@ impl<D: DockerOps> Databases<D> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Rang du prochain ordre de la base `id` (voir `Turn`).
+    pub fn turn(&self, id: DatabaseId) -> Turn {
+        let queue = self.entries().entry(id).or_default().queue.clone();
+        let rank = {
+            let mut r = queue
+                .ranks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let rank = r.next;
+            r.next += 1;
+            rank
+        };
+        Turn { queue, rank }
+    }
+
+    /// Verrou de la base `id`, pris a son tour (`turn`).
+    async fn acquire(&self, id: DatabaseId, turn: Turn) -> tokio::sync::OwnedMutexGuard<()> {
+        turn.wait().await;
+        let lock = self.entries().entry(id).or_default().lock.clone();
+        let guard = lock.lock_owned().await;
+        // Au suivant : il attendra le verrou, toujours avant les rangs
+        // plus lointains.
+        drop(turn);
+        guard
+    }
+
     fn set_state(&self, id: DatabaseId, state: DatabaseState) {
         self.entries().entry(id).or_default().state = Some(state);
     }
@@ -231,8 +384,19 @@ impl<D: DockerOps> Databases<D> {
     /// `ControlToAgent::EnsureDatabase` : cree ou met a jour la base, puis
     /// rapporte son etat (`DatabaseStatus`, a chaque ordre).
     pub async fn ensure(&self, spec: DatabaseSpec, outbox: &mpsc::Sender<AgentToControl>) {
+        let turn = self.turn(spec.database_id);
+        self.ensure_in(turn, spec, outbox).await;
+    }
+
+    /// `ensure` a son rang d'arrivee (`turn`, pris pour cette base).
+    pub async fn ensure_in(
+        &self,
+        turn: Turn,
+        spec: DatabaseSpec,
+        outbox: &mpsc::Sender<AgentToControl>,
+    ) {
         let id = spec.database_id;
-        let lock = {
+        {
             let mut map = self.entries();
             let e = map.entry(id).or_default();
             if e.removed {
@@ -244,9 +408,8 @@ impl<D: DockerOps> Databases<D> {
                 return;
             }
             e.pending = Some(spec.clone());
-            e.lock.clone()
-        };
-        let _one = lock.lock().await;
+        }
+        let _one = self.acquire(id, turn).await;
         // Retiree pendant l'attente du verrou : rien n'est recree.
         if self.entries().get(&id).is_some_and(|e| e.removed) {
             tracing::warn!("base {id} : retiree pendant l'attente, etat voulu ignore");
@@ -533,8 +696,18 @@ impl<D: DockerOps> Databases<D> {
     /// accuse `DatabaseRemoved`, aussi quand il n'y avait rien. Sur un
     /// echec, pas d'accuse : le plan de controle renvoie l'ordre.
     pub async fn remove(&self, id: DatabaseId, outbox: &mpsc::Sender<AgentToControl>) {
-        let lock = self.entries().entry(id).or_default().lock.clone();
-        let _one = lock.lock().await;
+        let turn = self.turn(id);
+        self.remove_in(turn, id, outbox).await;
+    }
+
+    /// `remove` a son rang d'arrivee (`turn`, pris pour cette base).
+    pub async fn remove_in(
+        &self,
+        turn: Turn,
+        id: DatabaseId,
+        outbox: &mpsc::Sender<AgentToControl>,
+    ) {
+        let _one = self.acquire(id, turn).await;
         if let Err(e) = self.remove_locked(id).await {
             tracing::warn!("base {id} : suppression incomplete : {e}");
             return;
@@ -548,6 +721,7 @@ impl<D: DockerOps> Databases<D> {
         if let Some(e) = self.entries().get_mut(&id) {
             *e = Entry {
                 lock: e.lock.clone(),
+                queue: e.queue.clone(),
                 removed: true,
                 ..Entry::default()
             };
@@ -580,6 +754,293 @@ impl<D: DockerOps> Databases<D> {
                 .await?;
         }
         self.docker.remove_network(&network).await
+    }
+
+    /// `ControlToAgent::DatabaseOp` : rotation du mot de passe du compte
+    /// application ou redemarrage, accuse par `DatabaseOpResult` selon la
+    /// semantique du module (jamais accuse sur une issue inconnue).
+    pub async fn op(
+        &self,
+        op_id: uuid::Uuid,
+        id: DatabaseId,
+        op: DatabaseOpKind,
+        outbox: &mpsc::Sender<AgentToControl>,
+    ) {
+        let turn = self.turn(id);
+        self.op_in(turn, op_id, id, op, outbox).await;
+    }
+
+    /// `op` a son rang d'arrivee (`turn`, pris pour cette base).
+    pub async fn op_in(
+        &self,
+        turn: Turn,
+        op_id: uuid::Uuid,
+        id: DatabaseId,
+        op: DatabaseOpKind,
+        outbox: &mpsc::Sender<AgentToControl>,
+    ) {
+        let _one = self.acquire(id, turn).await;
+        let rotation = matches!(op, DatabaseOpKind::RotatePassword { .. });
+        let recorded = match self.state.database_op_done(op_id) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("base {id} : operation {op_id} : etat local : {e}");
+                None
+            }
+        };
+        if let Some(done) = &recorded
+            && (!done.ok || !rotation)
+        {
+            tracing::info!("base {id} : operation {op_id} deja faite, resultat enregistre rendu");
+            // Message relu de l'etat local : seulement s'il est de la liste
+            // fixe.
+            let text = done
+                .message
+                .as_deref()
+                .and_then(|m| messages::ALL.iter().find(|f| **f == m))
+                .map(|m| (*m).to_string());
+            report(outbox, op_result(op_id, id, done.ok, text)).await;
+            return;
+        }
+        let outcome = match &op {
+            DatabaseOpKind::RotatePassword { password } => {
+                self.rotate_locked(id, password.expose()).await
+            }
+            DatabaseOpKind::Restart => self.restart_locked(id, outbox).await,
+        };
+        let result = match outcome {
+            Outcome::Done(r) => r,
+            Outcome::Unknown => {
+                tracing::warn!(
+                    "base {id} : operation {op_id} d'issue inconnue : pas d'accuse, elle sera \
+                     renvoyee"
+                );
+                return;
+            }
+        };
+        if recorded.is_some() {
+            // Rotation deja appliquee et accusee `ok`, rejouee : elle n'est
+            // reaccusee qu'une fois reappliquee.
+            if let Err(f) = result {
+                tracing::warn!(
+                    "base {id} : rotation {op_id} non reappliquee ({}) : pas d'accuse",
+                    message(f)
+                );
+                return;
+            }
+        } else if let Err(e) =
+            self.state
+                .put_database_op_done(op_id, result.is_ok(), result.err().map(message))
+        {
+            tracing::warn!("base {id} : operation {op_id} : etat local : {e}");
+        }
+        match result {
+            Ok(()) => tracing::info!("base {id} : operation {op_id} appliquee"),
+            Err(f) => tracing::warn!("base {id} : operation {op_id} refusee : {}", message(f)),
+        }
+        report(
+            outbox,
+            op_result(
+                op_id,
+                id,
+                result.is_ok(),
+                result.err().map(|f| message(f).to_string()),
+            ),
+        )
+        .await;
+    }
+
+    /// Spec en memoire d'une base connue et non retiree.
+    fn known_spec(&self, id: DatabaseId) -> Option<DatabaseSpec> {
+        let map = self.entries();
+        let e = map.get(&id)?;
+        if e.removed {
+            return None;
+        }
+        e.spec.clone()
+    }
+
+    /// Conteneur primaire en marche, sinon l'echec certain.
+    async fn running_primary(&self, id: DatabaseId) -> Result<ContainerId, Failure> {
+        match self.find_container(id, None).await {
+            Ok(Some(c)) if !c.stopped => Ok(c.id),
+            Ok(Some(_)) => Err(Failure::EngineUnavailable),
+            Ok(None) => Err(Failure::DatabaseMissing),
+            Err(e) => {
+                tracing::warn!("base {id} : conteneur illisible : {e}");
+                Err(Failure::EngineUnavailable)
+            }
+        }
+    }
+
+    /// Redemarre le conteneur `container` pour tuer un exec peut-etre
+    /// encore en cours ; sur un echec, la base est marquee (`stale_exec`).
+    async fn kill_execs(&self, id: DatabaseId, container: &ContainerId) -> bool {
+        let killed = match self.docker.restart(container).await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("base {id} : redemarrage apres un exec sans issue : {e}");
+                false
+            }
+        };
+        self.entries().entry(id).or_default().stale_exec = !killed;
+        killed
+    }
+
+    fn stale_exec(&self, id: DatabaseId) -> bool {
+        self.entries().get(&id).is_some_and(|e| e.stale_exec)
+    }
+
+    async fn rotate_locked(&self, id: DatabaseId, password: &str) -> Outcome {
+        if !valid_password(password) {
+            return Outcome::Done(Err(Failure::Refused));
+        }
+        let Some(spec) = self.known_spec(id) else {
+            return Outcome::Done(Err(Failure::DatabaseMissing));
+        };
+        let container = match self.running_primary(id).await {
+            Ok(c) => c,
+            Err(f) => return Outcome::Done(Err(f)),
+        };
+        if self.stale_exec(id) && !self.kill_execs(id, &container).await {
+            return Outcome::Unknown;
+        }
+        // Moteur pret avant l'instruction : sinon, certainement pas
+        // appliquee.
+        let Some(ready) = engines::ready(&spec) else {
+            return Outcome::Done(Err(Failure::EngineUnavailable));
+        };
+        let left = self.cfg.exec_timeout;
+        match self
+            .docker
+            .exec_stdin(&container, ready.user, ready.argv, &ready.stdin, left)
+            .await
+        {
+            Ok(out) if out.exit_code == 0 => {}
+            Ok(_) => return Outcome::Done(Err(Failure::EngineUnavailable)),
+            Err(DockerError::ExecTimeout) => return Outcome::Done(Err(Failure::Timeout)),
+            Err(e) => {
+                tracing::warn!("base {id} : garde avant la rotation : {e}");
+                return Outcome::Done(Err(Failure::EngineUnavailable));
+            }
+        }
+        drop(ready);
+        let Some(plan) = engines::rotate(&spec, password) else {
+            return Outcome::Done(Err(Failure::NoRandom));
+        };
+        let ran = self
+            .docker
+            .exec_stdin(&container, plan.user, plan.argv, &plan.stdin, left)
+            .await;
+        drop(plan);
+        match ran {
+            Ok(out) if out.exit_code == 0 => {}
+            // Refus du moteur ou connexion perdue apres l'envoi : rien ne
+            // permet de les distinguer, l'issue reste inconnue.
+            Ok(out) => {
+                tracing::warn!(
+                    "base {id} : instruction de rotation en echec (code {})",
+                    out.exit_code
+                );
+                return Outcome::Unknown;
+            }
+            Err(e) => {
+                // L'exec a pu demarrer et tourner encore : tue avant tout
+                // autre ordre de la base.
+                tracing::warn!("base {id} : instruction de rotation sans issue : {e}");
+                self.kill_execs(id, &container).await;
+                return Outcome::Unknown;
+            }
+        }
+        let mut applied = spec;
+        applied.app_password = EnvValue::new(password.to_string());
+        self.reupload(id, &container, &applied).await;
+        // Spec en memoire a jour (un `EnsureDatabase` la remplacera).
+        if let Some(e) = self.entries().get_mut(&id)
+            && e.spec.is_some()
+        {
+            e.spec = Some(applied);
+        }
+        Outcome::Done(Ok(()))
+    }
+
+    /// Fichiers secrets redeposes apres une rotation appliquee, pour qu'un
+    /// redemarrage garde le nouveau mot de passe (ACL de Redis, empreintes de
+    /// MariaDB, fichiers de MySQL et MongoDB) : quatre essais au plus, puis
+    /// un avertissement sans valeur (l'operation reste appliquee).
+    async fn reupload(&self, id: DatabaseId, container: &ContainerId, spec: &DatabaseSpec) {
+        for attempt in 0..=REUPLOAD_RETRIES {
+            if attempt > 0 {
+                tokio::time::sleep(REUPLOAD_PAUSE).await;
+            }
+            let Some(files) = engines::secret_files(spec) else {
+                tracing::warn!("base {id} : secrets apres la rotation : aleatoire indisponible");
+                continue;
+            };
+            match self.docker.upload_files(container, &files).await {
+                Ok(()) => return,
+                Err(e) => tracing::warn!(
+                    "base {id} : depot des secrets apres la rotation, essai {} : {e}",
+                    attempt + 1
+                ),
+            }
+        }
+        tracing::warn!(
+            "base {id} : secrets non redeposes apres la rotation ; le mot de passe est applique \
+             au moteur"
+        );
+    }
+
+    /// Redemarre le primaire puis les replicas de la spec, et attend que la
+    /// base soit prete (etat rapporte). Tue aussi tout exec reste en cours.
+    async fn restart_locked(
+        &self,
+        id: DatabaseId,
+        outbox: &mpsc::Sender<AgentToControl>,
+    ) -> Outcome {
+        let Some(spec) = self.known_spec(id) else {
+            return Outcome::Done(Err(Failure::DatabaseMissing));
+        };
+        let container = match self.find_container(id, None).await {
+            Ok(Some(c)) => c.id,
+            Ok(None) => return Outcome::Done(Err(Failure::DatabaseMissing)),
+            Err(e) => {
+                tracing::warn!("base {id} : conteneur illisible : {e}");
+                return Outcome::Done(Err(Failure::EngineUnavailable));
+            }
+        };
+        if let Err(e) = self.docker.restart(&container).await {
+            tracing::warn!("base {id} : redemarrage : {e}");
+            return Outcome::Unknown;
+        }
+        self.entries().entry(id).or_default().stale_exec = false;
+        for &index in &spec.replicas {
+            match self.find_container(id, Some(index)).await {
+                Ok(Some(r)) => {
+                    if let Err(e) = self.docker.restart(&r.id).await {
+                        tracing::warn!("base {id} : redemarrage du replica {index} : {e}");
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!("base {id} : replica {index} illisible : {e}"),
+            }
+        }
+        tracing::info!("base {id} : redemarree");
+        let state = match self.wait_ready(&spec, &container).await {
+            Ready::Yes => DatabaseState::Running,
+            Ready::Incomplete => failed(messages::INIT_INCOMPLETE),
+            Ready::TimedOut => failed(messages::NOT_READY),
+        };
+        {
+            let mut map = self.entries();
+            let e = map.entry(id).or_default();
+            if state != DatabaseState::Running {
+                e.connections = None;
+            }
+            e.state = Some(state);
+        }
+        self.report_status(id, outbox).await;
+        Outcome::Done(Ok(()))
     }
 
     /// Mesures des bases pretes : connexions actives, et taille des donnees

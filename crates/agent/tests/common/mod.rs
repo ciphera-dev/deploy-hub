@@ -112,6 +112,20 @@ pub struct FakeDocker {
     /// Vrai : `run` cree le conteneur puis echoue (demarrage refuse, par
     /// exemple sur un reseau de base disparu) en le laissant en place.
     pub fail_run_after_create: AtomicBool,
+    /// Issues des prochains `exec_stdin`, dans l'ordre (vide : `exec_exit`).
+    pub exec_script: Mutex<std::collections::VecDeque<Scripted>>,
+    /// `restart` echoue (erreur d'API) tant que vrai.
+    pub fail_restart: AtomicBool,
+}
+
+/// Issue imposee d'un `exec_stdin` simule.
+#[derive(Clone, Copy, Debug)]
+pub enum Scripted {
+    Exit(i64),
+    /// Delai depasse (`DockerError::ExecTimeout`).
+    Timeout,
+    /// Erreur d'API (exec coupe).
+    Fail,
 }
 
 /// Fichier depose dans un conteneur simule.
@@ -343,6 +357,9 @@ impl DockerOps for FakeDocker {
 
     async fn restart(&self, id: &ContainerId) -> Result<(), DockerError> {
         self.calls.lock().unwrap().push(format!("restart:{}", id.0));
+        if self.fail_restart.load(Ordering::SeqCst) {
+            return Err(DockerError::Api("redemarrage refuse".into()));
+        }
         if let Some(c) = self.containers.lock().unwrap().get_mut(&id.0) {
             c.running = true;
             // Docker peut attribuer une autre adresse au redemarrage.
@@ -824,9 +841,15 @@ impl DockerOps for FakeDocker {
     ) -> Result<ExecOutput, DockerError> {
         self.record_exec(id, user, argv, stdin);
         self.managed_id(id)?;
-        Ok(ExecOutput {
-            exit_code: *self.exec_exit.lock().unwrap(),
-        })
+        let scripted = self.exec_script.lock().unwrap().pop_front();
+        match scripted {
+            Some(Scripted::Exit(exit_code)) => Ok(ExecOutput { exit_code }),
+            Some(Scripted::Timeout) => Err(DockerError::ExecTimeout),
+            Some(Scripted::Fail) => Err(DockerError::Api("exec coupe".into())),
+            None => Ok(ExecOutput {
+                exit_code: *self.exec_exit.lock().unwrap(),
+            }),
+        }
     }
 
     async fn exec_read(

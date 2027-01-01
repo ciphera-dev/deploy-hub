@@ -737,6 +737,145 @@ pub fn ready(spec: &DatabaseSpec) -> Option<ExecPlan> {
     })
 }
 
+/// Rotation de MongoDB : lit le nom du compte puis le nouveau mot de passe
+/// sur stdin (une ligne chacun), et les applique par `updateUser` (le moteur
+/// caviarde `pwd` dans ses journaux). Sans secret.
+const MONGODB_ROTATE: &str = concat!(
+    mongo_admin!(),
+    "const [u, p] = require('fs').readFileSync(0, 'utf8').split('\\n'); \
+     a.getSiblingDB(u).updateUser(u, { pwd: p });"
+);
+
+/// Argv des instructions de rotation, par moteur : fixes, sans shell ; le
+/// nom du compte et l'instruction passent par stdin.
+pub const POSTGRES_ROTATE_ARGV: &[&str] = &[
+    "psql",
+    "-X",
+    "-q",
+    "-v",
+    "ON_ERROR_STOP=1",
+    "-h",
+    POSTGRES_SOCKET_DIR,
+    "-U",
+    "ciphera_admin",
+    "-d",
+    "ciphera_admin",
+];
+pub const MYSQL_ROTATE_ARGV: &[&str] = &[
+    "mysql",
+    "--defaults-extra-file=/run/ciphera/admin.cnf",
+    "--batch",
+    "--connect-timeout=5",
+];
+pub const MARIADB_ROTATE_ARGV: &[&str] = &[
+    "mariadb",
+    "--defaults-extra-file=/run/ciphera/admin.cnf",
+    "--batch",
+    "--connect-timeout=5",
+];
+pub const MONGODB_ROTATE_ARGV: &[&str] = &[
+    "mongosh",
+    "--quiet",
+    "--nodb",
+    "--norc",
+    "--eval",
+    MONGODB_ROTATE,
+];
+/// Redis : protocole en ligne sur stdin (`AUTH` puis `ACL SETUSER`) ;
+/// `--pipe` sort avec un code non nul a la moindre erreur (mot de passe
+/// administration refuse, instruction refusee), contrairement au mode
+/// interactif.
+pub const REDIS_ROTATE_ARGV: &[&str] = &["redis-cli", "--pipe"];
+
+/// Delai laisse au moteur pour une instruction de rotation (verrou
+/// attendu) : le serveur l'abandonne avant le delai de l'exec.
+const ROTATE_LOCK_TIMEOUT_SECS: &str = "10";
+
+/// Instruction idempotente qui donne `password` au compte application,
+/// rejouable telle quelle ; `None` si l'aleatoire du systeme manque (sel
+/// SCRAM). Argv fixe ; le nom du compte, l'instruction et le secret passent
+/// par stdin (efface a sa liberation), jamais par l'argv ni l'environnement :
+/// - PostgreSQL : `ALTER ROLE … PASSWORD '<verificateur SCRAM>'` (sel neuf,
+///   4096 iterations ; journalisation des instructions coupee pour la
+///   session) ;
+/// - MySQL : `ALTER USER '<app>'@'%' IDENTIFIED BY '<mdp>'` (le moteur ne
+///   l'ecrit ni dans ses journaux ni, `sql_log_bin = 0`, dans le binlog) ;
+/// - MariaDB : meme instruction, avec l'empreinte `mysql_native_password`
+///   (`IDENTIFIED BY PASSWORD`) : le clair n'entre pas dans le conteneur ;
+/// - MongoDB : `updateUser` (`MONGODB_ROTATE`) ;
+/// - Redis : `ACL SETUSER <app> resetpass #<sha256>`, en `ciphera_admin`.
+///
+/// Les fichiers deposes (ACL de Redis, empreintes…) sont redeposes apres,
+/// par le runner.
+pub fn rotate(spec: &DatabaseSpec, password: &str) -> Option<ExecPlan> {
+    let app = account_name(&spec.name, Account::App);
+    let mut stdin = Zeroizing::new(Vec::with_capacity(512 + password.len()));
+    let mut push = |parts: &[&[u8]]| {
+        for p in parts {
+            stdin.extend_from_slice(p);
+        }
+    };
+    let (user, argv): (&'static str, &'static [&'static str]) = match spec.engine {
+        Engine::Postgresql => {
+            let verifier = scram::new_verifier(password)?;
+            push(&[
+                b"SET log_statement = 'none';\n\
+                  SET log_min_error_statement = 'panic';\n\
+                  SET log_min_duration_statement = -1;\n\
+                  SET lock_timeout = '",
+                ROTATE_LOCK_TIMEOUT_SECS.as_bytes(),
+                b"s';\nALTER ROLE \"",
+                app.as_bytes(),
+                b"\" PASSWORD '",
+                verifier.as_bytes(),
+                b"';\n",
+            ]);
+            (POSTGRES_USER, POSTGRES_ROTATE_ARGV)
+        }
+        Engine::Mysql | Engine::Mariadb => {
+            let mariadb = spec.engine == Engine::Mariadb;
+            push(&[
+                b"SET SESSION sql_log_bin = 0;\nSET SESSION lock_wait_timeout = ",
+                ROTATE_LOCK_TIMEOUT_SECS.as_bytes(),
+                b";\nALTER USER '",
+                app.as_bytes(),
+                b"'@'%' IDENTIFIED BY ",
+            ]);
+            if mariadb {
+                let hash = mariadb_native_hash(password);
+                push(&[b"PASSWORD '", hash.as_slice(), b"';\n"]);
+                (MYSQL_USER, MARIADB_ROTATE_ARGV)
+            } else {
+                push(&[b"'", password.as_bytes(), b"';\n"]);
+                (MYSQL_USER, MYSQL_ROTATE_ARGV)
+            }
+        }
+        Engine::Mongodb => {
+            push(&[app.as_bytes(), b"\n", password.as_bytes()]);
+            (MONGODB_USER, MONGODB_ROTATE_ARGV)
+        }
+        Engine::Redis => {
+            let mut hash = Zeroizing::new(Vec::with_capacity(64));
+            push_hex(
+                &mut hash,
+                digest(&SHA256, password.as_bytes()).as_ref(),
+                false,
+            );
+            push(&[
+                b"AUTH ciphera_admin ",
+                spec.admin_password.expose().as_bytes(),
+                b"\r\nACL SETUSER ",
+                app.as_bytes(),
+                b" resetpass #",
+                hash.as_slice(),
+                b"\r\n",
+            ]);
+            (REDIS_USER, REDIS_ROTATE_ARGV)
+        }
+    };
+    Some(ExecPlan { user, argv, stdin })
+}
+
 /// Requete fixe des connexions de MySQL et MariaDB : sessions hors fils
 /// internes (`Daemon`), celle de la mesure comprise.
 const MYSQL_CONNECTIONS: &str =

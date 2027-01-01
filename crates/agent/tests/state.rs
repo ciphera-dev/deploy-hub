@@ -371,6 +371,85 @@ fn version_8_database_is_migrated() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(user_version, 9);
+    assert_eq!(user_version, 10);
     assert_eq!(db.databases().unwrap().len(), 1);
+}
+
+/// Base de la version 9 (sans table des operations des bases) : migree en
+/// v10, bases gardees, table creee et utilisable.
+#[test]
+fn version_9_database_is_migrated() {
+    use ciphera_agent::state::DatabaseRecord;
+    use shared::databases::Engine;
+    use shared::ids::DatabaseId;
+    let path = TempPath::new("ciphera-agent-state-v9");
+    let base = DatabaseRecord {
+        database_id: DatabaseId::new(),
+        engine: Engine::Redis,
+        image: "docker.io/library/redis:8".into(),
+        spec_hash: "h".into(),
+    };
+    {
+        let db = StateDb::open(&path.0).unwrap();
+        db.put_database(&base).unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&path.0).unwrap();
+        conn.execute_batch("DROP TABLE database_ops_done; PRAGMA user_version = 9;")
+            .unwrap();
+    }
+    let db = StateDb::open(&path.0).unwrap();
+    assert_eq!(db.databases().unwrap(), [base]);
+    let op = uuid::Uuid::new_v4();
+    assert_eq!(db.database_op_done(op).unwrap(), None);
+    db.put_database_op_done(op, true, None).unwrap();
+    assert!(db.database_op_done(op).unwrap().unwrap().ok);
+}
+
+/// Operations des bases : la premiere issue fait foi ; garde de 30 jours et
+/// de `MAX_DATABASE_OPS_DONE` lignes.
+#[test]
+fn database_ops_done_keeps_the_first_outcome_and_is_bounded() {
+    use ciphera_agent::state::{
+        DATABASE_OPS_DONE_RETENTION_SECS, DatabaseOpDone, MAX_DATABASE_OPS_DONE,
+    };
+    let path = TempPath::new("ciphera-agent-state-dbops");
+    let db = StateDb::open(&path.0).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let first = uuid::Uuid::new_v4();
+    db.put_database_op_done(first, false, Some("Base indisponible."))
+        .unwrap();
+    db.put_database_op_done(first, true, None).unwrap();
+    assert_eq!(
+        db.database_op_done(first).unwrap(),
+        Some(DatabaseOpDone {
+            ok: false,
+            message: Some("Base indisponible.".into()),
+        })
+    );
+    // Trop vieille : effacee a l'ecriture suivante.
+    let old = uuid::Uuid::new_v4();
+    db.put_database_op_done_at(old, true, None, now - DATABASE_OPS_DONE_RETENTION_SECS - 10)
+        .unwrap();
+    db.put_database_op_done(uuid::Uuid::new_v4(), true, None)
+        .unwrap();
+    assert_eq!(db.database_op_done(old).unwrap(), None);
+    // Au plus `MAX_DATABASE_OPS_DONE` lignes : les plus anciennes partent.
+    let ids: Vec<uuid::Uuid> = (0..MAX_DATABASE_OPS_DONE + 5)
+        .map(|_| uuid::Uuid::new_v4())
+        .collect();
+    for (i, id) in ids.iter().enumerate() {
+        db.put_database_op_done_at(*id, true, None, now - 1000 + i as i64)
+            .unwrap();
+    }
+    assert_eq!(db.database_op_done(ids[0]).unwrap(), None);
+    assert!(db.database_op_done(*ids.last().unwrap()).unwrap().is_some());
+    let rows: i64 = rusqlite::Connection::open(&path.0)
+        .unwrap()
+        .query_row("SELECT count(*) FROM database_ops_done", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, MAX_DATABASE_OPS_DONE);
 }

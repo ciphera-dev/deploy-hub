@@ -15,10 +15,13 @@ use ciphera_agent::database::engines::{
     MONGODB_CAPS, MONGODB_GID, MONGODB_INCOMPLETE_EXIT, MONGODB_INIT_FILE, MONGODB_UID,
     MONGOSH_CONF, MONGOSH_CONF_FILE, MYSQL_ADMIN_CNF, MYSQL_CAPS, MYSQL_GID, MYSQL_INIT_FILE,
     MYSQL_UID, POSTGRES_ADMIN_FILE, POSTGRES_CAPS, POSTGRES_GID, POSTGRES_HBA, POSTGRES_INIT_FILE,
-    POSTGRES_UID, REDIS_ACL_FILE, REDIS_CAPS, REDIS_CONF_FILE, REDIS_GID, REDIS_UID, connections,
-    container_spec, data_dir, parse_connections, ready, size,
+    POSTGRES_ROTATE_ARGV, POSTGRES_UID, REDIS_ACL_FILE, REDIS_CAPS, REDIS_CONF_FILE, REDIS_GID,
+    REDIS_ROTATE_ARGV, REDIS_UID, connections, container_spec, data_dir, parse_connections, ready,
+    rotate, size,
 };
-use ciphera_agent::database::{DatabaseConfig, Databases, messages, refusal, unsupported_op};
+use ciphera_agent::database::{
+    DatabaseConfig, Databases, Failure, message, messages, refusal, scram,
+};
 use ciphera_agent::docker::{
     COMPOSE_LABEL, COMPOSE_PROJECT_KEY, DATABASE_LABEL, DEPLOYMENT_LABEL, MANAGED_LABEL,
     PROJECT_LABEL, ROLE_LABEL, SecretFile, compose_project_name, create_body, database_bridge_name,
@@ -28,7 +31,7 @@ use ciphera_agent::docker::{
 use ciphera_agent::ops::{OpKind, Operations};
 use ciphera_agent::state::{DeploymentRecord, StateDb};
 use ciphera_agent::transport::answered_when_invalid;
-use common::{FakeDocker, TempPath};
+use common::{FakeDocker, Scripted, TempPath};
 use proto::{
     AgentToControl, ControlToAgent, DatabaseLink, DatabaseOpKind, DatabaseSpec, DatabaseState,
     DatabaseStatus, EnvValue, ImageRef, MAX_DATABASE_MESSAGE, RunningDeployment, codec,
@@ -41,9 +44,11 @@ use tokio::sync::mpsc;
 static APP: LazyLock<String> = LazyLock::new(|| ["Appli", "Essai", "Base"].concat().repeat(3));
 static ADMIN: LazyLock<String> = LazyLock::new(|| ["Admin", "Essai", "Base"].concat().repeat(3));
 static REPL: LazyLock<String> = LazyLock::new(|| ["Repli", "Essai", "Base"].concat().repeat(3));
+/// Mot de passe d'une rotation.
+static NEW: LazyLock<String> = LazyLock::new(|| ["Neuf", "Essai", "Base"].concat().repeat(4));
 
-fn secrets() -> [&'static str; 3] {
-    [APP.as_str(), ADMIN.as_str(), REPL.as_str()]
+fn secrets() -> [&'static str; 4] {
+    [APP.as_str(), ADMIN.as_str(), REPL.as_str(), NEW.as_str()]
 }
 
 /// `hay` contient l'un des mots de passe d'essai (sans jamais l'afficher).
@@ -1201,7 +1206,7 @@ fn measure_outputs(b: &Bench) {
 fn exec_argv_never_use_a_shell() {
     for engine in Engine::ALL {
         let s = spec_for(engine);
-        let plans = [ready(&s), connections(&s), size(engine)];
+        let plans = [ready(&s), connections(&s), size(engine), rotate(&s, &NEW)];
         for plan in plans {
             let plan = plan.unwrap_or_else(|| panic!("{engine:?} : plan manquant"));
             let argv = plan.argv;
@@ -1685,13 +1690,6 @@ fn invalid_op_gets_ok_false() {
             message: Some(messages::PASSWORD_REFUSED.to_string()),
         }
     );
-    // Operation valide, pas encore prise en charge : `ok: false` aussi.
-    let later = unsupported_op(op_id, database_id);
-    assert!(later.validate().is_ok());
-    assert!(matches!(
-        later,
-        AgentToControl::DatabaseOpResult { ok: false, .. }
-    ));
     // Autres ordres : pas de refus des bases.
     assert!(!answered_when_invalid(&ControlToAgent::RequestState));
     assert!(answered_when_invalid(&ControlToAgent::ServerOp {
@@ -1838,4 +1836,614 @@ fn mongosh_conf_goes_into_the_image_etc() {
         .map(|e| e.unwrap().path().unwrap().to_string_lossy().to_string())
         .collect();
     assert_eq!(paths, [MONGOSH_CONF_FILE]);
+}
+
+// --- rotation et redemarrage (tache 7) ---------------------------------------
+
+fn rotation(password: &str) -> DatabaseOpKind {
+    DatabaseOpKind::RotatePassword {
+        password: EnvValue::new(password.to_string()),
+    }
+}
+
+/// Accuses d'operation : `(ok, message)`.
+fn results(msgs: &[AgentToControl]) -> Vec<(bool, Option<String>)> {
+    msgs.iter()
+        .filter_map(|m| match m {
+            AgentToControl::DatabaseOpResult { ok, message, .. } => Some((*ok, message.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn refused(f: Failure) -> (bool, Option<String>) {
+    (false, Some(message(f).to_string()))
+}
+
+const OK: (bool, Option<String>) = (true, None);
+
+impl Bench {
+    async fn op(
+        &self,
+        op_id: uuid::Uuid,
+        id: DatabaseId,
+        op: DatabaseOpKind,
+    ) -> Vec<AgentToControl> {
+        let (tx, rx) = mpsc::channel(64);
+        self.dbs.op(op_id, id, op, &tx).await;
+        drop(tx);
+        drain(rx).await
+    }
+
+    /// Execs de l'instruction de rotation (argv de `rotate`).
+    fn rotations(&self, engine: Engine) -> Vec<common::ExecCall> {
+        let argv: Vec<String> = rotate(&spec_for(engine), &NEW)
+            .unwrap()
+            .argv
+            .iter()
+            .map(|a| a.to_string())
+            .collect();
+        self.docker
+            .execs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.argv == argv)
+            .cloned()
+            .collect()
+    }
+
+    fn count(&self, call: &str) -> usize {
+        self.docker.calls().iter().filter(|c| *c == call).count()
+    }
+
+    fn last_upload(&self) -> HashMap<String, common::UploadedFile> {
+        let uploads = self.docker.uploads.lock().unwrap().clone();
+        uploads
+            .last()
+            .expect("un depot")
+            .1
+            .iter()
+            .map(|f| (f.path.clone(), f.clone()))
+            .collect()
+    }
+}
+
+fn sha256_hex(p: &str) -> String {
+    hex(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, p.as_bytes()).as_ref())
+}
+
+#[tokio::test(start_paused = true)]
+async fn postgres_rotation_sends_a_verifier_not_the_password() {
+    use base64::Engine as _;
+    let b = bench();
+    let s = spec(None);
+    b.ensure(&s).await;
+    let msgs = b
+        .op(uuid::Uuid::new_v4(), s.database_id, rotation(&NEW))
+        .await;
+    assert_eq!(results(&msgs), [OK]);
+    let calls = b.rotations(Engine::Postgresql);
+    assert_eq!(calls.len(), 1);
+    let call = &calls[0];
+    assert_eq!(call.user, "postgres");
+    assert_eq!(call.argv, POSTGRES_ROTATE_ARGV);
+    assert!(
+        !leaks(&call.stdin),
+        "mot de passe en clair dans l'instruction"
+    );
+    let sql = String::from_utf8(call.stdin.clone()).unwrap();
+    // Journalisation des instructions coupee avant l'instruction.
+    assert!(sql.starts_with("SET log_statement = 'none';\nSET log_min_error_statement = 'panic';"));
+    let verifier = sql
+        .split("ALTER ROLE \"prod_main\" PASSWORD '")
+        .nth(1)
+        .and_then(|rest| rest.split('\'').next())
+        .expect("instruction de rotation");
+    // Verificateur du nouveau mot de passe, avec un sel neuf.
+    let body = verifier.strip_prefix("SCRAM-SHA-256$4096:").unwrap();
+    let salt_b64 = body.split('$').next().unwrap();
+    let salt: [u8; scram::SALT_LEN] = base64::engine::general_purpose::STANDARD
+        .decode(salt_b64)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_ne!(salt, [0u8; scram::SALT_LEN]);
+    assert_eq!(
+        scram::scram_sha256_verifier(&NEW, &salt, 4096).as_str(),
+        verifier
+    );
+    // Secrets redeposes apres l'instruction, avec le nouveau verificateur.
+    let order = b.docker.calls();
+    let exec_at = order.iter().rposition(|c| c.ends_with(":psql")).unwrap();
+    let upload_at = order
+        .iter()
+        .rposition(|c| c.starts_with("upload:"))
+        .unwrap();
+    assert!(exec_at < upload_at);
+    let init = text(&b.last_upload()[POSTGRES_INIT_FILE]);
+    assert!(!leaks(init.as_bytes()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn redis_rotation_uses_sha256_and_rewrites_the_acl_file_after() {
+    let b = bench();
+    let s = spec_for(Engine::Redis);
+    b.ensure(&s).await;
+    let msgs = b
+        .op(uuid::Uuid::new_v4(), s.database_id, rotation(&NEW))
+        .await;
+    assert_eq!(results(&msgs), [OK]);
+    let calls = b.rotations(Engine::Redis);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].argv, REDIS_ROTATE_ARGV);
+    assert_eq!(calls[0].user, "redis");
+    let input = String::from_utf8(calls[0].stdin.clone()).unwrap();
+    // Authentification en `ciphera_admin` (memoire), puis l'empreinte seule.
+    let lines: Vec<&str> = input.split("\r\n").collect();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[0] == format!("AUTH ciphera_admin {}", *ADMIN), "AUTH");
+    assert_eq!(
+        lines[1],
+        format!("ACL SETUSER prod_main resetpass #{}", sha256_hex(&NEW))
+    );
+    assert!(!input.contains(NEW.as_str()));
+    assert!(!input.contains("ACL SAVE"));
+    // Fichier ACL redepose apres l'instruction : nouvelle empreinte seule.
+    let order = b.docker.calls();
+    let exec_at = order
+        .iter()
+        .rposition(|c| c.ends_with(":redis-cli"))
+        .unwrap();
+    let upload_at = order
+        .iter()
+        .rposition(|c| c.starts_with("upload:"))
+        .unwrap();
+    assert!(exec_at < upload_at);
+    let acl = text(&b.last_upload()[REDIS_ACL_FILE]);
+    assert!(acl.contains(&format!("user prod_main on #{}", sha256_hex(&NEW))));
+    assert!(!acl.contains(&sha256_hex(&APP)));
+    assert!(!leaks(acl.as_bytes()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn rotation_password_never_in_argv_or_env() {
+    for engine in Engine::ALL {
+        let b = bench();
+        let s = spec_for(engine);
+        b.ensure(&s).await;
+        let msgs = b
+            .op(uuid::Uuid::new_v4(), s.database_id, rotation(&NEW))
+            .await;
+        assert_eq!(results(&msgs), [OK], "{engine:?}");
+        let calls = b.rotations(engine);
+        assert_eq!(calls.len(), 1, "{engine:?}");
+        for call in b.docker.execs.lock().unwrap().iter() {
+            assert!(
+                !leaks(call.argv.join(" ").as_bytes()),
+                "{engine:?} : secret dans un argv"
+            );
+            assert!(
+                !["sh", "bash", "dash", "env"].contains(&call.argv[0].as_str()),
+                "{engine:?} : shell"
+            );
+        }
+        // Le clair n'est sur stdin que la ou le moteur l'exige (MySQL,
+        // MongoDB) ; ailleurs, un verificateur ou une empreinte.
+        let stdin = &calls[0].stdin;
+        let plain = stdin.windows(NEW.len()).any(|w| w == NEW.as_bytes());
+        assert_eq!(
+            plain,
+            matches!(engine, Engine::Mysql | Engine::Mongodb),
+            "{engine:?} : clair sur stdin"
+        );
+        if engine == Engine::Mariadb {
+            let sql = String::from_utf8(stdin.clone()).unwrap();
+            assert!(sql.contains("ALTER USER 'prod_main'@'%' IDENTIFIED BY PASSWORD '*"));
+        }
+        if engine == Engine::Mysql {
+            let sql = String::from_utf8(stdin.clone()).unwrap();
+            assert!(sql.starts_with("SET SESSION sql_log_bin = 0;"));
+            assert!(sql.contains("ALTER USER 'prod_main'@'%' IDENTIFIED BY '"));
+        }
+        // Environnement du conteneur : inchange, sans secret.
+        assert!(!leaks(created_env(&b).join("\n").as_bytes()), "{engine:?}");
+        // Fichiers redeposes : le nouveau mot de passe (en clair seulement
+        // dans les fichiers que le moteur lit en clair, 0400).
+        let files = b.last_upload();
+        let with_new: Vec<&str> = files
+            .values()
+            .filter(|f| f.content.windows(NEW.len()).any(|w| w == NEW.as_bytes()))
+            .map(|f| f.path.as_str())
+            .collect();
+        match engine {
+            Engine::Mysql | Engine::Mongodb => assert_eq!(with_new, [APP_PASSWORD_FILE]),
+            _ => assert!(with_new.is_empty(), "{engine:?} : {with_new:?}"),
+        }
+        if engine == Engine::Mariadb {
+            let hash = &files[MARIADB_APP_HASH_FILE].content;
+            assert!(!hash.windows(APP.len()).any(|w| w == APP.as_bytes()));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rotation_replay_returns_the_recorded_result() {
+    let b = bench();
+    let s = spec_for(Engine::Redis);
+    let id = s.database_id;
+    b.ensure(&s).await;
+    // `ok: false` enregistre : rendu tel quel, sans rien refaire.
+    let refused_op = uuid::Uuid::new_v4();
+    let bad = "x".repeat(8);
+    assert_eq!(
+        results(&b.op(refused_op, id, rotation(&bad)).await),
+        [refused(Failure::Refused)]
+    );
+    let execs = b.docker.execs.lock().unwrap().len();
+    assert_eq!(
+        results(&b.op(refused_op, id, rotation(&NEW)).await),
+        [refused(Failure::Refused)]
+    );
+    assert_eq!(b.docker.execs.lock().unwrap().len(), execs);
+    // Rotation enregistree `ok` : rejouee, elle est reappliquee (revue Q09
+    // I2) puis reaccusee.
+    let op_id = uuid::Uuid::new_v4();
+    assert_eq!(results(&b.op(op_id, id, rotation(&NEW)).await), [OK]);
+    assert_eq!(results(&b.op(op_id, id, rotation(&NEW)).await), [OK]);
+    assert_eq!(b.rotations(Engine::Redis).len(), 2);
+    // Redemarrage enregistre : rendu sans redemarrer une seconde fois.
+    let restart = uuid::Uuid::new_v4();
+    assert_eq!(
+        results(&b.op(restart, id, DatabaseOpKind::Restart).await),
+        [OK]
+    );
+    assert_eq!(
+        results(&b.op(restart, id, DatabaseOpKind::Restart).await),
+        [OK]
+    );
+    assert_eq!(b.count(&format!("restart:{}", b.primary(id))), 1);
+    assert!(b.state.database_op_done(restart).unwrap().unwrap().ok);
+}
+
+/// Point de revue 2 et revue Q09 I2 : rotation appliquee, accuse perdu,
+/// conteneur arrete ; puis le `State` suivant renvoie l'etat voulu (ancien
+/// mot de passe) et l'operation. L'ordre d'arrivee est garde meme si la
+/// tache de l'operation part la premiere : le moteur finit avec le nouveau
+/// mot de passe, dans son fichier ACL comme en memoire.
+#[tokio::test(start_paused = true)]
+async fn replayed_rotation_after_a_stale_ensure_keeps_the_new_password() {
+    let b = bench();
+    let s = spec_for(Engine::Redis);
+    let id = s.database_id;
+    b.ensure(&s).await;
+    let op_id = uuid::Uuid::new_v4();
+    assert_eq!(results(&b.op(op_id, id, rotation(&NEW)).await), [OK]);
+    b.docker.set_running(&b.primary(id), false);
+    let (tx, rx) = mpsc::channel(64);
+    let first = b.dbs.turn(id); // EnsureDatabase (ancien mot de passe)
+    let second = b.dbs.turn(id); // DatabaseOp rejoue
+    tokio::join!(
+        b.dbs.op_in(second, op_id, id, rotation(&NEW), &tx),
+        b.dbs.ensure_in(first, s.clone(), &tx),
+    );
+    drop(tx);
+    let msgs = drain(rx).await;
+    assert_eq!(results(&msgs), [OK]);
+    let order = b.docker.calls();
+    let started = order
+        .iter()
+        .rposition(|c| *c == format!("start:{}", b.primary(id)))
+        .unwrap();
+    let rotated = order
+        .iter()
+        .rposition(|c| c.ends_with(":redis-cli"))
+        .unwrap();
+    assert!(started < rotated, "rotation avant l'etat voulu");
+    let acl = text(&b.last_upload()[REDIS_ACL_FILE]);
+    assert!(acl.contains(&format!("user prod_main on #{}", sha256_hex(&NEW))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn rotation_with_unknown_outcome_is_not_recorded() {
+    let b = bench();
+    let s = spec(None);
+    let id = s.database_id;
+    b.ensure(&s).await;
+    let restart = format!("restart:{}", b.primary(id));
+    // Instruction sans issue dans son delai : ni accuse ni enregistrement,
+    // et le conteneur est redemarre pour tuer l'exec.
+    let op_id = uuid::Uuid::new_v4();
+    b.docker
+        .exec_script
+        .lock()
+        .unwrap()
+        .extend([Scripted::Exit(0), Scripted::Timeout]);
+    assert!(b.op(op_id, id, rotation(&NEW)).await.is_empty());
+    assert_eq!(b.state.database_op_done(op_id).unwrap(), None);
+    assert_eq!(b.count(&restart), 1);
+    // Code de sortie non nul (refus ou connexion perdue) : inconnu aussi,
+    // sans redemarrage.
+    b.docker
+        .exec_script
+        .lock()
+        .unwrap()
+        .extend([Scripted::Exit(0), Scripted::Exit(2)]);
+    assert!(b.op(op_id, id, rotation(&NEW)).await.is_empty());
+    assert_eq!(b.state.database_op_done(op_id).unwrap(), None);
+    assert_eq!(b.count(&restart), 1);
+    // Exec coupe, redemarrage refuse : base marquee. L'essai suivant
+    // recommence par le redemarrage et ne lance rien tant qu'il echoue.
+    b.docker
+        .exec_script
+        .lock()
+        .unwrap()
+        .extend([Scripted::Exit(0), Scripted::Fail]);
+    b.docker
+        .fail_restart
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(b.op(op_id, id, rotation(&NEW)).await.is_empty());
+    let execs = b.docker.execs.lock().unwrap().len();
+    assert!(b.op(op_id, id, rotation(&NEW)).await.is_empty());
+    assert_eq!(
+        b.docker.execs.lock().unwrap().len(),
+        execs,
+        "exec en parallele"
+    );
+    assert_eq!(b.count(&restart), 3);
+    b.docker
+        .fail_restart
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    // Rejoue ensuite : appliquee.
+    assert_eq!(results(&b.op(op_id, id, rotation(&NEW)).await), [OK]);
+    assert_eq!(b.count(&restart), 4);
+    assert!(b.state.database_op_done(op_id).unwrap().unwrap().ok);
+    assert_eq!(b.rotations(Engine::Postgresql).len(), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rotation_not_applied_is_refused_and_recorded() {
+    let b = bench();
+    let s = spec(None);
+    let id = s.database_id;
+    // Base inconnue de ce serveur.
+    let unknown = uuid::Uuid::new_v4();
+    assert_eq!(
+        results(&b.op(unknown, DatabaseId::new(), rotation(&NEW)).await),
+        [refused(Failure::DatabaseMissing)]
+    );
+    assert!(!b.state.database_op_done(unknown).unwrap().unwrap().ok);
+    b.ensure(&s).await;
+    // Garde « prete » en echec, puis sans issue : moteur indisponible avant
+    // l'instruction.
+    for (script, f) in [
+        (Scripted::Exit(1), Failure::EngineUnavailable),
+        (Scripted::Timeout, Failure::Timeout),
+    ] {
+        b.docker.exec_script.lock().unwrap().push_back(script);
+        let op_id = uuid::Uuid::new_v4();
+        assert_eq!(
+            results(&b.op(op_id, id, rotation(&NEW)).await),
+            [refused(f)]
+        );
+        assert_eq!(
+            b.state
+                .database_op_done(op_id)
+                .unwrap()
+                .unwrap()
+                .message
+                .as_deref(),
+            Some(message(f))
+        );
+    }
+    // Conteneur arrete.
+    b.docker.set_running(&b.primary(id), false);
+    assert_eq!(
+        results(&b.op(uuid::Uuid::new_v4(), id, rotation(&NEW)).await),
+        [refused(Failure::EngineUnavailable)]
+    );
+    assert!(b.rotations(Engine::Postgresql).is_empty());
+    // Base retiree ensuite : absente.
+    b.remove(id).await;
+    assert_eq!(
+        results(&b.op(uuid::Uuid::new_v4(), id, rotation(&NEW)).await),
+        [refused(Failure::DatabaseMissing)]
+    );
+    for f in [
+        Failure::Refused,
+        Failure::EngineUnavailable,
+        Failure::DatabaseMissing,
+        Failure::Timeout,
+        Failure::NoRandom,
+    ] {
+        assert!(messages::ALL.contains(&message(f)));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reupload_failure_after_apply_still_acks_ok() {
+    let b = bench();
+    let s = spec_for(Engine::Mariadb);
+    b.ensure(&s).await;
+    b.docker
+        .fail_upload
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let uploads = b.count(&format!("upload:{}", b.primary(s.database_id)));
+    let op_id = uuid::Uuid::new_v4();
+    let msgs = b.op(op_id, s.database_id, rotation(&NEW)).await;
+    assert_eq!(results(&msgs), [OK]);
+    // Un depot puis trois nouveaux essais.
+    assert_eq!(
+        b.count(&format!("upload:{}", b.primary(s.database_id))) - uploads,
+        4
+    );
+    assert!(b.state.database_op_done(op_id).unwrap().unwrap().ok);
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalid_password_is_refused_without_echo() {
+    let b = bench();
+    let s = spec(None);
+    b.ensure(&s).await;
+    let execs = b.docker.execs.lock().unwrap().len();
+    // Forme refusee : trop court, ou caractere hors de `[A-Za-z0-9]`.
+    let short: String = NEW.chars().take(12).collect();
+    let dashed = format!("{}-{}", *NEW, "x");
+    for bad in [short, dashed] {
+        let msgs = b
+            .op(uuid::Uuid::new_v4(), s.database_id, rotation(&bad))
+            .await;
+        assert_eq!(results(&msgs), [refused(Failure::Refused)]);
+        let debug = format!("{msgs:?}");
+        assert!(!debug.contains(bad.as_str()), "mot de passe repris");
+    }
+    assert_eq!(b.docker.execs.lock().unwrap().len(), execs);
+}
+
+#[tokio::test(start_paused = true)]
+async fn op_waits_for_running_ensure() {
+    let b = bench();
+    let s = spec(None);
+    let id = s.database_id;
+    *b.docker.pull_delay.lock().unwrap() = Duration::from_secs(20);
+    let (tx, rx) = mpsc::channel(64);
+    let op_id = uuid::Uuid::new_v4();
+    let first = b.dbs.turn(id);
+    let second = b.dbs.turn(id);
+    tokio::join!(
+        b.dbs.op_in(second, op_id, id, rotation(&NEW), &tx),
+        b.dbs.ensure_in(first, s.clone(), &tx),
+    );
+    drop(tx);
+    let msgs = drain(rx).await;
+    // L'operation a attendu la creation : base connue et prete.
+    assert_eq!(results(&msgs), [OK]);
+    let order = b.docker.calls();
+    let started = order
+        .iter()
+        .position(|c| *c == format!("start:{}", b.primary(id)))
+        .unwrap();
+    let rotated = order.iter().rposition(|c| c.ends_with(":psql")).unwrap();
+    assert!(started < rotated);
+    // Rapport de la base avant l'accuse de l'operation.
+    assert!(matches!(
+        msgs.last(),
+        Some(AgentToControl::DatabaseOpResult { .. })
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_restarts_primary_and_replicas() {
+    let b = bench();
+    let mut s = spec(None);
+    s.replicas = vec![1, 2];
+    let id = s.database_id;
+    b.ensure(&s).await;
+    let label = id.to_string();
+    for n in [1, 2] {
+        let name = database_container(id, Some(n));
+        b.docker.add_container(
+            &format!("id-{name}"),
+            &name,
+            &[
+                (DATABASE_LABEL, label.as_str()),
+                (ROLE_LABEL, "database"),
+                (MANAGED_LABEL, "true"),
+            ],
+            None,
+        );
+    }
+    let msgs = b
+        .op(uuid::Uuid::new_v4(), id, DatabaseOpKind::Restart)
+        .await;
+    assert_eq!(results(&msgs), [OK]);
+    assert_eq!(states(&msgs), [DatabaseState::Running]);
+    let restarts: Vec<String> = b
+        .docker
+        .calls()
+        .into_iter()
+        .filter(|c| c.starts_with("restart:"))
+        .collect();
+    assert_eq!(
+        restarts,
+        [
+            format!("restart:{}", b.primary(id)),
+            format!("restart:id-{}", database_container(id, Some(1))),
+            format!("restart:id-{}", database_container(id, Some(2))),
+        ]
+    );
+    // Base inconnue : absente.
+    assert_eq!(
+        results(
+            &b.op(
+                uuid::Uuid::new_v4(),
+                DatabaseId::new(),
+                DatabaseOpKind::Restart
+            )
+            .await
+        ),
+        [refused(Failure::DatabaseMissing)]
+    );
+    // Redemarrage refuse : issue inconnue, pas d'accuse.
+    b.docker
+        .fail_restart
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let op_id = uuid::Uuid::new_v4();
+    assert!(results(&b.op(op_id, id, DatabaseOpKind::Restart).await).is_empty());
+    assert_eq!(b.state.database_op_done(op_id).unwrap(), None);
+}
+
+/// Point de revue 4, cote agent : journaux de l'agent (niveau `trace`)
+/// d'une creation, d'une rotation reussie et de rotations en echec, sans
+/// aucun mot de passe, verificateur ni empreinte.
+#[tokio::test(start_paused = true)]
+async fn agent_logs_never_contain_a_password() {
+    #[derive(Clone, Default)]
+    struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let capture = Capture::default();
+    let writer = capture.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    for engine in Engine::ALL {
+        let b = bench();
+        let s = spec_for(engine);
+        let id = s.database_id;
+        b.ensure(&s).await;
+        b.op(uuid::Uuid::new_v4(), id, rotation(&NEW)).await;
+        // Rotation en echec : instruction coupee, puis depot refuse.
+        b.docker
+            .exec_script
+            .lock()
+            .unwrap()
+            .extend([Scripted::Exit(0), Scripted::Fail]);
+        b.op(uuid::Uuid::new_v4(), id, rotation(&APP)).await;
+        b.docker
+            .fail_upload
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        b.op(uuid::Uuid::new_v4(), id, rotation(&APP)).await;
+        b.op(uuid::Uuid::new_v4(), id, DatabaseOpKind::Restart)
+            .await;
+    }
+    let logs = capture.0.lock().unwrap().clone();
+    assert!(!logs.is_empty(), "rien de journalise");
+    assert!(!leaks(&logs), "mot de passe dans les journaux");
+    let text = String::from_utf8_lossy(&logs);
+    assert!(!text.contains("SCRAM-SHA-256$"), "verificateur journalise");
+    for p in [APP.as_str(), NEW.as_str(), ADMIN.as_str()] {
+        assert!(!text.contains(&sha256_hex(p)), "empreinte journalisee");
+    }
+    assert!(!text.contains("IDENTIFIED BY"), "instruction journalisee");
 }

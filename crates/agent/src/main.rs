@@ -512,25 +512,33 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         });
                     }
                 }
+                // Ordres d'une base : rang d'arrivee pris ici, avant
+                // `tokio::spawn`, pour que chacun prenne le verrou de la base
+                // dans l'ordre du fil (revue Q09 N2).
                 ControlToAgent::EnsureDatabase(spec) => {
+                    let turn = databases.turn(spec.database_id);
                     let databases = databases.clone();
                     let outbox = outbox_tx.clone();
-                    tokio::spawn(async move { databases.ensure(spec, &outbox).await });
+                    tokio::spawn(async move { databases.ensure_in(turn, spec, &outbox).await });
                 }
                 ControlToAgent::RemoveDatabase { database_id } => {
+                    let turn = databases.turn(database_id);
                     let databases = databases.clone();
                     let outbox = outbox_tx.clone();
-                    tokio::spawn(async move { databases.remove(database_id, &outbox).await });
+                    tokio::spawn(
+                        async move { databases.remove_in(turn, database_id, &outbox).await },
+                    );
                 }
-                // Rotation et redemarrage : pas encore pris en charge ici,
-                // refus explicite (certainement pas applique).
                 ControlToAgent::DatabaseOp {
-                    op_id, database_id, ..
+                    op_id,
+                    database_id,
+                    op,
                 } => {
+                    let turn = databases.turn(database_id);
+                    let databases = databases.clone();
                     let outbox = outbox_tx.clone();
                     tokio::spawn(async move {
-                        let answer = ciphera_agent::database::unsupported_op(op_id, database_id);
-                        ciphera_agent::database::runner::report(&outbox, answer).await;
+                        databases.op_in(turn, op_id, database_id, op, &outbox).await
                     });
                 }
                 other => {

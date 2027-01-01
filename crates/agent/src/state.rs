@@ -18,7 +18,7 @@ use shared::ids::{DatabaseId, DeploymentId, EnvironmentId, ProjectId, ServiceId}
 
 use crate::docker::ContainerId;
 
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 /// Tables de la version 1 (Task 19).
 const SCHEMA_V1: &str = "
@@ -125,6 +125,32 @@ CREATE TABLE IF NOT EXISTS databases (
     updated_at  INTEGER NOT NULL
 );
 ";
+
+/// Version 10 : issues definitives des operations sur les bases
+/// (`DatabaseOp` : rotation, redemarrage), pour le rejeu d'un meme `op_id`.
+/// Jamais un mot de passe : un resultat et un message de la liste fixe.
+const MIGRATE_V10: &str = "
+CREATE TABLE IF NOT EXISTS database_ops_done (
+    op_id   TEXT PRIMARY KEY,
+    ok      INTEGER NOT NULL CHECK (ok IN (0, 1)),
+    message TEXT,
+    at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS database_ops_done_recent ON database_ops_done (at);
+";
+
+/// Operations des bases gardees au plus (`database_ops_done`).
+pub const MAX_DATABASE_OPS_DONE: i64 = 500;
+/// Duree de garde d'une operation des bases (30 jours).
+pub const DATABASE_OPS_DONE_RETENTION_SECS: i64 = 30 * 24 * 3600;
+
+/// Issue definitive enregistree d'une operation sur une base.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DatabaseOpDone {
+    pub ok: bool,
+    /// Message de la liste fixe de l'agent (`database::messages`).
+    pub message: Option<String>,
+}
 
 /// Base managee enregistree (sans aucun secret).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -246,6 +272,9 @@ impl StateDb {
         if version < 9 {
             tx.execute_batch(MIGRATE_V9)?;
         }
+        if version < 10 {
+            tx.execute_batch(MIGRATE_V10)?;
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(Self {
@@ -314,6 +343,73 @@ impl StateDb {
             });
         }
         Ok(out)
+    }
+
+    /// Enregistre l'issue definitive de l'operation `op_id` (la premiere
+    /// fait foi), puis applique la garde : 30 jours,
+    /// `MAX_DATABASE_OPS_DONE` lignes au plus.
+    pub fn put_database_op_done(
+        &self,
+        op_id: uuid::Uuid,
+        ok: bool,
+        message: Option<&str>,
+    ) -> Result<(), StateError> {
+        self.put_database_op_done_at(op_id, ok, message, now_secs())
+    }
+
+    /// Comme `put_database_op_done`, a l'instant `at` (tests de la garde).
+    pub fn put_database_op_done_at(
+        &self,
+        op_id: uuid::Uuid,
+        ok: bool,
+        message: Option<&str>,
+        at: i64,
+    ) -> Result<(), StateError> {
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO database_ops_done (op_id, ok, message, at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![op_id.to_string(), ok, message, at],
+        )?;
+        tx.execute(
+            "DELETE FROM database_ops_done WHERE at < ?1",
+            params![
+                now_secs()
+                    .max(at)
+                    .saturating_sub(DATABASE_OPS_DONE_RETENTION_SECS)
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM database_ops_done WHERE rowid NOT IN (
+                 SELECT rowid FROM database_ops_done ORDER BY at DESC, rowid DESC LIMIT ?1)",
+            params![MAX_DATABASE_OPS_DONE],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Issue enregistree de l'operation `op_id`.
+    pub fn database_op_done(
+        &self,
+        op_id: uuid::Uuid,
+    ) -> Result<Option<DatabaseOpDone>, StateError> {
+        self.conn()
+            .query_row(
+                "SELECT ok, message FROM database_ops_done WHERE op_id = ?1",
+                params![op_id.to_string()],
+                |r| {
+                    Ok(DatabaseOpDone {
+                        ok: r.get(0)?,
+                        message: r.get(1)?,
+                    })
+                },
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(e.into()),
+            })
     }
 
     /// Enregistre (ou remplace) un deploiement en cours, sans port.

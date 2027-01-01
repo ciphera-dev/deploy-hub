@@ -458,6 +458,10 @@ pub enum DockerError {
     Api(String),
     /// Metriques du systeme illisibles.
     Metrics(String),
+    /// Exec sans issue dans son delai. Docker n'a pas d'API pour l'arreter :
+    /// le processus peut encore tourner dans le conteneur (seul un arret du
+    /// conteneur le tue ; voir `database::runner`, rotation).
+    ExecTimeout,
 }
 
 impl fmt::Display for DockerError {
@@ -476,6 +480,7 @@ impl fmt::Display for DockerError {
             Self::Pull(i) => write!(f, "telechargement de l'image {i} impossible"),
             Self::Api(m) => write!(f, "API Docker : {m}"),
             Self::Metrics(m) => write!(f, "metriques du noeud : {m}"),
+            Self::ExecTimeout => write!(f, "exec : delai depasse"),
         }
     }
 }
@@ -2646,7 +2651,9 @@ impl BollardDocker {
     /// Exec de `argv` en tant que `user` : `stdin` ecrit puis ferme ;
     /// sortie standard gardee jusqu'a `max` octets (0 : jetee), sortie
     /// d'erreur toujours jetee ; code de sortie lu a la fin. Le tout en
-    /// `timeout` au plus.
+    /// `timeout` au plus, sinon `DockerError::ExecTimeout` : le processus
+    /// n'est pas tue (aucune API de Docker ne le permet), a l'appelant d'en
+    /// tenir compte.
     async fn exec_impl(
         &self,
         id: &ContainerId,
@@ -2659,11 +2666,12 @@ impl BollardDocker {
         use bollard::exec::{StartExecOptions, StartExecResults};
         use tokio::io::AsyncWriteExt;
         check_name(&id.0)?;
-        let Some(info) = self.inspect_managed(&id.0).await? else {
-            return Err(DockerError::Api(format!("conteneur {} absent", id.0)));
-        };
-        let target = info.id.unwrap_or_else(|| id.0.clone());
+        // Inspection comprise dans le delai (revue Q04 M5).
         let run = async {
+            let Some(info) = self.inspect_managed(&id.0).await? else {
+                return Err(DockerError::Api(format!("conteneur {} absent", id.0)));
+            };
+            let target = info.id.unwrap_or_else(|| id.0.clone());
             let config = bollard::models::ExecConfig {
                 // Entree vide : rien d'attache, le processus lit une fin de
                 // fichier sans dependre de la fermeture du flux.
@@ -2727,7 +2735,7 @@ impl BollardDocker {
         };
         tokio::time::timeout(timeout, run)
             .await
-            .unwrap_or_else(|_| Err(DockerError::Api("exec : delai depasse".into())))
+            .unwrap_or(Err(DockerError::ExecTimeout))
     }
 }
 
