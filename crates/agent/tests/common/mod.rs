@@ -116,6 +116,10 @@ pub struct FakeDocker {
     pub exec_script: Mutex<std::collections::VecDeque<Scripted>>,
     /// `restart` echoue (erreur d'API) tant que vrai.
     pub fail_restart: AtomicBool,
+    /// Sortie des `exec_read` de `psql` qui lisent leur SQL sur stdin
+    /// (entretien du primaire) ; issue prise dans `exec_script` comme un
+    /// `exec_stdin` (code non nul : erreur).
+    pub sql_output: Mutex<Vec<u8>>,
 }
 
 /// Issue imposee d'un `exec_stdin` simule.
@@ -863,6 +867,23 @@ impl DockerOps for FakeDocker {
     ) -> Result<Vec<u8>, DockerError> {
         self.record_exec(id, user, argv, stdin);
         self.managed_id(id)?;
+        if argv.first() == Some(&"psql") && !stdin.is_empty() {
+            let scripted = self.exec_script.lock().unwrap().pop_front();
+            let exit_code = match scripted {
+                Some(Scripted::Exit(code)) => code,
+                Some(Scripted::Timeout) => return Err(DockerError::ExecTimeout),
+                Some(Scripted::Fail) => return Err(DockerError::Api("exec coupe".into())),
+                None => *self.exec_exit.lock().unwrap(),
+            };
+            if exit_code != 0 {
+                return Err(DockerError::Api(format!(
+                    "exec : code de sortie {exit_code}"
+                )));
+            }
+            let mut out = self.sql_output.lock().unwrap().clone();
+            out.truncate(max);
+            return Ok(out);
+        }
         let mut out = self
             .exec_output
             .lock()

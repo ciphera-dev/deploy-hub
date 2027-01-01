@@ -721,6 +721,22 @@ impl Bench {
         last.expect("rapport")
     }
 
+    /// `ensure` repete (60 s au plus) jusqu'a ce que chaque replica de la
+    /// spec soit `Running` : un replica qui tournait deja n'a qu'un essai
+    /// court par ordre.
+    async fn replicas_running(&self) -> Vec<(u8, DatabaseState)> {
+        let mut last = Vec::new();
+        for _ in 0..30 {
+            let (_, replicas) = self.ensure_replicas().await;
+            if replicas.iter().all(|(_, s)| *s == DatabaseState::Running) {
+                return replicas;
+            }
+            last = replicas;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        last
+    }
+
     /// SQL en local dans le conteneur `container` (socket, `trust`).
     fn psql_in(&self, container: &str, sql: &str) -> Output {
         docker(&[
@@ -874,8 +890,7 @@ async fn postgres_replica_streams_is_read_only_and_survives_restarts() {
     // Redemarrage du replica : ses donnees, sans nouvelle copie initiale.
     assert_eq!(log_lines(&replica, engines::REPLICA_BOOTSTRAP_LOG), 1);
     assert!(docker(&["restart", &replica]).status.success());
-    let (_, replicas) = b.ensure_replicas().await;
-    assert_eq!(replicas, [(1, DatabaseState::Running)]);
+    assert_eq!(b.replicas_running().await, [(1, DatabaseState::Running)]);
     assert_eq!(log_lines(&replica, engines::REPLICA_BOOTSTRAP_LOG), 1);
     assert!(
         b.psql("CREATE TABLE flux (x int); INSERT INTO flux VALUES (42);")
@@ -908,8 +923,7 @@ async fn postgres_replica_streams_is_read_only_and_survives_restarts() {
     assert_eq!(b.op(DatabaseOpKind::Restart).await, Some((true, None)));
     assert!(b.psql("INSERT INTO flux VALUES (43);").status.success());
     assert!(b.replica_reads(1, "SELECT max(x) FROM flux;", "43").await);
-    let (_, replicas) = b.ensure_replicas().await;
-    assert_eq!(replicas, [(1, DatabaseState::Running)]);
+    assert_eq!(b.replicas_running().await, [(1, DatabaseState::Running)]);
     assert_eq!(log_lines(&replica, engines::REPLICA_BOOTSTRAP_LOG), 1);
 
     let logs = docker(&["logs", &replica]);
@@ -921,9 +935,8 @@ async fn postgres_replica_streams_is_read_only_and_survives_restarts() {
     // 1 -> 2 -> 0 : un second replica copie le primaire, puis les deux
     // sont supprimes avec leur volume et leur slot.
     b.spec.replicas = vec![1, 2];
-    let (_, replicas) = b.ensure_replicas().await;
     assert_eq!(
-        replicas,
+        b.replicas_running().await,
         [(1, DatabaseState::Running), (2, DatabaseState::Running)]
     );
     assert!(b.replica_reads(2, "SELECT max(x) FROM flux;", "43").await);
@@ -940,6 +953,28 @@ async fn postgres_replica_streams_is_read_only_and_survives_restarts() {
     assert_eq!(String::from_utf8_lossy(&slots.stdout).trim(), "0");
     // Rejoue : rien a faire.
     assert_eq!(b.ensure().await, DatabaseState::Running);
+
+    // Base creee avec un ancien pg_hba.conf (sans le refus du compte
+    // replication) : reecrit et relu au prochain ordre.
+    assert!(
+        b.psql(
+            "COPY (SELECT unnest(ARRAY['local all all trust', 'host all all all scram-sha-256'])) \
+             TO '/var/lib/postgresql/data/pg_hba.conf'; SELECT pg_reload_conf();"
+        )
+        .status
+        .success()
+    );
+    assert_eq!(b.ensure().await, DatabaseState::Running);
+    let hba = b.psql("SELECT pg_read_file('pg_hba.conf');");
+    assert_eq!(
+        String::from_utf8_lossy(&hba.stdout).trim_end(),
+        engines::POSTGRES_HBA.trim_end()
+    );
+    let rules = b.psql(
+        "SELECT count(*) FROM pg_hba_file_rules WHERE auth_method = 'reject' \
+         AND 'ciphera_replication' = ANY (user_name) AND error IS NULL;",
+    );
+    assert_eq!(String::from_utf8_lossy(&rules.stdout).trim(), "1");
 
     b.cleanup().await;
 }

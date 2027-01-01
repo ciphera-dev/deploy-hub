@@ -487,34 +487,86 @@ pub fn replica_ready() -> ExecPlan {
     plan(POSTGRES_USER, REPLICA_READY)
 }
 
-/// Slots du primaire alignes sur les replicas voulus (`wanted`), en
-/// `ciphera_admin` par la socket ; instructions sur stdin (aucun secret) :
-/// les slots des autres rangs sont liberes (emetteur de WAL arrete) puis
-/// supprimes, ceux des rangs voulus crees s'ils manquent (WAL reserve
-/// aussitot). Idempotent.
-pub fn replica_slots(wanted: &[u8]) -> ExecPlan {
-    let list = |keep: bool| -> String {
-        let names: Vec<String> = (1..=shared::databases::MAX_REPLICAS)
-            .filter(|n| wanted.contains(n) == keep)
-            .map(|n| format!("'{}'", replica_slot(n)))
-            .collect();
-        format!("ARRAY[{}]::text[]", names.join(", "))
-    };
-    let (unwanted, create) = (list(false), list(true));
+/// `psql` d'administration qui lit ses instructions sur stdin et rend une
+/// sortie brute (`-A -t`), pour l'entretien du primaire (`primary_upkeep`).
+pub const POSTGRES_SQL_READ_ARGV: &[&str] = &[
+    "psql",
+    "-X",
+    "-q",
+    "-A",
+    "-t",
+    "-v",
+    "ON_ERROR_STOP=1",
+    "-h",
+    POSTGRES_SOCKET_DIR,
+    "-U",
+    "ciphera_admin",
+    "-d",
+    "ciphera_admin",
+];
+
+/// Prefixe des lignes de sortie de `primary_upkeep` qui citent un slot
+/// perdu (`wal_status = 'lost'`).
+pub const LOST_SLOT_PREFIX: &str = "ciphera-lost:";
+
+/// Entretien du primaire PostgreSQL a chaque `EnsureDatabase` (une seule
+/// instruction, sur stdin, sans secret ; idempotente) :
+/// - `pg_hba.conf` reecrit s'il differe de `POSTGRES_HBA` (base creee avant
+///   une evolution de ce fichier), puis `pg_reload_conf()` ;
+/// - slots alignes sur `targets` (rangs dont le conteneur existe) : tout
+///   slot `ciphera_r%` hors de `targets` est libere (emetteur de WAL
+///   arrete) puis supprime, ce qui garantit qu'aucun slot ne reste sans son
+///   replica ; un slot de `targets` perdu (`wal_status = 'lost'`) est cite
+///   en sortie (`LOST_SLOT_PREFIX`), supprime et recree ; les slots
+///   manquants de `targets` sont crees (WAL reserve aussitot).
+pub fn primary_upkeep(targets: &[u8]) -> ExecPlan {
+    let names: Vec<String> = targets
+        .iter()
+        .map(|&n| format!("'{}'", replica_slot(n)))
+        .collect();
+    let keep = format!("ARRAY[{}]::text[]", names.join(", "));
+    let lines: Vec<String> = POSTGRES_HBA
+        .lines()
+        .map(|l| format!("$ciphera_hba${l}$ciphera_hba$"))
+        .collect();
+    let hba_lines = lines.join(", ");
+    let drop = format!(
+        "(slot_name::text LIKE 'ciphera\\_r%' AND NOT (slot_name::text = ANY ({keep}))) \
+         OR (slot_name::text = ANY ({keep}) AND wal_status = 'lost')"
+    );
     let sql = format!(
         "SET statement_timeout = '20s';\n\
+         SELECT pg_read_file('pg_hba.conf') IS DISTINCT FROM $ciphera_hba${POSTGRES_HBA}$ciphera_hba$ \
+         AS ciphera_hba_stale \\gset\n\
+         \\if :ciphera_hba_stale\n\
+         COPY (SELECT unnest(ARRAY[{hba_lines}])) TO '{POSTGRES_DATA_DIR}/pg_hba.conf';\n\
+         SELECT pg_reload_conf();\n\
+         \\endif\n\
+         SELECT '{LOST_SLOT_PREFIX}' || slot_name FROM pg_replication_slots \
+         WHERE slot_name::text = ANY ({keep}) AND wal_status = 'lost';\n\
          SELECT pg_terminate_backend(active_pid, 5000) FROM pg_replication_slots \
-         WHERE slot_name::text = ANY ({unwanted}) AND active_pid IS NOT NULL;\n\
-         SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots \
-         WHERE slot_name::text = ANY ({unwanted});\n\
-         SELECT pg_create_physical_replication_slot(n::name, true) FROM unnest({create}) AS n \
+         WHERE ({drop}) AND active_pid IS NOT NULL;\n\
+         SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE {drop};\n\
+         SELECT pg_create_physical_replication_slot(n::name, true) FROM unnest({keep}) AS n \
          WHERE n NOT IN (SELECT slot_name::text FROM pg_replication_slots);\n"
     );
     ExecPlan {
         user: POSTGRES_USER,
-        argv: POSTGRES_SQL_ARGV,
+        argv: POSTGRES_SQL_READ_ARGV,
         stdin: Zeroizing::new(sql.into_bytes()),
     }
+}
+
+/// Rangs des slots perdus cites par la sortie de `primary_upkeep`.
+pub fn lost_slots(out: &[u8]) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(out) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix(LOST_SLOT_PREFIX))
+        .filter_map(|slot| slot.strip_prefix("ciphera_r")?.parse::<u8>().ok())
+        .filter(|n| (1..=shared::databases::MAX_REPLICAS).contains(n))
+        .collect()
 }
 
 /// Script d'initialisation de MySQL, source par l'entrypoint (bash, en
