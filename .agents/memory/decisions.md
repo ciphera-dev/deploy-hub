@@ -1698,3 +1698,8 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 - MongoDB : script fixe en `--eval`, restriction de `ciphera_admin` à 127.0.0.1 posée en premier et vérifiée par la garde ; `/etc/mongosh.conf` (télémétrie et journaux coupés).
 - Redis : ACL `#sha256`, `default` désactivé, `redis-cli -e --askpass` (mot de passe sur stdin seulement).
 - Capacités : MySQL/MariaDB `CHOWN, DAC_READ_SEARCH, SETGID, SETUID` ; Redis `CHOWN, SETGID, SETPCAP, SETUID` ; MongoDB avec `DAC_READ_SEARCH`.
+
+## 2027-01-01 — Rotation côté agent (Q07)
+- Interface : `engines::rotate(spec, password) -> Option<ExecPlan>`, nouveau mot de passe sur stdin et instruction fixe en argv (écart au plan).
+- Redis : `redis-cli --pipe` (`AUTH`, puis `ACL SETUSER … resetpass #sha256`) ; jamais de mot de passe en argv ni via `-a`.
+- MariaDB : rotation par empreinte (`IDENTIFIED BY PASSWORD '*hash'`), l'instruction ne contient pas le clair.

@@ -863,3 +863,5 @@ Chaque entrée indique l'agent qui l'a écrite.
 - 2027-01-01 (claude) — Q10 intégrée (PR #47) : ressource `Databases` dans la matrice des droits (D1), routes liste, moteurs, détail, création (202), stockage, redémarrage, mise à jour d'image et suppression (nom exact puis step-up). Revue : APPROUVÉ ; I1 (audit écrit après le geste) à corriger au début de Q11.
 
 - 2027-01-01 (claude) — Q11 intégrée (PR #50) : `POST /api/databases/{id}/credentials` (Databases:Write + step-up, compte application seul, no-store, Zeroizing), `POST …/rotate` (202, 409 `op_pending`), `PUT …/replicas` (PostgreSQL, 3 au plus) ; suivis Q10 I1 (audits dans la transaction du geste), M1, M3, M4 corrigés. Revue : APPROUVÉ, mineurs notés dans problemes.md.
+
+- 2027-01-01 (claude) — Q07 intégrée (PR #48) : rotation des mots de passe et redémarrage des bases côté agent (tentative inscrite avant l'instruction, marque `secrets_stale` persistée, code 3 de psql = refus certain, 3 redémarrages par heure au plus, état local v10). Revue : 2 tours (I1 rejeu d'un `op_id` à issue inconnue, I2 secrets non redéposés, I3 refus certain), APPROUVÉ.

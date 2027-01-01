@@ -489,3 +489,10 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - M4 : une opération close par `send_op` pour `INVALID_OP` n'a pas d'audit `database.rotate.result` (`ops.rs`, venu de Q09).
 - M5 : OpenAPI sans `maximum = 3` sur `ReplicasBody.count` ni bornes sur `ReplicaCredentials.index` ; `RevealBody.password` optionnel côté TS (voulu).
 - Connu : le JSON de la réponse des identifiants n'est pas effacé de la mémoire (Bytes d'axum) ; le chemin « envoi en échec après commit » n'a pas de test.
+
+## 2027-01-01 — Suivis de v0.2 T3 Q07
+- À FAIRE avant la fin de la tranche (T18) : côté plan de contrôle, renvoi à délai croissant 1/2/5/10/30 min, clôture en échec après 24 h et bouton « Relancer » ; sans cela une rotation sans accusé bloque D15 jusqu'à une reconnexion de l'agent.
+- N1 (`agent/runner.rs`) : si la lecture de `database_op_done` échoue, l'opération est traitée comme jamais tentée ; rendre une issue inconnue.
+- N2 + M1 (Redis) : courte fenêtre avant `ACL LOAD` ; un `EnsureDatabase` portant encore l'ancien mot de passe redépose l'ancien fichier et lève `secrets_stale`.
+- M6 : pas de test que le journal du moteur ne contient pas le mot de passe après une rotation en échec (protection `log_min_error_statement` en place).
+- N3 : un état local v10 issu du premier tour de la branche ne serait pas réparé (jamais publié).
