@@ -131,6 +131,7 @@ export const REFERENCE_ANALYSIS: ComposeAnalysis = {
     { name: "SENTRY_DSN", need: "suggested", forms: [], secret: false, build: false, places: [".env.example"], settable: true, today: "applied", ...ORDINARY, class: "provide", purpose: "Suivi des erreurs (Sentry)" },
   ],
   expects_database: false,
+  expected_databases: [],
   env_files: [{ path: ".env", required: false, services: ["app"], present: false }],
   build_targets: [{ service: "app", target: "runner", dockerfile: "Dockerfile", found: true, stages: ["deps", "builder", "runner"] }],
   points: [

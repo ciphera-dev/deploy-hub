@@ -20,7 +20,9 @@ use std::hash::Hash;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use api_types::github::{ComposeAnalysis, ComposeFiles, ComposeServices, GithubBranches};
+use api_types::github::{
+    ComposeAnalysis, ComposeFiles, ComposeServices, EnvAnalysis, GithubBranches,
+};
 
 /// Installation d'un depot (`GET /repos/{depot}/installation`).
 pub const INSTALLATION_TTL: Duration = Duration::from_secs(5 * 60);
@@ -213,6 +215,8 @@ pub struct ScanCache {
     pub services: TtlCache<(String, String, String), ServicesOutcome>,
     /// (depot, commit, chemin) -> analyse (sans valeur de variable).
     pub analyses: TtlCache<(String, String, String), AnalysisOutcome>,
+    /// (depot, commit, Dockerfile) -> variables hors Compose (sans valeur).
+    pub envs: TtlCache<(String, String, String), Arc<EnvAnalysis>>,
 }
 
 impl Default for ScanCache {
@@ -223,6 +227,7 @@ impl Default for ScanCache {
             files: TtlCache::new(COMMIT_TTL, MAX_ENTRIES),
             services: TtlCache::new(COMMIT_TTL, MAX_ENTRIES),
             analyses: TtlCache::with_bytes(COMMIT_TTL, MAX_ENTRIES, MAX_ANALYSIS_CACHE_BYTES),
+            envs: TtlCache::with_bytes(COMMIT_TTL, MAX_ENTRIES, MAX_ANALYSIS_CACHE_BYTES),
         }
     }
 }
@@ -234,6 +239,7 @@ impl ScanCache {
         self.files.clear();
         self.services.clear();
         self.analyses.clear();
+        self.envs.clear();
     }
 }
 

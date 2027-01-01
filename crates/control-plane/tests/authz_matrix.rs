@@ -222,6 +222,11 @@ const MATRIX: &[(&str, &str, Guard)] = &[
         "/api/git/providers/github/compose-analysis",
         R(Projects, W),
     ),
+    (
+        "GET",
+        "/api/git/providers/github/env-analysis",
+        R(Projects, W),
+    ),
     // Deploiements.
     ("POST", "/api/projects/{id}/deployments", R(Deployments, W)),
     ("POST", "/api/projects/{id}/restart", R(Deployments, W)),

@@ -26,6 +26,11 @@
 //!   (C9), au plus 6 fichiers presents dans l'arbre et choisis par nom
 //!   (`.env.sample`, `src/env.ts`, `config/*.ts`, `settings.py`…, 64 Kio
 //!   chacun, 256 Kio en tout, faits seulement) ; jamais `.env`.
+//! - L'analyse hors Compose (`env-analysis`) lit le Dockerfile demande et
+//!   les modeles `.env.example`, `.env.sample`, `.env.template` a cote de
+//!   lui et a la racine, dans les memes bornes (6 fichiers, 64 Kio chacun,
+//!   256 Kio en tout) : noms des variables et schemas d'URL seulement
+//!   (`database_detect`), jamais une valeur.
 //! - La reponse ne porte que des noms de services et des indices (voir
 //!   `detect` et `compose_analysis`) : jamais le contenu du fichier ni une
 //!   valeur de variable.
@@ -35,7 +40,7 @@
 
 use api_types::github::{
     ComposeFileEntry, ComposeFileKind, ComposeFiles, ComposeRole, ComposeServiceInfo,
-    ComposeServices, GithubBranches,
+    ComposeServices, EnvAnalysis, GithubBranches,
 };
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
@@ -50,6 +55,7 @@ use zeroize::Zeroizing;
 use super::app::{FileContent, GithubError};
 use super::cache::{AnalysisOutcome, ServicesOutcome};
 use super::compose_analysis;
+use super::database_detect;
 use super::detect::{self, FileKind, ParseError, Role};
 use super::env_hints;
 use super::{load, not_connected};
@@ -74,6 +80,7 @@ pub fn routes() -> Router<AppState> {
             "/api/git/providers/github/compose-analysis",
             get(compose_analysis),
         )
+        .route("/api/git/providers/github/env-analysis", get(env_analysis))
 }
 
 #[derive(Deserialize)]
@@ -435,6 +442,149 @@ async fn compose_analysis(
     }
 }
 
+/// Dockerfile de `env-analysis` : `Dockerfile` par defaut, sinon un chemin
+/// valide dont le nom contient `dockerfile` ou `containerfile` (aucun autre
+/// fichier du depot n'est demande par ce parametre).
+fn dockerfile_path_of(q: &ScanQuery) -> Result<String, ApiError> {
+    let path = q
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .unwrap_or("Dockerfile");
+    shared::validate::path(path).map_err(invalid)?;
+    if !compose_analysis::dockerfile_name_ok(path) {
+        return Err(invalid(
+            "Nom de Dockerfile attendu (Dockerfile, docker/app.Dockerfile…).",
+        ));
+    }
+    Ok(path.to_string())
+}
+
+/// `GET /api/git/providers/github/env-analysis?repo=&branch=&path=`
+async fn env_analysis(
+    State(state): State<AppState>,
+    auth: Require<res::Projects, lvl::Write>,
+    query: Result<Query<ScanQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    // Comme `compose-analysis` : requete validee avant le quota, cout
+    // preleve avant la lecture du cache.
+    let Query(q) = query.map_err(|_| invalid("Paramètres invalides."))?;
+    let repository = repo_of(&q)?;
+    let branch = branch_of(&q)?;
+    let dockerfile = dockerfile_path_of(&q)?;
+    if let Some(res) = refused(&state, auth.user.id, public_limit::GITHUB_ENV_ANALYSIS_COST) {
+        return Ok(res);
+    }
+    let token = repo_token(&state, &repository).await?;
+    let sha = head(&state, &repository, &branch, &token).await?;
+    let key = (
+        repository.to_ascii_lowercase(),
+        sha.clone(),
+        dockerfile.clone(),
+    );
+    if let Some(found) = state.github.scan.envs.get(&key) {
+        return Ok(Json(found.as_ref()).into_response());
+    }
+    let (found, bytes) = env_analysis_of(&state, &repository, &dockerfile, &sha, &token).await?;
+    let found = std::sync::Arc::new(found);
+    state
+        .github
+        .scan
+        .envs
+        .insert_sized(key, found.clone(), bytes);
+    Ok(Json(found.as_ref()).into_response())
+}
+
+/// Lit, au commit `sha`, le Dockerfile et les modeles d'environnement
+/// choisis par nom dans l'arbre (`env_hints::env_analysis_paths`, bornes
+/// de `env_hints`), puis en tire les noms de variables et les bases
+/// attendues. Les textes sont oublies une fois les noms et schemas tires.
+async fn env_analysis_of(
+    state: &AppState,
+    repository: &str,
+    dockerfile: &str,
+    sha: &str,
+    token: &str,
+) -> Result<(EnvAnalysis, usize), ApiError> {
+    let (tree, tree_truncated) = state
+        .github
+        .tree_files(&state.cfg.github_api_url, repository, sha, token)
+        .await
+        .map_err(|e| github_error(e, "arbre Git GitHub", branch_not_found))?;
+    let tree: std::collections::HashSet<String> = tree.into_iter().collect();
+    let mut partial = tree_truncated;
+    let mut texts: Vec<(String, String)> = Vec::new();
+    let mut budget = env_hints::MAX_HINT_TOTAL_BYTES;
+    for path in env_hints::env_analysis_paths(&tree, dockerfile) {
+        if budget == 0 {
+            partial = true;
+            break;
+        }
+        let max = budget.min(env_hints::MAX_HINT_FILE_BYTES);
+        match optional_text(state, repository, &path, sha, token, max).await? {
+            Some(text) => {
+                budget = budget.saturating_sub(text.len() as u64);
+                texts.push((path, text));
+            }
+            // Trop gros, pas un fichier ou pas en UTF-8 : non lu.
+            None => partial = true,
+        }
+    }
+    drop(tree);
+    let analysis = tokio::task::spawn_blocking(move || env_analysis_from(texts, partial))
+        .await
+        .map_err(|e| internal("analyse des variables du depot", e))?;
+    let bytes = serde_json::to_vec(&analysis)
+        .map_err(|e| internal("analyse des variables du depot", e))?
+        .len();
+    Ok((analysis, bytes))
+}
+
+/// Noms (Dockerfile puis modeles, [`database_detect::MAX_NAMES`] au plus),
+/// schemas d'URL et bases attendues des fichiers lus.
+fn env_analysis_from(texts: Vec<(String, String)>, partial: bool) -> EnvAnalysis {
+    let mut truncated = partial;
+    let mut names: Vec<String> = Vec::new();
+    let mut schemes = std::collections::BTreeMap::new();
+    for (path, text) in texts {
+        let (found, found_schemes) = if env_hints::is_env_template(&path) {
+            (
+                compose_analysis::env_example_names(&text),
+                database_detect::env_template_schemes(&text),
+            )
+        } else {
+            let env = database_detect::dockerfile_env(&text);
+            truncated |= env.truncated;
+            (env.names, env.schemes)
+        };
+        drop(text);
+        for (k, v) in found_schemes {
+            schemes.entry(k).or_insert(v);
+        }
+        for n in found {
+            if names.contains(&n) {
+                continue;
+            }
+            if names.len() == database_detect::MAX_NAMES {
+                truncated = true;
+                break;
+            }
+            names.push(n);
+        }
+    }
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let expected_databases = database_detect::expected(&refs, &[], false, &schemes)
+        .iter()
+        .map(database_detect::ExpectedDatabase::view)
+        .collect();
+    EnvAnalysis {
+        variables: names,
+        expected_databases,
+        truncated,
+    }
+}
+
 fn too_large() -> ApiError {
     ApiError::new(
         422,
@@ -563,9 +713,10 @@ async fn analysis_of(
         )
         .await?
     {
-        // Noms et indices de format seulement : le contenu (valeurs
-        // d'exemple) est oublie apres l'analyse des indices.
+        // Noms, schemas d'URL et indices de format seulement : le contenu
+        // (valeurs d'exemple) est oublie apres l'analyse des indices.
         ctx.env_example = compose_analysis::env_example_names(&text);
+        ctx.env_schemes = database_detect::env_template_schemes(&text);
         hint_texts.push((example, text));
     }
     // Indices de format des secrets (C9) : quelques fichiers choisis par nom

@@ -2554,6 +2554,79 @@
         ]
       }
     },
+    "/api/git/providers/github/env-analysis": {
+      "get": {
+        "tags": [
+          "connectors"
+        ],
+        "summary": "Variables attendues d'un depot construit sans Compose (developer et\nplus) : `.env.example`, `.env.sample` ou `.env.template` a cote du\nDockerfile `path` (et a la racine), lignes `ENV` et `ARG` de ce\nDockerfile, et bases attendues par moteur. Memes droits, limites et cache\nque `compose-analysis` ; 6 fichiers au plus, 64 Kio chacun, 256 Kio en\ntout ; jamais `.env`. Les valeurs lues ne servent qu'a reconnaitre un\nschema d'URL et ne sont jamais renvoyees.",
+        "operationId": "github_env_analysis",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "description": "`proprietaire/nom` ou URL GitHub",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "branch",
+            "in": "query",
+            "description": "Branche",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "description": "Chemin du Dockerfile (`Dockerfile` par defaut) ; son nom contient `dockerfile` ou `containerfile`",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Noms des variables et bases attendues, sans valeur",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvAnalysis"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role insuffisant, ou `github_access_denied` (GitHub refuse l'acces au contenu)"
+          },
+          "404": {
+            "description": "`github_not_connected`, `github_repo_not_found` ou `github_branch_not_found`"
+          },
+          "422": {
+            "description": "`validation_failed`"
+          },
+          "429": {
+            "description": "`rate_limited` (`Retry-After`)"
+          },
+          "502": {
+            "description": "`github_unavailable`"
+          },
+          "503": {
+            "description": "`github_rate_limited` : limite de l'API GitHub atteinte"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/api/git/providers/github/repos": {
       "get": {
         "tags": [
@@ -9416,6 +9489,7 @@
           "notices",
           "build_args",
           "expects_database",
+          "expected_databases",
           "truncated"
         ],
         "properties": {
@@ -9444,9 +9518,16 @@
               "$ref": "#/components/schemas/ComposeEnvFile"
             }
           },
+          "expected_databases": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExpectedDatabaseView"
+            },
+            "description": "Bases attendues sans service dans le fichier, une par moteur\n(Ciphera peut les creer a la creation du projet)."
+          },
           "expects_database": {
             "type": "boolean",
-            "description": "Une variable de la famille d'une base (`database`) est attendue et le\nfichier ne definit aucun service de base : l'application attend sans\ndoute une base externe. Signal seulement (etape future)."
+            "description": "`expected_databases` n'est pas vide : l'application attend une base\nque le fichier ne declare pas."
           },
           "notices": {
             "type": "array",
@@ -11159,6 +11240,34 @@
           }
         }
       },
+      "EnvAnalysis": {
+        "type": "object",
+        "description": "Variables d'un depot hors Compose (`GET\n/api/git/providers/github/env-analysis`) : noms de `.env.example` et des\nlignes `ENV` / `ARG` du Dockerfile, et bases attendues. Aucune valeur.",
+        "required": [
+          "variables",
+          "expected_databases",
+          "truncated"
+        ],
+        "properties": {
+          "expected_databases": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExpectedDatabaseView"
+            }
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "Une liste a atteint sa borne, un fichier n'a pas ete lu (taille,\nnombre) ou l'arbre du depot est incomplet : resultat partiel."
+          },
+          "variables": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Noms lus, dans l'ordre (Dockerfile puis modeles d'environnement)."
+          }
+        }
+      },
       "Environment": {
         "type": "object",
         "required": [
@@ -11311,6 +11420,37 @@
               "type": "string"
             },
             "description": "Noms des serveurs ou des volumes de cet environnement sont restes\n(deplacement termine sans purge)."
+          }
+        }
+      },
+      "ExpectedDatabaseView": {
+        "type": "object",
+        "description": "Base qu'un depot attend sans la declarer comme service Compose.",
+        "required": [
+          "engine",
+          "engine_certain",
+          "variable",
+          "related"
+        ],
+        "properties": {
+          "engine": {
+            "type": "string",
+            "description": "`postgresql`, `mysql`, `mariadb`, `mongodb` ou `redis`."
+          },
+          "engine_certain": {
+            "type": "boolean",
+            "description": "`false` : moteur devine (`DATABASE_URL` sans schema lu) ; PostgreSQL\nest alors propose, au choix de l'utilisateur."
+          },
+          "related": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Autres variables de la meme famille (`POSTGRES_USER`, `DB_HOST`…),\na fournir au besoin."
+          },
+          "variable": {
+            "type": "string",
+            "description": "Variable qui recevra l'URL de connexion (`DATABASE_URL`, `REDIS_URL`,\n`MONGODB_URI`…)."
           }
         }
       },

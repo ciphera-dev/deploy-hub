@@ -434,13 +434,44 @@ pub struct ComposeAnalysis {
     /// Arguments de build acceptes (`build.args`), par service puis dans
     /// l'ordre du fichier ; les arguments refuses sont des `points`.
     pub build_args: Vec<ComposeBuildArg>,
-    /// Une variable de la famille d'une base (`database`) est attendue et le
-    /// fichier ne definit aucun service de base : l'application attend sans
-    /// doute une base externe. Signal seulement (etape future).
+    /// `expected_databases` n'est pas vide : l'application attend une base
+    /// que le fichier ne declare pas.
     pub expects_database: bool,
+    /// Bases attendues sans service dans le fichier, une par moteur
+    /// (Ciphera peut les creer a la creation du projet).
+    pub expected_databases: Vec<ExpectedDatabaseView>,
     /// Une liste a atteint sa borne (variables, points, fichiers
     /// `env_file`, services par fichier, candidats, etages, remarques,
     /// arguments de build) : resultat partiel.
+    pub truncated: bool,
+}
+
+/// Base qu'un depot attend sans la declarer comme service Compose.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct ExpectedDatabaseView {
+    /// `postgresql`, `mysql`, `mariadb`, `mongodb` ou `redis`.
+    pub engine: String,
+    /// `false` : moteur devine (`DATABASE_URL` sans schema lu) ; PostgreSQL
+    /// est alors propose, au choix de l'utilisateur.
+    pub engine_certain: bool,
+    /// Variable qui recevra l'URL de connexion (`DATABASE_URL`, `REDIS_URL`,
+    /// `MONGODB_URI`…).
+    pub variable: String,
+    /// Autres variables de la meme famille (`POSTGRES_USER`, `DB_HOST`…),
+    /// a fournir au besoin.
+    pub related: Vec<String>,
+}
+
+/// Variables d'un depot hors Compose (`GET
+/// /api/git/providers/github/env-analysis`) : noms de `.env.example` et des
+/// lignes `ENV` / `ARG` du Dockerfile, et bases attendues. Aucune valeur.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct EnvAnalysis {
+    /// Noms lus, dans l'ordre (Dockerfile puis modeles d'environnement).
+    pub variables: Vec<String>,
+    pub expected_databases: Vec<ExpectedDatabaseView>,
+    /// Une liste a atteint sa borne, un fichier n'a pas ete lu (taille,
+    /// nombre) ou l'arbre du depot est incomplet : resultat partiel.
     pub truncated: bool,
 }
 
@@ -657,6 +688,35 @@ pub fn github_compose_services() {}
 )]
 #[allow(dead_code)]
 pub fn github_compose_analysis() {}
+
+/// Variables attendues d'un depot construit sans Compose (developer et
+/// plus) : `.env.example`, `.env.sample` ou `.env.template` a cote du
+/// Dockerfile `path` (et a la racine), lignes `ENV` et `ARG` de ce
+/// Dockerfile, et bases attendues par moteur. Memes droits, limites et cache
+/// que `compose-analysis` ; 6 fichiers au plus, 64 Kio chacun, 256 Kio en
+/// tout ; jamais `.env`. Les valeurs lues ne servent qu'a reconnaitre un
+/// schema d'URL et ne sont jamais renvoyees.
+#[utoipa::path(
+    get,
+    path = "/api/git/providers/github/env-analysis",
+    tag = "connectors",
+    params(
+        ("repo" = String, Query, description = "`proprietaire/nom` ou URL GitHub"),
+        ("branch" = String, Query, description = "Branche"),
+        ("path" = Option<String>, Query, description = "Chemin du Dockerfile (`Dockerfile` par defaut) ; son nom contient `dockerfile` ou `containerfile`"),
+    ),
+    responses(
+        (status = 200, description = "Noms des variables et bases attendues, sans valeur", body = EnvAnalysis),
+        (status = 403, description = "Role insuffisant, ou `github_access_denied` (GitHub refuse l'acces au contenu)"),
+        (status = 404, description = "`github_not_connected`, `github_repo_not_found` ou `github_branch_not_found`"),
+        (status = 422, description = "`validation_failed`"),
+        (status = 429, description = "`rate_limited` (`Retry-After`)"),
+        (status = 502, description = "`github_unavailable`"),
+        (status = 503, description = "`github_rate_limited` : limite de l'API GitHub atteinte"),
+    )
+)]
+#[allow(dead_code)]
+pub fn github_env_analysis() {}
 
 /// Livraison de webhook de la GitHub App (evenement `push`). Route publique :
 /// signature HMAC SHA-256 du corps brut dans `X-Hub-Signature-256`, identifiant

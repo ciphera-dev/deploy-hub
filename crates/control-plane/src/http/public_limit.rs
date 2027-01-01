@@ -59,6 +59,11 @@ pub const GITHUB_ANALYSIS_COST: u32 = TOKEN_CALLS
     + 4
     + crate::connectors::github::compose_analysis::MAX_DOCKERFILES as u32
     + crate::connectors::github::env_hints::MAX_HINT_FILES as u32;
+/// Appels a GitHub au plus de l'analyse hors Compose (`env-analysis`) sans
+/// cache : jeton du depot, tete de branche, arbre et `MAX_HINT_FILES`
+/// fichiers (Dockerfile et modeles d'environnement) : 11.
+pub const GITHUB_ENV_ANALYSIS_COST: u32 =
+    TOKEN_CALLS + 2 + crate::connectors::github::env_hints::MAX_HINT_FILES as u32;
 /// Appels de la route d'enrolement d'un agent par IP et par fenetre
 /// (reussis ou non), avant toute lecture du corps.
 pub const ENROLL_PER_IP: u32 = 10;

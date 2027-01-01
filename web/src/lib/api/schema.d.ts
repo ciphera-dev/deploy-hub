@@ -821,6 +821,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/git/providers/github/env-analysis": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Variables attendues d'un depot construit sans Compose (developer et
+         *     plus) : `.env.example`, `.env.sample` ou `.env.template` a cote du
+         *     Dockerfile `path` (et a la racine), lignes `ENV` et `ARG` de ce
+         *     Dockerfile, et bases attendues par moteur. Memes droits, limites et cache
+         *     que `compose-analysis` ; 6 fichiers au plus, 64 Kio chacun, 256 Kio en
+         *     tout ; jamais `.env`. Les valeurs lues ne servent qu'a reconnaitre un
+         *     schema d'URL et ne sont jamais renvoyees.
+         */
+        get: operations["github_env_analysis"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/git/providers/github/repos": {
         parameters: {
             query?: never;
@@ -2691,9 +2716,13 @@ export interface components {
             candidates: components["schemas"]["ComposeCandidate"][];
             env_files: components["schemas"]["ComposeEnvFile"][];
             /**
-             * @description Une variable de la famille d'une base (`database`) est attendue et le
-             *     fichier ne definit aucun service de base : l'application attend sans
-             *     doute une base externe. Signal seulement (etape future).
+             * @description Bases attendues sans service dans le fichier, une par moteur
+             *     (Ciphera peut les creer a la creation du projet).
+             */
+            expected_databases: components["schemas"]["ExpectedDatabaseView"][];
+            /**
+             * @description `expected_databases` n'est pas vide : l'application attend une base
+             *     que le fichier ne declare pas.
              */
             expects_database: boolean;
             notices: components["schemas"]["ComposeNotice"][];
@@ -3450,6 +3479,21 @@ export interface components {
             /** @description Identifiant du serveur (celui du jeton). */
             server_id: string;
         };
+        /**
+         * @description Variables d'un depot hors Compose (`GET
+         *     /api/git/providers/github/env-analysis`) : noms de `.env.example` et des
+         *     lignes `ENV` / `ARG` du Dockerfile, et bases attendues. Aucune valeur.
+         */
+        EnvAnalysis: {
+            expected_databases: components["schemas"]["ExpectedDatabaseView"][];
+            /**
+             * @description Une liste a atteint sa borne, un fichier n'a pas ete lu (taille,
+             *     nombre) ou l'arbre du depot est incomplet : resultat partiel.
+             */
+            truncated: boolean;
+            /** @description Noms lus, dans l'ordre (Dockerfile puis modeles d'environnement). */
+            variables: string[];
+        };
         Environment: {
             /**
              * @description Branche suivie ; `null` pour production (branche de `source`) et
@@ -3513,6 +3557,26 @@ export interface components {
              *     (deplacement termine sans purge).
              */
             volumes_left_on: string[];
+        };
+        /** @description Base qu'un depot attend sans la declarer comme service Compose. */
+        ExpectedDatabaseView: {
+            /** @description `postgresql`, `mysql`, `mariadb`, `mongodb` ou `redis`. */
+            engine: string;
+            /**
+             * @description `false` : moteur devine (`DATABASE_URL` sans schema lu) ; PostgreSQL
+             *     est alors propose, au choix de l'utilisateur.
+             */
+            engine_certain: boolean;
+            /**
+             * @description Autres variables de la meme famille (`POSTGRES_USER`, `DB_HOST`…),
+             *     a fournir au besoin.
+             */
+            related: string[];
+            /**
+             * @description Variable qui recevra l'URL de connexion (`DATABASE_URL`, `REDIS_URL`,
+             *     `MONGODB_URI`…).
+             */
+            variable: string;
         };
         /** @description Corps de `POST /api/auth/password/forgot`. */
         ForgotPassword: {
@@ -8077,6 +8141,75 @@ export interface operations {
                 content?: never;
             };
             /** @description `validation_failed`, `compose_file_too_large`, `compose_file_invalid` ou `compose_too_complex` (plus de 200 services) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `rate_limited` (`Retry-After`) */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `github_unavailable` */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `github_rate_limited` : limite de l'API GitHub atteinte */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    github_env_analysis: {
+        parameters: {
+            query: {
+                /** @description `proprietaire/nom` ou URL GitHub */
+                repo: string;
+                /** @description Branche */
+                branch: string;
+                /** @description Chemin du Dockerfile (`Dockerfile` par defaut) ; son nom contient `dockerfile` ou `containerfile` */
+                path?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Noms des variables et bases attendues, sans valeur */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnvAnalysis"];
+                };
+            };
+            /** @description Role insuffisant, ou `github_access_denied` (GitHub refuse l'acces au contenu) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `github_not_connected`, `github_repo_not_found` ou `github_branch_not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `validation_failed` */
             422: {
                 headers: {
                     [name: string]: unknown;

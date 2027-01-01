@@ -182,6 +182,25 @@ fn text_facts(text: &str, out: &mut Vec<Fact>) {
     }
 }
 
+/// Ligne `CLE=reste` (ou `export CLE=reste`) d'un modele de fichier
+/// d'environnement, deja sans blancs autour ; `None` pour un commentaire ou
+/// une ligne sans `=`. La cle n'est pas validee.
+fn template_line(line: &str) -> Option<(&str, &str)> {
+    if line.starts_with('#') {
+        return None;
+    }
+    let line = line.strip_prefix("export ").unwrap_or(line);
+    let (key, rest) = line.split_once('=')?;
+    Some((key.trim(), rest))
+}
+
+/// Entrees `CLE=valeur` d'un modele de fichier d'environnement
+/// (`.env.example`…), dans l'ordre du fichier ; cles non validees. La valeur
+/// est un texte du depot : l'appelant n'en tire que des faits.
+pub fn template_entries(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    text.lines().filter_map(|l| template_line(l.trim()))
+}
+
 /// Faits de `.env.example` : consignes des commentaires qui precedent une
 /// cle et du texte qui la suit sur sa ligne.
 pub fn env_example_facts(text: &str) -> Vec<(String, Fact)> {
@@ -200,12 +219,10 @@ pub fn env_example_facts(text: &str) -> Vec<(String, Fact)> {
             comments.push(c);
             continue;
         }
-        let line = line.strip_prefix("export ").unwrap_or(line);
-        let Some((key, rest)) = line.split_once('=') else {
+        let Some((key, rest)) = template_line(line) else {
             comments.clear();
             continue;
         };
-        let key = key.trim();
         let mut facts = Vec::new();
         if valid_name(key) {
             for c in &comments {
@@ -487,6 +504,35 @@ pub fn hint_paths(tree: &HashSet<String>, compose_path: &str) -> Vec<String> {
     out
 }
 
+/// Fichiers lus par l'analyse hors Compose (`env-analysis`), presents dans
+/// `tree` : le Dockerfile, puis les modeles d'environnement a cote de lui et
+/// a la racine ; [`MAX_HINT_FILES`] au plus, jamais `.env` ni un autre
+/// fichier du depot.
+pub fn env_analysis_paths(tree: &HashSet<String>, dockerfile: &str) -> Vec<String> {
+    let dir = dockerfile.rsplit_once('/').map_or("", |(d, _)| d);
+    let mut candidates = vec![dockerfile.to_string()];
+    for base in if dir.is_empty() {
+        vec![""]
+    } else {
+        vec![dir, ""]
+    } {
+        for t in ENV_TEMPLATES {
+            candidates.push(in_dir(base, t));
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for p in candidates {
+        if out.len() < MAX_HINT_FILES
+            && tree.contains(&p)
+            && !out.contains(&p)
+            && shared::validate::path(&p).is_ok()
+        {
+            out.push(p);
+        }
+    }
+    out
+}
+
 /// Format a proposer pour `name` : les faits de tous les fichiers (nom
 /// compare sans tenir compte de la casse), sinon `default`. Renvoie aussi le
 /// fichier d'ou vient l'indice.
@@ -622,6 +668,44 @@ fn sized(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn env_analysis_reads_the_dockerfile_and_templates_only() {
+        let tree: HashSet<String> = [
+            "api/Dockerfile",
+            "api/.env.example",
+            "api/.env",
+            ".env.sample",
+            ".env.template",
+            ".env.local",
+            ".env",
+            "Dockerfile",
+        ]
+        .iter()
+        .map(|p| p.to_string())
+        .collect();
+        assert_eq!(
+            env_analysis_paths(&tree, "api/Dockerfile"),
+            [
+                "api/Dockerfile",
+                "api/.env.example",
+                ".env.sample",
+                ".env.template"
+            ]
+        );
+        assert_eq!(
+            env_analysis_paths(&tree, "Dockerfile"),
+            ["Dockerfile", ".env.sample", ".env.template"]
+        );
+        // Dockerfile absent de l'arbre : les modeles seuls.
+        assert_eq!(
+            env_analysis_paths(&tree, "web/Dockerfile"),
+            [".env.sample", ".env.template"]
+        );
+        let entries: Vec<(&str, &str)> =
+            template_entries("# c\nexport A=1\n  B = x=y \nnope\n").collect();
+        assert_eq!(entries, [("A", "1"), ("B", " x=y")]);
+    }
 
     fn spec(kind: SecretFormat, length: u16) -> GenerateSpec {
         GenerateSpec { kind, length }

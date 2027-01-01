@@ -48,7 +48,7 @@ use api_types::github::{
     ComposeAction, ComposeAnalysis, ComposeBuildArg, ComposeBuildArgSource, ComposeBuildTarget,
     ComposeCandidate, ComposeCandidateKind, ComposeEnvFile, ComposeNotice, ComposePoint,
     ComposePortSource, ComposeVarClass, ComposeVarForm, ComposeVarNeed, ComposeVarToday,
-    ComposeVariable,
+    ComposeVariable, ExpectedDatabaseView,
 };
 use serde_json::Value;
 use shared::compose_rules::{
@@ -56,7 +56,9 @@ use shared::compose_rules::{
     MAX_ALIASES, MOUNT_OPTIONS, ROOT_KEYS, SECURITY_OPTS, SERVICE_DENIED, SERVICE_KEYS, Template,
     TemplateOp, is_empty, valid_alias,
 };
+use shared::databases::Engine;
 
+use super::database_detect;
 use super::detect::{self, HTTP_PORTS, ParseError, Role};
 use super::env_hints::{self, FileHints};
 use crate::domain::secret_gen::{self, Class, Facts};
@@ -528,7 +530,7 @@ fn join(base: &str, rel: &str) -> Option<String> {
 
 /// Nom de fichier lisible comme Dockerfile (jamais `.env` ni autre fichier
 /// du depot).
-fn dockerfile_name_ok(path: &str) -> bool {
+pub(crate) fn dockerfile_name_ok(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
     !name.starts_with(".env")
         && (name.contains("dockerfile") || name.contains("containerfile"))
@@ -714,6 +716,10 @@ pub struct Context {
     /// Indices de format des secrets (`.env.example`, schemas), faits
     /// seulement : le texte des fichiers est oublie a la lecture.
     pub hints: Vec<FileHints>,
+    /// Schema d'URL de chaque variable de `.env.example`
+    /// (`database_detect::env_template_schemes`, mot d'une liste fixe) : la
+    /// valeur est oubliee a la lecture.
+    pub env_schemes: BTreeMap<String, String>,
 }
 
 // --- analyse --------------------------------------------------------------------
@@ -2403,6 +2409,18 @@ pub fn analyze(
         let Some(info) = by_name.get(name) else {
             continue;
         };
+        if !rules::valid_service_name(name) {
+            // D18 : Compose donne a chaque service son nom comme alias sur
+            // ses reseaux, reseau d'une base compris.
+            points.push(
+                name.to_string(),
+                "nom de service",
+                ComposeAction::Refused,
+                ComposeAction::Refused,
+                "Nom de service avec un point : refusé, il pourrait prendre l'adresse réservée à une base de données (<nom>.db.internal).",
+                Some("Renommez le service sans point (par exemple api-internal).".into()),
+            );
+        }
         let lbl = labels(s);
         let enabled = traefik_enabled(&lbl);
         let t_port = traefik_port(&lbl);
@@ -2570,7 +2588,6 @@ pub fn analyze(
         .filter(|s| holds_data(s.role))
         .map(|s| s.name.as_str())
         .collect();
-    let has_database = detected.iter().any(|s| s.role == Role::Database);
     let mut vars: BTreeMap<String, VarAcc> = BTreeMap::new();
     collect_vars(doc, &data, &mut vars);
     let class_ctx = ClassCtx {
@@ -2581,9 +2598,35 @@ pub fn analyze(
         port: recommended.and_then(|c| c.port),
     };
     let (variables, vars_truncated) = variables(vars, &ctx.env_example, &class_ctx, &mut notices);
-    // Signal pour les bases managees (etape future) : variable d'une base
-    // attendue, aucun service de base dans le fichier.
-    let expects_database = !has_database && variables.iter().any(|v| v.database);
+    // Bases attendues sans service dans le fichier (tache 14), moteur par
+    // moteur : images des services, schemas lus dans un defaut du fichier
+    // puis dans `.env.example`.
+    let engines: Vec<Engine> = detected
+        .iter()
+        .filter_map(|s| {
+            s.image
+                .as_deref()
+                .and_then(database_detect::engine_of_image)
+        })
+        .collect();
+    let generic_service = detected.iter().any(|s| {
+        s.role == Role::Database
+            && s.image
+                .as_deref()
+                .and_then(database_detect::engine_of_image)
+                .is_none()
+    });
+    let mut schemes = compose_schemes(doc);
+    for (k, v) in &ctx.env_schemes {
+        schemes.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    let names: Vec<&str> = variables.iter().map(|v| v.name.as_str()).collect();
+    let expected_databases: Vec<ExpectedDatabaseView> =
+        database_detect::expected(&names, &engines, generic_service, &schemes)
+            .iter()
+            .map(database_detect::ExpectedDatabase::view)
+            .collect();
+    let expects_database = !expected_databases.is_empty();
     let (build_args, args_truncated) = build_arg_list(doc);
     if notices.len() > MAX_NOTICES {
         truncated = true;
@@ -2603,7 +2646,50 @@ pub fn analyze(
         notices,
         build_args,
         expects_database,
+        expected_databases,
     })
+}
+
+/// Schema d'URL (mot de `database_detect::scheme_of`) de chaque variable
+/// d'un service : valeur fixee (`DATABASE_URL: postgres://…`) ou defaut
+/// d'une reference (`${DATABASE_URL:-mysql://…}`). Le texte est oublie.
+fn compose_schemes(doc: &Value) -> BTreeMap<String, String> {
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    let mut read = |key: &str, value: &str| {
+        // `postgres://${DB_USER}:…@db/app` : schema en tete de la valeur.
+        if let Some(s) = database_detect::scheme_of(key, value) {
+            out.entry(key.to_string()).or_insert_with(|| s.to_string());
+        }
+        for r in refs(value) {
+            if let Some(s) = r
+                .default
+                .as_deref()
+                .and_then(|d| database_detect::scheme_of(&r.name, d))
+            {
+                out.entry(r.name.clone()).or_insert_with(|| s.to_string());
+            }
+        }
+    };
+    for (_, service) in services_of(doc) {
+        match service.get("environment") {
+            Some(Value::Object(env)) => {
+                for (k, v) in env {
+                    if let Some(v) = v.as_str() {
+                        read(k, v);
+                    }
+                }
+            }
+            Some(Value::Array(list)) => {
+                for e in list.iter().filter_map(Value::as_str) {
+                    if let Some((k, v)) = e.split_once('=') {
+                        read(k.trim(), v);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -3455,6 +3541,115 @@ mod tests {
         assert!(var(&a, "DATABASE_URL").database);
         // Mot de passe d'une base hors du fichier : a fournir.
         assert_eq!(var(&a, "POSTGRES_PASSWORD").class, ComposeVarClass::Provide);
+    }
+
+    /// Tache 14 : bases attendues moteur par moteur, schema lu dans un
+    /// defaut du fichier ou dans `.env.example`, jamais recopie.
+    #[test]
+    fn compose_lists_expected_databases_by_engine() {
+        let text = "services:
+  app:
+    image: example.com/app:1
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-mysql://root:sentinelle@db/app}
+      REDIS_URL: ${REDIS_URL}
+      MONGO_URL: ${MONGO_URL}
+  cache:
+    image: valkey/valkey:8
+";
+        let a = analyze_text(text, "compose.yaml", &Context::default()).unwrap();
+        // Ordre des variables de l'analyse (obligatoires d'abord).
+        let mut got: Vec<(&str, bool, &str)> = a
+            .expected_databases
+            .iter()
+            .map(|d| (d.engine.as_str(), d.engine_certain, d.variable.as_str()))
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                ("mongodb", true, "MONGO_URL"),
+                ("mysql", true, "DATABASE_URL")
+            ]
+        );
+        assert!(a.expects_database);
+        let json = serde_json::to_string(&a).unwrap();
+        assert!(!json.contains("sentinelle"), "{json}");
+
+        // Schema de `.env.example` quand le fichier n'en donne pas.
+        let text = "services:
+  app:
+    image: example.com/app:1
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
+";
+        let ctx = Context {
+            env_schemes: [("DATABASE_URL".to_string(), "mongodb".to_string())].into(),
+            ..Context::default()
+        };
+        let a = analyze_text(text, "compose.yaml", &ctx).unwrap();
+        assert_eq!(a.expected_databases.len(), 1);
+        assert_eq!(a.expected_databases[0].engine, "mongodb");
+        // Sans schema : PostgreSQL incertain.
+        let a = analyze_text(text, "compose.yaml", &Context::default()).unwrap();
+        assert_eq!(a.expected_databases[0].engine, "postgresql");
+        assert!(!a.expected_databases[0].engine_certain);
+        // Defaut compose de variables : schema en tete.
+        let text = "services:
+  app:
+    image: example.com/app:1
+    environment:
+      - DATABASE_URL=${DATABASE_URL:-mariadb://${DB_USER}:${DB_PASSWORD}@external/app}
+";
+        let a = analyze_text(text, "compose.yaml", &Context::default()).unwrap();
+        assert_eq!(a.expected_databases.len(), 1, "{:?}", a.expected_databases);
+        let d = &a.expected_databases[0];
+        assert_eq!(
+            (d.engine.as_str(), d.variable.as_str()),
+            ("mariadb", "DATABASE_URL")
+        );
+        assert!(d.related.contains(&"DB_USER".to_string()), "{d:?}");
+        // Service de base de moteur inconnu : aucune base generique.
+        let text = "services:
+  app:
+    image: example.com/app:1
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
+  db:
+    image: cockroachdb/cockroach:v24
+";
+        let a = analyze_text(text, "compose.yaml", &Context::default()).unwrap();
+        assert!(
+            a.expected_databases.is_empty(),
+            "{:?}",
+            a.expected_databases
+        );
+        assert!(!a.expects_database);
+    }
+
+    /// D18 : un service dont le nom a un point est refuse (aperçu), avec le
+    /// service nomme ; `api-internal` reste permis.
+    #[test]
+    fn dotted_service_name_is_refused() {
+        let text = "services:
+  web.db.internal:
+    image: example.com/app:1
+  api-internal:
+    image: example.com/api:1
+";
+        let a = analyze_text(text, "compose.yaml", &Context::default()).unwrap();
+        let p = point(&a, "web.db.internal");
+        assert_eq!(p.construction, "nom de service");
+        assert_eq!(p.action, ComposeAction::Refused);
+        assert_eq!(p.today, None);
+        assert!(
+            a.points
+                .iter()
+                .all(|p| !p.location.starts_with("api-internal")
+                    || p.construction != "nom de service"),
+            "{:#?}",
+            a.points
+        );
     }
 
     /// C9 : un mot de passe de base n'est genere que si la base le lit, et
