@@ -481,3 +481,11 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 ## 2027-01-01 — Suivis de v0.2 T3 Q10
 - I1 (à corriger en Q11) : l'audit de `restart` et `update_image` est écrit après la transaction du geste (`http/databases.rs`) ; un échec d'audit donne un 500 alors que le geste est fait, et deux `update_image` simultanés écrivent deux audits. Écrire l'audit dans la transaction du domaine, comme `ops::delete`.
 - M1 : 500 si l'envoi à l'agent échoue après le commit (`ops.rs`). M3 : `422 unknown_version` non documenté sur `POST /api/databases/{id}/update`. M4 : aucun test qu'un champ inconnu est refusé (Q12 en dépend pour `link`), et la réponse 401 d'une suppression refusée n'est pas couverte par `views_never_contain_a_password`.
+
+## 2027-01-01 — Suivis de v0.2 T3 Q11, non bloquants
+- M1 (à corriger en Q12) : l'audit `database.credentials.reveal` est commité et le code step-up consommé avant le descellement (`http/databases.rs`) ; si le descellement échoue, 500 mais audit « révélé ». Desceller avant le commit.
+- M2 : l'audit `database.credentials.failure` (comme `database.delete.failure`) ne nomme pas la base visée (`auth/step_up.rs`) ; à voir en T18.
+- M3 (pour Q16) : pendant une rotation en attente, la révélation rend l'ancien mot de passe sans le dire ; griser « Afficher » ou ajouter `rotation_pending`.
+- M4 : une opération close par `send_op` pour `INVALID_OP` n'a pas d'audit `database.rotate.result` (`ops.rs`, venu de Q09).
+- M5 : OpenAPI sans `maximum = 3` sur `ReplicasBody.count` ni bornes sur `ReplicaCredentials.index` ; `RevealBody.password` optionnel côté TS (voulu).
+- Connu : le JSON de la réponse des identifiants n'est pas effacé de la mémoire (Bytes d'axum) ; le chemin « envoi en échec après commit » n'a pas de test.
