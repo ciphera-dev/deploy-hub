@@ -825,7 +825,9 @@ impl<D: DockerOps> Databases<D> {
 
         // 3. Entretien du primaire : slots des seuls `targets`.
         let ranks: Vec<u8> = targets.iter().map(|t| t.n).collect();
-        let upkeep = self.primary_upkeep(&primary.id, &ranks).await;
+        let upkeep = self
+            .primary_upkeep(spec.database_id, &primary.id, &ranks)
+            .await;
 
         // 4. Slot perdu : replica recree sur un volume neuf.
         if let Some(lost) = &upkeep {
@@ -922,7 +924,12 @@ impl<D: DockerOps> Databases<D> {
 
     /// Entretien du primaire (`engines::primary_upkeep`) ; `Some(rangs des
     /// slots perdus)` s'il a reussi, `None` sinon.
-    async fn primary_upkeep(&self, primary: &ContainerId, targets: &[u8]) -> Option<Vec<u8>> {
+    async fn primary_upkeep(
+        &self,
+        id: DatabaseId,
+        primary: &ContainerId,
+        targets: &[u8],
+    ) -> Option<Vec<u8>> {
         let plan = engines::primary_upkeep(targets);
         match self
             .docker
@@ -938,14 +945,15 @@ impl<D: DockerOps> Databases<D> {
         {
             Ok(out) => Some(engines::lost_slots(&out)),
             Err(e) => {
-                tracing::warn!("entretien du primaire, slots des replicas : {e}");
+                tracing::warn!("base {id} : entretien du primaire (pg_hba, slots) : {e}");
                 None
             }
         }
     }
 
     /// Replica `n` a slot perdu : arrete, supprime avec son volume, puis
-    /// recree sans demarrage sur un volume neuf (le slot vient d'etre recree).
+    /// recree sans demarrage sur un volume neuf (`create_replica` sans ancien
+    /// conteneur ; le slot vient d'etre recree).
     async fn rebuild_replica(
         &self,
         spec: &DatabaseSpec,
@@ -965,17 +973,17 @@ impl<D: DockerOps> Databases<D> {
             .remove_with_volumes(cid)
             .await
             .map_err(|e| start_failed("suppression", e))?;
-        self.docker
-            .remove_volume(&database_volume(id, Some(n)))
-            .await
-            .map_err(|e| start_failed("volume", e))?;
         self.create_replica(spec, n, &engines::replica_spec(spec, n), None)
             .await
     }
 
-    /// Replica `n` cree sans demarrage sur son volume (ancien conteneur a la
-    /// spec perimee arrete proprement puis retire, volume garde : ses donnees
-    /// restent).
+    /// Replica `n` cree sans demarrage. Ancien conteneur a la spec perimee :
+    /// arrete proprement puis retire, volume garde (son slot l'est aussi).
+    /// Sans conteneur, le volume du rang est supprime d'abord : son slot a pu
+    /// etre supprime puis recree entre-temps (retrait du volume en echec,
+    /// recreation en echec), et un ancien volume redemanderait du WAL deja
+    /// recycle sans jamais se resynchroniser ; la copie initiale repart de
+    /// zero.
     async fn create_replica(
         &self,
         spec: &DatabaseSpec,
@@ -998,6 +1006,11 @@ impl<D: DockerOps> Databases<D> {
                 .remove(&old.id)
                 .await
                 .map_err(|e| start_failed("retrait de l'ancien conteneur", e))?;
+        } else {
+            self.docker
+                .remove_volume(&database_volume(id, Some(n)))
+                .await
+                .map_err(|e| start_failed("ancien volume", e))?;
         }
         let id_label = id.to_string();
         self.docker

@@ -511,8 +511,9 @@ pub const LOST_SLOT_PREFIX: &str = "ciphera-lost:";
 
 /// Entretien du primaire PostgreSQL a chaque `EnsureDatabase` (une seule
 /// instruction, sur stdin, sans secret ; idempotente) :
-/// - `pg_hba.conf` reecrit s'il differe de `POSTGRES_HBA` (base creee avant
-///   une evolution de ce fichier), puis `pg_reload_conf()` ;
+/// - `pg_hba.conf` (chemin lu de `hba_file`) reecrit s'il differe de
+///   `POSTGRES_HBA` (base creee avant une evolution de ce fichier), puis
+///   `pg_reload_conf()` ; ecriture en place (`COPY` ne sait pas renommer) ;
 /// - slots alignes sur `targets` (rangs dont le conteneur existe) : tout
 ///   slot `ciphera_r%` hors de `targets` est libere (emetteur de WAL
 ///   arrete) puis supprime, ce qui garantit qu'aucun slot ne reste sans son
@@ -536,10 +537,11 @@ pub fn primary_upkeep(targets: &[u8]) -> ExecPlan {
     );
     let sql = format!(
         "SET statement_timeout = '20s';\n\
-         SELECT pg_read_file('pg_hba.conf') IS DISTINCT FROM $ciphera_hba${POSTGRES_HBA}$ciphera_hba$ \
+         SELECT current_setting('hba_file') AS ciphera_hba_file, \
+         pg_read_file(current_setting('hba_file')) IS DISTINCT FROM $ciphera_hba${POSTGRES_HBA}$ciphera_hba$ \
          AS ciphera_hba_stale \\gset\n\
          \\if :ciphera_hba_stale\n\
-         COPY (SELECT unnest(ARRAY[{hba_lines}])) TO '{POSTGRES_DATA_DIR}/pg_hba.conf';\n\
+         COPY (SELECT unnest(ARRAY[{hba_lines}])) TO :'ciphera_hba_file';\n\
          SELECT pg_reload_conf();\n\
          \\endif\n\
          SELECT '{LOST_SLOT_PREFIX}' || slot_name FROM pg_replication_slots \

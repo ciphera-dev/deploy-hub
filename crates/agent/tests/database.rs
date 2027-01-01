@@ -2889,13 +2889,11 @@ fn primary_upkeep_aligns_slots_and_pg_hba() {
     };
     // pg_hba reecrit seulement s'il differe, puis relu.
     let stale = at(&format!(
-        "SELECT pg_read_file('pg_hba.conf') IS DISTINCT FROM $ciphera_hba${POSTGRES_HBA}$ciphera_hba$ AS ciphera_hba_stale \\gset\n\\if :ciphera_hba_stale\n"
+        "SELECT current_setting('hba_file') AS ciphera_hba_file, pg_read_file(current_setting('hba_file')) IS DISTINCT FROM $ciphera_hba${POSTGRES_HBA}$ciphera_hba$ AS ciphera_hba_stale \\gset\n\\if :ciphera_hba_stale\n"
     ));
     let copy = at("COPY (SELECT unnest(ARRAY[$ciphera_hba$local all all trust$ciphera_hba$, ");
     assert!(sql.contains("$ciphera_hba$host all ciphera_replication all reject$ciphera_hba$"));
-    assert!(sql.contains(
-        "])) TO '/var/lib/postgresql/data/pg_hba.conf';\nSELECT pg_reload_conf();\n\\endif\n"
-    ));
+    assert!(sql.contains("])) TO :'ciphera_hba_file';\nSELECT pg_reload_conf();\n\\endif\n"));
     // Slots : perdus cites, puis tout `ciphera_r%` hors des rangs (et les
     // perdus) libere et supprime, puis les manquants crees.
     let lost = at(&format!(
@@ -3419,6 +3417,48 @@ async fn replica_recreation_failure_drops_its_slot() {
             .unwrap()
             .contains("NOT (slot_name::text = ANY (ARRAY[]::text[]))")
     );
+    // Nom libere : l'ordre suivant recree le replica sur un volume neuf
+    // (son slot a ete recree, l'ancien volume attendrait du WAL recycle).
+    b.docker.containers.lock().unwrap().remove("squat-1");
+    let before = b.docker.calls().len();
+    let msgs = b.ensure(&s).await;
+    assert_eq!(replica_states(&msgs), [(1, DatabaseState::Running)]);
+    let after: Vec<String> = b.docker.calls()[before..].to_vec();
+    let volume = pos(
+        &after,
+        &format!("rmvolume:{}", database_volume(id, Some(1))),
+    );
+    let create = pos(
+        &after,
+        &format!("create:{}", database_container(id, Some(1))),
+    );
+    assert!(volume < create);
+}
+
+#[tokio::test(start_paused = true)]
+async fn orphan_replica_volume_is_dropped_before_recreation() {
+    let b = bench();
+    let mut s = spec(None);
+    s.replicas = vec![1];
+    let id = s.database_id;
+    let rid = replica_id(id, 1);
+    b.ensure(&s).await;
+    // Volume du rang sans conteneur (suppression du volume en echec lors
+    // d'un passage a `[]`, par exemple) : jamais reutilise.
+    b.docker.containers.lock().unwrap().remove(&rid);
+    let vol = database_volume(id, Some(1));
+    assert!(b.docker.volumes.lock().unwrap().contains_key(&vol));
+    let before = b.docker.calls().len();
+    let msgs = b.ensure(&s).await;
+    assert_eq!(replica_states(&msgs), [(1, DatabaseState::Running)]);
+    let after: Vec<String> = b.docker.calls()[before..].to_vec();
+    let volume = pos(&after, &format!("rmvolume:{vol}"));
+    let create = pos(
+        &after,
+        &format!("create:{}", database_container(id, Some(1))),
+    );
+    assert!(volume < create, "{after:?}");
+    assert!(b.docker.volumes.lock().unwrap().contains_key(&vol));
 }
 
 #[tokio::test(start_paused = true)]
