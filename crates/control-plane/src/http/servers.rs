@@ -181,6 +181,7 @@ struct Row {
     public_ipv4: Option<String>,
     public_ipv6: Option<String>,
     environments: i64,
+    databases: i64,
 }
 
 /// Selection des serveurs.
@@ -217,7 +218,8 @@ async fn rows(state: &AppState, which: Which) -> Result<(Vec<Row>, bool), ApiErr
                 host(public_ipv4) AS public_ipv4, host(public_ipv6) AS public_ipv6, \
                 (SELECT count(*) FROM environments e \
                  WHERE {SERVER_OR_LOCAL} = servers.id OR e.moving_from = servers.id) \
-                    AS environments \
+                    AS environments, \
+                (SELECT count(*) FROM databases d WHERE d.server_id = servers.id) AS databases \
          FROM servers WHERE {filter} \
          ORDER BY {order} LIMIT $1"
     );
@@ -293,6 +295,7 @@ fn to_server(state: &AppState, r: Row) -> Server {
         public_ipv4: r.public_ipv4,
         public_ipv6: r.public_ipv6,
         environments: u32::try_from(r.environments).unwrap_or(u32::MAX),
+        databases: u32::try_from(r.databases).unwrap_or(u32::MAX),
     }
 }
 

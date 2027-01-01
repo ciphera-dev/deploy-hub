@@ -20,8 +20,9 @@ const PASSWORD: &str = "correct horse battery staple";
 /// Matrice par defaut de `prototypes/dashboard/Team.jsx` (`ROLES[].perms`,
 /// 0 = Aucun, 1 = Lecture, 2 = Ecriture, 3 = Admin), dans l'ordre :
 /// projects, deploy, servers, domains, vars, security, logs, team, settings.
-/// Les colonnes `db` et `billing` de la maquette ne sont pas des ressources
-/// de la v0.1. `settings` n'est pas une colonne de la maquette : Admin pour
+/// La colonne `billing` de la maquette n'est pas une ressource ; `db` suit
+/// le choix D1 de la tranche 3, et non la maquette
+/// (`authz_matrix::matrix_db_column_follows_d1`). `settings` n'est pas une colonne de la maquette : Admin pour
 /// owner et admin (`full(3)` hors facturation), Aucun pour les autres.
 const TEAM_JSX: [(Role, [u8; 9]); 5] = [
     (Role::Owner, [3, 3, 3, 3, 3, 3, 3, 3, 3]),

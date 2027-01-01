@@ -8,8 +8,8 @@ use shared::error::ApiError;
 use crate::auth::csrf;
 use crate::connectors::github;
 use crate::http::{
-    auth, deploy_hooks, deployments, domains, email_verification, enroll, environments, health,
-    invitations, ip_allowlist, me, mfa, monitoring, notifications, organization, overview,
+    auth, databases, deploy_hooks, deployments, domains, email_verification, enroll, environments,
+    health, invitations, ip_allowlist, me, mfa, monitoring, notifications, organization, overview,
     panel_domain, password_reset, project_git, project_overview, projects, security_headers,
     servers, settings, setup, ssh_keys, team, update, variables, webauthn, workspace, ws_logs,
 };
@@ -41,6 +41,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(overview::routes())
         .merge(monitoring::routes())
         .merge(servers::routes())
+        .merge(databases::routes())
         .merge(ssh_keys::routes())
         .merge(enroll::routes())
         .merge(panel_domain::routes())

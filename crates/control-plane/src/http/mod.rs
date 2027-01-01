@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod client_ip;
+pub mod databases;
 pub mod deploy_hooks;
 pub mod deployments;
 pub mod domains;

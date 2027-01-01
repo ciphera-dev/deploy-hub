@@ -146,6 +146,8 @@ pub enum Resource {
     Logs,
     Team,
     Settings,
+    /// Bases de donnees managees (v0.2, tranche 3, D1).
+    Databases,
 }
 
 /// Niveaux d'acces, ordonnes : `None < Read < Write < Admin`.
@@ -181,7 +183,7 @@ macro_rules! markers {
 
 /// Ressources, en types (`Require<res::Projects, _>`).
 pub mod res {
-    markers!(ResourceMarker, RESOURCE, Resource: Projects, Deployments, Servers, Domains, Variables, Security, Logs, Team, Settings);
+    markers!(ResourceMarker, RESOURCE, Resource: Projects, Deployments, Servers, Domains, Variables, Security, Logs, Team, Settings, Databases);
 }
 
 /// Niveaux, en types (`Require<_, lvl::Write>`).

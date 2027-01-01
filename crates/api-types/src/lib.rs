@@ -2,6 +2,7 @@
 //! `openapi.json` et `web/src/lib/api/schema.d.ts` en sont generes (`just gen`).
 
 pub mod auth;
+pub mod databases;
 pub mod deployments;
 pub mod domains;
 pub mod email_verification;
@@ -170,6 +171,14 @@ use utoipa::OpenApi;
         servers::delete_ssh_key,
         servers::assign_server_ssh_keys,
         servers::enroll_agent,
+        databases::list_databases,
+        databases::list_database_engines,
+        databases::get_database,
+        databases::create_database,
+        databases::update_database,
+        databases::restart_database,
+        databases::update_database_image,
+        databases::delete_database,
         panel_domain::get_panel_domain,
         panel_domain::put_panel_domain,
         panel_domain::confirm_panel_domain,
@@ -394,6 +403,14 @@ use utoipa::OpenApi;
         servers::EnrollRequest,
         servers::EnrollAccepted,
         servers::EnrolledAgent,
+        databases::DatabaseServer,
+        databases::DatabaseLinkView,
+        databases::ReplicaView,
+        databases::DatabaseView,
+        databases::EngineView,
+        databases::NewDatabaseBody,
+        databases::UpdateDatabaseBody,
+        databases::DeleteDatabaseBody,
         panel_domain::PanelDomainStatus,
         panel_domain::PanelDomain,
         panel_domain::SetPanelDomain,

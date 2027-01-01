@@ -1,0 +1,557 @@
+//! Bases de donnees managees (v0.2, tranche 3, tache 10) :
+//! `GET|POST /api/databases`, `GET /api/databases/engines`,
+//! `GET|PATCH|DELETE /api/databases/{id}`,
+//! `POST /api/databases/{id}/restart`, `POST /api/databases/{id}/update`.
+//!
+//! - Droits (D1) : lecture `Databases` lecture ; creation, stockage,
+//!   redemarrage et mise a jour d'image `Databases` ecriture ; suppression
+//!   `Databases` administration et confirmation renforcee `{ confirm_name,
+//!   password, code? }`. Les refus de fond (base introuvable, nom different)
+//!   passent avant la confirmation : ils ne coutent aucun essai.
+//! - Les fonctions du store qui verrouillent (`create`, `lock`,
+//!   `set_storage`) sont appelees dans une transaction ouverte ici ; la base
+//!   est verrouillee avant tout environnement.
+//! - Aucune reponse, aucun journal et aucun audit ne contient de mot de
+//!   passe. Les erreurs du domaine (`DbError`) donnent des `ApiError` a
+//!   message fixe : jamais le texte de sqlx. Audits `database.create`,
+//!   `database.update`, `database.restart`, `database.update_image` ;
+//!   `database.delete` est ecrit par le domaine (`ops::delete`) et
+//!   `database.delete.failure` par la confirmation.
+
+use std::collections::HashMap;
+
+use api_types::databases::{
+    DatabaseLinkView, DatabaseServer, DatabaseView, DeleteDatabaseBody, EngineView,
+    NewDatabaseBody, ReplicaView, UpdateDatabaseBody,
+};
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde_json::json;
+use shared::databases::{
+    self as catalog, Account, Engine, STORAGE_WARN_PERCENT, account_name, image_for,
+};
+use shared::error::ApiError;
+use shared::ids::ServerId;
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use super::client_ip::ClientIp;
+use super::environments::server_refusal;
+use crate::auth::internal;
+use crate::auth::step_up::{self, StepUp};
+use crate::authz::{Require, lvl, res};
+use crate::domain::databases::{Database, DbError, NewDatabase, ops, store};
+use crate::state::AppState;
+
+const MAX_BODY: usize = 4 * 1024;
+
+/// Octets d'un Go (decimal) pour l'etat « stockage presque plein ».
+const BYTES_PER_GB: u128 = 1_000_000_000;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/databases", get(list).post(create))
+        .route("/api/databases/engines", get(engines))
+        .route("/api/databases/{id}", get(one).patch(update).delete(delete))
+        .route("/api/databases/{id}/restart", post(restart))
+        .route("/api/databases/{id}/update", post(update_image))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+}
+
+fn invalid(message: &str) -> ApiError {
+    ApiError::new(422, "validation_failed", message)
+}
+
+fn not_found() -> ApiError {
+    ApiError::new(404, "database_not_found", "Base de données introuvable.")
+}
+
+fn parse_id(raw: &str) -> Result<Uuid, ApiError> {
+    Uuid::parse_str(raw).map_err(|_| not_found())
+}
+
+/// Erreur d'API d'un refus ou d'une panne du domaine. Les pannes (base du
+/// plan de controle, coffre, generateur) donnent 500 : le journal ne recoit
+/// que le texte fixe de `DbError` (jamais celui de sqlx).
+fn db_error(context: &str, e: DbError) -> ApiError {
+    let conflict = |code: &'static str, message: &str| ApiError::new(409, code, message);
+    let unprocessable = |code: &'static str, message: &str| ApiError::new(422, code, message);
+    match e {
+        DbError::NotFound => not_found(),
+        DbError::InvalidName => unprocessable(
+            "invalid_name",
+            "Nom invalide : 2 à 31 caractères, lettres minuscules, chiffres et tirets, \
+             commençant par une lettre ; les noms réservés des moteurs et de Ciphera sont refusés.",
+        ),
+        DbError::NameTaken => conflict("name_taken", "Ce nom de base est déjà utilisé."),
+        DbError::UnknownVersion => unprocessable(
+            "unknown_version",
+            "Cette version n'est pas proposée pour ce moteur.",
+        ),
+        DbError::InvalidStorage => unprocessable(
+            "invalid_storage",
+            "Stockage proposé : 10, 20, 50, 100 ou 200 Go.",
+        ),
+        DbError::StorageShrink => unprocessable(
+            "storage_shrink",
+            "Le stockage d'une base ne peut qu'augmenter.",
+        ),
+        DbError::Server(r) => server_refusal(r),
+        DbError::AgentOutdated => conflict(
+            "agent_outdated",
+            "L'agent de ce serveur est trop ancien (ou ne s'est jamais connecté) : mettez-le \
+             à jour pour y créer une base.",
+        ),
+        DbError::ReplicasUnsupported => unprocessable(
+            "replicas_unsupported",
+            "Les réplicas ne sont proposés que pour PostgreSQL.",
+        ),
+        DbError::TooManyReplicas => {
+            unprocessable("too_many_replicas", "3 réplicas au plus par base.")
+        }
+        DbError::OpPending => conflict(
+            "op_pending",
+            "Une opération est en cours sur cette base : attendez sa fin.",
+        ),
+        DbError::OtherServer => conflict(
+            "database_other_server",
+            "Cet environnement est sur un autre serveur que la base.",
+        ),
+        DbError::MoveInProgress => conflict(
+            "move_in_progress",
+            "Un déplacement de cet environnement est en cours.",
+        ),
+        DbError::VariableExists => conflict(
+            "variable_exists",
+            "Une variable de ce nom existe déjà dans cet environnement.",
+        ),
+        DbError::VariableManaged => conflict(
+            "variable_managed_by_database",
+            "Cette variable est gérée par une base de données.",
+        ),
+        DbError::EnvironmentHasDatabase => conflict(
+            "environment_has_database",
+            "Cet environnement est relié à une base de données.",
+        ),
+        e @ (DbError::Seal | DbError::Rng | DbError::Db(_)) => internal(context, e),
+    }
+}
+
+fn sql(context: &str) -> impl FnOnce(sqlx::Error) -> ApiError + '_ {
+    move |e| db_error(context, DbError::Db(e))
+}
+
+/// Noms des serveurs `ids`.
+async fn server_names(
+    conn: &mut PgConnection,
+    ids: &[Uuid],
+) -> sqlx::Result<HashMap<Uuid, String>> {
+    let rows: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT id, name FROM servers WHERE id = ANY($1)")
+            .bind(ids)
+            .fetch_all(conn)
+            .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// Stockage presque plein : `STORAGE_WARN_PERCENT` % ou plus de la taille
+/// indicative.
+fn storage_warning(used: Option<u64>, storage_gb: u32) -> bool {
+    used.is_some_and(|used| {
+        u128::from(used) * 100
+            >= u128::from(storage_gb) * BYTES_PER_GB * u128::from(STORAGE_WARN_PERCENT)
+    })
+}
+
+/// Vue d'une base (jamais de secret).
+fn view(state: &AppState, db: Database, server_name: String) -> DatabaseView {
+    let storage_gb = u32::try_from(db.storage_gb).unwrap_or(0);
+    let used_bytes = db.used_bytes.and_then(|b| u64::try_from(b).ok());
+    let update_available = image_for(db.engine, &db.version).is_some_and(|i| i != db.image);
+    DatabaseView {
+        id: db.id.to_string(),
+        host: catalog::host(&db.name),
+        port: db.engine.port(),
+        user: account_name(&db.name, Account::App),
+        replicas: db
+            .replicas
+            .iter()
+            .map(|r| ReplicaView {
+                index: r.index,
+                host: catalog::replica_host(&db.name, r.index),
+                state: r.state.as_str().to_owned(),
+            })
+            .collect(),
+        name: db.name,
+        engine: db.engine.as_str().to_owned(),
+        version: db.version,
+        server: DatabaseServer {
+            id: db.server_id.to_string(),
+            name: server_name,
+            online: state.agents.is_connected(ServerId(db.server_id)),
+        },
+        storage_gb,
+        used_bytes,
+        storage_warning: storage_warning(used_bytes, storage_gb),
+        connections: db.connections.and_then(|c| u32::try_from(c).ok()),
+        max_connections: db.engine.max_connections(),
+        state: db.state.as_str().to_owned(),
+        state_message: db.state_message,
+        link: db.link.map(|l| DatabaseLinkView {
+            project_id: l.project_id.to_string(),
+            project: l.project,
+            environment: l.environment,
+            variable: l.variable,
+        }),
+        pending_op: db.pending_op.map(|o| o.kind.as_str().to_owned()),
+        update_available,
+        auto_created: db.auto_created,
+        created_at: db.created_at.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+    }
+}
+
+/// Vue de la base `id` lue maintenant (404 si elle n'existe plus).
+async fn read_view(
+    state: &AppState,
+    conn: &mut PgConnection,
+    id: Uuid,
+) -> Result<DatabaseView, ApiError> {
+    let db = store::get(conn, id)
+        .await
+        .map_err(sql("lecture d'une base"))?
+        .ok_or_else(not_found)?;
+    let mut names = server_names(conn, &[db.server_id])
+        .await
+        .map_err(sql("serveur d'une base"))?;
+    let name = names.remove(&db.server_id).unwrap_or_default();
+    Ok(view(state, db, name))
+}
+
+async fn audit(
+    conn: &mut PgConnection,
+    actor: Uuid,
+    action: &str,
+    detail: serde_json::Value,
+) -> Result<(), ApiError> {
+    sqlx::query(
+        "INSERT INTO audit_events (id, actor_id, action, target, detail) \
+         VALUES ($1, $2, $3, 'database', $4)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(actor)
+    .bind(action)
+    .bind(detail)
+    .execute(conn)
+    .await
+    .map_err(sql("audit des bases"))?;
+    Ok(())
+}
+
+async fn acquire(state: &AppState) -> Result<sqlx::pool::PoolConnection<sqlx::Postgres>, ApiError> {
+    state.db.acquire().await.map_err(sql("connexion a la base"))
+}
+
+/// `GET /api/databases`
+async fn list(
+    State(state): State<AppState>,
+    _auth: Require<res::Databases, lvl::Read>,
+) -> Result<Response, ApiError> {
+    let mut conn = acquire(&state).await?;
+    let all = store::list(&mut conn)
+        .await
+        .map_err(sql("liste des bases"))?;
+    let servers: Vec<Uuid> = all.iter().map(|d| d.server_id).collect();
+    let names = server_names(&mut conn, &servers)
+        .await
+        .map_err(sql("serveurs des bases"))?;
+    let out: Vec<DatabaseView> = all
+        .into_iter()
+        .map(|d| {
+            let name = names.get(&d.server_id).cloned().unwrap_or_default();
+            view(&state, d, name)
+        })
+        .collect();
+    Ok(Json(out).into_response())
+}
+
+/// `GET /api/databases/engines`
+async fn engines(_auth: Require<res::Databases, lvl::Read>) -> Json<Vec<EngineView>> {
+    Json(
+        Engine::ALL
+            .into_iter()
+            .map(|e| EngineView {
+                engine: e.as_str().to_owned(),
+                label: e.label().to_owned(),
+                versions: e.versions().iter().map(|v| v.version.to_owned()).collect(),
+                replicas: e.supports_replicas(),
+                default_variable: e.default_variable().to_owned(),
+            })
+            .collect(),
+    )
+}
+
+/// `GET /api/databases/{id}`
+async fn one(
+    State(state): State<AppState>,
+    _auth: Require<res::Databases, lvl::Read>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let id = parse_id(&id)?;
+    let mut conn = acquire(&state).await?;
+    Ok(Json(read_view(&state, &mut conn, id).await?).into_response())
+}
+
+/// `POST /api/databases`
+async fn create(
+    State(state): State<AppState>,
+    auth: Require<res::Databases, lvl::Write>,
+    body: Result<Json<NewDatabaseBody>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(input) = body.map_err(|_| invalid("Requête invalide."))?;
+    let engine = Engine::parse(&input.engine).ok_or_else(|| {
+        ApiError::new(
+            422,
+            "unknown_engine",
+            "Moteur inconnu : postgresql, mysql, mariadb, mongodb ou redis.",
+        )
+    })?;
+    let server = super::environments::parse_server(&input.server_id)?;
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(sql("transaction des bases"))?;
+    let id = store::create(
+        &mut tx,
+        &state.secrets,
+        NewDatabase {
+            name: &input.name,
+            engine,
+            version: &input.version,
+            server,
+            storage_gb: input.storage_gb,
+            auto_created: false,
+            actor: auth.user.id,
+        },
+    )
+    .await
+    .map_err(|e| db_error("creation d'une base", e))?;
+    audit(
+        &mut tx,
+        auth.user.id,
+        "database.create",
+        json!({
+            "database_id": id,
+            "name": input.name,
+            "engine": engine.as_str(),
+            "version": input.version,
+            "server_id": server,
+            "storage_gb": input.storage_gb,
+            "auto_created": false,
+        }),
+    )
+    .await?;
+    let view = read_view(&state, &mut tx, id).await?;
+    tx.commit().await.map_err(sql("transaction des bases"))?;
+    // Base creee : l'etat voulu part a l'agent, au mieux (sinon au prochain
+    // `State`).
+    if let Err(e) = ops::push(&state, id).await {
+        tracing::warn!(database = %id, "etat voulu non envoye ({e}) : renvoye au prochain etat de l'agent");
+    }
+    Ok((StatusCode::ACCEPTED, Json(view)).into_response())
+}
+
+/// `PATCH /api/databases/{id}`
+async fn update(
+    State(state): State<AppState>,
+    auth: Require<res::Databases, lvl::Write>,
+    Path(id): Path<String>,
+    body: Result<Json<UpdateDatabaseBody>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let id = parse_id(&id)?;
+    let Json(input) = body.map_err(|_| invalid("Requête invalide."))?;
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(sql("transaction des bases"))?;
+    let db = store::lock(&mut tx, id)
+        .await
+        .map_err(sql("verrou d'une base"))?
+        .ok_or_else(not_found)?;
+    store::set_storage(&mut tx, id, input.storage_gb)
+        .await
+        .map_err(|e| db_error("stockage d'une base", e))?;
+    if i64::from(db.storage_gb) != i64::from(input.storage_gb) {
+        audit(
+            &mut tx,
+            auth.user.id,
+            "database.update",
+            json!({
+                "database_id": id,
+                "name": db.name,
+                "engine": db.engine.as_str(),
+                "version": db.version,
+                "server_id": db.server_id,
+                "previous_storage_gb": db.storage_gb,
+                "storage_gb": input.storage_gb,
+            }),
+        )
+        .await?;
+    }
+    let view = read_view(&state, &mut tx, id).await?;
+    tx.commit().await.map_err(sql("transaction des bases"))?;
+    Ok(Json(view).into_response())
+}
+
+/// `POST /api/databases/{id}/restart`
+async fn restart(
+    State(state): State<AppState>,
+    auth: Require<res::Databases, lvl::Write>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let id = parse_id(&id)?;
+    let op = ops::request_restart(&state, id, auth.user.id)
+        .await
+        .map_err(|e| db_error("redemarrage d'une base", e))?;
+    let mut conn = acquire(&state).await?;
+    let view = read_view(&state, &mut conn, id).await?;
+    audit(
+        &mut conn,
+        auth.user.id,
+        "database.restart",
+        json!({
+            "database_id": id,
+            "name": view.name,
+            "engine": view.engine,
+            "version": view.version,
+            "server_id": view.server.id,
+            "op_id": op,
+        }),
+    )
+    .await?;
+    Ok((StatusCode::ACCEPTED, Json(view)).into_response())
+}
+
+/// `POST /api/databases/{id}/update`
+async fn update_image(
+    State(state): State<AppState>,
+    auth: Require<res::Databases, lvl::Write>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let id = parse_id(&id)?;
+    let mut conn = acquire(&state).await?;
+    let before = store::get(&mut conn, id)
+        .await
+        .map_err(sql("lecture d'une base"))?
+        .ok_or_else(not_found)?;
+    ops::update_image(&state, id, auth.user.id)
+        .await
+        .map_err(|e| db_error("mise a jour d'une base", e))?;
+    let after = store::get(&mut conn, id)
+        .await
+        .map_err(sql("lecture d'une base"))?
+        .ok_or_else(not_found)?;
+    if after.image != before.image {
+        audit(
+            &mut conn,
+            auth.user.id,
+            "database.update_image",
+            json!({
+                "database_id": id,
+                "name": after.name,
+                "engine": after.engine.as_str(),
+                "version": after.version,
+                "server_id": after.server_id,
+                "previous_image": before.image,
+                "image": after.image,
+            }),
+        )
+        .await?;
+    }
+    let names = server_names(&mut conn, &[after.server_id])
+        .await
+        .map_err(sql("serveur d'une base"))?;
+    let name = names.get(&after.server_id).cloned().unwrap_or_default();
+    Ok((StatusCode::ACCEPTED, Json(view(&state, after, name))).into_response())
+}
+
+/// `DELETE /api/databases/{id}`
+async fn delete(
+    State(state): State<AppState>,
+    auth: Require<res::Databases, lvl::Admin>,
+    ClientIp(ip): ClientIp,
+    Path(id): Path<String>,
+    body: Result<Json<DeleteDatabaseBody>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let id = parse_id(&id)?;
+    let Json(input) = body.map_err(|_| invalid("Mot de passe requis pour confirmer."))?;
+    // Refus de fond avant la confirmation : aucun essai consomme.
+    {
+        let mut conn = acquire(&state).await?;
+        let db = store::get(&mut conn, id)
+            .await
+            .map_err(sql("lecture d'une base"))?
+            .ok_or_else(not_found)?;
+        if input.confirm_name != db.name {
+            return Err(ApiError::new(
+                422,
+                "confirm_name_mismatch",
+                "Saisissez exactement le nom de la base pour confirmer sa suppression.",
+            ));
+        }
+    }
+    let proof = match step_up::verify(
+        &state,
+        &auth.user,
+        ip,
+        input.password,
+        input.code,
+        "database.delete.failure",
+    )
+    .await?
+    {
+        StepUp::Verified(proof) => proof,
+        StepUp::Limited(response) => return Ok(response),
+    };
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(sql("transaction de confirmation"))?;
+    proof.commit(&mut tx).await?;
+    tx.commit()
+        .await
+        .map_err(sql("transaction de confirmation"))?;
+    ops::delete(&state, id, auth.user.id)
+        .await
+        .map_err(|e| db_error("suppression d'une base", e))?;
+    Ok(StatusCode::ACCEPTED.into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_warning_starts_at_85_percent() {
+        assert!(!storage_warning(None, 10));
+        assert!(!storage_warning(Some(8_499_999_999), 10));
+        assert!(storage_warning(Some(8_500_000_000), 10));
+        assert!(storage_warning(Some(u64::MAX), 200));
+    }
+
+    #[test]
+    fn panics_of_the_domain_never_show_sqlx_text() {
+        let e = db_error(
+            "essai",
+            DbError::Db(sqlx::Error::Protocol("detail interne".into())),
+        );
+        assert_eq!(e.status, 500);
+        assert!(!format!("{e:?}").contains("detail interne"));
+    }
+}

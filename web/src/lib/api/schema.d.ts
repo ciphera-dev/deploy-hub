@@ -365,6 +365,117 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/databases": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Toutes les bases, par nom (lecteur et plus). */
+        get: operations["list_databases"];
+        put?: never;
+        /**
+         * Cree une base sur le serveur choisi (developpeur et plus). Les mots de
+         *     passe sont generes et scelles par le plan de controle, jamais rendus ici.
+         *     La base part `creating` et l'etat voulu est envoye a l'agent. Audit
+         *     `database.create` (moteur, version, serveur, stockage ; jamais de secret).
+         */
+        post: operations["create_database"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/databases/engines": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Moteurs et versions proposes a la creation (lecteur et plus). */
+        get: operations["list_database_engines"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/databases/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Une base (lecteur et plus). */
+        get: operations["get_database"];
+        put?: never;
+        post?: never;
+        /**
+         * Supprime la base et efface son volume (administrateur et proprietaire,
+         *     confirmation renforcee) : aucune sauvegarde n'existe avant la tranche
+         *     Sauvegardes. L'environnement lie perd l'acces a la base et passe « a
+         *     appliquer ». `confirm_name` est controle avant le mot de passe : une
+         *     demande refusee ne coute aucun essai. Audit `database.delete`, echec de
+         *     confirmation `database.delete.failure`.
+         */
+        delete: operations["delete_database"];
+        options?: never;
+        head?: never;
+        /**
+         * Augmente le stockage indicatif (developpeur et plus). Audit
+         *     `database.update` (ancienne et nouvelle taille).
+         */
+        patch: operations["update_database"];
+        trace?: never;
+    };
+    "/api/databases/{id}/restart": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Redemarre la base et ses replicas (developpeur et plus) : operation
+         *     envoyee a l'agent, close a son accuse. Audit `database.restart`.
+         */
+        post: operations["restart_database"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/databases/{id}/update": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Passe la base sur l'image epinglee de sa version par cette version de
+         *     Ciphera (« Mise a jour disponible », developpeur et plus) : court
+         *     redemarrage. Sans mise a jour disponible, rien ne change. Audit
+         *     `database.update_image`.
+         */
+        post: operations["update_database_image"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/deployments": {
         parameters: {
             query?: never;
@@ -2865,6 +2976,103 @@ export interface components {
             /** Format: int64 */
             projects: number;
         };
+        /** @description Environnement relie a la base et variable geree qui y porte son URL. */
+        DatabaseLinkView: {
+            /** @description Nom de l'environnement. */
+            environment: string;
+            /** @description Nom du projet. */
+            project: string;
+            project_id: string;
+            /** @description Nom de la variable injectee (`DATABASE_URL`, `REDIS_URL`…). */
+            variable: string;
+        };
+        /** @description Serveur d'une base. */
+        DatabaseServer: {
+            id: string;
+            name: string;
+            /** @description Agent du serveur connecte au plan de controle. */
+            online: boolean;
+        };
+        /** @description Base managee, sans aucun secret. */
+        DatabaseView: {
+            /** @description Creee automatiquement a la creation d'un projet. */
+            auto_created: boolean;
+            /**
+             * Format: int32
+             * @description Connexions actives mesurees (`null` : pas encore mesure).
+             */
+            connections?: number | null;
+            /** @description RFC 3339. */
+            created_at: string;
+            /** @description `postgresql`, `mysql`, `mariadb`, `mongodb` ou `redis`. */
+            engine: string;
+            /** @description Alias de la base sur son reseau interne (`<nom>.db.internal`). */
+            host: string;
+            id: string;
+            link?: components["schemas"]["DatabaseLinkView"] | null;
+            /**
+             * Format: int32
+             * @description Plafond de connexions du moteur, quand il est fixe (`null` pour
+             *     MongoDB).
+             */
+            max_connections?: number | null;
+            name: string;
+            /**
+             * @description Operation en attente de l'agent (`rotate` ou `restart`) : les
+             *     changements de l'etat voulu sont refuses en attendant (`op_pending`).
+             */
+            pending_op?: string | null;
+            /** Format: int32 */
+            port: number;
+            replicas: components["schemas"]["ReplicaView"][];
+            server: components["schemas"]["DatabaseServer"];
+            /** @description `creating`, `running` ou `failed`. */
+            state: string;
+            /** @description Raison d'un echec, texte fixe (jamais de secret). */
+            state_message?: string | null;
+            /**
+             * Format: int32
+             * @description Stockage indicatif (Go), sans quota dur.
+             */
+            storage_gb: number;
+            /**
+             * @description Stockage presque plein : 85 % ou plus de `storage_gb` (1 Go =
+             *     10^9 octets).
+             */
+            storage_warning: boolean;
+            /**
+             * @description Une image plus recente de la meme branche est epinglee par cette
+             *     version de Ciphera (`POST /api/databases/{id}/update`).
+             */
+            update_available: boolean;
+            /**
+             * Format: int64
+             * @description Octets occupes, mesures par l'agent (`null` : pas encore mesure).
+             */
+            used_bytes?: number | null;
+            /** @description Compte application (celui que les identifiants revelent). */
+            user: string;
+            /** @description Branche de version choisie a la creation (`17`, `8.4`…). */
+            version: string;
+        };
+        /** @description Corps de `DELETE /api/databases/{id}` (confirmation renforcee). */
+        DeleteDatabaseBody: {
+            /**
+             * Format: password
+             * @description Code du second facteur : exige si le compte en a un.
+             */
+            code?: string | null;
+            /**
+             * @description Nom exact de la base (sinon `422 confirm_name_mismatch`, controle
+             *     avant le mot de passe).
+             */
+            confirm_name: string;
+            /**
+             * Format: password
+             * @description Mot de passe du compte (re-authentification).
+             */
+            password: string;
+        };
         /** @description Corps de `DELETE /api/organization`. */
         DeleteOrganization: {
             /**
@@ -3093,6 +3301,19 @@ export interface components {
              *     (inscription ouverte).
              */
             purpose: string;
+        };
+        /** @description Moteur propose a la creation. */
+        EngineView: {
+            /** @description Variable injectee par defaut dans l'environnement lie. */
+            default_variable: string;
+            /** @description Nom stable (`postgresql`…). */
+            engine: string;
+            /** @description Nom affiche (`PostgreSQL`…). */
+            label: string;
+            /** @description Replicas en lecture possibles (PostgreSQL seulement). */
+            replicas: boolean;
+            /** @description Versions proposees, la plus recente d'abord. */
+            versions: string[];
         };
         /** @description Reponse 202 : demande deposee au signataire, sonder a nouveau. */
         EnrollAccepted: {
@@ -3732,6 +3953,30 @@ export interface components {
             /** @description `^[A-Z_][A-Z0-9_]{0,127}$`. */
             variable: string;
         };
+        /** @description Corps de `POST /api/databases`. */
+        NewDatabaseBody: {
+            /** @description `postgresql`, `mysql`, `mariadb`, `mongodb` ou `redis`. */
+            engine: string;
+            /**
+             * @description `^[a-z][a-z0-9-]{1,30}$`, sans `-` final ni `--`, hors noms reserves
+             *     (prefixes `ciphera` et `pg-`, `postgres`, `public`, `none`,
+             *     `template0`, `template1`, `admin`, `local`, `config`, `mysql`, `sys`,
+             *     `root`, `default`, `information-schema`, `performance-schema`).
+             */
+            name: string;
+            /**
+             * @description Serveur ni revoque ni en drainage, agent deja connecte en protocole 8
+             *     ou plus.
+             */
+            server_id: string;
+            /**
+             * Format: int32
+             * @description 10, 20, 50, 100 ou 200.
+             */
+            storage_gb: number;
+            /** @description Une des versions de `GET /api/databases/engines` pour ce moteur. */
+            version: string;
+        };
         /** @description Corps de `POST /api/projects/{id}/deploy-hooks`. */
         NewDeployHook: {
             /**
@@ -4343,6 +4588,18 @@ export interface components {
              */
             deleted_invitations: number;
         };
+        /** @description Replica en lecture (PostgreSQL). */
+        ReplicaView: {
+            /** @description Alias sur le reseau de la base (`<nom>-r<n>.db.internal`). */
+            host: string;
+            /**
+             * Format: int32
+             * @description Numero, de 1 a 3.
+             */
+            index: number;
+            /** @description `creating`, `running` ou `failed`. */
+            state: string;
+        };
         /** @description Replicas en marche et voulus (un seul en v0.1 ; mise a l'echelle en v0.2). */
         Replicas: {
             /** Format: int32 */
@@ -4448,6 +4705,12 @@ export interface components {
             cert_expires_at?: string | null;
             /** @description Enregistrement (RFC 3339). */
             created_at: string;
+            /**
+             * Format: int32
+             * @description Bases de donnees placees sur ce serveur : tant qu'il en reste, il ne
+             *     se revoque pas (`409 server_has_databases`).
+             */
+            databases: number;
             /** @description Exclu des nouveaux deploiements ; les deploiements en place restent. */
             draining: boolean;
             /**
@@ -4908,6 +5171,14 @@ export interface components {
             otpauth_uri: string;
             /** @description QR code de l'URI, en SVG autonome (a afficher en `img` `data:`). */
             qr_svg: string;
+        };
+        /** @description Corps de `PATCH /api/databases/{id}`. */
+        UpdateDatabaseBody: {
+            /**
+             * Format: int32
+             * @description Nouvelle taille proposee (10, 20, 50, 100 ou 200), jamais plus petite.
+             */
+            storage_gb: number;
         };
         /** @description Corps de `PATCH /api/projects/{id}/deploy-hooks/{hookId}`. */
         UpdateDeployHook: {
@@ -6203,6 +6474,388 @@ export interface operations {
             };
             /** @description Origine du panneau absente ou invalide */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    list_databases: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Bases */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatabaseView"][];
+                };
+            };
+            /** @description Pas de session */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Role insuffisant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    create_database: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Jeton CSRF de la session (obligatoire) */
+                "X-CSRF-Token"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewDatabaseBody"];
+            };
+        };
+        responses: {
+            /** @description Base en creation */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatabaseView"];
+                };
+            };
+            /** @description Role insuffisant, ou jeton CSRF absent ou invalide */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `name_taken`, `server_draining`, `server_revoked`, `agent_outdated` (agent jamais connecte ou protocole inferieur a 8) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `invalid_name`, `unknown_engine`, `unknown_version`, `invalid_storage`, `unknown_server`, `validation_failed` (corps invalide) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    list_database_engines: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Moteurs */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EngineView"][];
+                };
+            };
+            /** @description Pas de session */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Role insuffisant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_database: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant de la base */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Base */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatabaseView"];
+                };
+            };
+            /** @description Pas de session */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Role insuffisant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `database_not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    delete_database: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Jeton CSRF de la session (obligatoire) */
+                "X-CSRF-Token"?: string | null;
+            };
+            path: {
+                /** @description Identifiant de la base */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeleteDatabaseBody"];
+            };
+        };
+        responses: {
+            /** @description Suppression demandee a l'agent */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `invalid_credentials`, `second_factor_required` ou `invalid_code` */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Role insuffisant, ou jeton CSRF absent ou invalide */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `database_not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `second_factor_unavailable` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `confirm_name_mismatch`, mot de passe absent ou corps invalide */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Trop de tentatives de mot de passe */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    update_database: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Jeton CSRF de la session (obligatoire) */
+                "X-CSRF-Token"?: string | null;
+            };
+            path: {
+                /** @description Identifiant de la base */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateDatabaseBody"];
+            };
+        };
+        responses: {
+            /** @description Base modifiee */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatabaseView"];
+                };
+            };
+            /** @description Role insuffisant, ou jeton CSRF absent ou invalide */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `database_not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `op_pending` (une operation attend l'agent) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `storage_shrink` (le stockage ne peut qu'augmenter), `invalid_storage`, `validation_failed` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    restart_database: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Jeton CSRF de la session (obligatoire) */
+                "X-CSRF-Token"?: string | null;
+            };
+            path: {
+                /** @description Identifiant de la base */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Redemarrage demande */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatabaseView"];
+                };
+            };
+            /** @description Role insuffisant, ou jeton CSRF absent ou invalide */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `database_not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `op_pending` (une operation attend deja l'agent) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    update_database_image: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Jeton CSRF de la session (obligatoire) */
+                "X-CSRF-Token"?: string | null;
+            };
+            path: {
+                /** @description Identifiant de la base */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Mise a jour demandee */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatabaseView"];
+                };
+            };
+            /** @description Role insuffisant, ou jeton CSRF absent ou invalide */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `database_not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `op_pending` (une operation attend l'agent) */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

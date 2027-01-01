@@ -114,6 +114,9 @@ pub struct Server {
     /// Environnements places sur ce serveur ou qui le quittent (deplacement
     /// en cours) : tant qu'il en reste, il ne se revoque pas.
     pub environments: u32,
+    /// Bases de donnees placees sur ce serveur : tant qu'il en reste, il ne
+    /// se revoque pas (`409 server_has_databases`).
+    pub databases: u32,
 }
 
 /// Environnement place sur un serveur, ou qui le quitte.

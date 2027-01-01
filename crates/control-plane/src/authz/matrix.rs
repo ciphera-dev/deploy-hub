@@ -2,8 +2,10 @@
 //! (`ROLES[].perms` ; 0 = Aucun, 1 = Lecture, 2 = Ecriture, 3 = Admin).
 //! Fixe en v0.1 : son edition arrive avec l'ecran Equipe (v0.2).
 //!
-//! Colonnes de la maquette non reprises : `db` (bases de donnees) et
-//! `billing` (facturation) ne sont pas des ressources de la v0.1.
+//! Colonne de la maquette non reprise : `billing` (facturation). La colonne
+//! `db` (bases de donnees, v0.2 tranche 3) suit le choix D1 du plan et non la
+//! maquette : proprietaire 3, admin 3, ops 2, developpeur 2 (la maquette
+//! donne 1), lecteur 1.
 //! `settings` (Parametres) n'est pas une colonne de la maquette : Admin pour
 //! le proprietaire (`full(3)`) et l'administrateur (`full(3)` hors
 //! facturation), Aucun pour les autres roles.
@@ -11,10 +13,10 @@
 use super::{Level, Resource, Role};
 
 /// Niveaux dans l'ordre de `COLUMNS`.
-type Row = [u8; 9];
+type Row = [u8; 10];
 
 /// Ordre des colonnes de chaque ligne.
-const COLUMNS: [Resource; 9] = [
+const COLUMNS: [Resource; 10] = [
     Resource::Projects,    // projects
     Resource::Deployments, // deploy
     Resource::Servers,     // servers
@@ -24,14 +26,15 @@ const COLUMNS: [Resource; 9] = [
     Resource::Logs,        // logs
     Resource::Team,        // team
     Resource::Settings,    // (hors maquette)
+    Resource::Databases,   // db (D1)
 ];
 
-//                            proj dep srv dom var sec log team set
-const OWNER: Row = /*      */ [3, 3, 3, 3, 3, 3, 3, 3, 3];
-const ADMIN: Row = /*      */ [3, 3, 3, 3, 3, 3, 3, 3, 3];
-const DEVELOPER: Row = /*  */ [2, 2, 1, 2, 2, 0, 1, 0, 0];
-const OPS: Row = /*        */ [1, 2, 3, 2, 1, 3, 1, 0, 0];
-const VIEWER: Row = /*     */ [1, 1, 1, 1, 0, 1, 1, 0, 0];
+//                            proj dep srv dom var sec log team set db
+const OWNER: Row = /*      */ [3, 3, 3, 3, 3, 3, 3, 3, 3, 3];
+const ADMIN: Row = /*      */ [3, 3, 3, 3, 3, 3, 3, 3, 3, 3];
+const DEVELOPER: Row = /*  */ [2, 2, 1, 2, 2, 0, 1, 0, 0, 2];
+const OPS: Row = /*        */ [1, 2, 3, 2, 1, 3, 1, 0, 0, 2];
+const VIEWER: Row = /*     */ [1, 1, 1, 1, 0, 1, 1, 0, 0, 1];
 
 fn row(role: Role) -> &'static Row {
     match role {

@@ -39,6 +39,7 @@ export const SERVERS: Server[] = [
     public_ipv4: "203.0.113.10",
     public_ipv6: null,
     environments: 0,
+    databases: 0,
   },
   {
     id: NODE_ID,
@@ -64,6 +65,7 @@ export const SERVERS: Server[] = [
     public_ipv4: "203.0.113.24",
     public_ipv6: "2001:db8::24",
     environments: 0,
+    databases: 0,
   },
   {
     id: OFFLINE_ID,
@@ -89,6 +91,7 @@ export const SERVERS: Server[] = [
     public_ipv4: "198.51.100.7",
     public_ipv6: null,
     environments: 0,
+    databases: 0,
   },
   {
     id: DRAINING_ID,
@@ -114,6 +117,7 @@ export const SERVERS: Server[] = [
     public_ipv4: "192.0.2.41",
     public_ipv6: null,
     environments: 0,
+    databases: 0,
   },
 ];
 

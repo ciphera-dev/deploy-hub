@@ -275,6 +275,15 @@ const MATRIX: &[(&str, &str, Guard)] = &[
     ("GET", "/api/variables/export", R(Variables, A)),
     ("PATCH", "/api/variables/{id}", R(Variables, A)),
     ("DELETE", "/api/variables/{id}", R(Variables, A)),
+    // Bases de donnees (D1) ; suppression avec confirmation renforcee.
+    ("GET", "/api/databases", R(Databases, Rd)),
+    ("GET", "/api/databases/engines", R(Databases, Rd)),
+    ("GET", "/api/databases/{id}", R(Databases, Rd)),
+    ("POST", "/api/databases", R(Databases, W)),
+    ("PATCH", "/api/databases/{id}", R(Databases, W)),
+    ("POST", "/api/databases/{id}/restart", R(Databases, W)),
+    ("POST", "/api/databases/{id}/update", R(Databases, W)),
+    ("DELETE", "/api/databases/{id}", R(Databases, A)),
     // Domaines.
     ("GET", "/api/domains", R(Domains, Rd)),
     ("POST", "/api/domains", R(Domains, W)),
@@ -389,6 +398,21 @@ fn matrix_covers_openapi_exactly() {
             !documented.contains(&(method.to_string(), path.to_string())),
             "{method} {path} est documente : le deplacer dans MATRIX"
         );
+    }
+}
+
+/// Colonne `db` : niveaux du choix D1 du plan de la tranche 3 (et non ceux
+/// de la maquette, qui donne 1 au developpeur).
+#[test]
+fn matrix_db_column_follows_d1() {
+    for (role, expected) in [
+        (Role::Owner, A),
+        (Role::Admin, A),
+        (Role::Ops, W),
+        (Role::Developer, W),
+        (Role::Viewer, Rd),
+    ] {
+        assert_eq!(authz::level(role, Databases), expected, "{role:?}");
     }
 }
 

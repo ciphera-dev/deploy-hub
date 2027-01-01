@@ -885,6 +885,437 @@
         ]
       }
     },
+    "/api/databases": {
+      "get": {
+        "tags": [
+          "databases"
+        ],
+        "summary": "Toutes les bases, par nom (lecteur et plus).",
+        "operationId": "list_databases",
+        "responses": {
+          "200": {
+            "description": "Bases",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/DatabaseView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Pas de session"
+          },
+          "403": {
+            "description": "Role insuffisant"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "databases"
+        ],
+        "summary": "Cree une base sur le serveur choisi (developpeur et plus). Les mots de\npasse sont generes et scelles par le plan de controle, jamais rendus ici.\nLa base part `creating` et l'etat voulu est envoye a l'agent. Audit\n`database.create` (moteur, version, serveur, stockage ; jamais de secret).",
+        "operationId": "create_database",
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Jeton CSRF de la session (obligatoire)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewDatabaseBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Base en creation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role insuffisant, ou jeton CSRF absent ou invalide"
+          },
+          "409": {
+            "description": "`name_taken`, `server_draining`, `server_revoked`, `agent_outdated` (agent jamais connecte ou protocole inferieur a 8)"
+          },
+          "422": {
+            "description": "`invalid_name`, `unknown_engine`, `unknown_version`, `invalid_storage`, `unknown_server`, `validation_failed` (corps invalide)"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/api/databases/engines": {
+      "get": {
+        "tags": [
+          "databases"
+        ],
+        "summary": "Moteurs et versions proposes a la creation (lecteur et plus).",
+        "operationId": "list_database_engines",
+        "responses": {
+          "200": {
+            "description": "Moteurs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/EngineView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Pas de session"
+          },
+          "403": {
+            "description": "Role insuffisant"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/api/databases/{id}": {
+      "get": {
+        "tags": [
+          "databases"
+        ],
+        "summary": "Une base (lecteur et plus).",
+        "operationId": "get_database",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant de la base",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Base",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Pas de session"
+          },
+          "403": {
+            "description": "Role insuffisant"
+          },
+          "404": {
+            "description": "`database_not_found`"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "databases"
+        ],
+        "summary": "Supprime la base et efface son volume (administrateur et proprietaire,\nconfirmation renforcee) : aucune sauvegarde n'existe avant la tranche\nSauvegardes. L'environnement lie perd l'acces a la base et passe « a\nappliquer ». `confirm_name` est controle avant le mot de passe : une\ndemande refusee ne coute aucun essai. Audit `database.delete`, echec de\nconfirmation `database.delete.failure`.",
+        "operationId": "delete_database",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant de la base",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Jeton CSRF de la session (obligatoire)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeleteDatabaseBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Suppression demandee a l'agent"
+          },
+          "401": {
+            "description": "`invalid_credentials`, `second_factor_required` ou `invalid_code`"
+          },
+          "403": {
+            "description": "Role insuffisant, ou jeton CSRF absent ou invalide"
+          },
+          "404": {
+            "description": "`database_not_found`"
+          },
+          "409": {
+            "description": "`second_factor_unavailable`"
+          },
+          "422": {
+            "description": "`confirm_name_mismatch`, mot de passe absent ou corps invalide"
+          },
+          "429": {
+            "description": "Trop de tentatives de mot de passe"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "databases"
+        ],
+        "summary": "Augmente le stockage indicatif (developpeur et plus). Audit\n`database.update` (ancienne et nouvelle taille).",
+        "operationId": "update_database",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant de la base",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Jeton CSRF de la session (obligatoire)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateDatabaseBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Base modifiee",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role insuffisant, ou jeton CSRF absent ou invalide"
+          },
+          "404": {
+            "description": "`database_not_found`"
+          },
+          "409": {
+            "description": "`op_pending` (une operation attend l'agent)"
+          },
+          "422": {
+            "description": "`storage_shrink` (le stockage ne peut qu'augmenter), `invalid_storage`, `validation_failed`"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/api/databases/{id}/restart": {
+      "post": {
+        "tags": [
+          "databases"
+        ],
+        "summary": "Redemarre la base et ses replicas (developpeur et plus) : operation\nenvoyee a l'agent, close a son accuse. Audit `database.restart`.",
+        "operationId": "restart_database",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant de la base",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Jeton CSRF de la session (obligatoire)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Redemarrage demande",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role insuffisant, ou jeton CSRF absent ou invalide"
+          },
+          "404": {
+            "description": "`database_not_found`"
+          },
+          "409": {
+            "description": "`op_pending` (une operation attend deja l'agent)"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/api/databases/{id}/update": {
+      "post": {
+        "tags": [
+          "databases"
+        ],
+        "summary": "Passe la base sur l'image epinglee de sa version par cette version de\nCiphera (« Mise a jour disponible », developpeur et plus) : court\nredemarrage. Sans mise a jour disponible, rien ne change. Audit\n`database.update_image`.",
+        "operationId": "update_database_image",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Identifiant de la base",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Jeton CSRF de la session (obligatoire)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Mise a jour demandee",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role insuffisant, ou jeton CSRF absent ou invalide"
+          },
+          "404": {
+            "description": "`database_not_found`"
+          },
+          "409": {
+            "description": "`op_pending` (une operation attend l'agent)"
+          }
+        },
+        "security": [
+          {
+            "csrfHeader": [],
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/api/deployments": {
       "get": {
         "tags": [
@@ -9601,6 +10032,220 @@
           }
         }
       },
+      "DatabaseLinkView": {
+        "type": "object",
+        "description": "Environnement relie a la base et variable geree qui y porte son URL.",
+        "required": [
+          "project_id",
+          "project",
+          "environment",
+          "variable"
+        ],
+        "properties": {
+          "environment": {
+            "type": "string",
+            "description": "Nom de l'environnement."
+          },
+          "project": {
+            "type": "string",
+            "description": "Nom du projet."
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "variable": {
+            "type": "string",
+            "description": "Nom de la variable injectee (`DATABASE_URL`, `REDIS_URL`…)."
+          }
+        }
+      },
+      "DatabaseServer": {
+        "type": "object",
+        "description": "Serveur d'une base.",
+        "required": [
+          "id",
+          "name",
+          "online"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "online": {
+            "type": "boolean",
+            "description": "Agent du serveur connecte au plan de controle."
+          }
+        }
+      },
+      "DatabaseView": {
+        "type": "object",
+        "description": "Base managee, sans aucun secret.",
+        "required": [
+          "id",
+          "name",
+          "engine",
+          "version",
+          "server",
+          "storage_gb",
+          "storage_warning",
+          "state",
+          "host",
+          "port",
+          "user",
+          "replicas",
+          "update_available",
+          "auto_created",
+          "created_at"
+        ],
+        "properties": {
+          "auto_created": {
+            "type": "boolean",
+            "description": "Creee automatiquement a la creation d'un projet."
+          },
+          "connections": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Connexions actives mesurees (`null` : pas encore mesure).",
+            "minimum": 0
+          },
+          "created_at": {
+            "type": "string",
+            "description": "RFC 3339."
+          },
+          "engine": {
+            "type": "string",
+            "description": "`postgresql`, `mysql`, `mariadb`, `mongodb` ou `redis`."
+          },
+          "host": {
+            "type": "string",
+            "description": "Alias de la base sur son reseau interne (`<nom>.db.internal`)."
+          },
+          "id": {
+            "type": "string"
+          },
+          "link": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DatabaseLinkView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "max_connections": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Plafond de connexions du moteur, quand il est fixe (`null` pour\nMongoDB).",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          },
+          "pending_op": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Operation en attente de l'agent (`rotate` ou `restart`) : les\nchangements de l'etat voulu sont refuses en attendant (`op_pending`)."
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "replicas": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReplicaView"
+            }
+          },
+          "server": {
+            "$ref": "#/components/schemas/DatabaseServer"
+          },
+          "state": {
+            "type": "string",
+            "description": "`creating`, `running` ou `failed`."
+          },
+          "state_message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Raison d'un echec, texte fixe (jamais de secret)."
+          },
+          "storage_gb": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Stockage indicatif (Go), sans quota dur.",
+            "minimum": 0
+          },
+          "storage_warning": {
+            "type": "boolean",
+            "description": "Stockage presque plein : 85 % ou plus de `storage_gb` (1 Go =\n10^9 octets)."
+          },
+          "update_available": {
+            "type": "boolean",
+            "description": "Une image plus recente de la meme branche est epinglee par cette\nversion de Ciphera (`POST /api/databases/{id}/update`)."
+          },
+          "used_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Octets occupes, mesures par l'agent (`null` : pas encore mesure).",
+            "minimum": 0
+          },
+          "user": {
+            "type": "string",
+            "description": "Compte application (celui que les identifiants revelent)."
+          },
+          "version": {
+            "type": "string",
+            "description": "Branche de version choisie a la creation (`17`, `8.4`…)."
+          }
+        }
+      },
+      "DeleteDatabaseBody": {
+        "type": "object",
+        "description": "Corps de `DELETE /api/databases/{id}` (confirmation renforcee).",
+        "required": [
+          "confirm_name",
+          "password"
+        ],
+        "properties": {
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "password",
+            "description": "Code du second facteur : exige si le compte en a un.",
+            "maxLength": 64
+          },
+          "confirm_name": {
+            "type": "string",
+            "description": "Nom exact de la base (sinon `422 confirm_name_mismatch`, controle\navant le mot de passe)."
+          },
+          "password": {
+            "type": "string",
+            "format": "password",
+            "description": "Mot de passe du compte (re-authentification).",
+            "maxLength": 1024
+          }
+        },
+        "additionalProperties": false
+      },
       "DeleteOrganization": {
         "type": "object",
         "description": "Corps de `DELETE /api/organization`.",
@@ -10140,6 +10785,42 @@
           "purpose": {
             "type": "string",
             "description": "`change` (nouvelle adresse d'un compte existant) ou `signup`\n(inscription ouverte)."
+          }
+        }
+      },
+      "EngineView": {
+        "type": "object",
+        "description": "Moteur propose a la creation.",
+        "required": [
+          "engine",
+          "label",
+          "versions",
+          "replicas",
+          "default_variable"
+        ],
+        "properties": {
+          "default_variable": {
+            "type": "string",
+            "description": "Variable injectee par defaut dans l'environnement lie."
+          },
+          "engine": {
+            "type": "string",
+            "description": "Nom stable (`postgresql`…)."
+          },
+          "label": {
+            "type": "string",
+            "description": "Nom affiche (`PostgreSQL`…)."
+          },
+          "replicas": {
+            "type": "boolean",
+            "description": "Replicas en lecture possibles (PostgreSQL seulement)."
+          },
+          "versions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Versions proposees, la plus recente d'abord."
           }
         }
       },
@@ -11503,6 +12184,42 @@
         },
         "additionalProperties": false
       },
+      "NewDatabaseBody": {
+        "type": "object",
+        "description": "Corps de `POST /api/databases`.",
+        "required": [
+          "name",
+          "engine",
+          "version",
+          "server_id",
+          "storage_gb"
+        ],
+        "properties": {
+          "engine": {
+            "type": "string",
+            "description": "`postgresql`, `mysql`, `mariadb`, `mongodb` ou `redis`."
+          },
+          "name": {
+            "type": "string",
+            "description": "`^[a-z][a-z0-9-]{1,30}$`, sans `-` final ni `--`, hors noms reserves\n(prefixes `ciphera` et `pg-`, `postgres`, `public`, `none`,\n`template0`, `template1`, `admin`, `local`, `config`, `mysql`, `sys`,\n`root`, `default`, `information-schema`, `performance-schema`)."
+          },
+          "server_id": {
+            "type": "string",
+            "description": "Serveur ni revoque ni en drainage, agent deja connecte en protocole 8\nou plus."
+          },
+          "storage_gb": {
+            "type": "integer",
+            "format": "int32",
+            "description": "10, 20, 50, 100 ou 200.",
+            "minimum": 0
+          },
+          "version": {
+            "type": "string",
+            "description": "Une des versions de `GET /api/databases/engines` pour ce moteur."
+          }
+        },
+        "additionalProperties": false
+      },
       "NewDeployHook": {
         "type": "object",
         "description": "Corps de `POST /api/projects/{id}/deploy-hooks`.",
@@ -12829,6 +13546,31 @@
           }
         }
       },
+      "ReplicaView": {
+        "type": "object",
+        "description": "Replica en lecture (PostgreSQL).",
+        "required": [
+          "index",
+          "host",
+          "state"
+        ],
+        "properties": {
+          "host": {
+            "type": "string",
+            "description": "Alias sur le reseau de la base (`<nom>-r<n>.db.internal`)."
+          },
+          "index": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Numero, de 1 a 3.",
+            "minimum": 0
+          },
+          "state": {
+            "type": "string",
+            "description": "`creating`, `running` ou `failed`."
+          }
+        }
+      },
       "Replicas": {
         "type": "object",
         "description": "Replicas en marche et voulus (un seul en v0.1 ; mise a l'echelle en v0.2).",
@@ -13006,7 +13748,8 @@
           "draining",
           "outdated_agent",
           "ssh_keys_resync",
-          "environments"
+          "environments",
+          "databases"
         ],
         "properties": {
           "address": {
@@ -13040,6 +13783,12 @@
           "created_at": {
             "type": "string",
             "description": "Enregistrement (RFC 3339)."
+          },
+          "databases": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Bases de donnees placees sur ce serveur : tant qu'il en reste, il ne\nse revoque pas (`409 server_has_databases`).",
+            "minimum": 0
           },
           "draining": {
             "type": "boolean",
@@ -14061,6 +14810,22 @@
             "description": "QR code de l'URI, en SVG autonome (a afficher en `img` `data:`)."
           }
         }
+      },
+      "UpdateDatabaseBody": {
+        "type": "object",
+        "description": "Corps de `PATCH /api/databases/{id}`.",
+        "required": [
+          "storage_gb"
+        ],
+        "properties": {
+          "storage_gb": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Nouvelle taille proposee (10, 20, 50, 100 ou 200), jamais plus petite.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
       },
       "UpdateDeployHook": {
         "type": "object",
