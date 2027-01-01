@@ -512,3 +512,7 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - M4 : la règle `samenet` laisse les applications liées tenter une connexion de réplication (seul le mot de passe les arrête) ; restreindre aux réplicas ou réseau de réplication dédié.
 - M8 : `pg_hba.conf` réécrit en place par `COPY` (pas de renommage possible en PG17 sans adminpack) ; écrire via un exec shell (temporaire puis `mv`).
 - Reconstruction d'un réplica : l'ensemble `synced` vit en mémoire ; après un redémarrage de l'agent, un réplica cassé s'affiche `Creating`. Le volume d'un réplica n'est pas mesuré.
+
+## 2027-01-01 — Suivis de v0.2 T3 Q16
+- Pour Q17 : `managed_by` dans la liste des variables, avertissement `managed_by_database` à l'import `.env`, `not_copied_managed` à la création d'un environnement, lecteur en 403 sur les variables ; pas encore d'ancre par base (`/databases?open=<id>` à ajouter si besoin).
+- Contraste : ponctuation et drapeaux CLI (`#6b6b73` sur `#08080a`, ~3,8:1) et `db-reasons` en `--text-faint` sous AA pour 11–12,5 px (repris de la maquette).

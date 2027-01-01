@@ -1714,3 +1714,7 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 - Un réplica sans conteneur est toujours recréé sur un volume neuf (copie initiale complète).
 - Réplica en 999:999 sans capacité, script d'entrée fixe, mot de passe de réplication en `.pgpass` 0400 ; `pg_hba` : `host all ciphera_replication all reject`, flux limité par `samenet`.
 - Le mot de passe de réplication ne tourne pas (D7) ; l'état du primaire est rapporté avant l'attente des réplicas.
+
+## 2027-01-01 — Panneau des bases (Q16)
+- `useRevealCredentials` et `useDeleteDatabase` rendent une fonction, pas un `useMutation` : `useMutation` garderait le mot de passe envoyé et la réponse dans son cache (D13). Le clair ne vit que dans l'état de `RevealCredentials`, remonté (`key`) à chaque rotation réussie.
+- Logo Redis : Simple Icons 16.42.0 (CC0-1.0), crédits dans `web/src/assets/images/db/CREDITS.md`. `TextField` gagne une prop facultative `ariaDescribedBy`.
