@@ -3778,6 +3778,52 @@ async fn deploy_starts_when_the_database_becomes_ready() {
     assert_eq!(env.status(id).await, "running");
 }
 
+/// Tache 15 : projet cree avec `databases[]` (base creee et reliee par
+/// l'API), premier deploiement en attente jusqu'au rapport `running`, puis
+/// parti tout de suite.
+#[tokio::test]
+async fn first_deploy_waits_for_the_auto_created_database() {
+    let mut env = Env::new().await;
+    sqlx::query("UPDATE servers SET proto_version = 8, last_seen_at = now() WHERE id = $1")
+        .bind(env.server)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let dev = login(&env.state, "developer").await;
+    let r = send(
+        &env.state,
+        &dev,
+        "POST",
+        "/api/projects",
+        Some(json!({
+            "name": "web",
+            "source": { "type": "image", "image": "ghcr.io/acme/app:1" },
+            "databases": [{ "engine": "postgresql", "variable": "DATABASE_URL" }],
+        })),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+    let created = r.json();
+    let project = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
+    let db = Uuid::parse_str(created["databases"][0]["id"].as_str().unwrap()).unwrap();
+    assert_eq!(created["databases"][0]["state"], "creating");
+    assert_eq!(created["databases"][0]["auto_created"], true);
+
+    let id = deploy(&env.state, project).await;
+    env.run_jobs().await;
+    assert!(
+        builds(&env.orders()).is_empty(),
+        "aucun build avant la base"
+    );
+    assert_eq!(env.status(id).await, "queued");
+
+    env.agent_says(database_status(db, proto::DatabaseState::Running))
+        .await;
+    env.run_jobs().await;
+    assert_eq!(builds(&env.orders()), vec![id]);
+    assert_eq!(env.status(id).await, "running");
+}
+
 #[tokio::test]
 async fn deploy_fails_when_the_database_failed() {
     let mut env = Env::new().await;
