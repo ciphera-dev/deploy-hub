@@ -1780,3 +1780,17 @@ Session v02t4-B01 — claude :
 - **Manifeste** : noms de volumes en double refusés ; version de moteur `^\d+(\.\d+)*$`.
 - **Buckets** : forme IPv4 à zéros en tête refusée (quatre nombres), préfixes `xn--` et `sthree-` et suffixes `-s3alias`, `--ol-s3`, `.mrap`, `--x-s3` et `--table-s3` refusés (réservés par AWS).
 - **Image auxiliaire** : busybox 1.36.1 est gardée, parce que c'est le tag `stable` de Docker Hub, donc la branche stable de BusyBox ; 1.37 et 1.38 sont des branches de développement. D'après l'arbitrage B07 (a), ce conteneur sera **démarré** pour la restauration seulement, avec l'argv fixe `find <racine> -mindepth 1 -delete`, sans réseau, avec `cap_drop: ALL` et le volume pour seul montage. Pour une sauvegarde, il n'est jamais démarré.
+## Tranche 4, B02 : schéma et domaine `backups` (2027-01-02)
+
+Session v02t4-B02 — claude — choix de l'implémentation de B02 (migration 0056, `domain/backups/{mod,store,keys}.rs`) :
+- **Validation** : `BackupError::Invalid(Field)` ajouté (bucket, région, préfixe, quota, clé d'accès, clé secrète, heure, rétention, fuseau) ; l'énumération du plan n'avait que `InvalidDestination(EndpointError)`. Le bucket est validé par `shared::backups::valid_bucket` (le CHECK SQL est plus large).
+- **Endpoint** enregistré sous sa forme normalisée (`Endpoint::to_url`) ; c'est elle qui est comparée pour décider d'une nouvelle ligne (D3). Fournisseur `supabase` : seule la forme de `supabase_endpoint(<ref>)` est admise.
+- **Clés** : les deux ou aucune (une seule : `CredentialsRequired`, même sans changement d'endpoint) ; ASCII imprimable, 128 et 256 octets au plus. **Indice** : 4 derniers caractères seulement si la clé d'accès fait au moins 12 caractères, sinon vide.
+- Toute modification d'une destination remet `verified_at` à vide. Nouvelle ligne : l'ancienne est retirée et la clé age du serveur est tournée (`rotate_key`, qui crée la première clé s'il n'y en a pas).
+- **Verrou** : `store::lock_server` = `pg_advisory_xact_lock(hashtextextended('ciphera-backups:' || server, 0))`, pris par `set_destination` et `remove_destination` ; à réutiliser par `runs::start_next` (B08).
+- **`remove_destination`** refuse pendant un travail (élément `running`, restauration `verifying` ou `restoring`) ; les éléments en file ne bloquent pas (à traiter par B08).
+- **`purge_retired`** : une destination retirée sans aucun élément est supprimée ; si seuls des éléments supprimés la référencent, ses chiffres sont vidés (`'\x'`, colonnes `NOT NULL`) et `open_credentials` rend `NoDestination`.
+- **`set_schedule`** valide le fuseau avec `http::me::valid_timezone` (nom IANA exact) et remet `next_run_at` à vide : l'échéance est calculée par la planification (B09).
+- **`targets`** : bases du serveur (par nom), puis environnements placés sur lui (`environments.server_id`) ; `quiesce` n'a de sens que pour un environnement (ignoré pour une base).
+- Étiquettes scellées : `backup_destinations|<id>|access_key|secret_key`, `backup_keys|<id>|identity`, `backup_items|<id>|upload_id` (pour B08).
+- Aucune nouvelle dépendance (`age`, `jiff`, `zeroize` déjà présentes).
