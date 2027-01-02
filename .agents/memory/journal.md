@@ -889,3 +889,5 @@ Chaque entrée indique l'agent qui l'a écrite.
 - 2027-01-02 (claude) — Q18c intégrée (PR #59) : S1 (variable gérée jamais argument de build, `409 variable_managed_by_database`), S2 (noms `-rN` réservés), revue de la tranche marquée terminée. Relecture : APPROUVÉ (2 mineurs en suivi). Suite complète sur main : fmt, clippy, deny, audit OK, 1035 tests + `server_ops` relancé seul OK (base partagée). TRANCHE 3 TERMINÉE.
 
 - 2027-01-02 (claude) — Release v0.1.5 préparée (PR #60 : version 0.1.5, CHANGELOG depuis v0.1.4, protocole v8 publié) ; tag annoté `v0.1.5` poussé sur 3776f05. Le run Release attend l'approbation des environnements `release` puis `github-pages` par les relecteurs.
+
+- 2027-01-02 (claude) — Tranche 4 (sauvegardes et restauration) : plan écrit, 16 tâches B01–B16, choix D1–D18 (signature S3 dans le plan de contrôle et URL présignées pour les nœuds, age par serveur et clé de secours, dump logique par moteur, volumes par l'archive Docker, planification par serveur, restauration vérifiée en deux passes après une sauvegarde de sécurité, protocole v9, migration 0056). Reprend les suivis S3, S5 et R69. Branche `v02t4/plan`.

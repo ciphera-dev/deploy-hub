@@ -1743,3 +1743,19 @@ Format : titre (date), Décision, Raison, Alternatives écartées, Validée par.
 ## 2027-01-01 — Revue de sécurité finale de la tranche 3 (Q18c)
 - S1 : une variable gérée par une base ne devient jamais un argument de build : `PUT /api/projects/{id}/build-args/{arg}/{variable}` rend `409 variable_managed_by_database` (après le contrôle Compose), et `resolve_build_vars` ne la déchiffre jamais, même confirmée avant le lien (elle part sans valeur, l'agent refuse l'argument).
 - S2 : les noms de base en `-r<chiffres>` (forme de l'alias d'un réplica, `<nom>-r<n>.db.internal`) sont réservés dans `shared::databases::valid_name` (création manuelle, `unique_name`) et dans la règle du panneau ; `derived_name` retire les chiffres finaux pour ne jamais produire un tel nom. `valid_name_shape` (contrôle sur le fil, Q03 I1) est inchangé : une base déjà nommée ainsi reste servie par l'agent.
+
+## 2027-01-02 — Tranche 4 (sauvegardes et restauration) : plan et choix D1–D18
+- **Plan :** `docs/superpowers/plans/2027-01-02-ciphera-v0.2-tranche-4-sauvegardes.md`, 16 tâches (B01–B16). Choix pris selon l'option recommandée (carte blanche du 2026-12-08) ; le détail est en tête du plan.
+- **Principaux choix :**
+  - D1 : pas de rclone ; le plan de contrôle signe les requêtes S3 (crate sans entrée-sortie, `rusty-s3` pressentie, à vérifier en B04 : version, `cargo audit`, `cargo deny`) et les nœuds ne reçoivent que des URL présignées par objet et par partie.
+  - D2, D3 : S3 compatible seulement (Supabase en préréglage S3, sans connecteur), une destination par serveur, jamais locale ; adresses privées refusées sauf réglage d'instance ; identifiants scellés, en écriture seule, ressaisis si l'endpoint ou le bucket change, step-up.
+  - D4 : zstd puis age sur le nœud, une identité par serveur, clé de secours facultative montrée une fois au propriétaire.
+  - D5, D6 : dump logique par moteur (pg_dump, mysqldump, mariadb-dump, mongodump, RDB de Redis) ; volumes des environnements par l'archive Docker d'un conteneur auxiliaire jamais démarré ; snapshot = toutes les bases et tous les volumes du serveur.
+  - D7, D8 : planification par serveur dans le fuseau de l'utilisateur, décalage par serveur, un seul rattrapage ; rétention 7/14/30/90 j, la dernière sauvegarde réussie de chaque cible toujours gardée.
+  - D9 : restauration après step-up, sauvegarde de sécurité puis vérification complète avant d'écraser ; base gelée (`restore_in_progress`).
+  - D10 : pas d'ordre signé (l'agent agit avec son propre compte).
+  - D11 : ressource `Backups` (propriétaire, admin, ops 3 ; développeur 2 ; lecteur 1).
+  - D13 : protocole v9, `MIN_PROTO_VERSION` inchangé à 6.
+  - D14 : un travail à la fois par serveur, aucune écriture sur le disque du nœud, 6 jeux manuels par heure, quota facultatif de la destination ; suivi S5 (20 bases par serveur, 10 créations par heure).
+  - D15 : sauvegarde finale avant la suppression d'une base ; fenêtre de suppression de projet qui liste les bases liées (suivi S3).
+- **Points ouverts :** la crate de signature ; le serveur S3 de la CI (MinIO ne publierait plus d'images communautaires) ; les URL présignées multipart de Supabase Storage ; la présence des outils `mongodump` et `mongorestore` dans l'image `mongo` épinglée.

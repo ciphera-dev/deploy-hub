@@ -285,3 +285,4 @@ Une ligne par fichier touché, la plus récente en bas.
 - [2026-11-21 12:55] CRÉÉ `docs/adr/0002-terminal-et-actions-serveur.md` — préproduction (claude-code)
 - [2026-11-21 12:55] CRÉÉ `docs/adr/0003-installation-et-verification-des-releases.md` — préproduction (claude-code)
 - [2026-11-21 12:55] CRÉÉ `docs/research/analyse-paas` — préproduction (claude-code)
+- [2027-01-02 12:00] CRÉÉ `docs/superpowers/plans/2027-01-02-ciphera-v0.2-tranche-4-sauvegardes.md` — plan de la tranche 4, sauvegardes et restauration (claude-code)
