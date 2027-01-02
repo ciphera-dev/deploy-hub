@@ -172,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "proto"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "bytes",
  "postcard",
@@ -245,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "shared"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "base64",
  "serde",

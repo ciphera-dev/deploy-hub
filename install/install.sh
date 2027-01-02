@@ -29,7 +29,7 @@ esac
 # construction de la release (install/release-script.sh). Sans cle injectee,
 # le script refuse de s'executer hors mode test (resolve_sources).
 CIPHERA_PUBKEYS='@CIPHERA_RELEASE_PUBKEYS@'
-DEFAULT_VERSION='v0.1.4'
+DEFAULT_VERSION='v0.1.5'
 DEFAULT_BASE_URL='https://get.ciphera.ch'
 # Origine des outils tiers (railpack, buildctl, mise) : releases GitHub.
 DEFAULT_TOOLS_BASE_URL='https://github.com'
