@@ -558,3 +558,9 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - N7 : ne jamais formater une erreur `age` avec son entrée.
 - N8 : B08 applique `backup_messages::known_or_unknown` à tout texte reçu et ignore les rapports v9 d'un mauvais serveur, d'un `run_id` inconnu ou d'un agent ayant négocié moins que 9.
 - B05 : un ordre hors limites doit avoir son message dans `proto::backup_messages` (sinon « Cause inconnue. »).
+
+## 2027-01-02 — Suivis de v0.2 T4 B05 (flux chiffré de l'agent)
+- I1 (B08, ferme) : à la reconnexion d'un agent, le plan de contrôle envoie `CancelRun` pour le travail ouvert de ce serveur, et ne lève ni le gel ni la file avant d'avoir reçu son `BackupFinished`/`RestoreFinished`, ou d'avoir vu l'agent redémarrer (nouveau `Hello` après un arrêt). Côté agent (B05), la fin de session annule déjà le travail (`Backups::cancel_current`) ; le rapport `CANCELLED` part à la session suivante.
+- N1 (B16) : `PART_TIMEOUT` de 120 s par partie de 32 Mio impose environ 270 Kio/s au minimum vers le stockage ; à documenter.
+- N3 (B16, modèle de menaces) : un fournisseur qui ignore `If-Match` peut servir un objet remplacé en passe 2 ; l'empreinte le détecte, mais seulement en cours d'application : résultat `Partial`.
+- N4 (B06/B07) : la taille décompressée n'est pas bornée ; une restauration peut remplir le disque cible. B06/B07 vérifient la place libre ou bornent ce qu'ils écrivent.
