@@ -1116,6 +1116,7 @@ dependencies = [
  "rust-embed",
  "rustix",
  "rustls",
+ "rusty-s3",
  "serde",
  "serde_json",
  "serde_norway",
@@ -1134,6 +1135,7 @@ dependencies = [
  "tower-service",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
  "webauthn-authenticator-rs",
  "webauthn-rs",
@@ -2730,6 +2732,27 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "instant-xml"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f10dc5024c83791391f6496f20dae41e5277bee726b3711c201e6e47add6c885"
+dependencies = [
+ "instant-xml-macros",
+ "jiff 1.0.2",
+]
+
+[[package]]
+name = "instant-xml-macros"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0968f5326fa4a5b2b42ba3f200bd0517fdc8b39e8c3ef3da866486db9da4b202"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -4831,6 +4854,24 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "rusty-s3"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "737c40a5d3fa93c6c372051d63cf735921ab36aca4c0d8aa05bbdda06f2d2409"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "instant-xml",
+ "jiff 1.0.2",
+ "md-5",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "url",
+ "zeroize",
+]
 
 [[package]]
 name = "ryu"

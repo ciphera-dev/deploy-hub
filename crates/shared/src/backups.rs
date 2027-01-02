@@ -386,15 +386,19 @@ fn dns_name(name: &str) -> Result<String, EndpointError> {
 ///
 /// Les prefixes de transition qui portent une IPv4 sont refuses en bloc, meme
 /// avec `allow_private` : NAT64 local `64:ff9b:1::/48` (RFC 8215), 6to4
-/// `2002::/16`, Teredo `2001::/32` et SIIT `::ffff:0:0/96`. Aucun fournisseur
-/// S3 n'y publie son service ; les decoder ajouterait des cas a tenir sans
-/// rien apporter. La table du SMTP n'est pas changee.
+/// `2002::/16`, Teredo `2001::/32` et IPv4 traduite de SIIT `::ffff:0:0:0/96`
+/// (RFC 2765). Aucun fournisseur S3 n'y publie son service ; les decoder
+/// ajouterait des cas a tenir sans rien apporter. La table du SMTP n'est pas
+/// changee.
 pub fn ip_allowed(ip: IpAddr, allow_private: bool) -> bool {
     !net::is_local_ip(ip) && !is_transition(ip) && (allow_private || !net::is_private_ip(ip))
 }
 
-/// Prefixes IPv6 de transition qui portent une IPv4 (hors `::ffff:0:0/96`
-/// et NAT64 `64:ff9b::/96`, deja decodes par [`net`]).
+/// Prefixes IPv6 de transition qui portent une IPv4 et que [`net`] ne decode
+/// pas : NAT64 local `64:ff9b:1::/48`, 6to4, Teredo et IPv4 traduite
+/// `::ffff:0:0:0/96`. L'IPv4 mappee `::ffff:0:0/96` et le NAT64 `64:ff9b::/96`
+/// ne sont pas traites ici : [`net`] les decode deja et juge l'IPv4 qu'ils
+/// portent.
 fn is_transition(ip: IpAddr) -> bool {
     let IpAddr::V6(v6) = ip.to_canonical() else {
         return false;

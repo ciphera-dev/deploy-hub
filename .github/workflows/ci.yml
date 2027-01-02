@@ -81,8 +81,9 @@ jobs:
       # test) et build de test des tests de bout en bout.
       - run: cargo test -p ciphera-cli --features install-test
       # Tests Linux-only marques #[ignore] (ceux de l'agent : job agent-docker ;
-      # emission ACME contre Pebble : job acme-pebble)
-      - run: cargo test --workspace --exclude ciphera-agent -- --ignored --skip _via_pebble
+      # emission ACME contre Pebble : job acme-pebble ; client S3 contre
+      # SeaweedFS : job s3-it)
+      - run: cargo test --workspace --exclude ciphera-agent -- --ignored --skip _via_pebble --skip _via_s3
 
   # Agent contre le Docker reel du runner (bollard, images epinglees,
   # isolement des reseaux) : tests #[ignore] de crates/agent/tests/docker_it.rs.
@@ -194,6 +195,59 @@ jobs:
           CIPHERA_TEST_ACME_CA_FILE: ${{ runner.temp }}/pebble.minica.pem
       - if: failure()
         run: docker logs pebble
+
+  # Client S3 du plan de controle (sauvegardes, tranche 4) contre SeaweedFS
+  # 4.60 (Apache-2.0), image epinglee par digest (index multi-architecture),
+  # master, volume, filer et S3 dans un seul conteneur. Joint par son adresse
+  # sur le pont Docker (privee) : la garde des adresses refuse la boucle
+  # locale. Cles tirees au hasard a chaque execution.
+  s3-it:
+    runs-on: ubuntu-latest
+    steps:
+      # Libere du disque du runner (outils preinstalles inutiles ici) : la
+      # cible de compilation du workspace est volumineuse
+      - name: Liberer de l'espace disque
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: rustup show
+      - name: SeaweedFS
+        run: |
+          set -eu
+          access_key=$(openssl rand -hex 10 | tr 'a-f' 'A-F')
+          secret_key=$(openssl rand -hex 20)
+          echo "::add-mask::$secret_key"
+          config="$RUNNER_TEMP/s3.json"
+          printf '{"identities":[{"name":"ciphera","credentials":[{"accessKey":"%s","secretKey":"%s"}],"actions":["Admin","Read","List","Tagging","Write"]}]}' \
+            "$access_key" "$secret_key" > "$config"
+          # Lu par l'utilisateur du conteneur (uid different du runner).
+          chmod 0644 "$config"
+          docker run -d --name seaweedfs -v "$config:/etc/seaweedfs/s3.json:ro" \
+            docker.io/chrislusf/seaweedfs@sha256:0a796e4ce986c7ebe3993de8b356ef5c702fe113f18ce999b82f872170e98bae \
+            server -s3 -s3.config=/etc/seaweedfs/s3.json -dir=/data
+          address=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' seaweedfs)
+          endpoint="http://$address:8333"
+          for _ in $(seq 1 60); do
+            if curl -fsS -o /dev/null --aws-sigv4 'aws:amz:us-east-1:s3' --user "$access_key:$secret_key" \
+              -X PUT --data-binary '' "$endpoint/ciphera-it"; then
+              {
+                echo "CIPHERA_TEST_S3_ENDPOINT=$endpoint"
+                echo "CIPHERA_TEST_S3_ACCESS_KEY=$access_key"
+                echo "CIPHERA_TEST_S3_SECRET_KEY=$secret_key"
+                echo "CIPHERA_TEST_S3_BUCKET=ciphera-it"
+              } >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs seaweedfs 2>&1 | tail -n 100
+          exit 1
+      - run: cargo test -p control-plane --test backups_s3_it -- --ignored --test-threads=1
+      - if: failure()
+        run: docker logs seaweedfs 2>&1 | tail -n 200
 
   # install.sh sur le runner lui-meme (systemd + Docker) : chemin de
   # production, PostgreSQL et buildkitd lances par l'agent. Puis
