@@ -1429,21 +1429,43 @@ pub const MAX_SOURCE_NAME: usize = 128;
 pub const MAX_IDENTITY_LEN: usize = 128;
 /// Longueur maximale (octets) d'une version de moteur attendue.
 pub const MAX_ENGINE_VERSION_LEN: usize = 16;
-/// Longueur maximale (octets) de l'autorite (hote et port) d'une URL
-/// presignee.
-const MAX_AUTHORITY_LEN: usize = 255;
 
 /// URL presignee pour un objet ou une partie precise, de duree courte : elle
 /// vaut autorisation (signature dans la requete). Effacee de la memoire a sa
-/// liberation ; `Debug` et `Display` n'en montrent que le schema et l'hote
-/// (`https://<hote>/…`). Forme verifiee par [`PresignedUrl::new`] et a la
-/// reception (`validate`) : `https://` ou `http://` (ce dernier admis
-/// seulement avec `allow_private`, [`PresignedUrl::allowed`]), ASCII
-/// visible, sans identifiants, avec un chemin, `MAX_PRESIGNED_URL_LEN`
-/// octets au plus. La garde d'adresse de l'hote (`ip_allowed`) est faite par
-/// l'agent a la resolution.
+/// liberation ; `Debug` et `Display` n'en montrent que le schema, l'hote et
+/// le port (`https://<hote>/…`).
+///
+/// Forme verifiee par [`PresignedUrl::new`] et a la reception (`validate`) :
+/// schema et autorite lus par [`shared::backups::parse_endpoint`] (memes
+/// regles que l'endpoint d'une destination : hotes numeriques abreges ou
+/// hexadecimaux, `%`, `\`, `@`, bouclage, lien local et prefixes de
+/// transition refuses ; `http` seulement vers une adresse privee), puis un
+/// chemin en ASCII visible, sans `\` ni `#`, `MAX_PRESIGNED_URL_LEN`
+/// octets au plus. La chaine en clair ne s'obtient que par
+/// [`PresignedUrl::checked`], qui applique aussi le reglage `allow_private`
+/// du travail. La garde des adresses resolues (`ip_allowed`) reste a
+/// l'agent.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PresignedUrl(Zeroizing<String>);
+
+/// URL presignee verifiee pour un travail ([`PresignedUrl::checked`]) : seul
+/// acces a la chaine en clair. `Debug` reduit comme celui de
+/// [`PresignedUrl`].
+pub struct CheckedUrl<'a>(&'a PresignedUrl);
+
+impl CheckedUrl<'_> {
+    /// URL complete, signature comprise : a passer au client HTTP, jamais a
+    /// un journal ni a un message.
+    pub fn as_str(&self) -> &str {
+        &self.0.0
+    }
+}
+
+impl fmt::Debug for CheckedUrl<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CheckedUrl({})", self.0)
+    }
+}
 
 impl PresignedUrl {
     pub fn new(url: String) -> Result<Self, Invalid> {
@@ -1452,40 +1474,52 @@ impl PresignedUrl {
         Ok(url)
     }
 
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// `https`, ou `http` avec `allow_private`.
-    pub fn allowed(&self, allow_private: bool) -> bool {
-        self.0.starts_with("https://") || allow_private
-    }
-
-    /// Schema (`https://` ou `http://`) et autorite, si la forme est bonne.
-    fn parts(&self) -> Option<(&str, &str)> {
-        let url = self.0.as_str();
-        let (scheme, rest) = if let Some(rest) = url.strip_prefix("https://") {
-            ("https://", rest)
+    /// URL utilisable par un travail dont le reglage est `allow_private` :
+    /// forme valide, et `http` (adresse privee) seulement avec
+    /// `allow_private`.
+    pub fn checked(&self, allow_private: bool) -> Result<CheckedUrl<'_>, Invalid> {
+        if self.allowed(allow_private) {
+            Ok(CheckedUrl(self))
         } else {
-            ("http://", url.strip_prefix("http://")?)
-        };
-        let end = rest.find('/')?;
-        let authority = &rest[..end];
-        let valid = !authority.is_empty()
-            && authority.len() <= MAX_AUTHORITY_LEN
-            && !authority.contains(['@', '?', '#']);
-        valid.then_some((scheme, authority))
+            Err(Invalid("URL presignee refusee"))
+        }
+    }
+
+    /// Forme valide et admise avec `allow_private` (`https`, ou `http` vers
+    /// une adresse privee avec `allow_private`).
+    pub fn allowed(&self, allow_private: bool) -> bool {
+        self.check().is_ok() && self.endpoint(allow_private).is_some()
+    }
+
+    /// Schema et autorite (`https://h:p`), puis le reste (`/chemin?requete`).
+    fn split(&self) -> Option<(&str, &str)> {
+        let url = self.0.as_str();
+        let rest = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))?;
+        let at = url.len() - rest.len() + rest.find('/')?;
+        Some(url.split_at(at))
+    }
+
+    /// Schema et autorite lus par `parse_endpoint`.
+    fn endpoint(&self, allow_private: bool) -> Option<shared::backups::Endpoint> {
+        let (base, _) = self.split()?;
+        shared::backups::parse_endpoint(base, allow_private).ok()
     }
 
     fn check(&self) -> Result<(), Invalid> {
         let url = self.0.as_str();
-        if url.len() > MAX_PRESIGNED_URL_LEN
-            || !url.bytes().all(|b| b.is_ascii_graphic())
-            || self.parts().is_none()
-        {
-            return Err(Invalid("URL presignee invalide"));
+        let valid = url.len() <= MAX_PRESIGNED_URL_LEN
+            && self.split().is_some_and(|(_, rest)| {
+                rest.bytes()
+                    .all(|b| b.is_ascii_graphic() && b != b'\\' && b != b'#')
+            })
+            && self.endpoint(true).is_some();
+        if valid {
+            Ok(())
+        } else {
+            Err(Invalid("URL presignee invalide"))
         }
-        Ok(())
     }
 }
 
@@ -1497,12 +1531,10 @@ impl fmt::Debug for PresignedUrl {
 
 impl fmt::Display for PresignedUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Forme invalide (lue sans verification) : rien de l'URL.
-        let shown = self
-            .parts()
-            .filter(|(_, a)| a.bytes().all(|b| b.is_ascii_graphic()));
-        match shown {
-            Some((scheme, authority)) => write!(f, "{scheme}{authority}/…"),
+        // Forme invalide (lue sans verification) : rien de l'URL ; sinon la
+        // base normalisee par `parse_endpoint` (sans chemin : il est vide).
+        match self.check().ok().and_then(|()| self.endpoint(true)) {
+            Some(endpoint) => write!(f, "{}/…", endpoint.to_url()),
             None => f.write_str("<URL invalide>"),
         }
     }
@@ -1646,6 +1678,16 @@ fn valid_source_name(source: &BackupSource, name: &str) -> bool {
     }
 }
 
+/// Version d'un moteur : `^[0-9]+(\.[0-9]+)*$`, `MAX_ENGINE_VERSION_LEN`
+/// octets au plus (regle du manifeste de `shared::backups`, privee a la
+/// feature `backups-manifest`, que `proto` n'active pas).
+fn valid_engine_version(version: &str) -> bool {
+    version.len() <= MAX_ENGINE_VERSION_LEN
+        && version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// ETag : 1 a `MAX_ETAG_LEN` octets ASCII visibles (guillemets compris).
 fn valid_etag(etag: &str) -> bool {
     (1..=MAX_ETAG_LEN).contains(&etag.len()) && etag.bytes().all(|b| b.is_ascii_graphic())
@@ -1719,20 +1761,14 @@ impl RestoreSpec {
             return Err(Invalid("nom de source invalide"));
         }
         let expected_ok = match (&self.target, &self.expected) {
-            (BackupSource::Database { .. }, Some((_, version))) => {
-                (1..=MAX_ENGINE_VERSION_LEN).contains(&version.len())
-                    && version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-            }
+            (BackupSource::Database { .. }, Some((_, version))) => valid_engine_version(version),
             (BackupSource::Environment { .. }, None) => true,
             _ => false,
         };
         if !expected_ok {
             return Err(Invalid("moteur attendu invalide"));
         }
-        self.url.check()?;
-        if !self.url.allowed(self.allow_private) {
-            return Err(Invalid("URL http sans reseau prive"));
-        }
+        self.url.checked(self.allow_private)?;
         if !valid_etag(&self.etag) {
             return Err(Invalid("etag invalide"));
         }

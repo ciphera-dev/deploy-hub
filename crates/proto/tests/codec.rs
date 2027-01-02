@@ -2533,7 +2533,14 @@ fn restore_spec_source_name_is_bounded() {
         ControlToAgent::StartRestore(spec).validate()
     };
     assert_eq!(restore(&|_| {}), Ok(()));
-    let bad: [&dyn Fn(&mut RestoreSpec); 9] = [
+    for version in ["10.11", "8.0.40", "7"] {
+        assert_eq!(
+            restore(&|s| s.expected = Some((Engine::Mariadb, version.into()))),
+            Ok(()),
+            "{version}"
+        );
+    }
+    let bad: [&dyn Fn(&mut RestoreSpec); 15] = [
         &|s| s.source_name = "Shop".into(),
         &|s| s.source_name = "a--b".into(),
         &|s| s.source_name = String::new(),
@@ -2543,6 +2550,12 @@ fn restore_spec_source_name_is_bounded() {
         // Base sans moteur attendu, environnement avec un moteur.
         &|s| s.expected = None,
         &|s| s.expected = Some((Engine::Postgresql, "17; DROP".into())),
+        &|s| s.expected = Some((Engine::Postgresql, ".".into())),
+        &|s| s.expected = Some((Engine::Postgresql, "..".into())),
+        &|s| s.expected = Some((Engine::Postgresql, "1..2".into())),
+        &|s| s.expected = Some((Engine::Postgresql, "17.".into())),
+        &|s| s.expected = Some((Engine::Postgresql, String::new())),
+        &|s| s.expected = Some((Engine::Postgresql, "1".repeat(MAX_ENGINE_VERSION_LEN + 1))),
         &|s| {
             s.target = environment_source();
             s.source_name = "boutique".into();
@@ -2652,7 +2665,15 @@ fn presigned_url_debug_hides_the_query() {
         assert!(!shown.contains("cle-secrete"), "{shown}");
         assert!(!shown.contains("bucket"), "{shown}");
     }
-    assert!(url.as_str().contains("cle-secrete"));
+    // Seul acces a la chaine en clair : `checked`, au `Debug` reduit lui aussi.
+    let checked = url.checked(false).unwrap();
+    assert!(checked.as_str().contains("cle-secrete"));
+    let shown = format!("{checked:?}");
+    assert!(shown.contains("https://s3.example.com:9000/"), "{shown}");
+    assert!(
+        !shown.contains("sig=") && !shown.contains("cle-secrete"),
+        "{shown}"
+    );
     // Dans un ordre complet non plus.
     for msg in backup_control_messages() {
         let shown = format!("{msg:?}");
@@ -2670,10 +2691,86 @@ fn presigned_url_debug_hides_the_query() {
         "https://h/é".into(),
         "HTTPS://h/x".into(),
         format!("https://h/{}", "x".repeat(MAX_PRESIGNED_URL_LEN)),
+        // Hotes que la crate `url` (reqwest) lirait comme 127.0.0.1 ou ::1
+        // (revue B03, I1) : memes regles que `parse_endpoint`.
+        "https://127.0.0.1\\.s3.example.com/x".into(),
+        "https://%31%32%37.0.0.1/x".into(),
+        "https://127.1/x".into(),
+        "https://0x7f000001/x".into(),
+        "https://0x7f.0.0.1/x".into(),
+        "https://[::1]/x".into(),
+        "https://[::ffff:127.0.0.1]/x".into(),
+        "https://127.0.0.1/x".into(),
+        "https://169.254.169.254/x".into(),
+        "https://localhost/x".into(),
+        "https://s3.example.com:0/x".into(),
+        // Fragment ou barre oblique inverse dans le chemin.
+        "https://s3.example.com/a#f".into(),
+        "https://s3.example.com/a\\b".into(),
+        // `http` vers une adresse publique, meme avec `allow_private`.
+        "http://8.8.8.8/x".into(),
     ] {
         assert!(PresignedUrl::new(bad.clone()).is_err(), "{bad:?}");
     }
     assert!(PresignedUrl::new("http://10.0.0.5:8333/b/k?s=1".into()).is_ok());
+    assert!(PresignedUrl::new("https://[2001:db8::1]:9000/b/k?s=1".into()).is_ok());
+}
+
+/// Trame de `msg` dont l'URL `valid` est remplacee par `forged`, de meme
+/// longueur : une URL hors forme lue sans verification (pair forge).
+fn forge_url<T: serde::Serialize>(msg: &T, valid: &str, forged: &str) -> Vec<u8> {
+    assert_eq!(valid.len(), forged.len());
+    let mut frame = codec::encode(msg).unwrap().to_vec();
+    let at = frame
+        .windows(valid.len())
+        .position(|w| w == valid.as_bytes())
+        .expect("URL dans la trame");
+    frame[at..at + valid.len()].copy_from_slice(forged.as_bytes());
+    frame
+}
+
+/// Une URL hors forme se lit (le lien n'est pas ferme), puis `validate` la
+/// refuse, dans chaque ordre qui en porte ; son `Display` n'en montre rien.
+#[test]
+fn invalid_url_read_from_the_wire_is_refused() {
+    let valid = "https://s3.example.com/bucket/objet?x=1";
+    let forged = format!("https://127.1/{}", "b".repeat(valid.len() - 14));
+    let forged = forged.as_str();
+    let url = PresignedUrl::new(valid.into()).unwrap();
+    let orders = [
+        ControlToAgent::RestoreUrl {
+            run_id: run_id(),
+            url: url.clone(),
+        },
+        ControlToAgent::BackupPartUrls {
+            run_id: run_id(),
+            first_part: 1,
+            urls: vec![presigned("s3.example.com", "p1"), url.clone()],
+        },
+        ControlToAgent::StartRestore(RestoreSpec {
+            url: url.clone(),
+            ..restore_spec()
+        }),
+    ];
+    for msg in orders {
+        assert_eq!(msg.validate(), Ok(()), "{msg:?}");
+        let frame = forge_url(&msg, valid, forged);
+        let read = codec::decode::<ControlToAgent>(&frame).unwrap();
+        assert!(read.validate().is_err(), "{read:?}");
+        let shown = format!("{read:?}");
+        assert!(shown.contains("<URL invalide>"), "{shown}");
+        assert!(!shown.contains("127.1"), "{shown}");
+        // Et aucun acces en clair.
+        let bad = match &read {
+            ControlToAgent::RestoreUrl { url, .. } => url,
+            ControlToAgent::BackupPartUrls { urls, .. } => &urls[1],
+            ControlToAgent::StartRestore(spec) => &spec.url,
+            _ => unreachable!(),
+        };
+        assert_eq!(bad.to_string(), "<URL invalide>");
+        assert!(bad.checked(true).is_err());
+        assert!(!bad.allowed(true));
+    }
 }
 
 #[test]
@@ -2787,7 +2884,10 @@ fn http_url_refused_without_allow_private() {
     let http = PresignedUrl::new("http://10.0.0.5:8333/bucket/objet?s=1".into()).unwrap();
     assert!(!http.allowed(false));
     assert!(http.allowed(true));
+    assert!(http.checked(false).is_err());
+    assert!(http.checked(true).is_ok());
     assert!(presigned("s3.example.com", "o").allowed(false));
+    assert!(presigned("s3.example.com", "o").checked(false).is_ok());
     let spec = |allow_private: bool| {
         ControlToAgent::StartRestore(RestoreSpec {
             url: http.clone(),
