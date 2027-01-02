@@ -1794,3 +1794,8 @@ Session v02t4-B02 — claude — choix de l'implémentation de B02 (migration 00
 - **`targets`** : bases du serveur (par nom), puis environnements placés sur lui (`environments.server_id`) ; `quiesce` n'a de sens que pour un environnement (ignoré pour une base).
 - Étiquettes scellées : `backup_destinations|<id>|access_key|secret_key`, `backup_keys|<id>|identity`, `backup_items|<id>|upload_id` (pour B08).
 - Aucune nouvelle dépendance (`age`, `jiff`, `zeroize` déjà présentes).
+- **Après revue (2027-01-02)** :
+  - `lock_server`, `set_destination`, `remove_destination`, `rotate_key` et `create_recovery` prennent `&mut Transaction<'_, Postgres>` : le verrou consultatif ne peut pas être pris hors transaction par erreur. `rotate_key` prend lui-même `lock_server`.
+  - Migration 0056 : `CHECK ((kind = 'schedule') = (due_at IS NOT NULL))`, `CHECK >= 0` sur `size_bytes`, `bytes_done` (éléments et restaurations) et `failures_in_row` ; index `backup_items(destination_id)`, `backup_items(key_id)`, `backup_items(server_id) WHERE state = 'running'`, `restores(item_id)`. La rétention minimale de 30 jours des jeux `pre_restore` et `pre_delete` reste dans le code (B09), pas en SQL.
+  - `targets` ne rend que les bases `running` ; un environnement sans `server_id` compte pour le serveur local (`environments::SERVER_OR_LOCAL`, règle de 0051).
+  - Supabase : `path_style` forcé à `true`. `remove_destination` note `updated_by`.
