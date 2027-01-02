@@ -221,6 +221,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
+    // Sauvegardes et restaurations : un travail a la fois, hors de la boucle
+    // de reception. Sources (bases, volumes) branchees par B06 et B07.
+    let backups = Arc::new(ciphera_agent::backup::Backups::new(Arc::new(
+        ciphera_agent::backup::Unavailable,
+    )));
     let (metrics_slot, latest_metrics) = metrics::slot();
     let state_fn = reconcile::state_fn(docker.clone(), db.clone(), deployer.ops().clone());
     let agent = Agent::new(&cfg, &identity, state_fn.clone())?.with_metrics(latest_metrics);
@@ -541,6 +546,30 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         databases.op_in(turn, op_id, database_id, op, &outbox).await
                     });
                 }
+                // Ordre de sauvegarde ou de restauration hors limites : refus
+                // explicite (jamais execute).
+                msg @ (ControlToAgent::StartBackup(_) | ControlToAgent::StartRestore(_))
+                    if msg.validate().is_err() =>
+                {
+                    if let Some(answer) = ciphera_agent::backup::refusal(&msg) {
+                        tracing::warn!("ordre {} hors limites : refuse", kind(&msg));
+                        let outbox = outbox_tx.clone();
+                        tokio::spawn(async move {
+                            let _ = outbox.send(answer).await;
+                        });
+                    }
+                }
+                ControlToAgent::StartBackup(spec) => backups.start_backup(spec, outbox_tx.clone()),
+                ControlToAgent::StartRestore(spec) => {
+                    backups.start_restore(spec, outbox_tx.clone())
+                }
+                ControlToAgent::BackupPartUrls {
+                    run_id,
+                    first_part,
+                    urls,
+                } => backups.part_urls(run_id, first_part, urls),
+                ControlToAgent::RestoreUrl { run_id, url } => backups.restore_url(run_id, url),
+                ControlToAgent::CancelRun { run_id } => backups.cancel(run_id),
                 other => {
                     tracing::info!("ordre recu : {} (pas encore pris en charge)", kind(&other))
                 }

@@ -2,6 +2,7 @@
 //! recus par le lien QUIC + mTLS du protocole `proto`, et pilote Docker par
 //! son API (bollard).
 
+pub mod backup;
 pub mod build;
 pub mod buildkit;
 pub mod config;

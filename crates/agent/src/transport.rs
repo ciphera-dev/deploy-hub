@@ -547,7 +547,9 @@ async fn next_metrics(rx: &mut Option<watch::Receiver<Option<NodeMetrics>>>) -> 
 /// (jamais execute) : sans reponse, le plan de controle l'attendrait ou le
 /// renverrait sans fin. Actions serveur (`server_op::reply`), et ordres des
 /// bases (`database::refusal`) : `EnsureDatabase` (base sinon `creating`
-/// pour toujours) et `DatabaseOp` (operation rejouee sans fin).
+/// pour toujours) et `DatabaseOp` (operation rejouee sans fin). Sauvegardes
+/// et restaurations (`backup::refusal`) : `StartBackup` et `StartRestore`
+/// (travail sinon attendu jusqu'au delai de blocage de 30 min).
 pub fn answered_when_invalid(msg: &ControlToAgent) -> bool {
     matches!(
         msg,
@@ -555,6 +557,8 @@ pub fn answered_when_invalid(msg: &ControlToAgent) -> bool {
             | ControlToAgent::SignedServerOp { .. }
             | ControlToAgent::EnsureDatabase(_)
             | ControlToAgent::DatabaseOp { .. }
+            | ControlToAgent::StartBackup(_)
+            | ControlToAgent::StartRestore(_)
     )
 }
 

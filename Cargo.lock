@@ -889,6 +889,7 @@ dependencies = [
 name = "ciphera-agent"
 version = "0.1.5"
 dependencies = [
+ "age",
  "aws-lc-rs",
  "base64 0.23.1",
  "bollard",
@@ -914,7 +915,9 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "webpki-roots",
  "zeroize",
+ "zstd",
 ]
 
 [[package]]

@@ -62,6 +62,17 @@ zeroize = "1.9.2"
 serde = { workspace = true }
 uuid = { workspace = true }
 rand = { version = "0.10.4", default-features = false, features = ["sys_rng"] }
+# Sauvegardes (tranche 4, D4) : chiffrement age (X25519, destinataires
+# publics ; identite recue seulement pour une restauration), meme version que
+# shared et le plan de controle, deja dans Cargo.lock, sans feature (ni
+# armure, ni plugin, ni ssh, ni async). Compression zstd niveau 3 (meme
+# version que le cli, C compile : construction musl en CI), sans les
+# features par defaut (ni formats anciens, ni dictionnaires) ; decodeur borne
+# par `window_log_max`. Racines webpki-roots (meme version que le plan de
+# controle) pour les URL presignees des stockages S3.
+age = { version = "0.11.5", default-features = false }
+zstd = { version = "0.14.4", default-features = false }
+webpki-roots = "1.0.12"
 
 # Arret du groupe de processus d'un outil de build (killpg, API sure) ;
 # drapeaux d'ouverture O_NOFOLLOW et O_NONBLOCK (`build::repo_files`).
