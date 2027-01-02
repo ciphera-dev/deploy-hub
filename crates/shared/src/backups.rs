@@ -1,6 +1,6 @@
 //! Catalogue des sauvegardes, commun au protocole, a l'agent et au plan de
 //! controle : frequences, fournisseurs, sortes de jeux, limites, manifeste
-//! `cphb1`, cles d'objet, regles des destinations S3 et image auxiliaire
+//! `cphb1` (feature `backups-manifest`, qui tire `serde_json`), cles d'objet, regles des destinations S3 et image auxiliaire
 //! epinglee par digest (`deploy/backup/helper.digest`, compilee ici).
 //!
 //! Format `cphb1` : le clair compresse (zstd) commence par une ligne JSON de
@@ -10,14 +10,17 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use crate::text;
-
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::databases::Engine;
 use crate::ids::ServerId;
 use crate::net;
+
+#[cfg(feature = "backups-manifest")]
+mod manifest;
+#[cfg(feature = "backups-manifest")]
+pub use manifest::{Manifest, ManifestError, ManifestSource};
 
 /// Frequence d'une planification : toutes les 6 h, chaque jour, chaque
 /// lundi.
@@ -151,133 +154,6 @@ pub const MAX_ENDPOINT_LEN: usize = 255;
 pub const MAX_PREFIX_LEN: usize = 128;
 /// Volumes au plus dans le manifeste d'un objet.
 pub const MAX_MANIFEST_VOLUMES: usize = 64;
-
-/// Manifeste d'un objet, premiere ligne du clair compresse. Aucun secret.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Manifest {
-    pub format: String,
-    pub source: ManifestSource,
-    /// Nom de la base ou de l'environnement sauvegarde (affichage).
-    pub source_name: String,
-    /// Secondes depuis l'epoque Unix.
-    pub created_at: i64,
-    pub ciphera_version: String,
-}
-
-/// Contenu d'un objet : dump logique d'une base, ou archive de volumes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ManifestSource {
-    Database { engine: Engine, version: String },
-    Volumes { names: Vec<String> },
-}
-
-/// Manifeste refuse.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ManifestError {
-    /// Plus de [`MAX_MANIFEST_LEN`] octets.
-    TooLong,
-    /// JSON illisible, champ manquant ou inconnu.
-    Syntax,
-    /// `format` different de [`FORMAT`].
-    Format,
-    /// Valeur hors des regles (nom, version, volumes).
-    Invalid,
-}
-
-impl fmt::Display for ManifestError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            ManifestError::TooLong => "manifeste trop long",
-            ManifestError::Syntax => "manifeste illisible",
-            ManifestError::Format => "format de sauvegarde inconnu",
-            ManifestError::Invalid => "manifeste invalide",
-        })
-    }
-}
-
-impl std::error::Error for ManifestError {}
-
-impl Manifest {
-    /// JSON suivi de `\n`, de [`MAX_MANIFEST_LEN`] octets au plus. Refuse un
-    /// manifeste que [`Manifest::parse_line`] refuserait.
-    pub fn to_line(&self) -> Result<Vec<u8>, ManifestError> {
-        self.check()?;
-        let mut line = serde_json::to_vec(self).map_err(|_| ManifestError::Syntax)?;
-        line.push(b'\n');
-        if line.len() > MAX_MANIFEST_LEN {
-            return Err(ManifestError::TooLong);
-        }
-        Ok(line)
-    }
-
-    /// Lit une ligne de manifeste, avec ou sans son `\n` final.
-    pub fn parse_line(line: &[u8]) -> Result<Manifest, ManifestError> {
-        if line.len() > MAX_MANIFEST_LEN {
-            return Err(ManifestError::TooLong);
-        }
-        let json = line.strip_suffix(b"\n").unwrap_or(line);
-        // Une seule ligne : le saut de ligne ne vient qu'a la fin.
-        if json.contains(&b'\n') {
-            return Err(ManifestError::Syntax);
-        }
-        let manifest: Manifest = serde_json::from_slice(json).map_err(|_| ManifestError::Syntax)?;
-        manifest.check()?;
-        Ok(manifest)
-    }
-
-    fn check(&self) -> Result<(), ManifestError> {
-        if self.format != FORMAT {
-            return Err(ManifestError::Format);
-        }
-        let valid = valid_source_name(&self.source_name)
-            && self.created_at >= 0
-            && valid_ciphera_version(&self.ciphera_version)
-            && match &self.source {
-                ManifestSource::Database { version, .. } => valid_engine_version(version),
-                ManifestSource::Volumes { names } => {
-                    !names.is_empty()
-                        && names.len() <= MAX_MANIFEST_VOLUMES
-                        && names.iter().all(|n| valid_volume_name(n))
-                }
-            };
-        if valid {
-            Ok(())
-        } else {
-            Err(ManifestError::Invalid)
-        }
-    }
-}
-
-/// Nom affiche de la source : 1 a 128 octets, sans caractere de controle ni
-/// invisible.
-fn valid_source_name(name: &str) -> bool {
-    (1..=128).contains(&name.len()) && !name.chars().any(|c| c.is_control() || text::invisible(c))
-}
-
-/// Version d'un moteur : 1 a 16 octets `[0-9.]`.
-fn valid_engine_version(version: &str) -> bool {
-    (1..=16).contains(&version.len()) && version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-}
-
-/// Version de Ciphera : 1 a 32 octets `[0-9A-Za-z.+-]`.
-fn valid_ciphera_version(version: &str) -> bool {
-    (1..=32).contains(&version.len())
-        && version
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
-}
-
-/// Nom de volume Docker : `[A-Za-z0-9][A-Za-z0-9_.-]*`, 255 octets au plus.
-fn valid_volume_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    (1..=255).contains(&bytes.len())
-        && bytes[0].is_ascii_alphanumeric()
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-}
 
 /// Cle d'un objet : `<prefix>ciphera/<serveur>/<jeu>/<element>.cphb.zst.age`,
 /// identifiants en 32 hexadecimaux. Le prefixe est deja valide
@@ -427,6 +303,11 @@ pub fn parse_endpoint(raw: &str, allow_private: bool) -> Result<Endpoint, Endpoi
             if !ip_allowed(ip, allow_private) {
                 return Err(EndpointError::Private);
             }
+            // `http` n'est admis que vers une adresse privee (MinIO du
+            // reseau local), jamais vers une adresse publique.
+            if !https && !net::is_private_ip(ip) {
+                return Err(EndpointError::Scheme);
+            }
             ip.to_string()
         }
         Host::Name(name) => {
@@ -466,8 +347,10 @@ enum Host {
 }
 
 /// Nom DNS en minuscules : etiquettes `[a-z0-9-]{1,63}` sans `-` au bord,
-/// 253 octets au plus, derniere etiquette non numerique (pas de forme
-/// d'adresse abregee comme `127.1`).
+/// 253 octets au plus. La derniere etiquette n'est pas un nombre au sens du
+/// WHATWG (« ends in a number ») : ni decimale, ni `0x[0-9a-f]*`. Sinon un
+/// client HTTP lirait une adresse IPv4 (`127.1`, `0x7f000001`, `0x`) sans
+/// passer par le resolveur, donc sans la garde des adresses.
 fn dns_name(name: &str) -> Result<String, EndpointError> {
     if name.is_empty() {
         return Err(EndpointError::Host);
@@ -483,10 +366,12 @@ fn dns_name(name: &str) -> Result<String, EndpointError> {
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     });
-    let last_numeric = name
-        .rsplit('.')
-        .next()
-        .is_some_and(|last| last.bytes().all(|b| b.is_ascii_digit()));
+    let last_numeric = name.rsplit('.').next().is_some_and(|last| {
+        last.bytes().all(|b| b.is_ascii_digit())
+            || last
+                .strip_prefix("0x")
+                .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    });
     if !labels_ok || last_numeric {
         return Err(EndpointError::Host);
     }
@@ -498,8 +383,27 @@ fn dns_name(name: &str) -> Result<String, EndpointError> {
 /// forme encapsulee ; les adresses privees (table de [`net::is_private_ip`],
 /// celle du SMTP) ne passent qu'avec `allow_private`
 /// (`CIPHERA_BACKUP_ALLOW_PRIVATE_ENDPOINTS=1`).
+///
+/// Les prefixes de transition qui portent une IPv4 sont refuses en bloc, meme
+/// avec `allow_private` : NAT64 local `64:ff9b:1::/48` (RFC 8215), 6to4
+/// `2002::/16`, Teredo `2001::/32` et SIIT `::ffff:0:0/96`. Aucun fournisseur
+/// S3 n'y publie son service ; les decoder ajouterait des cas a tenir sans
+/// rien apporter. La table du SMTP n'est pas changee.
 pub fn ip_allowed(ip: IpAddr, allow_private: bool) -> bool {
-    !net::is_local_ip(ip) && (allow_private || !net::is_private_ip(ip))
+    !net::is_local_ip(ip) && !is_transition(ip) && (allow_private || !net::is_private_ip(ip))
+}
+
+/// Prefixes IPv6 de transition qui portent une IPv4 (hors `::ffff:0:0/96`
+/// et NAT64 `64:ff9b::/96`, deja decodes par [`net`]).
+fn is_transition(ip: IpAddr) -> bool {
+    let IpAddr::V6(v6) = ip.to_canonical() else {
+        return false;
+    };
+    let seg = v6.segments();
+    (seg[0] == 0x64 && seg[1] == 0xff9b && seg[2] == 1)
+        || seg[0] == 0x2002
+        || (seg[0] == 0x2001 && seg[1] == 0)
+        || (seg[..4].iter().all(|s| *s == 0) && seg[4] == 0xffff && seg[5] == 0)
 }
 
 /// Endpoint S3 d'un projet Supabase : `^[a-z0-9]{20}$` →
@@ -512,9 +416,23 @@ pub fn supabase_endpoint(project_ref: &str) -> Option<String> {
     .then(|| format!("https://{project_ref}.supabase.co/storage/v1/s3"))
 }
 
+/// Prefixes et suffixes de noms de bucket reserves par AWS.
+const RESERVED_BUCKET_PREFIXES: [&str; 2] = ["xn--", "sthree-"];
+const RESERVED_BUCKET_SUFFIXES: [&str; 5] =
+    ["-s3alias", "--ol-s3", ".mrap", "--x-s3", "--table-s3"];
+
 /// Nom de bucket S3 : 3 a 63 caracteres `[a-z0-9.-]`, alphanumerique au
-/// debut et a la fin, ni `..`, ni `.-`, ni `-.`, ni forme d'adresse IPv4.
+/// debut et a la fin, ni `..`, ni `.-`, ni `-.`, ni forme d'adresse IPv4
+/// (quatre nombres, zeros en tete compris), ni prefixe ou suffixe reserve
+/// d'AWS.
 pub fn valid_bucket(b: &str) -> bool {
+    let ip_like = {
+        let parts: Vec<&str> = b.split('.').collect();
+        parts.len() == 4
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()))
+    };
     let bytes = b.as_bytes();
     (3..=63).contains(&bytes.len())
         && bytes
@@ -526,6 +444,9 @@ pub fn valid_bucket(b: &str) -> bool {
         && !b.contains(".-")
         && !b.contains("-.")
         && b.parse::<Ipv4Addr>().is_err()
+        && !ip_like
+        && !RESERVED_BUCKET_PREFIXES.iter().any(|p| b.starts_with(p))
+        && !RESERVED_BUCKET_SUFFIXES.iter().any(|x| b.ends_with(x))
 }
 
 /// Region : `^[a-z0-9-]{1,32}$`.
@@ -576,19 +497,6 @@ pub fn version_at_least(engine: Engine, target: &str, source: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn manifest() -> Manifest {
-        Manifest {
-            format: FORMAT.to_owned(),
-            source: ManifestSource::Database {
-                engine: Engine::Postgresql,
-                version: "17".to_owned(),
-            },
-            source_name: "prod-main".to_owned(),
-            created_at: 1_798_761_600,
-            ciphera_version: "0.2.0".to_owned(),
-        }
-    }
-
     #[test]
     fn helper_image_is_pinned_by_digest() {
         let image = helper_image();
@@ -609,130 +517,6 @@ mod tests {
             "{image}"
         );
         assert_eq!(image, image.trim(), "blancs autour de l'image");
-    }
-
-    #[test]
-    fn manifest_round_trip_and_bound() {
-        let m = manifest();
-        let line = m.to_line().unwrap();
-        assert_eq!(line.last(), Some(&b'\n'));
-        assert_eq!(line.iter().filter(|b| **b == b'\n').count(), 1);
-        assert_eq!(Manifest::parse_line(&line).unwrap(), m);
-        assert_eq!(Manifest::parse_line(&line[..line.len() - 1]).unwrap(), m);
-
-        let volumes = Manifest {
-            source: ManifestSource::Volumes {
-                names: vec!["web_data".to_owned(), "cache.v2".to_owned()],
-            },
-            source_name: "production".to_owned(),
-            ..manifest()
-        };
-        let line = volumes.to_line().unwrap();
-        assert_eq!(Manifest::parse_line(&line).unwrap(), volumes);
-
-        // Borne : 4096 octets admis, 4097 refuses (avant toute lecture JSON).
-        let mut at_bound = line.clone();
-        at_bound.pop();
-        let pad = MAX_MANIFEST_LEN - at_bound.len();
-        let mut padded = at_bound[..at_bound.len() - 1].to_vec();
-        padded.extend(std::iter::repeat_n(b' ', pad - 1));
-        padded.extend_from_slice(b"}\n");
-        assert_eq!(padded.len(), MAX_MANIFEST_LEN);
-        assert_eq!(Manifest::parse_line(&padded).unwrap(), volumes);
-        let mut over = padded.clone();
-        over.insert(over.len() - 2, b' ');
-        assert_eq!(over.len(), MAX_MANIFEST_LEN + 1);
-        assert_eq!(Manifest::parse_line(&over), Err(ManifestError::TooLong));
-        assert_eq!(
-            Manifest::parse_line(&vec![b' '; MAX_MANIFEST_LEN + 1]),
-            Err(ManifestError::TooLong)
-        );
-
-        // Un manifeste trop long n'est jamais ecrit.
-        let huge = Manifest {
-            source: ManifestSource::Volumes {
-                names: (0..MAX_MANIFEST_VOLUMES)
-                    .map(|i| format!("{i}{}", "v".repeat(100)))
-                    .collect(),
-            },
-            ..manifest()
-        };
-        assert_eq!(huge.to_line(), Err(ManifestError::TooLong));
-
-        // Format inconnu.
-        let other = Manifest {
-            format: "cphb2".to_owned(),
-            ..manifest()
-        };
-        let json = serde_json::to_vec(&other).unwrap();
-        assert_eq!(Manifest::parse_line(&json), Err(ManifestError::Format));
-        assert_eq!(other.to_line(), Err(ManifestError::Format));
-
-        // Champ inconnu, a la racine ou dans la source.
-        let mut value = serde_json::to_value(manifest()).unwrap();
-        value["extra"] = serde_json::json!(1);
-        let json = serde_json::to_vec(&value).unwrap();
-        assert_eq!(Manifest::parse_line(&json), Err(ManifestError::Syntax));
-        let mut value = serde_json::to_value(manifest()).unwrap();
-        value["source"]["extra"] = serde_json::json!("x");
-        let json = serde_json::to_vec(&value).unwrap();
-        assert_eq!(Manifest::parse_line(&json), Err(ManifestError::Syntax));
-
-        // Deux lignes, JSON casse, vide.
-        let mut two = manifest().to_line().unwrap();
-        two.extend_from_slice(b"{}\n");
-        assert_eq!(Manifest::parse_line(&two), Err(ManifestError::Syntax));
-        assert_eq!(Manifest::parse_line(b"{"), Err(ManifestError::Syntax));
-        assert_eq!(Manifest::parse_line(b""), Err(ManifestError::Syntax));
-
-        // Valeurs hors regles.
-        for bad in [
-            Manifest {
-                source_name: String::new(),
-                ..manifest()
-            },
-            Manifest {
-                source_name: "a\nb".to_owned(),
-                ..manifest()
-            },
-            Manifest {
-                source_name: "app\u{202E}x".to_owned(),
-                ..manifest()
-            },
-            Manifest {
-                source: ManifestSource::Database {
-                    engine: Engine::Postgresql,
-                    version: "17; DROP".to_owned(),
-                },
-                ..manifest()
-            },
-            Manifest {
-                source: ManifestSource::Volumes { names: Vec::new() },
-                ..manifest()
-            },
-            Manifest {
-                source: ManifestSource::Volumes {
-                    names: vec!["../etc".to_owned()],
-                },
-                ..manifest()
-            },
-            Manifest {
-                created_at: -1,
-                ..manifest()
-            },
-            Manifest {
-                ciphera_version: String::new(),
-                ..manifest()
-            },
-        ] {
-            assert_eq!(bad.to_line(), Err(ManifestError::Invalid), "{bad:?}");
-            let json = serde_json::to_vec(&bad).unwrap();
-            assert_eq!(
-                Manifest::parse_line(&json),
-                Err(ManifestError::Invalid),
-                "{bad:?}"
-            );
-        }
     }
 
     #[test]
@@ -785,6 +569,17 @@ mod tests {
         assert!(!http.https);
         assert_eq!(http.port, 9000);
         assert_eq!(parse_endpoint("http://minio.lan", true).unwrap().port, 80);
+        assert!(parse_endpoint("http://10.0.0.5:9000", true).is_ok());
+        assert_eq!(
+            parse_endpoint("http://1.1.1.1", true),
+            Err(EndpointError::Scheme)
+        );
+        assert_eq!(
+            parse_endpoint("http://[2606:4700::1111]", true),
+            Err(EndpointError::Scheme)
+        );
+        // Un nom dont une etiquette commence par 0x reste un nom.
+        assert!(parse_endpoint("https://0x1.example.com", false).is_ok());
         for scheme in [
             "ftp://s3.example.com",
             "s3.example.com",
@@ -868,6 +663,12 @@ mod tests {
             "https://[zz]",
             "https://127.1",
             "https://0x7f.0.0.1",
+            "https://0x7f000001",
+            "https://0x7f.0x1",
+            "https://0xa9fea9fe",
+            "https://0x",
+            "https://0X7F000001",
+            "https://s3.example.0xff",
             "https://é.example.com",
         ] {
             assert!(
@@ -913,7 +714,25 @@ mod tests {
             assert!(!ip_allowed(ip, false), "{ip}");
             assert!(ip_allowed(ip, true), "{ip} refuse avec allow_private");
         }
-        for ip in ["1.1.1.1", "2606:4700::1111", "64:ff9b::808:808"] {
+        for ip in [
+            "64:ff9b:1::808:808",
+            "64:ff9b:1::a00:1",
+            "2002:0808:0808::1",
+            "2002:7f00:1::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "::ffff:0:808:808",
+            "::ffff:0:7f00:1",
+        ] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(!ip_allowed(ip, false), "{ip}");
+            assert!(!ip_allowed(ip, true), "{ip} admis avec allow_private");
+        }
+        for ip in [
+            "1.1.1.1",
+            "2606:4700::1111",
+            "64:ff9b::808:808",
+            "2001:db8::1",
+        ] {
             let ip: IpAddr = ip.parse().unwrap();
             assert!(ip_allowed(ip, false), "{ip}");
             assert!(ip_allowed(ip, true), "{ip}");
@@ -963,6 +782,15 @@ mod tests {
             "a-.b",
             "a_b",
             "192.168.1.1",
+            "192.168.01.1",
+            "010.0.0.1",
+            "xn--abc",
+            "sthree-abc",
+            "abc-s3alias",
+            "abc--ol-s3",
+            "abc.mrap",
+            "abc--x-s3",
+            "abc--table-s3",
             "a b",
             "",
         ] {

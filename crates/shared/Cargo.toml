@@ -53,10 +53,13 @@ ssh-key = ["dep:base64", "dep:sha2"]
 # digest, noms, URL de connexion effacee a sa liberation) : protocole, agent
 # et plan de controle.
 databases = ["dep:zeroize"]
-# Catalogue des sauvegardes (frequences, limites, manifeste `cphb1`, cles
-# d'objet, regles des destinations S3, image auxiliaire epinglee) :
-# protocole, agent et plan de controle.
-backups = ["databases", "dep:serde_json"]
+# Catalogue des sauvegardes (frequences, limites, cles d'objet, regles des
+# destinations S3, image auxiliaire epinglee), sans serde_json : protocole,
+# agent et plan de controle.
+backups = ["databases"]
+# Manifeste `cphb1` des objets (ligne JSON) : agent et plan de controle, pas
+# le protocole (son fuzz ne tire pas serde_json).
+backups-manifest = ["backups", "dep:serde_json"]
 
 [dependencies]
 # aws-lc-rs (decision D1) : seul fournisseur rustls qui offre l'echange de

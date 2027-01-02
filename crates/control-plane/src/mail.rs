@@ -645,31 +645,38 @@ mod tests {
         }
     }
 
-    /// D2 (tranche 4) : le SMTP et les sauvegardes lisent la meme table, et
-    /// une adresse refusee au SMTP l'est aussi pour une sauvegarde.
+    /// D2 (tranche 4) : la table venue de `shared::net` garde, pour le
+    /// SMTP, exactement les reponses qu'elle avait dans `mail.rs` (table
+    /// figee), et une adresse refusee au SMTP l'est aussi pour une
+    /// sauvegarde.
     #[test]
-    fn mail_and_backups_share_the_table() {
-        for ip in [
-            "127.0.0.1",
-            "10.0.0.1",
-            "100.64.0.1",
-            "169.254.169.254",
-            "198.18.0.1",
-            "240.0.0.1",
-            "8.8.8.8",
-            "239.1.1.1",
-            "::1",
-            "::8.8.8.8",
-            "fd12::1",
-            "fe80::1",
-            "::ffff:10.0.0.1",
-            "64:ff9b::7f00:1",
-            "64:ff9b::808:808",
-            "2606:4700::1111",
-        ] {
+    fn smtp_table_is_frozen_after_the_move() {
+        let frozen: [(&str, bool); 20] = [
+            ("127.0.0.1", true),
+            ("10.0.0.1", true),
+            ("172.16.5.4", true),
+            ("100.64.0.1", true),
+            ("169.254.169.254", true),
+            ("198.18.0.1", true),
+            ("192.0.0.8", true),
+            ("240.0.0.1", true),
+            ("::8.8.8.8", true),
+            ("fd12::1", true),
+            ("fec0::1", true),
+            ("::ffff:10.0.0.1", true),
+            ("64:ff9b::7f00:1", true),
+            ("8.8.8.8", false),
+            ("239.1.1.1", false),
+            ("172.32.0.1", false),
+            ("64:ff9b::808:808", false),
+            ("64:ff9b:1::a00:1", false),
+            ("2002:a00:1::1", false),
+            ("2606:4700::1111", false),
+        ];
+        for (ip, private) in frozen {
             let ip: IpAddr = ip.parse().unwrap();
-            assert_eq!(is_private_ip(ip), shared::net::is_private_ip(ip), "{ip}");
-            if is_private_ip(ip) {
+            assert_eq!(is_private_ip(ip), private, "{ip}");
+            if private {
                 assert!(!shared::backups::ip_allowed(ip, false), "{ip}");
             }
         }
