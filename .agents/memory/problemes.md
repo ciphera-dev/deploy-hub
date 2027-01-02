@@ -544,3 +544,8 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - S6 : le compte application PostgreSQL peut se connecter à `postgres` et `template1` (piste : `host sameuser all all scram-sha-256` dans `pg_hba`).
 - S7 : l'URL copiée reste dans le presse-papiers sans limite.
 - S8 : une session volée peut délier ou enchaîner les rotations sans step-up (disponibilité, choix D7).
+
+## 2027-01-02 — Suivis de la relecture de Q18c
+- M1 : `POST /api/projects` accepte encore `build_arg_confirmations` sur la variable d'une base créée automatiquement (`http/projects.rs` `write_confirmations`) : aucune fuite (`resolve_build_vars` retient la valeur), mais audit d'une confirmation sans effet ; refuser comme `auto_plan`.
+- M2 : une confirmation antérieure au lien reste listée ; au build l'agent demande de « cocher Figer… », ce qui donne ensuite 409 (boucle). Supprimer ou marquer la confirmation au lien.
+- N2 : des bases déjà nommées `x-rN` (avant la règle S2) ne sont ni détectées ni signalées.
