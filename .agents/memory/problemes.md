@@ -564,3 +564,9 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - N1 (B16) : `PART_TIMEOUT` de 120 s par partie de 32 Mio impose environ 270 Kio/s au minimum vers le stockage ; à documenter.
 - N3 (B16, modèle de menaces) : un fournisseur qui ignore `If-Match` peut servir un objet remplacé en passe 2 ; l'empreinte le détecte, mais seulement en cours d'application : résultat `Partial`.
 - N4 (B06/B07) : la taille décompressée n'est pas bornée ; une restauration peut remplir le disque cible. B06/B07 vérifient la place libre ou bornent ce qu'ils écrivent.
+
+## 2027-01-02 — Suivis de v0.2 T4 B04 (client S3 du plan de contrôle)
+- B08/B11 : `CIPHERA_BACKUP_ALLOW_PRIVATE_ENDPOINTS` n'est pas encore lu par la configuration ; `S3::new(allow_private, dns)` attend ce réglage.
+- `NoSuchBucket` n'est testé que par le faux S3 : un essai réel demande une identité SeaweedFS sans `Admin` (l'`Admin` crée le bucket à la volée sur un `PUT`).
+- B08 (quota) : les URL de partie sont signées en `UNSIGNED-PAYLOAD` ; un nœud peut envoyer jusqu'à 5 Gio par partie. La taille réelle (`head` après `complete_multipart`) doit être comptée dans le quota.
+- B13 : la suppression d'une organisation itère sur ses serveurs (`delete_server` pour chacun, par lots bornés) ; il n'y a plus de suppression par préfixe libre.
