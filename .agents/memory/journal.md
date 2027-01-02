@@ -891,3 +891,5 @@ Chaque entrée indique l'agent qui l'a écrite.
 - 2027-01-02 (claude) — Release v0.1.5 préparée (PR #60 : version 0.1.5, CHANGELOG depuis v0.1.4, protocole v8 publié) ; tag annoté `v0.1.5` poussé sur 3776f05. Le run Release attend l'approbation des environnements `release` puis `github-pages` par les relecteurs.
 
 - 2027-01-02 (claude) — Tranche 4 (sauvegardes et restauration) : plan écrit, 16 tâches B01–B16, choix D1–D18 (signature S3 dans le plan de contrôle et URL présignées pour les nœuds, age par serveur et clé de secours, dump logique par moteur, volumes par l'archive Docker, planification par serveur, restauration vérifiée en deux passes après une sauvegarde de sécurité, protocole v9, migration 0056). Reprend les suivis S3, S5 et R69. Branche `v02t4/plan`.
+
+- 2027-01-02 (claude, v02t4-B01) — B01 : `shared::backups` (fréquences, fournisseurs, sortes de jeux, limites D14, manifeste `cphb1`, clés d'objet, endpoint S3, bucket, région, préfixe, Supabase, ordre des versions), image auxiliaire busybox 1.36.1 épinglée (`deploy/backup/helper.digest`), table d'adresses déplacée dans `shared::net` et réutilisée par `mail.rs`. Branche `v02t4/B01`.
