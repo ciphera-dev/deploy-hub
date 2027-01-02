@@ -907,3 +907,5 @@ Chaque entrée indique l'agent qui l'a écrite.
 - 2027-01-02 (claude, v02t4-B03) — B03 : protocole v9 (`PROTO_VERSION` 9, `MIN_PROTO_VERSION` 6). Ordres `StartBackup`, `BackupPartUrls`, `StartRestore`, `CancelRun`, `RestoreUrl` (rangs 25 à 29, `min_version` 9) ; rapports `BackupPartsWanted`, `RunProgress`, `BackupFinished`, `RestoreFinished`, `RestoreUrlWanted` (rangs 15 à 19) ; `PresignedUrl` (Debug et Display réduits à `https://<hôte>/…`), `RestoreSpec` (identité en `EnvValue`) ; messages fixes `proto::backup_messages` (17 + `UNKNOWN`) ; 14 graines de fuzz v9. Branche `v02t4/B03`.
 
 - 2027-01-02 (claude, v02t4-B03) — B03, corrections après revue : I1 (`PresignedUrl` validée par `shared::backups::parse_endpoint` : hôtes numériques WHATWG, `%`, `\`, `[::1]`, `http` seulement vers une IP privée), M1 (`checked(allow_private) -> CheckedUrl`, seul accès en clair), M3 (version attendue `^[0-9]+(\.[0-9]+)*$`), N9 (URL forgée lue puis refusée, `Display` « <URL invalide> »).
+
+- 2027-01-02 — B03 (protocole v9, ordres et rapports des sauvegardes) intégrée : PR #62, ff 52a7fb9, CI 27/27, revue tour 2 approuvée ; suivis M2/N2/N3/N6/N7/N8 recopiés dans problemes.md.

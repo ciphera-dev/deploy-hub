@@ -549,3 +549,12 @@ Synthèse des limites connues et acceptées pour v0.1.0, formulées en état. D�
 - M1 : `POST /api/projects` accepte encore `build_arg_confirmations` sur la variable d'une base créée automatiquement (`http/projects.rs` `write_confirmations`) : aucune fuite (`resolve_build_vars` retient la valeur), mais audit d'une confirmation sans effet ; refuser comme `auto_plan`.
 - M2 : une confirmation antérieure au lien reste listée ; au build l'agent demande de « cocher Figer… », ce qui donne ensuite 409 (boucle). Supprimer ou marquer la confirmation au lien.
 - N2 : des bases déjà nommées `x-rN` (avant la règle S2) ne sont ni détectées ni signalées.
+
+## 2027-01-02 — Suivis de v0.2 T4 B03 (protocole v9)
+- M2 : B08, B11 et B12 bornent `source_name` à 128 octets (`proto::MAX_SOURCE_NAME`) côté plan de contrôle.
+- N3 : aucune release entre B03 et B05 (un agent v9 sans flux de sauvegarde serait publié).
+- N2 : en B16, documenter que les agents v8 gardent tout sauf les sauvegardes, et corriger `docs/security/threat-model.md:65`.
+- N6 : les copies de transit de l'URL présignée ne sont pas effacées de la mémoire : à noter au modèle de menaces (B16).
+- N7 : ne jamais formater une erreur `age` avec son entrée.
+- N8 : B08 applique `backup_messages::known_or_unknown` à tout texte reçu et ignore les rapports v9 d'un mauvais serveur, d'un `run_id` inconnu ou d'un agent ayant négocié moins que 9.
+- B05 : un ordre hors limites doit avoir son message dans `proto::backup_messages` (sinon « Cause inconnue. »).
