@@ -1799,3 +1799,13 @@ Session v02t4-B02 — claude — choix de l'implémentation de B02 (migration 00
   - Migration 0056 : `CHECK ((kind = 'schedule') = (due_at IS NOT NULL))`, `CHECK >= 0` sur `size_bytes`, `bytes_done` (éléments et restaurations) et `failures_in_row` ; index `backup_items(destination_id)`, `backup_items(key_id)`, `backup_items(server_id) WHERE state = 'running'`, `restores(item_id)`. La rétention minimale de 30 jours des jeux `pre_restore` et `pre_delete` reste dans le code (B09), pas en SQL.
   - `targets` ne rend que les bases `running` ; un environnement sans `server_id` compte pour le serveur local (`environments::SERVER_OR_LOCAL`, règle de 0051).
   - Supabase : `path_style` forcé à `true`. `remove_destination` note `updated_by`.
+
+
+## Tranche 4, B03 : protocole v9 (2027-01-02)
+
+Session v02t4-B03 — claude — choix de l'implémentation de B03 :
+- **Nom de la source borné à 128 octets** (`proto::MAX_SOURCE_NAME`), pas 200 comme le disait le plan : c'est la limite du manifeste de B01, que l'agent écrit tel quel. Une base : `valid_name_shape` ; un environnement : 1 à 128 octets sans caractère de contrôle ni invisible.
+- **Identité age bornée en longueur seulement** (1 à 128 octets) sur le fil ; sa forme est vérifiée par l'agent avec `age`. Ainsi aucune graine de fuzz versionnée ne porte de valeur en forme `AGE-SECRET-KEY-1…`, que gitleaks signalerait.
+- **`PresignedUrl`** : `Zeroizing`, lu sans vérification (comme les autres textes du fil), forme vérifiée par `new` et `validate` (`https://` ou `http://`, ASCII visible, sans `@`, avec un chemin, 4096 octets au plus). `allowed(allow_private)` refuse `http` sans réseau privé : vérifié par `validate` pour `RestoreSpec`, à faire par l'agent (B05) pour `BackupPartUrls` et `RestoreUrl`, qui n'ont pas le réglage. La garde d'adresse de l'hôte reste à l'agent, à la résolution.
+- **`BackupOutcome::Uploaded`** : parties de 1 à n sans trou, etags ASCII visibles de 1 à 128 octets, et taille cohérente (parties pleines de `PART_SIZE`, la dernière de 1 à `PART_SIZE` octets). `RestoreSpec::expected` : `Some` pour une base (version `[0-9.]{1,16}`), `None` pour un environnement.
+- **`backup_messages::UNKNOWN`** (« Cause inconnue. ») et `known_or_unknown`, hors de `ALL` : jamais émis par l'agent.
