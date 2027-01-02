@@ -12,8 +12,12 @@
 use std::sync::Arc;
 
 use control_plane::domain::backups::Credentials;
-use control_plane::domain::backups::s3::{Bucket, S3, S3Error};
+use control_plane::domain::backups::s3::{Bucket, Purge, S3, S3Error};
 use control_plane::domain::domains::SystemResolver;
+use proto::{PartEtag, PresignedUrl};
+use shared::backups::object_key;
+use shared::ids::ServerId;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const MIB: usize = 1024 * 1024;
@@ -63,6 +67,11 @@ fn node_client() -> reqwest::Client {
         .unwrap()
 }
 
+/// URL en clair, comme l'agent la lit (reseau prive admis).
+fn text(url: &PresignedUrl) -> &str {
+    url.checked(true).expect("URL presignee admise").as_str()
+}
+
 /// Envoie `bytes` en parties de 5 Mio (minimum de S3 sauf la derniere) par
 /// URL presignees, puis clot l'envoi.
 async fn upload(s3: &S3, b: &Bucket, key: &str, bytes: &[u8]) {
@@ -73,7 +82,7 @@ async fn upload(s3: &S3, b: &Bucket, key: &str, bytes: &[u8]) {
         let part = u16::try_from(i + 1).unwrap();
         let url = s3.presign_part(b, key, &id, part).unwrap();
         let res = http
-            .put(url.expose())
+            .put(text(&url))
             .body(chunk.to_vec())
             .send()
             .await
@@ -84,26 +93,26 @@ async fn upload(s3: &S3, b: &Bucket, key: &str, bytes: &[u8]) {
             "partie {part} : {}",
             res.status()
         );
-        etags.push(res.headers()["etag"].to_str().unwrap().to_owned());
+        etags.push(PartEtag {
+            part,
+            etag: res.headers()["etag"].to_str().unwrap().to_owned(),
+        });
     }
-    let parts: Vec<(u16, &str)> = etags
-        .iter()
-        .enumerate()
-        .map(|(i, e)| (u16::try_from(i + 1).unwrap(), e.as_str()))
-        .collect();
-    s3.complete_multipart(b, key, &id, &parts).await.unwrap();
+    s3.complete_multipart(b, key, &id, &etags).await.unwrap();
 }
 
 #[tokio::test]
 #[ignore = "serveur S3 requis (CIPHERA_TEST_S3_*) : job CI s3-it"]
-async fn multipart_head_conditional_get_abort_and_delete_prefix_via_s3() {
+async fn multipart_head_conditional_get_abort_and_typed_delete_via_s3() {
     let s3 = S3::new(true, Arc::new(SystemResolver));
     let prefix = format!("it-{}/", random_hex(6));
     let b = bucket(&prefix, test_credentials());
     s3.test(&b).await.unwrap();
 
     // Multipart complet de 3 parties par URL presignees.
-    let key = format!("{prefix}ciphera/{}/objet.cphb.zst.age", random_hex(8));
+    let server = ServerId(Uuid::new_v4());
+    let set = Uuid::new_v4();
+    let key = object_key(&prefix, server, set, Uuid::new_v4());
     let data: Vec<u8> = (0..10 * MIB + 1024).map(|i| (i % 251) as u8).collect();
     upload(&s3, &b, &key, &data).await;
 
@@ -116,7 +125,7 @@ async fn multipart_head_conditional_get_abort_and_delete_prefix_via_s3() {
     let http = node_client();
     let get = s3.presign_get(&b, &key).unwrap();
     let res = http
-        .get(get.expose())
+        .get(text(&get))
         .header("if-match", "\"0123456789abcdef\"")
         .send()
         .await
@@ -124,7 +133,7 @@ async fn multipart_head_conditional_get_abort_and_delete_prefix_via_s3() {
         .unwrap();
     assert_eq!(res.status().as_u16(), 412);
     let res = http
-        .get(get.expose())
+        .get(text(&get))
         .header("if-match", &etag)
         .send()
         .await
@@ -135,11 +144,11 @@ async fn multipart_head_conditional_get_abort_and_delete_prefix_via_s3() {
     assert!(body.as_ref() == data.as_slice(), "contenu relu identique");
 
     // `abort` ne laisse rien : ni objet, ni envoi a clore.
-    let aborted = format!("{prefix}ciphera/{}/abandon.cphb.zst.age", random_hex(8));
+    let aborted = object_key(&prefix, server, Uuid::new_v4(), Uuid::new_v4());
     let id = s3.create_multipart(&b, &aborted).await.unwrap();
     let url = s3.presign_part(&b, &aborted, &id, 1).unwrap();
     let res = http
-        .put(url.expose())
+        .put(text(&url))
         .body(vec![7u8; 1024])
         .send()
         .await
@@ -150,21 +159,35 @@ async fn multipart_head_conditional_get_abort_and_delete_prefix_via_s3() {
     s3.abort_multipart(&b, &aborted, &id).await.unwrap();
     assert_eq!(s3.head(&b, &aborted).await.unwrap(), None);
     assert!(
-        s3.complete_multipart(&b, &aborted, &id, &[(1, part_etag.as_str())])
-            .await
-            .is_err()
+        s3.complete_multipart(
+            &b,
+            &aborted,
+            &id,
+            &[PartEtag {
+                part: 1,
+                etag: part_etag
+            }]
+        )
+        .await
+        .is_err()
     );
 
-    // `delete_prefix` borne : 4 objets sous le prefixe, 2 puis 2, puis 0.
-    for i in 0..3 {
-        let small = format!("{prefix}ciphera/lot/{i}.cphb.zst.age");
-        upload(&s3, &b, &small, &[i as u8; 64]).await;
+    // Suppression typee et bornee : l'objet du jeu, puis 3 objets d'un
+    // autre jeu du serveur, 2 puis 1, puis rien.
+    let lot = Uuid::new_v4();
+    for i in 0..3u8 {
+        let small = object_key(&prefix, server, lot, Uuid::new_v4());
+        upload(&s3, &b, &small, &[i; 64]).await;
     }
-    let root = format!("{prefix}ciphera/");
-    assert_eq!(s3.delete_prefix(&b, &root, 2).await.unwrap(), 2);
-    assert_eq!(s3.delete_prefix(&b, &root, 1000).await.unwrap(), 2);
-    assert_eq!(s3.delete_prefix(&b, &root, 1000).await.unwrap(), 0);
+    let done = |deleted| Purge {
+        deleted,
+        error: None,
+    };
+    assert_eq!(s3.delete_set(&b, server, set, 1000).await, done(1));
     assert_eq!(s3.head(&b, &key).await.unwrap(), None);
+    assert_eq!(s3.delete_server(&b, server, 2).await, done(2));
+    assert_eq!(s3.delete_server(&b, server, 1000).await, done(1));
+    assert_eq!(s3.delete_server(&b, server, 1000).await, done(0));
     s3.delete(&b, &key).await.unwrap();
 }
 
