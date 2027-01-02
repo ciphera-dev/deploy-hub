@@ -3,21 +3,23 @@
 //! (D7) et interrupteurs par cible.
 //!
 //! Les fonctions qui verrouillent ([`lock_server`], [`set_destination`],
-//! [`remove_destination`]) attendent une connexion dans une transaction
-//! ouverte par l'appelant : hors transaction, le verrou est rendu aussitot.
+//! [`remove_destination`]) prennent une transaction ouverte par l'appelant :
+//! le verrou tient jusqu'a sa fin, et il ne peut pas etre pris hors
+//! transaction par erreur (il y serait rendu aussitot).
 
 use jiff::Timestamp;
 use shared::backups::{
     Endpoint, EndpointError, Frequency, Provider, RETENTION_DAYS, parse_endpoint,
     supabase_endpoint, valid_bucket, valid_prefix, valid_region,
 };
-use sqlx::PgConnection;
+use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::{
     BackupError, Credentials, DestinationView, Field, NewDestination, Schedule, Target, keys,
 };
+use crate::domain::environments::SERVER_OR_LOCAL;
 use crate::secrets::{SecretBox, labels};
 
 /// Longueur maximale d'une cle d'acces S3 (AWS : 128).
@@ -51,10 +53,10 @@ fn timestamp(us: Option<i64>) -> sqlx::Result<Option<Timestamp>> {
 
 /// Verrou consultatif des sauvegardes du serveur, jusqu'a la fin de la
 /// transaction de l'appelant : destination, cles et travaux du serveur.
-pub async fn lock_server(conn: &mut PgConnection, server: Uuid) -> sqlx::Result<()> {
+pub async fn lock_server(tx: &mut Transaction<'_, Postgres>, server: Uuid) -> sqlx::Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('ciphera-backups:' || $1::text, 0))")
         .bind(server)
-        .execute(conn)
+        .execute(&mut **tx)
         .await
         .map(|_| ())
 }
@@ -218,20 +220,23 @@ async fn server_exists(conn: &mut PgConnection, server: Uuid) -> sqlx::Result<bo
 /// - Sinon : region, style de chemin, prefixe et quota changent en place ;
 ///   les cles ne sont remplacees que si les deux sont fournies.
 ///
-/// Toute modification remet `verified_at` a vide. Rend l'identifiant de la
+/// Supabase est toujours en style de chemin (preregle, D2). Toute
+/// modification remet `verified_at` a vide. Rend l'identifiant de la
 /// destination courante.
 pub async fn set_destination(
-    conn: &mut PgConnection,
+    tx: &mut Transaction<'_, Postgres>,
     secrets: &SecretBox,
     server: Uuid,
     new: NewDestination,
     allow_private: bool,
     actor: Uuid,
 ) -> Result<Uuid, BackupError> {
-    lock_server(conn, server).await?;
+    lock_server(tx, server).await?;
+    let conn: &mut PgConnection = tx;
     if !server_exists(conn, server).await? {
         return Err(BackupError::NotFound);
     }
+    let path_style = new.path_style || new.provider == Provider::Supabase;
     let endpoint = checked_endpoint(new.provider, &new.endpoint, allow_private)?;
     check_fields(&new)?;
     let keys_given = keys_of(&new)?;
@@ -257,7 +262,7 @@ pub async fn set_destination(
         .bind(id)
         .bind(&new.region)
         .bind(&new.prefix)
-        .bind(new.path_style)
+        .bind(path_style)
         .bind(new.quota_gb)
         .bind(actor)
         .execute(&mut *conn)
@@ -311,7 +316,7 @@ pub async fn set_destination(
     .bind(&new.region)
     .bind(&new.bucket)
     .bind(&new.prefix)
-    .bind(new.path_style)
+    .bind(path_style)
     .bind(seal(
         secrets,
         &labels::backup_destination_key(id, false),
@@ -329,7 +334,7 @@ pub async fn set_destination(
     .await?;
     // Nouvelle destination : nouvelle cle (D4) ; les anciennes restent
     // lisibles pour les elements deja envoyes.
-    keys::rotate_key(conn, secrets, server).await?;
+    keys::rotate_key(tx, secrets, server).await?;
     Ok(id)
 }
 
@@ -381,16 +386,22 @@ async fn job_running(conn: &mut PgConnection, server: Uuid) -> sqlx::Result<bool
 /// Retire la destination courante du serveur (`retired_at`), sans la
 /// supprimer : ses elements restent restaurables. Refuse pendant un travail
 /// (`Running`) ; aucune destination : `NoDestination`.
-pub async fn remove_destination(conn: &mut PgConnection, server: Uuid) -> Result<(), BackupError> {
-    lock_server(conn, server).await?;
+pub async fn remove_destination(
+    tx: &mut Transaction<'_, Postgres>,
+    server: Uuid,
+    actor: Uuid,
+) -> Result<(), BackupError> {
+    lock_server(tx, server).await?;
+    let conn: &mut PgConnection = tx;
     if job_running(conn, server).await? {
         return Err(BackupError::Running);
     }
     let done = sqlx::query(
-        "UPDATE backup_destinations SET retired_at = now(), updated_at = now() \
+        "UPDATE backup_destinations SET retired_at = now(), updated_by = $2, updated_at = now() \
          WHERE server_id = $1 AND retired_at IS NULL",
     )
     .bind(server)
+    .bind(actor)
     .execute(conn)
     .await?;
     if done.rows_affected() == 0 {
@@ -534,26 +545,30 @@ pub async fn set_target(
     Ok(())
 }
 
-/// Cibles du serveur : bases puis environnements places sur lui, activees
-/// seulement, ou toutes (`all`, snapshot de serveur, D6).
+/// Cibles du serveur : bases en marche (`running`) puis environnements
+/// places sur lui, activees seulement, ou toutes (`all`, snapshot de
+/// serveur, D6). Un environnement encore sans serveur compte pour le
+/// serveur local ([`SERVER_OR_LOCAL`], regle de la migration 0051).
 pub async fn targets(
     conn: &mut PgConnection,
     server: Uuid,
     all: bool,
 ) -> sqlx::Result<Vec<Target>> {
     let databases: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM databases WHERE server_id = $1 AND ($2 OR backups_enabled) ORDER BY name",
+        "SELECT id FROM databases WHERE server_id = $1 AND state = 'running' \
+           AND ($2 OR backups_enabled) ORDER BY name",
     )
     .bind(server)
     .bind(all)
     .fetch_all(&mut *conn)
     .await?;
-    let environments: Vec<Uuid> = sqlx::query_scalar(
+    // Requete fixe : `SERVER_OR_LOCAL` est une constante.
+    let environments: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT e.id FROM environments e \
          LEFT JOIN environment_backups b ON b.environment_id = e.id \
-         WHERE e.server_id = $1 AND ($2 OR COALESCE(b.enabled, false)) \
-         ORDER BY e.project_id, e.name",
-    )
+         WHERE {SERVER_OR_LOCAL} = $1 AND ($2 OR COALESCE(b.enabled, false)) \
+         ORDER BY e.project_id, e.name"
+    )))
     .bind(server)
     .bind(all)
     .fetch_all(conn)

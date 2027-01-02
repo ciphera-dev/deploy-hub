@@ -80,7 +80,7 @@ CREATE TABLE backup_schedules (
     timezone        text        NOT NULL DEFAULT 'UTC' CHECK (octet_length(timezone) BETWEEN 1 AND 64),
     retention_days  smallint    NOT NULL DEFAULT 7 CHECK (retention_days IN (7, 14, 30, 90)),
     next_run_at     timestamptz,
-    failures_in_row smallint    NOT NULL DEFAULT 0,
+    failures_in_row smallint    NOT NULL DEFAULT 0 CHECK (failures_in_row >= 0),
     updated_by      uuid        REFERENCES users (id) ON DELETE SET NULL,
     updated_at      timestamptz NOT NULL DEFAULT now()
 );
@@ -104,7 +104,10 @@ CREATE TABLE backup_sets (
     requested_by   uuid        REFERENCES users (id) ON DELETE SET NULL,
     created_at     timestamptz NOT NULL DEFAULT now(),
     expires_at     timestamptz NOT NULL,
-    deleted_at     timestamptz
+    deleted_at     timestamptz,
+    -- Seul un jeu planifie a une echeance. La retention minimale de 30 jours
+    -- des jeux de securite (D8) est appliquee par le code (B09).
+    CHECK ((kind = 'schedule') = (due_at IS NOT NULL))
 );
 CREATE UNIQUE INDEX backup_sets_one_per_due ON backup_sets (server_id, due_at)
     WHERE kind = 'schedule';
@@ -129,11 +132,11 @@ CREATE TABLE backup_items (
     object_key       text        CHECK (octet_length(object_key) <= 512),
     -- Identifiant d'envoi multipart, scelle (jamais journalise).
     upload_id_sealed bytea,
-    size_bytes       bigint,
+    size_bytes       bigint      CHECK (size_bytes >= 0),
     sha256           bytea       CHECK (octet_length(sha256) = 32),
     -- Releve par HEAD a la finalisation ; If-Match de la passe 2 (D9).
     etag             text        CHECK (octet_length(etag) <= 128),
-    bytes_done       bigint      NOT NULL DEFAULT 0,
+    bytes_done       bigint      NOT NULL DEFAULT 0 CHECK (bytes_done >= 0),
     agent_session    uuid,
     started_at       timestamptz,
     last_progress_at timestamptz,
@@ -145,6 +148,11 @@ CREATE TABLE backup_items (
 CREATE INDEX backup_items_set ON backup_items (set_id);
 CREATE INDEX backup_items_database ON backup_items (database_id);
 CREATE INDEX backup_items_environment ON backup_items (environment_id);
+-- Cles etrangeres sans autre index (retrait, purge, suppression) et
+-- travail en cours d'un serveur.
+CREATE INDEX backup_items_destination ON backup_items (destination_id);
+CREATE INDEX backup_items_key ON backup_items (key_id);
+CREATE INDEX backup_items_running ON backup_items (server_id) WHERE state = 'running';
 
 CREATE TABLE restores (
     id                    uuid        PRIMARY KEY,
@@ -156,7 +164,7 @@ CREATE TABLE restores (
     state                 text        NOT NULL DEFAULT 'queued'
                           CHECK (state IN ('queued', 'safety', 'verifying', 'restoring', 'ok', 'failed')),
     message               text        CHECK (octet_length(message) <= 512),
-    bytes_done            bigint      NOT NULL DEFAULT 0,
+    bytes_done            bigint      NOT NULL DEFAULT 0 CHECK (bytes_done >= 0),
     agent_session         uuid,
     requested_by          uuid        REFERENCES users (id) ON DELETE SET NULL,
     requested_at          timestamptz NOT NULL DEFAULT now(),
@@ -165,6 +173,7 @@ CREATE TABLE restores (
     finished_at           timestamptz,
     CHECK ((target_database_id IS NULL) <> (target_environment_id IS NULL))
 );
+CREATE INDEX restores_item ON restores (item_id);
 CREATE UNIQUE INDEX restores_one_open_db ON restores (target_database_id)
     WHERE state NOT IN ('ok', 'failed');
 CREATE UNIQUE INDEX restores_one_open_env ON restores (target_environment_id)

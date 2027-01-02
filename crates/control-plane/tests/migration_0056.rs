@@ -22,6 +22,20 @@ async fn columns(db: &PgPool) -> Vec<(String, String, String, Option<String>)> {
     .unwrap()
 }
 
+/// Contraintes du schema `public` (table, nom, definition), triees. Sans les
+/// `NOT NULL` (dans `pg_constraint` depuis PostgreSQL 18), deja vus par
+/// [`columns`].
+async fn constraints(db: &PgPool) -> Vec<(String, String, String)> {
+    sqlx::query_as(
+        "SELECT c.conrelid::regclass::text, c.conname::text, pg_get_constraintdef(c.oid) \
+         FROM pg_constraint c JOIN pg_namespace n ON n.oid = c.connamespace \
+         WHERE n.nspname = 'public' AND c.contype <> 'n' ORDER BY 1, 2",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap()
+}
+
 /// Index du schema `public` (nom, definition), tries.
 async fn indexes(db: &PgPool) -> Vec<(String, String)> {
     sqlx::query_as(
@@ -168,6 +182,7 @@ async fn migration_0056_is_additive() {
     add_database(&db, server, "cache").await;
     add_database(&db, server, "main").await;
     let (cols_before, idx_before) = (columns(&db).await, indexes(&db).await);
+    let cons_before = constraints(&db).await;
 
     sqlx::migrate!("./migrations")
         .run(&db)
@@ -208,6 +223,25 @@ async fn migration_0056_is_additive() {
     for i in &idx_before {
         assert!(idx_after.contains(i), "index modifie : {}", i.0);
     }
+    // Contraintes : celles d'avant intactes ; les nouvelles ne portent que
+    // sur les tables nouvelles.
+    let cons_after = constraints(&db).await;
+    for c in &cons_before {
+        assert!(
+            cons_after.contains(c),
+            "contrainte modifiee : {}.{}",
+            c.0,
+            c.1
+        );
+    }
+    for c in cons_after.iter().filter(|c| !cons_before.contains(c)) {
+        assert!(
+            new_tables.contains(&c.0.as_str()),
+            "contrainte ajoutee a une table existante : {}.{}",
+            c.0,
+            c.1
+        );
+    }
 
     // Une base neuve est sauvegardee par defaut.
     let fresh = add_database(&db, server, "fresh").await;
@@ -238,8 +272,16 @@ async fn one_schedule_set_per_due_time() {
         .unwrap();
     let other = add_server(&f.db).await;
     add_set(&f.db, other, "schedule", Some(due)).await.unwrap();
-    add_set(&f.db, f.server, "manual", Some(due)).await.unwrap();
-    add_set(&f.db, f.server, "manual", Some(due)).await.unwrap();
+    add_set(&f.db, f.server, "manual", None).await.unwrap();
+    // Une echeance si et seulement si le jeu est planifie.
+    assert!(
+        add_set(&f.db, f.server, "manual", Some(due)).await.is_err(),
+        "jeu manuel avec une echeance"
+    );
+    assert!(
+        add_set(&f.db, f.server, "schedule", None).await.is_err(),
+        "jeu planifie sans echeance"
+    );
     // Retention hors des choix : refusee.
     let refused = sqlx::query(
         "INSERT INTO backup_sets (id, server_id, kind, retention_days, expires_at) \
@@ -436,4 +478,68 @@ async fn current_key_is_unique_per_server() {
         recovery(Uuid::new_v4()).await.is_err(),
         "deux cles de secours courantes"
     );
+}
+
+#[tokio::test]
+async fn counters_are_never_negative() {
+    let f = fixture().await;
+    for sql in [
+        "UPDATE backup_items SET size_bytes = -1 WHERE id = $1",
+        "UPDATE backup_items SET bytes_done = -1 WHERE id = $1",
+    ] {
+        let refused = sqlx::query(sql).bind(f.item).execute(&f.db).await;
+        assert!(refused.is_err(), "{sql}");
+    }
+    sqlx::query("INSERT INTO backup_schedules (server_id) VALUES ($1)")
+        .bind(f.server)
+        .execute(&f.db)
+        .await
+        .unwrap();
+    let refused =
+        sqlx::query("UPDATE backup_schedules SET failures_in_row = -1 WHERE server_id = $1")
+            .bind(f.server)
+            .execute(&f.db)
+            .await;
+    assert!(refused.is_err(), "echecs negatifs");
+    add_restore(&f, "ok").await.unwrap();
+    let refused = sqlx::query("UPDATE restores SET bytes_done = -1")
+        .execute(&f.db)
+        .await;
+    assert!(refused.is_err(), "avancement de restauration negatif");
+}
+
+#[tokio::test]
+async fn deleted_database_keeps_its_items() {
+    let f = fixture().await;
+    // D15 : les sauvegardes d'une base supprimee restent, sans lien.
+    sqlx::query("DELETE FROM databases WHERE id = $1")
+        .bind(f.database)
+        .execute(&f.db)
+        .await
+        .unwrap();
+    let row: (Option<Uuid>, String) =
+        sqlx::query_as("SELECT database_id, state FROM backup_items WHERE id = $1")
+            .bind(f.item)
+            .fetch_one(&f.db)
+            .await
+            .unwrap();
+    assert_eq!(row, (None, "ok".into()));
+
+    // Destination encore referencee par un element : suppression refusee.
+    let refused = sqlx::query(
+        "DELETE FROM backup_destinations WHERE id = \
+             (SELECT destination_id FROM backup_items WHERE id = $1)",
+    )
+    .bind(f.item)
+    .execute(&f.db)
+    .await;
+    assert!(refused.is_err(), "destination referencee supprimee");
+    // Cle referencee : refusee aussi.
+    let refused = sqlx::query(
+        "DELETE FROM backup_keys WHERE id = (SELECT key_id FROM backup_items WHERE id = $1)",
+    )
+    .bind(f.item)
+    .execute(&f.db)
+    .await;
+    assert!(refused.is_err(), "cle referencee supprimee");
 }

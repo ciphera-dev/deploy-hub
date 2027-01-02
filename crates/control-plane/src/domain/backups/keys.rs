@@ -10,7 +10,7 @@ use std::str::FromStr;
 
 use age::secrecy::ExposeSecret;
 use age::x25519::Identity;
-use sqlx::PgConnection;
+use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -82,13 +82,15 @@ pub async fn current_key(
 }
 
 /// Retire la cle courante du serveur (elle reste lisible par
-/// [`open_identity`]) et en cree une nouvelle. A appeler sous
-/// `store::lock_server`, dans une transaction.
+/// [`open_identity`]) et en cree une nouvelle, sous `store::lock_server`
+/// (pris ici, jusqu'a la fin de la transaction de l'appelant).
 pub async fn rotate_key(
-    conn: &mut PgConnection,
+    tx: &mut Transaction<'_, Postgres>,
     secrets: &SecretBox,
     server: Uuid,
 ) -> Result<ServerKey, BackupError> {
+    super::store::lock_server(tx, server).await?;
+    let conn: &mut PgConnection = tx;
     sqlx::query(
         "UPDATE backup_keys SET retired_at = now() WHERE server_id = $1 AND retired_at IS NULL",
     )
@@ -130,11 +132,14 @@ pub async fn recovery_recipient(conn: &mut PgConnection) -> sqlx::Result<Option<
 
 /// Nouvelle cle de secours : l'ancienne est retiree, seul le destinataire
 /// public est garde, et le secret (`AGE-SECRET-KEY-1…`) est rendu une seule
-/// fois, a montrer au proprietaire. A appeler dans une transaction.
+/// fois, a montrer au proprietaire. L'ancien secret reste necessaire pour
+/// lire les sauvegardes deja faites : l'interface doit le dire. Verrou
+/// consultatif jusqu'a la fin de la transaction de l'appelant.
 pub async fn create_recovery(
-    conn: &mut PgConnection,
+    tx: &mut Transaction<'_, Postgres>,
     actor: Uuid,
 ) -> Result<Zeroizing<String>, BackupError> {
+    let conn: &mut PgConnection = tx;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('ciphera.backup_recovery'))")
         .execute(&mut *conn)
         .await?;

@@ -137,16 +137,51 @@ impl Ctx {
         new: NewDestination,
         allow_private: bool,
     ) -> Result<Uuid, BackupError> {
-        let mut conn = self.conn().await;
-        store::set_destination(
-            &mut conn,
+        let mut tx = self.db.begin().await.unwrap();
+        let id = store::set_destination(
+            &mut tx,
             &self.secrets,
             server,
             new,
             allow_private,
             self.actor,
         )
-        .await
+        .await?;
+        tx.commit().await.unwrap();
+        Ok(id)
+    }
+
+    /// `remove_destination` dans sa propre transaction.
+    async fn remove(&self, server: Uuid) -> Result<(), BackupError> {
+        let mut tx = self.db.begin().await.unwrap();
+        store::remove_destination(&mut tx, server, self.actor).await?;
+        tx.commit().await.unwrap();
+        Ok(())
+    }
+
+    /// `rotate_key` dans sa propre transaction.
+    async fn rotate(&self) -> keys::ServerKey {
+        let mut tx = self.db.begin().await.unwrap();
+        let key = keys::rotate_key(&mut tx, &self.secrets, self.server)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        key
+    }
+
+    /// `create_recovery` dans sa propre transaction.
+    async fn recovery(&self) -> Zeroizing<String> {
+        let mut tx = self.db.begin().await.unwrap();
+        let secret = keys::create_recovery(&mut tx, self.actor).await.unwrap();
+        tx.commit().await.unwrap();
+        secret
+    }
+
+    async fn current_key(&self) -> keys::ServerKey {
+        let mut conn = self.conn().await;
+        keys::current_key(&mut conn, &self.secrets, self.server)
+            .await
+            .unwrap()
     }
 
     async fn open(&self, destination: Uuid) -> Result<Credentials, BackupError> {
@@ -454,9 +489,7 @@ async fn new_endpoint_rotates_the_server_key() {
     assert_eq!(parsed.to_public().to_string(), k1.recipient);
 
     // Rotation explicite : nouvelle cle courante.
-    let k3 = keys::rotate_key(&mut conn, &ctx.secrets, ctx.server)
-        .await
-        .unwrap();
+    let k3 = ctx.rotate().await;
     assert_ne!(k3.id, k2.id);
     let current: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM backup_keys WHERE server_id = $1 AND retired_at IS NULL",
@@ -531,7 +564,7 @@ async fn removed_destination_keeps_items_restorable() {
         .unwrap();
     let mut conn = ctx.conn().await;
     assert!(matches!(
-        store::remove_destination(&mut conn, ctx.server).await,
+        ctx.remove(ctx.server).await,
         Err(BackupError::Running)
     ));
     sqlx::query(
@@ -543,9 +576,51 @@ async fn removed_destination_keeps_items_restorable() {
     .await
     .unwrap();
 
-    store::remove_destination(&mut conn, ctx.server)
+    // Une restauration en verification ou en application tourne aussi ;
+    // en file ou close, elle ne bloque pas.
+    let restore = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO restores (id, item_id, server_id, target_database_id, state) \
+         VALUES ($1, $2, $3, $4, 'verifying')",
+    )
+    .bind(restore)
+    .bind(item)
+    .bind(ctx.server)
+    .bind(database)
+    .execute(&ctx.db)
+    .await
+    .unwrap();
+    for (state, refused) in [("verifying", true), ("restoring", true), ("queued", false)] {
+        sqlx::query("UPDATE restores SET state = $2 WHERE id = $1")
+            .bind(restore)
+            .bind(state)
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+        let mut tx = ctx.db.begin().await.unwrap();
+        let outcome = store::remove_destination(&mut tx, ctx.server, ctx.actor).await;
+        assert_eq!(
+            matches!(outcome, Err(BackupError::Running)),
+            refused,
+            "restauration {state}"
+        );
+        // Retrait annule : la destination reste courante.
+        tx.rollback().await.unwrap();
+    }
+    sqlx::query("UPDATE restores SET state = 'failed' WHERE id = $1")
+        .bind(restore)
+        .execute(&ctx.db)
         .await
         .unwrap();
+
+    ctx.remove(ctx.server).await.unwrap();
+    let by: Option<Uuid> =
+        sqlx::query_scalar("SELECT updated_by FROM backup_destinations WHERE id = $1")
+            .bind(d1)
+            .fetch_one(&ctx.db)
+            .await
+            .unwrap();
+    assert_eq!(by, Some(ctx.actor));
     assert!(
         store::destination(&mut conn, ctx.server)
             .await
@@ -553,7 +628,7 @@ async fn removed_destination_keeps_items_restorable() {
             .is_none()
     );
     assert!(matches!(
-        store::remove_destination(&mut conn, ctx.server).await,
+        ctx.remove(ctx.server).await,
         Err(BackupError::NoDestination)
     ));
     let kept: bool =
@@ -579,7 +654,7 @@ async fn removed_destination_keeps_items_restorable() {
         .await
         .unwrap();
     let mut conn = ctx.conn().await;
-    store::remove_destination(&mut conn, other).await.unwrap();
+    ctx.remove(other).await.unwrap();
     // Destination courante : jamais effacee.
     let d_current = ctx
         .set_on(
@@ -661,7 +736,7 @@ async fn recovery_secret_is_returned_once_and_not_stored() {
     let mut conn = ctx.conn().await;
     assert!(keys::recovery_recipient(&mut conn).await.unwrap().is_none());
 
-    let secret = keys::create_recovery(&mut conn, ctx.actor).await.unwrap();
+    let secret = ctx.recovery().await;
     assert!(secret.starts_with("AGE-SECRET-KEY-1"));
     let (id, recipient) = keys::recovery_recipient(&mut conn).await.unwrap().unwrap();
     assert!(recipient.starts_with("age1"));
@@ -688,7 +763,7 @@ async fn recovery_secret_is_returned_once_and_not_stored() {
     );
 
     // Nouvelle cle de secours : l'ancienne est retiree.
-    let again = keys::create_recovery(&mut conn, ctx.actor).await.unwrap();
+    let again = ctx.recovery().await;
     assert!(again.as_str() != secret.as_str());
     let (id2, recipient2) = keys::recovery_recipient(&mut conn).await.unwrap().unwrap();
     assert_ne!((id2, recipient2.as_str()), (id, recipient.as_str()));
@@ -853,4 +928,185 @@ async fn debug_of_credentials_and_new_destination_is_masked() {
     let shown = format!("{creds:?}");
     assert!(!shown.contains(access.as_str()));
     assert!(!shown.contains(secret.as_str()));
+}
+
+#[tokio::test]
+async fn access_key_hint_needs_twelve_characters() {
+    let ctx = Ctx::new().await;
+    let hint = |server: Uuid| {
+        let db = ctx.db.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT access_key_hint FROM backup_destinations \
+                 WHERE server_id = $1 AND retired_at IS NULL",
+            )
+            .bind(server)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        }
+    };
+    let mut short = s3("https://s3.example.com", "ciphera-backups");
+    short.access_key = Some(random_key(11));
+    ctx.set(short).await.unwrap();
+    assert!(hint(ctx.server).await.is_empty(), "indice d'une cle de 11");
+
+    let other = add_server(&ctx.db).await;
+    let mut long = s3("https://s3.example.com", "ciphera-backups");
+    let access = random_key(12);
+    long.access_key = Some(access.clone());
+    ctx.set_on(other, long, false).await.unwrap();
+    assert!(hint(other).await == access[8..], "indice d'une cle de 12");
+}
+
+#[tokio::test]
+async fn keys_replaced_in_place_keep_the_server_key() {
+    let ctx = Ctx::new().await;
+    let first = s3("https://s3.fr-par.scw.cloud", "ciphera-backups");
+    let id = ctx.set(first.clone()).await.unwrap();
+    let key = ctx.current_key().await;
+    sqlx::query("UPDATE backup_destinations SET verified_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(&ctx.db)
+        .await
+        .unwrap();
+
+    let mut replaced = first;
+    let access = random_key(24);
+    let secret = random_key(40);
+    replaced.access_key = Some(access.clone());
+    replaced.secret_key = Some(secret.clone());
+    assert_eq!(ctx.set(replaced).await.unwrap(), id);
+
+    let creds = ctx.open(id).await.unwrap();
+    assert!(creds.access_key.as_str() == access.as_str());
+    assert!(creds.secret_key.as_str() == secret.as_str());
+    let view = {
+        let mut conn = ctx.conn().await;
+        store::destination(&mut conn, ctx.server)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert!(view.access_key_hint == access[access.len() - 4..]);
+    assert!(view.verified_at.is_none(), "verification gardee");
+    // Memes endpoint et bucket : la cle age du serveur ne change pas.
+    assert_eq!(ctx.current_key().await, key);
+}
+
+#[tokio::test]
+async fn supabase_preset_is_enforced() {
+    let ctx = Ctx::new().await;
+    let mut wrong = s3("https://s3.example.com", "ciphera-backups");
+    wrong.provider = Provider::Supabase;
+    assert!(matches!(
+        ctx.set(wrong).await,
+        Err(BackupError::InvalidDestination(_))
+    ));
+
+    let mut supa = s3(
+        &shared::backups::supabase_endpoint("abcdefghij0123456789").unwrap(),
+        "ciphera-backups",
+    );
+    supa.provider = Provider::Supabase;
+    supa.path_style = false;
+    ctx.set(supa).await.unwrap();
+    let mut conn = ctx.conn().await;
+    let view = store::destination(&mut conn, ctx.server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.provider, Provider::Supabase);
+    assert!(view.path_style, "Supabase en style de chemin");
+}
+
+#[tokio::test]
+async fn server_lock_holds_until_commit() {
+    let ctx = Ctx::new().await;
+    let mut t1 = ctx.db.begin().await.unwrap();
+    store::lock_server(&mut t1, ctx.server).await.unwrap();
+
+    // T2 : meme serveur, verrou tenu par T1 : echec au bout du delai.
+    let mut t2 = ctx.db.begin().await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout = '200ms'")
+        .execute(&mut *t2)
+        .await
+        .unwrap();
+    let blocked = store::set_destination(
+        &mut t2,
+        &ctx.secrets,
+        ctx.server,
+        s3("https://s3.example.com", "ciphera-backups"),
+        false,
+        ctx.actor,
+    )
+    .await;
+    match blocked {
+        Err(BackupError::Db(e)) => assert_eq!(
+            e.as_database_error().and_then(|d| d.code()).as_deref(),
+            Some("55P03"),
+            "lock_not_available attendu"
+        ),
+        other => panic!("verrou contourne : {other:?}"),
+    }
+    t2.rollback().await.unwrap();
+
+    // Autre serveur : aucun blocage.
+    let other = add_server(&ctx.db).await;
+    let mut t3 = ctx.db.begin().await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout = '200ms'")
+        .execute(&mut *t3)
+        .await
+        .unwrap();
+    store::lock_server(&mut t3, other).await.unwrap();
+    t3.rollback().await.unwrap();
+
+    // T1 valide : le verrou est rendu.
+    t1.commit().await.unwrap();
+    ctx.set(s3("https://s3.example.com", "ciphera-backups"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn targets_skip_stopped_databases_and_place_unplaced_environments() {
+    let ctx = Ctx::new().await;
+    let local = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO servers (id, name, kind, role, cert_fingerprint) \
+         VALUES ($1, 'local', 'local', 'control', $1::text)",
+    )
+    .bind(local)
+    .execute(&ctx.db)
+    .await
+    .unwrap();
+    let running = add_database(&ctx.db, local, "main").await;
+    for (name, state) in [("creating-db", "creating"), ("failed-db", "failed")] {
+        let id = add_database(&ctx.db, local, name).await;
+        sqlx::query("UPDATE databases SET state = $2 WHERE id = $1")
+            .bind(id)
+            .bind(state)
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+    }
+    let project = add_project(&ctx.db).await;
+    // Environnement d'avant la v0.2, encore sans serveur : serveur local.
+    let unplaced = Uuid::new_v4();
+    sqlx::query("INSERT INTO environments (id, project_id, name) VALUES ($1, $2, 'production')")
+        .bind(unplaced)
+        .bind(project)
+        .execute(&ctx.db)
+        .await
+        .unwrap();
+
+    let mut conn = ctx.conn().await;
+    let all = store::targets(&mut conn, local, true).await.unwrap();
+    assert_eq!(
+        all,
+        [Target::Database(running), Target::Environment(unplaced)]
+    );
+    // Il ne compte pas pour un serveur distant.
+    let remote = store::targets(&mut conn, ctx.server, true).await.unwrap();
+    assert!(remote.is_empty());
 }
