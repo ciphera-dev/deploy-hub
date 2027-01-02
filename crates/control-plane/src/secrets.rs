@@ -38,4 +38,23 @@ pub mod labels {
     pub fn database_op_password(op_id: Uuid) -> Vec<u8> {
         format!("database_ops|{op_id}|password").into_bytes()
     }
+
+    /// Cle d'une destination de sauvegarde (`backup_destinations`, colonnes
+    /// `access_key_sealed` et `secret_key_sealed`) :
+    /// `backup_destinations|<id>|access_key|secret_key`.
+    pub fn backup_destination_key(destination_id: Uuid, secret: bool) -> Vec<u8> {
+        let column = if secret { "secret_key" } else { "access_key" };
+        format!("backup_destinations|{destination_id}|{column}").into_bytes()
+    }
+
+    /// Identite age d'une cle de sauvegarde de serveur (`backup_keys`).
+    pub fn backup_identity(key_id: Uuid) -> Vec<u8> {
+        format!("backup_keys|{key_id}|identity").into_bytes()
+    }
+
+    /// Identifiant d'envoi multipart d'un element de sauvegarde
+    /// (`backup_items.upload_id_sealed`).
+    pub fn backup_upload_id(item_id: Uuid) -> Vec<u8> {
+        format!("backup_items|{item_id}|upload_id").into_bytes()
+    }
 }
