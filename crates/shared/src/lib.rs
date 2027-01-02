@@ -1,5 +1,7 @@
 //! Types partages entre le control-plane, l'agent, le proxy et la CLI.
 
+#[cfg(feature = "backups")]
+pub mod backups;
 pub mod compose_rules;
 pub mod config;
 #[cfg(feature = "databases")]
@@ -11,6 +13,7 @@ pub mod images;
 pub mod join;
 #[cfg(feature = "latest")]
 pub mod latest;
+pub mod net;
 #[cfg(feature = "opsig-types")]
 pub mod opsig;
 #[cfg(feature = "owner")]

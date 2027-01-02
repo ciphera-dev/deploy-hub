@@ -53,6 +53,10 @@ ssh-key = ["dep:base64", "dep:sha2"]
 # digest, noms, URL de connexion effacee a sa liberation) : protocole, agent
 # et plan de controle.
 databases = ["dep:zeroize"]
+# Catalogue des sauvegardes (frequences, limites, manifeste `cphb1`, cles
+# d'objet, regles des destinations S3, image auxiliaire epinglee) :
+# protocole, agent et plan de controle.
+backups = ["databases", "dep:serde_json"]
 
 [dependencies]
 # aws-lc-rs (decision D1) : seul fournisseur rustls qui offre l'echange de

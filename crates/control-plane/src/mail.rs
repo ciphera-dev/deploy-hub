@@ -150,41 +150,10 @@ impl fmt::Debug for OutgoingMail {
 }
 
 /// Adresse locale, privee, lien-local, ULA ou reservee : jamais un serveur
-/// SMTP valable (controle a l'enregistrement et a chaque connexion).
-pub fn is_private_ip(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || o[0] == 0
-                // 100.64.0.0/10 (CGNAT), 198.18.0.0/15 (tests de debit),
-                // 192.0.0.0/24 (IETF), 240.0.0.0/4 (reserve).
-                || (o[0] == 100 && (o[1] & 0xc0) == 64)
-                || (o[0] == 198 && (o[1] & 0xfe) == 18)
-                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
-                || o[0] >= 240
-        }
-        IpAddr::V6(v6) => {
-            let seg = v6.segments();
-            // 64:ff9b::/96 (NAT64) : l'IPv4 encapsulee decide.
-            if seg[0] == 0x64 && seg[1] == 0xff9b && seg[2..6].iter().all(|s| *s == 0) {
-                let (a, b) = (seg[6].to_be_bytes(), seg[7].to_be_bytes());
-                return is_private_ip(IpAddr::from([a[0], a[1], b[0], b[1]]));
-            }
-            v6.is_loopback()
-                || v6.is_unspecified()
-                // ::/96 (IPv4 compatible, abandonne), ULA, lien-local, site-local.
-                || seg[..6].iter().all(|s| *s == 0)
-                || (seg[0] & 0xfe00) == 0xfc00
-                || (seg[0] & 0xffc0) == 0xfe80
-                || (seg[0] & 0xffc0) == 0xfec0
-        }
-    }
-}
+/// SMTP valable (controle a l'enregistrement et a chaque connexion). Table
+/// commune avec les destinations de sauvegarde (`shared::net`, D2 de la
+/// tranche 4).
+pub use shared::net::is_private_ip;
 
 /// Transport SMTP pret a l'emploi. Le nom du serveur est resolu a chaque
 /// envoi : toute adresse privee refuse l'envoi, et la connexion se fait sur
@@ -673,6 +642,36 @@ mod tests {
             "2001:db8::1",
         ] {
             assert!(!is_private_ip(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    /// D2 (tranche 4) : le SMTP et les sauvegardes lisent la meme table, et
+    /// une adresse refusee au SMTP l'est aussi pour une sauvegarde.
+    #[test]
+    fn mail_and_backups_share_the_table() {
+        for ip in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "100.64.0.1",
+            "169.254.169.254",
+            "198.18.0.1",
+            "240.0.0.1",
+            "8.8.8.8",
+            "239.1.1.1",
+            "::1",
+            "::8.8.8.8",
+            "fd12::1",
+            "fe80::1",
+            "::ffff:10.0.0.1",
+            "64:ff9b::7f00:1",
+            "64:ff9b::808:808",
+            "2606:4700::1111",
+        ] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert_eq!(is_private_ip(ip), shared::net::is_private_ip(ip), "{ip}");
+            if is_private_ip(ip) {
+                assert!(!shared::backups::ip_allowed(ip, false), "{ip}");
+            }
         }
     }
 
