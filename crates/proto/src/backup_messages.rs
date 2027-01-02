@@ -40,9 +40,12 @@ pub const CANCELLED: &str = "Travail annulé.";
 pub const INTERRUPTED: &str = "Travail interrompu.";
 /// Adresse du stockage refusee par la garde d'adresse (`ip_allowed`).
 pub const ENDPOINT_REFUSED: &str = "Adresse du stockage refusée.";
+/// Ordre de sauvegarde ou de restauration hors limites (`validate`) : refus
+/// explicite de l'agent, jamais execute.
+pub const INVALID_ORDER: &str = "Ordre de sauvegarde refusé par l'agent : valeurs hors limites.";
 
 /// Tous les messages (verifies par les tests).
-pub const ALL: [&str; 17] = [
+pub const ALL: [&str; 18] = [
     BUSY,
     UNKNOWN_SOURCE,
     DATABASE_NOT_READY,
@@ -60,6 +63,7 @@ pub const ALL: [&str; 17] = [
     CANCELLED,
     INTERRUPTED,
     ENDPOINT_REFUSED,
+    INVALID_ORDER,
 ];
 
 /// Texte retenu par le plan de controle pour un message hors de la liste

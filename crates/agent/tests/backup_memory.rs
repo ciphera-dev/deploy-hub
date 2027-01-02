@@ -123,8 +123,9 @@ fn manifest() -> shared::backups::Manifest {
     )
 }
 
-/// Fichiers d'un dossier (chemin relatif, taille, date), recursivement.
-fn snapshot(root: &Path) -> BTreeMap<String, (u64, Option<std::time::SystemTime>)> {
+/// Fichiers d'un dossier (chemin relatif, taille), recursivement. Les dates
+/// ne sont pas comparees : un editeur ouvert sur le crate les change.
+fn snapshot(root: &Path) -> BTreeMap<String, u64> {
     let mut out = BTreeMap::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -138,7 +139,7 @@ fn snapshot(root: &Path) -> BTreeMap<String, (u64, Option<std::time::SystemTime>
                 stack.push(path.clone());
             }
             let rel = path.strip_prefix(root).unwrap().display().to_string();
-            out.insert(rel, (meta.len(), meta.modified().ok()));
+            out.insert(rel, if meta.is_dir() { 0 } else { meta.len() });
         }
     }
     out

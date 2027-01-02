@@ -62,13 +62,6 @@ fn valid_etag(etag: &str) -> bool {
     (1..=MAX_ETAG_LEN).contains(&etag.len()) && etag.bytes().all(|b| b.is_ascii_graphic())
 }
 
-/// Seul acces a l'URL en clair : `https`, ou `http` avec `allow_private`.
-/// (A remplacer par la methode typee de `PresignedUrl` issue de la revue de
-/// B03, qui verifie aussi la forme de l'hote.)
-pub fn clear_url(url: &PresignedUrl, allow_private: bool) -> Option<&str> {
-    url.allowed(allow_private).then(|| url.as_str())
-}
-
 /// Echec de l'envoi d'une partie.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PutError {
@@ -87,6 +80,8 @@ pub struct Uploader {
     allow_private: bool,
     /// Tests seulement : admet la boucle locale (faux serveur).
     loopback: bool,
+    /// Tests seulement : tout nom se resout vers la boucle locale.
+    names_to_loopback: bool,
     part_timeout: Duration,
     idle_timeout: Duration,
 }
@@ -96,17 +91,31 @@ impl Uploader {
         Self {
             allow_private,
             loopback: false,
+            names_to_loopback: false,
             part_timeout: PART_TIMEOUT,
             idle_timeout: READ_IDLE_TIMEOUT,
         }
     }
 
-    /// Tests : admet aussi la boucle locale (faux serveur sur 127.0.0.1),
-    /// que la garde refuse toujours, meme avec `allow_private`.
+    /// Tests : les noms se resolvent vers la boucle locale (faux serveur sur
+    /// 127.0.0.1), que la garde admet ici. Une `PresignedUrl` refuse une
+    /// adresse de bouclage litterale ; la garde la refuse toujours, meme
+    /// avec `allow_private`.
     #[cfg(test)]
     pub(crate) fn allowing_loopback(allow_private: bool) -> Self {
         Self {
             loopback: true,
+            names_to_loopback: true,
+            ..Self::new(allow_private)
+        }
+    }
+
+    /// Tests : les noms se resolvent vers la boucle locale, que la garde
+    /// refuse (comme en production).
+    #[cfg(test)]
+    pub(crate) fn resolving_to_loopback(allow_private: bool) -> Self {
+        Self {
+            names_to_loopback: true,
             ..Self::new(allow_private)
         }
     }
@@ -130,8 +139,12 @@ impl Uploader {
         timeout: Option<Duration>,
         unreachable: &'static str,
     ) -> Result<(reqwest::Client, reqwest::Url), &'static str> {
-        let clear = clear_url(url, self.allow_private).ok_or(msg::ENDPOINT_REFUSED)?;
-        let parsed = reqwest::Url::parse(clear).map_err(|_| msg::ENDPOINT_REFUSED)?;
+        // Seul acces a l'URL en clair ; la garde des adresses resolues
+        // ci-dessous reste une seconde couche.
+        let checked = url
+            .checked(self.allow_private)
+            .map_err(|_| msg::ENDPOINT_REFUSED)?;
+        let parsed = reqwest::Url::parse(checked.as_str()).map_err(|_| msg::ENDPOINT_REFUSED)?;
         let https = match parsed.scheme() {
             "https" => true,
             "http" => false,
@@ -152,6 +165,9 @@ impl Uploader {
             .ok();
         let (domain, ips) = match literal {
             Some(ip) => (None, vec![ip]),
+            None if self.names_to_loopback => {
+                (Some(host.to_string()), vec![IpAddr::from([127, 0, 0, 1])])
+            }
             None => {
                 let found =
                     tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((host, port)))
@@ -364,7 +380,7 @@ impl PresignedSink {
             if !window.contains(&part) {
                 continue;
             }
-            if clear_url(&url, self.allow_private).is_none() {
+            if url.checked(self.allow_private).is_err() {
                 return Err(msg::ENDPOINT_REFUSED);
             }
             self.known.insert(part as u16, url);
@@ -601,10 +617,15 @@ pub(crate) mod tests {
         Uuid::new_v4().simple().to_string()
     }
 
-    /// URL presignee simulee vers `addr`, signature `sig`.
+    /// Nom du faux stockage (resolu vers la boucle locale par les clients
+    /// de test).
+    pub(crate) const FAKE_HOST: &str = "s3.ciphera.test";
+
+    /// URL presignee simulee vers le port de `addr`, signature `sig`.
     pub(crate) fn url(addr: SocketAddr, path: &str, sig: &str) -> PresignedUrl {
         PresignedUrl::new(format!(
-            "http://{addr}{path}?X-Amz-Credential={sig}&X-Amz-Signature={sig}"
+            "http://{FAKE_HOST}:{}{path}?X-Amz-Credential={sig}&X-Amz-Signature={sig}",
+            addr.port()
         ))
         .unwrap()
     }
@@ -674,12 +695,24 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn loopback_is_refused_even_with_allow_private() {
         let (addr, seen) = fake_server(|_, _| Reply::status(200).header("etag", "\"e\"")).await;
+        // Adresse de bouclage litterale : refusee des la forme de l'URL.
+        for literal in [
+            "http://127.0.0.1:9/o?s",
+            "https://[::1]/o?s",
+            "https://0x7f000001/o?s",
+        ] {
+            assert!(PresignedUrl::new(literal.to_string()).is_err(), "{literal}");
+        }
+        // Nom resolu vers la boucle locale : refuse par la garde de l'agent.
         let u = url(addr, "/o", &marker());
-        let put = Uploader::new(true)
+        let put = Uploader::resolving_to_loopback(true)
             .put_part(&u, Bytes::from_static(b"x"))
             .await;
         assert_eq!(put, Err(PutError::Refused));
-        let got = Uploader::new(true).download(&u, "\"e\"", 1).await.err();
+        let got = Uploader::resolving_to_loopback(true)
+            .download(&u, "\"e\"", 1)
+            .await
+            .err();
         assert_eq!(got, Some(msg::ENDPOINT_REFUSED));
         // http refuse sans reseau prive.
         let put = Uploader::allowing_loopback(false)

@@ -2901,7 +2901,7 @@ fn http_url_refused_without_allow_private() {
 
 #[test]
 fn backup_messages_are_short_and_unique() {
-    assert_eq!(backup_messages::ALL.len(), 17);
+    assert_eq!(backup_messages::ALL.len(), 18);
     for (i, m) in backup_messages::ALL.iter().enumerate() {
         assert!(!m.is_empty() && m.len() <= MAX_DATABASE_MESSAGE, "{m}");
         assert!(!backup_messages::ALL[..i].contains(m), "{m} en double");
@@ -2911,6 +2911,10 @@ fn backup_messages_are_short_and_unique() {
     assert_eq!(
         backup_messages::known(backup_messages::WRONG_KEY),
         Some(backup_messages::WRONG_KEY)
+    );
+    assert_eq!(
+        backup_messages::known(backup_messages::INVALID_ORDER),
+        Some(backup_messages::INVALID_ORDER)
     );
     assert_eq!(backup_messages::known("403 Forbidden"), None);
     assert!(!backup_messages::ALL.contains(&backup_messages::UNKNOWN));

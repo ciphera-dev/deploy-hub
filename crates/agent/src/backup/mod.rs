@@ -27,7 +27,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures_util::StreamExt;
 use proto::{
     AgentToControl, Applied, BackupOutcome, BackupSource, BackupSpec, ControlToAgent, PresignedUrl,
-    RestoreSpec, RunPhase, backup_messages as msg, database_messages,
+    RestoreSpec, RunPhase, backup_messages as msg,
 };
 use shared::backups::{FORMAT, Manifest, ManifestSource, version_at_least};
 use tokio::io::{AsyncRead, ReadBuf};
@@ -35,7 +35,7 @@ use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 use self::pipeline::Opened;
-use self::transfer::{Body, PartUrls, PresignedSink, Uploader, clear_url};
+use self::transfer::{Body, PartUrls, PresignedSink, Uploader};
 
 /// Intervalle minimal entre deux `RunProgress`.
 pub const PROGRESS_EVERY: Duration = Duration::from_secs(10);
@@ -129,13 +129,13 @@ pub fn refusal(order: &ControlToAgent) -> Option<AgentToControl> {
         ControlToAgent::StartBackup(spec) => Some(AgentToControl::BackupFinished {
             run_id: spec.run_id,
             outcome: BackupOutcome::Failed {
-                message: database_messages::INVALID_ORDER.to_string(),
+                message: msg::INVALID_ORDER.to_string(),
             },
         }),
         ControlToAgent::StartRestore(spec) => Some(AgentToControl::RestoreFinished {
             run_id: spec.run_id,
             applied: Applied::NotStarted,
-            message: Some(database_messages::INVALID_ORDER.to_string()),
+            message: Some(msg::INVALID_ORDER.to_string()),
         }),
         _ => None,
     }
@@ -432,7 +432,7 @@ async fn backup<X: Sources>(
         .iter()
         .map(|r| r.parse::<age::x25519::Recipient>())
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| database_messages::INVALID_ORDER)?;
+        .map_err(|_| msg::INVALID_ORDER)?;
     let (source, data) = sources.open(spec).await?;
     let manifest = manifest_for(source, &spec.source_name);
     let mut sink = Counted {
@@ -465,7 +465,7 @@ async fn restore_url_wanted(
             .await
             .map_err(|_| msg::INTERRUPTED)?;
         match tokio::time::timeout(transfer::URL_WAIT, urls.recv()).await {
-            Ok(Some(url)) if clear_url(&url, spec.allow_private).is_some() => return Ok(url),
+            Ok(Some(url)) if url.checked(spec.allow_private).is_ok() => return Ok(url),
             Ok(Some(_)) => return Err(msg::ENDPOINT_REFUSED),
             Ok(None) => return Err(msg::CANCELLED),
             Err(_) => {}
@@ -710,8 +710,8 @@ mod tests {
 
     /// Chemin d'une URL de test (sans la requete).
     fn path(u: &PresignedUrl) -> String {
-        let clear = clear_url(u, true).unwrap();
-        let no_query = clear.split('?').next().unwrap();
+        let checked = u.checked(true).unwrap();
+        let no_query = checked.as_str().split('?').next().unwrap();
         no_query.rsplit('/').next().unwrap().to_string()
     }
 
@@ -872,7 +872,7 @@ mod tests {
             Some(AgentToControl::RestoreFinished {
                 run_id,
                 applied: Applied::NotStarted,
-                message: Some(database_messages::INVALID_ORDER.to_string()),
+                message: Some(msg::INVALID_ORDER.to_string()),
             })
         );
         let backup = ControlToAgent::StartBackup(BackupSpec {
