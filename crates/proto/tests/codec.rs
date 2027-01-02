@@ -994,16 +994,17 @@ fn min_version_gates_remove_environment() {
 }
 
 #[test]
-fn negotiate_accepts_6_to_8_only() {
-    assert_eq!(PROTO_VERSION, 8);
+fn negotiate_accepts_6_to_9_only() {
+    assert_eq!(PROTO_VERSION, 9);
     assert_eq!(MIN_PROTO_VERSION, 6);
     assert_eq!(negotiate(0), None);
     assert_eq!(negotiate(5), None);
     assert_eq!(negotiate(6), Some(6));
     assert_eq!(negotiate(7), Some(7));
     assert_eq!(negotiate(8), Some(8));
-    assert_eq!(negotiate(9), Some(8));
-    assert_eq!(negotiate(u16::MAX), Some(8));
+    assert_eq!(negotiate(9), Some(9));
+    assert_eq!(negotiate(10), Some(9));
+    assert_eq!(negotiate(u16::MAX), Some(9));
 }
 
 #[test]
@@ -1730,15 +1731,17 @@ fn fuzz_seed_signed_server_op_is_current() {
     assert_eq!(codec::decode::<ControlToAgent>(&seed).unwrap(), msg);
 }
 
-/// Graines du fuzz pour les autres variantes v7/v8 (`ServerOp` non signe,
-/// ordres signes de chaque action, `NodeInfo`, `ServerOpResult` de chaque
-/// issue, `Build` avec `build_args`, `RemoveEnvironment` avec et sans purge,
-/// `EnvironmentRemoved`, `Deploy` avec `database_networks`, ordres et
-/// rapports des bases) : trames completes et valides, a
-/// identifiants fixes, pour que libFuzzer parte de chaque nouvelle forme.
+/// Graines du fuzz pour les autres variantes v7, v8 et v9 (`ServerOp` non
+/// signe, ordres signes de chaque action, `NodeInfo`, `ServerOpResult` de
+/// chaque issue, `Build` avec `build_args`, `RemoveEnvironment` avec et sans
+/// purge, `EnvironmentRemoved`, `Deploy` avec `database_networks`, ordres et
+/// rapports des bases, ordres et rapports des sauvegardes) : trames
+/// completes et valides, a identifiants fixes, pour que libFuzzer parte de
+/// chaque nouvelle forme. Aucune valeur en forme de secret (identite age,
+/// cle d'acces) dans les graines versionnees.
 /// Regenerer : `CIPHERA_BLESS_FUZZ_SEEDS=1 cargo test -p proto --test codec`.
 #[test]
-fn fuzz_seeds_v7_v8_are_current() {
+fn fuzz_seeds_v7_v8_v9_are_current() {
     use shared::opsig::{Alg, SignedOp};
     let op_id = Uuid::from_u128(0x0123_4567_89ab_4cde_8f01_2345_6789_abcd);
     let server_id = Uuid::from_u128(0xfedc_ba98_7654_4321_8fed_cba9_8765_4321);
@@ -1829,6 +1832,21 @@ fn fuzz_seeds_v7_v8_are_current() {
     for (name, msg) in database_names.iter().zip(database_orders) {
         control.push((name.to_string(), msg));
     }
+    // Sauvegardes et restaurations (v9).
+    let backup_names = [
+        "start-backup-database",
+        "start-backup-environment",
+        "backup-part-urls",
+        "start-restore-database",
+        "start-restore-environment",
+        "cancel-run",
+        "restore-url",
+    ];
+    let backup_orders = backup_control_messages();
+    assert_eq!(backup_orders.len(), backup_names.len());
+    for (name, msg) in backup_names.iter().zip(backup_orders) {
+        control.push((name.to_string(), msg));
+    }
 
     let outcomes = [
         ("done", ServerOpOutcome::Done),
@@ -1858,6 +1876,20 @@ fn fuzz_seeds_v7_v8_are_current() {
     let reports = database_agent_messages();
     assert_eq!(reports.len(), database_reports.len());
     for (name, msg) in database_reports.iter().zip(reports) {
+        agent.push((name.to_string(), msg));
+    }
+    let backup_reports = [
+        "backup-parts-wanted",
+        "run-progress",
+        "backup-finished-uploaded",
+        "backup-finished-failed",
+        "restore-finished-done",
+        "restore-finished-partial",
+        "restore-url-wanted",
+    ];
+    let reports = backup_agent_messages();
+    assert_eq!(reports.len(), backup_reports.len());
+    for (name, msg) in backup_reports.iter().zip(reports) {
         agent.push((name.to_string(), msg));
     }
     for (name, outcome) in outcomes {
@@ -2297,5 +2329,497 @@ fn database_orders_out_of_bounds_are_rejected() {
         rotate(format!("{}'", &ROTATED_PASSWORD[..40]))
             .validate()
             .is_err()
+    );
+}
+
+// --- Sauvegardes et restaurations (v9) ---
+
+/// Destinataire age de test (public) : forme `age1` + 58 caracteres bech32.
+fn recipient(c: char) -> String {
+    format!("age1{}", c.to_string().repeat(58))
+}
+
+/// Identite de test assemblee a l'execution, hors de la forme d'une vraie
+/// identite age (aucune valeur ressemblant a un secret dans le depot ni dans
+/// les graines) : `proto` n'en borne que la longueur, l'agent la lit avec
+/// `age`.
+static TEST_IDENTITY: LazyLock<String> = LazyLock::new(|| ["graine", "-du-", "fuzz"].concat());
+
+/// URL presignee de test : la requete porte une fausse signature.
+fn presigned(host: &str, key: &str) -> PresignedUrl {
+    let query = ["sig", "=", "graine-", key].concat();
+    PresignedUrl::new(format!("https://{host}/bucket/{key}?{query}")).unwrap()
+}
+
+fn run_id() -> Uuid {
+    Uuid::from_u128(0x0a0b_0c0d_0e0f_4a1b_8c2d_3e4f_5a6b_7c8d)
+}
+
+fn backup_spec(source: BackupSource, source_name: &str) -> BackupSpec {
+    BackupSpec {
+        run_id: run_id(),
+        source,
+        source_name: source_name.into(),
+        recipients: vec![recipient('q'), recipient('p')],
+        allow_private: false,
+    }
+}
+
+fn database_source() -> BackupSource {
+    BackupSource::Database {
+        database_id: DatabaseId(Uuid::from_u128(6)),
+    }
+}
+
+fn environment_source() -> BackupSource {
+    BackupSource::Environment {
+        project_id: ProjectId(Uuid::from_u128(2)),
+        environment_id: EnvironmentId(Uuid::from_u128(3)),
+        quiesce: true,
+    }
+}
+
+fn restore_spec() -> RestoreSpec {
+    RestoreSpec {
+        run_id: run_id(),
+        target: database_source(),
+        expected: Some((Engine::Postgresql, "17".into())),
+        source_name: "shop".into(),
+        url: presigned("s3.fr-par.scw.cloud", "objet"),
+        etag: "\"9b2cf535f27731c974343645a3985328\"".into(),
+        identity: EnvValue::new(TEST_IDENTITY.clone()),
+        size: 3 * 1024,
+        sha256: [0x42; 32],
+        allow_private: false,
+    }
+}
+
+fn parts(n: u16, etag_len: usize) -> Vec<PartEtag> {
+    (1..=n)
+        .map(|part| PartEtag {
+            part,
+            etag: "e".repeat(etag_len),
+        })
+        .collect()
+}
+
+/// Un ordre de chaque forme, dans l'ordre des rangs 25 a 29 (deux pour
+/// `StartBackup` et `StartRestore`).
+fn backup_control_messages() -> Vec<ControlToAgent> {
+    vec![
+        ControlToAgent::StartBackup(backup_spec(database_source(), "shop")),
+        ControlToAgent::StartBackup(backup_spec(environment_source(), "boutique / production")),
+        ControlToAgent::BackupPartUrls {
+            run_id: run_id(),
+            first_part: 1,
+            urls: vec![
+                presigned("s3.example.com", "p1"),
+                presigned("s3.example.com", "p2"),
+            ],
+        },
+        ControlToAgent::StartRestore(restore_spec()),
+        ControlToAgent::StartRestore(RestoreSpec {
+            target: environment_source(),
+            expected: None,
+            source_name: "boutique / production".into(),
+            ..restore_spec()
+        }),
+        ControlToAgent::CancelRun { run_id: run_id() },
+        ControlToAgent::RestoreUrl {
+            run_id: run_id(),
+            url: presigned("s3.example.com", "objet"),
+        },
+    ]
+}
+
+/// Un rapport de chaque forme, dans l'ordre des rangs 15 a 19.
+fn backup_agent_messages() -> Vec<AgentToControl> {
+    vec![
+        AgentToControl::BackupPartsWanted {
+            run_id: run_id(),
+            first_part: 3,
+            count: 2,
+        },
+        AgentToControl::RunProgress {
+            run_id: run_id(),
+            phase: RunPhase::Verify,
+            bytes: 1 << 20,
+        },
+        AgentToControl::BackupFinished {
+            run_id: run_id(),
+            outcome: BackupOutcome::Uploaded {
+                size: 1024,
+                sha256: [0x24; 32],
+                parts: parts(1, 34),
+            },
+        },
+        AgentToControl::BackupFinished {
+            run_id: run_id(),
+            outcome: BackupOutcome::Failed {
+                message: backup_messages::UPLOAD_FAILED.into(),
+            },
+        },
+        AgentToControl::RestoreFinished {
+            run_id: run_id(),
+            applied: Applied::Done,
+            message: None,
+        },
+        AgentToControl::RestoreFinished {
+            run_id: run_id(),
+            applied: Applied::Partial,
+            message: Some(backup_messages::RESTORE_PARTIAL.into()),
+        },
+        AgentToControl::RestoreUrlWanted { run_id: run_id() },
+    ]
+}
+
+/// En fin d'enum, apres `DatabaseOp` (24) et `DatabaseOpResult` (14) ;
+/// aller-retour ; dans les limites.
+#[test]
+fn backup_messages_are_appended_in_v9() {
+    let expected = [25, 25, 26, 27, 27, 28, 29];
+    let control = backup_control_messages();
+    assert_eq!(control.len(), expected.len());
+    for (msg, rank) in control.into_iter().zip(expected) {
+        let frame = codec::encode(&msg).unwrap();
+        assert_eq!(frame[4], rank, "{msg:?}");
+        assert_eq!(codec::decode::<ControlToAgent>(&frame).unwrap(), msg);
+        assert_eq!(msg.validate(), Ok(()), "{msg:?}");
+    }
+    let expected = [15, 16, 17, 17, 18, 18, 19];
+    let agent = backup_agent_messages();
+    assert_eq!(agent.len(), expected.len());
+    for (msg, rank) in agent.into_iter().zip(expected) {
+        let frame = codec::encode(&msg).unwrap();
+        assert_eq!(frame[4], rank, "{msg:?}");
+        assert_eq!(codec::decode::<AgentToControl>(&frame).unwrap(), msg);
+        assert_eq!(msg.validate(), Ok(()), "{msg:?}");
+    }
+    // Les variantes des bases (v8) gardent leur rang.
+    let frame = codec::encode(&ControlToAgent::RemoveDatabase {
+        database_id: DatabaseId::new(),
+    })
+    .unwrap();
+    assert_eq!(frame[4], 23);
+}
+
+/// Le plus gros rapport de fin (`MAX_PARTS` parties, etags de 128 octets)
+/// tient dans une trame, et reste valide.
+#[test]
+fn max_parts_outcome_fits_a_frame() {
+    use shared::backups::{MAX_PARTS, PART_SIZE};
+    let size = u64::from(MAX_PARTS) * PART_SIZE as u64;
+    let msg = AgentToControl::BackupFinished {
+        run_id: run_id(),
+        outcome: BackupOutcome::Uploaded {
+            size,
+            sha256: [0xff; 32],
+            parts: parts(MAX_PARTS, MAX_ETAG_LEN),
+        },
+    };
+    assert_eq!(msg.validate(), Ok(()));
+    let frame = codec::encode(&msg).unwrap();
+    assert!(frame.len() - 4 <= MAX_FRAME_LEN, "{} octets", frame.len());
+    assert_eq!(codec::decode::<AgentToControl>(&frame).unwrap(), msg);
+}
+
+/// Nom d'origine d'une restauration : forme d'un nom de base pour une base,
+/// nom affiche borne sinon ; etag borne a 128 octets.
+#[test]
+fn restore_spec_source_name_is_bounded() {
+    let restore = |f: &dyn Fn(&mut RestoreSpec)| {
+        let mut spec = restore_spec();
+        f(&mut spec);
+        ControlToAgent::StartRestore(spec).validate()
+    };
+    assert_eq!(restore(&|_| {}), Ok(()));
+    let bad: [&dyn Fn(&mut RestoreSpec); 9] = [
+        &|s| s.source_name = "Shop".into(),
+        &|s| s.source_name = "a--b".into(),
+        &|s| s.source_name = String::new(),
+        &|s| s.etag = "e".repeat(MAX_ETAG_LEN + 1),
+        &|s| s.etag = String::new(),
+        &|s| s.etag = "a b".into(),
+        // Base sans moteur attendu, environnement avec un moteur.
+        &|s| s.expected = None,
+        &|s| s.expected = Some((Engine::Postgresql, "17; DROP".into())),
+        &|s| {
+            s.target = environment_source();
+            s.source_name = "boutique".into();
+        },
+    ];
+    for (i, f) in bad.iter().enumerate() {
+        assert!(restore(f).is_err(), "cas {i}");
+    }
+    // Environnement : nom affiche de 1 a MAX_SOURCE_NAME octets, sans
+    // caractere de controle ni invisible.
+    let env = |name: String| {
+        restore(&|s| {
+            s.target = environment_source();
+            s.expected = None;
+            s.source_name = name.clone();
+        })
+    };
+    assert_eq!(env("boutique / production".into()), Ok(()));
+    assert_eq!(env("é".repeat(MAX_SOURCE_NAME / 2)), Ok(()));
+    assert!(env("x".repeat(MAX_SOURCE_NAME + 1)).is_err());
+    assert!(env("a\nb".into()).is_err());
+    assert!(env("a\u{200b}b".into()).is_err());
+    assert!(env(String::new()).is_err());
+    // Taille nulle ou au-dela de MAX_PARTS parties, identite vide ou trop
+    // longue : refusees.
+    use shared::backups::{MAX_PARTS, PART_SIZE};
+    let max = u64::from(MAX_PARTS) * PART_SIZE as u64;
+    assert_eq!(restore(&|s| s.size = max), Ok(()));
+    assert!(restore(&|s| s.size = max + 1).is_err());
+    assert!(restore(&|s| s.size = 0).is_err());
+    assert!(restore(&|s| s.identity = EnvValue::new(String::new())).is_err());
+    assert!(restore(&|s| s.identity = EnvValue::new("x".repeat(MAX_IDENTITY_LEN + 1))).is_err());
+}
+
+/// Ordres de sauvegarde bornes : nom de la source, destinataires (1 ou 2,
+/// forme `age1`, sans doublon).
+#[test]
+fn backup_spec_is_bounded() {
+    let backup = |source: BackupSource, f: &dyn Fn(&mut BackupSpec)| {
+        let name = match source {
+            BackupSource::Database { .. } => "shop",
+            BackupSource::Environment { .. } => "boutique / production",
+        };
+        let mut spec = backup_spec(source, name);
+        f(&mut spec);
+        ControlToAgent::StartBackup(spec).validate()
+    };
+    assert_eq!(backup(database_source(), &|_| {}), Ok(()));
+    assert_eq!(
+        backup(database_source(), &|s| s.recipients.truncate(1)),
+        Ok(())
+    );
+    let bad: [&dyn Fn(&mut BackupSpec); 8] = [
+        &|s| s.recipients.clear(),
+        &|s| s.recipients.push(recipient('z')),
+        &|s| s.recipients[1] = s.recipients[0].clone(),
+        &|s| s.recipients[0] = format!("age1{}", "b".repeat(58)),
+        &|s| s.recipients[0] = format!("age1{}", "q".repeat(57)),
+        &|s| s.recipients[0] = format!("AGE1{}", "Q".repeat(58)),
+        &|s| s.source_name = "Shop".into(),
+        &|s| s.source_name = String::new(),
+    ];
+    for (i, f) in bad.iter().enumerate() {
+        assert!(backup(database_source(), f).is_err(), "cas {i}");
+    }
+    assert!(
+        backup(environment_source(), &|s| s.source_name =
+            "x".repeat(MAX_SOURCE_NAME + 1))
+        .is_err()
+    );
+    assert!(backup(environment_source(), &|s| s.source_name = "a\u{7}".into()).is_err());
+}
+
+#[test]
+fn min_version_gates_backup_orders() {
+    for msg in backup_control_messages() {
+        assert_eq!(min_version(&msg), 9, "{msg:?}");
+    }
+    // Un agent v8 negocie 8 : aucun ordre de sauvegarde ne lui est envoye
+    // (`min_version` > version negociee ; le registre du plan de controle
+    // refuse l'envoi, test `backup_orders_are_not_sent_to_a_v8_agent`).
+    assert_eq!(negotiate(8), Some(8));
+    for msg in backup_control_messages() {
+        assert!(min_version(&msg) > negotiate(8).unwrap());
+    }
+    // Les ordres des bases restent en v8.
+    for msg in database_control_messages() {
+        assert_eq!(min_version(&msg), 8, "{msg:?}");
+    }
+}
+
+#[test]
+fn proto_version_is_9_and_min_is_unchanged() {
+    assert_eq!(PROTO_VERSION, 9);
+    assert_eq!(MIN_PROTO_VERSION, 6);
+    assert_eq!(negotiate(9), Some(9));
+    assert_eq!(negotiate(10), Some(9));
+}
+
+/// Ni `Debug` ni `Display` ne montrent le chemin ni la requete (signature).
+#[test]
+fn presigned_url_debug_hides_the_query() {
+    let url = presigned("s3.example.com:9000", "cle-secrete");
+    for shown in [format!("{url:?}"), url.to_string()] {
+        assert!(shown.contains("https://s3.example.com:9000/"), "{shown}");
+        assert!(!shown.contains("sig="), "{shown}");
+        assert!(!shown.contains("cle-secrete"), "{shown}");
+        assert!(!shown.contains("bucket"), "{shown}");
+    }
+    assert!(url.as_str().contains("cle-secrete"));
+    // Dans un ordre complet non plus.
+    for msg in backup_control_messages() {
+        let shown = format!("{msg:?}");
+        assert!(!shown.contains("sig="), "{shown}");
+    }
+    // Forme refusee a la construction.
+    for bad in [
+        String::new(),
+        "ftp://h/x".into(),
+        "https://h".into(),
+        "https:///x".into(),
+        "https://u:p@h/x".into(),
+        "https://h/a b".into(),
+        "https://h/a\u{7f}".into(),
+        "https://h/é".into(),
+        "HTTPS://h/x".into(),
+        format!("https://h/{}", "x".repeat(MAX_PRESIGNED_URL_LEN)),
+    ] {
+        assert!(PresignedUrl::new(bad.clone()).is_err(), "{bad:?}");
+    }
+    assert!(PresignedUrl::new("http://10.0.0.5:8333/b/k?s=1".into()).is_ok());
+}
+
+#[test]
+fn restore_spec_debug_hides_identity() {
+    let spec = restore_spec();
+    let shown = format!("{:?}", ControlToAgent::StartRestore(spec));
+    assert!(!shown.contains(TEST_IDENTITY.as_str()), "{shown}");
+    assert!(!shown.contains("sig="), "{shown}");
+}
+
+/// Parties triees, de 1 a n sans trou ni doublon, etags bornes, taille
+/// coherente avec le nombre de parties.
+#[test]
+fn oversized_or_unsorted_parts_are_rejected() {
+    use shared::backups::{MAX_PARTS, PART_SIZE};
+    let finished = |size: u64, parts: Vec<PartEtag>| AgentToControl::BackupFinished {
+        run_id: run_id(),
+        outcome: BackupOutcome::Uploaded {
+            size,
+            sha256: [1; 32],
+            parts,
+        },
+    };
+    let part = PART_SIZE as u64;
+    assert_eq!(finished(2 * part + 1, parts(3, 10)).validate(), Ok(()));
+    assert_eq!(finished(3 * part, parts(3, 10)).validate(), Ok(()));
+    let mut swapped = parts(3, 10);
+    swapped.swap(0, 1);
+    let mut doubled = parts(3, 10);
+    doubled[2].part = 2;
+    let mut gap = parts(3, 10);
+    gap[2].part = 4;
+    let mut from_zero = parts(3, 10);
+    from_zero.iter_mut().for_each(|p| p.part -= 1);
+    let mut long_etag = parts(3, 10);
+    long_etag[1].etag = "e".repeat(MAX_ETAG_LEN + 1);
+    let mut empty_etag = parts(3, 10);
+    empty_etag[1].etag.clear();
+    let bad = [
+        finished(3 * part, swapped),
+        finished(3 * part, doubled),
+        finished(3 * part, gap),
+        finished(3 * part, from_zero),
+        finished(3 * part, long_etag),
+        finished(3 * part, empty_etag),
+        finished(0, Vec::new()),
+        // Taille incoherente avec le nombre de parties.
+        finished(2 * part, parts(3, 10)),
+        finished(3 * part + 1, parts(3, 10)),
+        finished(0, parts(1, 10)),
+        finished(u64::from(MAX_PARTS) * part + 1, parts(MAX_PARTS + 1, 1)),
+    ];
+    for (i, msg) in bad.iter().enumerate() {
+        assert!(msg.validate().is_err(), "cas {i}");
+    }
+    // Message d'echec et de restauration bornes a MAX_DATABASE_MESSAGE.
+    for n in [MAX_DATABASE_MESSAGE, MAX_DATABASE_MESSAGE + 1] {
+        let ok = n <= MAX_DATABASE_MESSAGE;
+        let failed = AgentToControl::BackupFinished {
+            run_id: run_id(),
+            outcome: BackupOutcome::Failed {
+                message: "x".repeat(n),
+            },
+        };
+        let restored = AgentToControl::RestoreFinished {
+            run_id: run_id(),
+            applied: Applied::NotStarted,
+            message: Some("x".repeat(n)),
+        };
+        assert_eq!(failed.validate().is_ok(), ok, "{n}");
+        assert_eq!(restored.validate().is_ok(), ok, "{n}");
+    }
+}
+
+/// `MAX_PART_URLS` URL au plus par ordre, et autant de parties demandees au
+/// plus ; jamais au-dela de la partie `MAX_PARTS`.
+#[test]
+fn too_many_part_urls_are_rejected() {
+    use shared::backups::{MAX_PART_URLS, MAX_PARTS};
+    let urls = |first_part: u16, n: usize| ControlToAgent::BackupPartUrls {
+        run_id: run_id(),
+        first_part,
+        urls: (0..n)
+            .map(|i| presigned("s3.example.com", &format!("p{i}")))
+            .collect(),
+    };
+    assert_eq!(urls(1, MAX_PART_URLS).validate(), Ok(()));
+    assert!(urls(1, MAX_PART_URLS + 1).validate().is_err());
+    assert!(urls(1, 0).validate().is_err());
+    assert!(urls(0, 1).validate().is_err());
+    assert_eq!(urls(MAX_PARTS, 1).validate(), Ok(()));
+    assert!(urls(MAX_PARTS, 2).validate().is_err());
+    let wanted = |first_part: u16, count: u8| AgentToControl::BackupPartsWanted {
+        run_id: run_id(),
+        first_part,
+        count,
+    };
+    assert_eq!(wanted(1, MAX_PART_URLS as u8).validate(), Ok(()));
+    assert!(wanted(1, MAX_PART_URLS as u8 + 1).validate().is_err());
+    assert!(wanted(1, 0).validate().is_err());
+    assert!(wanted(0, 1).validate().is_err());
+    assert_eq!(wanted(MAX_PARTS - 1, 2).validate(), Ok(()));
+    assert!(wanted(MAX_PARTS, 2).validate().is_err());
+    assert!(wanted(u16::MAX, 1).validate().is_err());
+}
+
+/// Une URL `http://` n'est admise qu'avec `allow_private` (stockage sur un
+/// reseau prive) ; `allowed` sert aussi a l'agent pour les URL des parties.
+#[test]
+fn http_url_refused_without_allow_private() {
+    let http = PresignedUrl::new("http://10.0.0.5:8333/bucket/objet?s=1".into()).unwrap();
+    assert!(!http.allowed(false));
+    assert!(http.allowed(true));
+    assert!(presigned("s3.example.com", "o").allowed(false));
+    let spec = |allow_private: bool| {
+        ControlToAgent::StartRestore(RestoreSpec {
+            url: http.clone(),
+            allow_private,
+            ..restore_spec()
+        })
+    };
+    assert!(spec(false).validate().is_err());
+    assert_eq!(spec(true).validate(), Ok(()));
+}
+
+#[test]
+fn backup_messages_are_short_and_unique() {
+    assert_eq!(backup_messages::ALL.len(), 17);
+    for (i, m) in backup_messages::ALL.iter().enumerate() {
+        assert!(!m.is_empty() && m.len() <= MAX_DATABASE_MESSAGE, "{m}");
+        assert!(!backup_messages::ALL[..i].contains(m), "{m} en double");
+        // Distincts aussi des messages des bases : le panneau les lit a part.
+        assert!(!database_messages::ALL.contains(m), "{m}");
+    }
+    assert_eq!(
+        backup_messages::known(backup_messages::WRONG_KEY),
+        Some(backup_messages::WRONG_KEY)
+    );
+    assert_eq!(backup_messages::known("403 Forbidden"), None);
+    assert!(!backup_messages::ALL.contains(&backup_messages::UNKNOWN));
+    assert_eq!(
+        backup_messages::known_or_unknown("<Error><Code>AccessDenied</Code></Error>"),
+        backup_messages::UNKNOWN
+    );
+    assert_eq!(
+        backup_messages::known_or_unknown(backup_messages::BUSY),
+        backup_messages::BUSY
     );
 }

@@ -606,5 +606,10 @@ fn kind(msg: &ControlToAgent) -> &'static str {
         ControlToAgent::EnsureDatabase(_) => "ensure-database",
         ControlToAgent::RemoveDatabase { .. } => "remove-database",
         ControlToAgent::DatabaseOp { .. } => "database-op",
+        ControlToAgent::StartBackup(_) => "start-backup",
+        ControlToAgent::BackupPartUrls { .. } => "backup-part-urls",
+        ControlToAgent::StartRestore(_) => "start-restore",
+        ControlToAgent::CancelRun { .. } => "cancel-run",
+        ControlToAgent::RestoreUrl { .. } => "restore-url",
     }
 }

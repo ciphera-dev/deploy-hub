@@ -1415,6 +1415,337 @@ impl DeploySpec {
     }
 }
 
+// --- Sauvegardes et restaurations (v9) ---
+
+/// Longueur maximale (octets) d'une URL presignee.
+pub const MAX_PRESIGNED_URL_LEN: usize = 4096;
+/// Longueur maximale (octets) d'un ETag S3 (partie ou objet).
+pub const MAX_ETAG_LEN: usize = 128;
+/// Longueur maximale (octets) du nom d'une source : celle d'un nom de
+/// manifeste (`shared::backups`, 128), que l'agent ecrit tel quel.
+pub const MAX_SOURCE_NAME: usize = 128;
+/// Longueur maximale (octets) de l'identite age d'une restauration (une
+/// identite X25519 en fait 74) ; sa forme est verifiee par l'agent (`age`).
+pub const MAX_IDENTITY_LEN: usize = 128;
+/// Longueur maximale (octets) d'une version de moteur attendue.
+pub const MAX_ENGINE_VERSION_LEN: usize = 16;
+/// Longueur maximale (octets) de l'autorite (hote et port) d'une URL
+/// presignee.
+const MAX_AUTHORITY_LEN: usize = 255;
+
+/// URL presignee pour un objet ou une partie precise, de duree courte : elle
+/// vaut autorisation (signature dans la requete). Effacee de la memoire a sa
+/// liberation ; `Debug` et `Display` n'en montrent que le schema et l'hote
+/// (`https://<hote>/…`). Forme verifiee par [`PresignedUrl::new`] et a la
+/// reception (`validate`) : `https://` ou `http://` (ce dernier admis
+/// seulement avec `allow_private`, [`PresignedUrl::allowed`]), ASCII
+/// visible, sans identifiants, avec un chemin, `MAX_PRESIGNED_URL_LEN`
+/// octets au plus. La garde d'adresse de l'hote (`ip_allowed`) est faite par
+/// l'agent a la resolution.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PresignedUrl(Zeroizing<String>);
+
+impl PresignedUrl {
+    pub fn new(url: String) -> Result<Self, Invalid> {
+        let url = Self(Zeroizing::new(url));
+        url.check()?;
+        Ok(url)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// `https`, ou `http` avec `allow_private`.
+    pub fn allowed(&self, allow_private: bool) -> bool {
+        self.0.starts_with("https://") || allow_private
+    }
+
+    /// Schema (`https://` ou `http://`) et autorite, si la forme est bonne.
+    fn parts(&self) -> Option<(&str, &str)> {
+        let url = self.0.as_str();
+        let (scheme, rest) = if let Some(rest) = url.strip_prefix("https://") {
+            ("https://", rest)
+        } else {
+            ("http://", url.strip_prefix("http://")?)
+        };
+        let end = rest.find('/')?;
+        let authority = &rest[..end];
+        let valid = !authority.is_empty()
+            && authority.len() <= MAX_AUTHORITY_LEN
+            && !authority.contains(['@', '?', '#']);
+        valid.then_some((scheme, authority))
+    }
+
+    fn check(&self) -> Result<(), Invalid> {
+        let url = self.0.as_str();
+        if url.len() > MAX_PRESIGNED_URL_LEN
+            || !url.bytes().all(|b| b.is_ascii_graphic())
+            || self.parts().is_none()
+        {
+            return Err(Invalid("URL presignee invalide"));
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for PresignedUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PresignedUrl({self})")
+    }
+}
+
+impl fmt::Display for PresignedUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Forme invalide (lue sans verification) : rien de l'URL.
+        let shown = self
+            .parts()
+            .filter(|(_, a)| a.bytes().all(|b| b.is_ascii_graphic()));
+        match shown {
+            Some((scheme, authority)) => write!(f, "{scheme}{authority}/…"),
+            None => f.write_str("<URL invalide>"),
+        }
+    }
+}
+
+impl Serialize for PresignedUrl {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+/// Lecture sans verification (comme les autres textes du fil) : la forme
+/// est verifiee par `validate`, pour qu'un ordre hors limites reste lisible
+/// et puisse etre refuse explicitement.
+impl<'de> Deserialize<'de> for PresignedUrl {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(|s| Self(Zeroizing::new(s)))
+    }
+}
+
+/// Source d'une sauvegarde, ou cible d'une restauration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BackupSource {
+    /// Dump logique de la base managee.
+    Database { database_id: DatabaseId },
+    /// Volumes de l'environnement ; `quiesce` : conteneurs arretes pendant
+    /// la copie (sans effet pour une restauration, qui les arrete toujours).
+    Environment {
+        project_id: ProjectId,
+        environment_id: EnvironmentId,
+        quiesce: bool,
+    },
+}
+
+/// Ordre de sauvegarde d'une source vers un objet, envoye par parties de
+/// `PART_SIZE` octets sur les URL de `BackupPartUrls`. Le flux est chiffre
+/// pour `recipients` (destinataires age publics : cle du serveur, et cle de
+/// secours s'il y en a une).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupSpec {
+    /// Identifiant du travail (element du jeu), repris par chaque rapport.
+    pub run_id: Uuid,
+    pub source: BackupSource,
+    /// Nom ecrit dans le manifeste : forme d'un nom de base
+    /// (`valid_name_shape`) pour une base, nom affiche sinon.
+    pub source_name: String,
+    /// `1..=MAX_RECIPIENTS`, forme `age1` + 58 caracteres bech32, sans
+    /// doublon.
+    pub recipients: Vec<String>,
+    /// Stockage sur un reseau prive (URL `http`, adresses privees admises).
+    pub allow_private: bool,
+}
+
+/// ETag d'une partie envoyee (`part` de 1 a `MAX_PARTS`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartEtag {
+    pub part: u16,
+    pub etag: String,
+}
+
+/// Issue d'une sauvegarde.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BackupOutcome {
+    /// Toutes les parties envoyees : taille et empreinte SHA-256 du chiffre,
+    /// ETag de chaque partie (tries, de 1 a n sans trou), pour la
+    /// finalisation par le plan de controle.
+    Uploaded {
+        size: u64,
+        sha256: [u8; 32],
+        parts: Vec<PartEtag>,
+    },
+    /// Message de `backup_messages`.
+    Failed { message: String },
+}
+
+/// Ordre de restauration d'un objet vers une cible, en deux passes :
+/// verification complete (taille, empreinte, manifeste), puis application.
+/// Chaque lecture porte `If-Match: <etag>`. `Debug` masque l'identite
+/// ([`EnvValue`]) et la requete de l'URL.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreSpec {
+    pub run_id: Uuid,
+    pub target: BackupSource,
+    /// Moteur et version attendus pour une base (le manifeste doit porter
+    /// ce moteur, et une version que la cible peut lire) ; `None` pour un
+    /// environnement.
+    pub expected: Option<(Engine, String)>,
+    /// Nom d'origine (celui de l'element) : `valid_name_shape` pour une
+    /// base ; doit egaler celui du manifeste.
+    pub source_name: String,
+    /// URL de lecture de l'objet (renouvelee par `RestoreUrl`).
+    pub url: PresignedUrl,
+    /// ETag releve a la finalisation, `MAX_ETAG_LEN` octets au plus.
+    pub etag: String,
+    /// Identite age (secrete) de la cle de l'element.
+    pub identity: EnvValue,
+    pub size: u64,
+    pub sha256: [u8; 32],
+    pub allow_private: bool,
+}
+
+/// Phase d'un travail, dans `RunProgress`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunPhase {
+    Backup,
+    Verify,
+    Restore,
+}
+
+/// Etat de la cible a la fin d'une restauration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Applied {
+    /// Restauration appliquee.
+    Done,
+    /// Cible intacte (echec avant l'application).
+    NotStarted,
+    /// La cible a pu etre modifiee.
+    Partial,
+}
+
+/// Taille maximale d'un objet : `MAX_PARTS` parties de `PART_SIZE` octets.
+fn max_object_size() -> u64 {
+    use shared::backups::{MAX_PARTS, PART_SIZE};
+    u64::from(MAX_PARTS) * PART_SIZE as u64
+}
+
+/// Nom affiche : 1 a `MAX_SOURCE_NAME` octets, sans caractere de controle
+/// ni invisible (regle du manifeste).
+fn valid_display_name(name: &str) -> bool {
+    (1..=MAX_SOURCE_NAME).contains(&name.len())
+        && !name
+            .chars()
+            .any(|c| c.is_control() || shared::text::invisible(c))
+}
+
+/// Nom de la source selon sa nature.
+fn valid_source_name(source: &BackupSource, name: &str) -> bool {
+    match source {
+        BackupSource::Database { .. } => shared::databases::valid_name_shape(name),
+        BackupSource::Environment { .. } => valid_display_name(name),
+    }
+}
+
+/// ETag : 1 a `MAX_ETAG_LEN` octets ASCII visibles (guillemets compris).
+fn valid_etag(etag: &str) -> bool {
+    (1..=MAX_ETAG_LEN).contains(&etag.len()) && etag.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// Destinataire age X25519 : `age1` + 58 caracteres de l'alphabet bech32.
+fn valid_recipient(r: &str) -> bool {
+    const BECH32: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+    r.len() == 62 && r.starts_with("age1") && r.as_bytes()[4..].iter().all(|b| BECH32.contains(b))
+}
+
+/// Parties `first..first + count - 1`, toutes dans `1..=MAX_PARTS`.
+fn valid_part_range(first: u16, count: usize) -> bool {
+    use shared::backups::{MAX_PART_URLS, MAX_PARTS};
+    (1..=MAX_PART_URLS).contains(&count)
+        && first >= 1
+        && usize::from(first) + count - 1 <= usize::from(MAX_PARTS)
+}
+
+impl BackupSpec {
+    fn validate(&self) -> Result<(), Invalid> {
+        if !valid_source_name(&self.source, &self.source_name) {
+            return Err(Invalid("nom de source invalide"));
+        }
+        let r = &self.recipients;
+        if !(1..=shared::backups::MAX_RECIPIENTS).contains(&r.len())
+            || !r.iter().all(|x| valid_recipient(x))
+            || r.iter().enumerate().any(|(i, x)| r[..i].contains(x))
+        {
+            return Err(Invalid("destinataires invalides"));
+        }
+        Ok(())
+    }
+}
+
+impl BackupOutcome {
+    fn validate(&self) -> Result<(), Invalid> {
+        match self {
+            Self::Failed { message } => bounded(
+                message,
+                MAX_DATABASE_MESSAGE,
+                "message de sauvegarde trop long",
+            ),
+            Self::Uploaded { size, parts, .. } => {
+                let n = parts.len();
+                if n == 0 || n > usize::from(shared::backups::MAX_PARTS) {
+                    return Err(Invalid("nombre de parties invalide"));
+                }
+                if !parts
+                    .iter()
+                    .enumerate()
+                    .all(|(i, p)| usize::from(p.part) == i + 1 && valid_etag(&p.etag))
+                {
+                    return Err(Invalid("parties invalides"));
+                }
+                // Parties pleines, sauf la derniere (1 a PART_SIZE octets).
+                let part = shared::backups::PART_SIZE as u64;
+                let full = (n as u64 - 1) * part;
+                if *size <= full || *size > full + part {
+                    return Err(Invalid("taille incoherente avec les parties"));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl RestoreSpec {
+    fn validate(&self) -> Result<(), Invalid> {
+        if !valid_source_name(&self.target, &self.source_name) {
+            return Err(Invalid("nom de source invalide"));
+        }
+        let expected_ok = match (&self.target, &self.expected) {
+            (BackupSource::Database { .. }, Some((_, version))) => {
+                (1..=MAX_ENGINE_VERSION_LEN).contains(&version.len())
+                    && version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            }
+            (BackupSource::Environment { .. }, None) => true,
+            _ => false,
+        };
+        if !expected_ok {
+            return Err(Invalid("moteur attendu invalide"));
+        }
+        self.url.check()?;
+        if !self.url.allowed(self.allow_private) {
+            return Err(Invalid("URL http sans reseau prive"));
+        }
+        if !valid_etag(&self.etag) {
+            return Err(Invalid("etag invalide"));
+        }
+        if !(1..=MAX_IDENTITY_LEN).contains(&self.identity.expose().len()) {
+            return Err(Invalid("identite invalide"));
+        }
+        if self.size == 0 || self.size > max_object_size() {
+            return Err(Invalid("taille d'objet invalide"));
+        }
+        Ok(())
+    }
+}
+
 /// Message recu hors des limites du protocole (`validate`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Invalid(pub &'static str);
@@ -1457,6 +1788,11 @@ pub fn min_version(msg: &ControlToAgent) -> u16 {
         | ControlToAgent::EnsureDatabase(_)
         | ControlToAgent::RemoveDatabase { .. }
         | ControlToAgent::DatabaseOp { .. } => 8,
+        ControlToAgent::StartBackup(_)
+        | ControlToAgent::BackupPartUrls { .. }
+        | ControlToAgent::StartRestore(_)
+        | ControlToAgent::CancelRun { .. }
+        | ControlToAgent::RestoreUrl { .. } => 9,
         ControlToAgent::Hello { .. }
         | ControlToAgent::Deploy(_)
         | ControlToAgent::Stop { .. }
@@ -1480,7 +1816,7 @@ pub fn min_version(msg: &ControlToAgent) -> u16 {
 }
 
 impl ControlToAgent {
-    /// Limites des messages de la v7, verifiees a la reception (le decodage
+    /// Limites des messages de la v7 a la v9, verifiees a la reception (le decodage
     /// seul ne borne une chaine que par la taille de la trame).
     pub fn validate(&self) -> Result<(), Invalid> {
         match self {
@@ -1501,6 +1837,17 @@ impl ControlToAgent {
             Self::Deploy(spec) => spec.validate(),
             Self::EnsureDatabase(spec) => spec.validate(),
             Self::DatabaseOp { op, .. } => op.validate(),
+            Self::StartBackup(spec) => spec.validate(),
+            Self::BackupPartUrls {
+                first_part, urls, ..
+            } => {
+                if !valid_part_range(*first_part, urls.len()) {
+                    return Err(Invalid("URL de parties hors limites"));
+                }
+                urls.iter().try_for_each(PresignedUrl::check)
+            }
+            Self::StartRestore(spec) => spec.validate(),
+            Self::RestoreUrl { url, .. } => url.check(),
             _ => Ok(()),
         }
     }
@@ -1529,7 +1876,7 @@ pub fn decode_server_op(bytes: &[u8]) -> Result<ServerOp, Invalid> {
 }
 
 impl AgentToControl {
-    /// Limites des messages de la v7, verifiees a la reception.
+    /// Limites des messages de la v7 a la v9, verifiees a la reception.
     pub fn validate(&self) -> Result<(), Invalid> {
         match self {
             Self::NodeInfo(info) => [
@@ -1555,6 +1902,19 @@ impl AgentToControl {
             Self::DatabaseStatus(status) => status.validate(),
             Self::DatabaseOpResult { message, .. } => message.as_deref().map_or(Ok(()), |m| {
                 bounded(m, MAX_DATABASE_MESSAGE, "message de base trop long")
+            }),
+            Self::BackupPartsWanted {
+                first_part, count, ..
+            } => {
+                if valid_part_range(*first_part, usize::from(*count)) {
+                    Ok(())
+                } else {
+                    Err(Invalid("parties demandees hors limites"))
+                }
+            }
+            Self::BackupFinished { outcome, .. } => outcome.validate(),
+            Self::RestoreFinished { message, .. } => message.as_deref().map_or(Ok(()), |m| {
+                bounded(m, MAX_DATABASE_MESSAGE, "message de restauration trop long")
             }),
             _ => Ok(()),
         }
@@ -1725,6 +2085,42 @@ pub enum ControlToAgent {
         database_id: DatabaseId,
         op: DatabaseOpKind,
     },
+    /// Sauvegarde de `spec.source` : l'agent produit le flux (dump ou
+    /// archive des volumes), le compresse et le chiffre pour
+    /// `spec.recipients`, demande les URL des parties
+    /// (`AgentToControl::BackupPartsWanted`), les envoie sans rien ecrire sur
+    /// le disque du noeud, puis repond par `AgentToControl::BackupFinished`.
+    /// Un travail a la fois par noeud. Jamais envoye a un agent de version
+    /// negociee inferieure a 9 (`min_version`). Ajoute apres `DatabaseOp`,
+    /// en dernier (v9).
+    StartBackup(BackupSpec),
+    /// URL presignees des parties `first_part..first_part + urls.len()` du
+    /// travail `run_id` (`MAX_PART_URLS` au plus), en reponse a
+    /// `BackupPartsWanted`. L'agent refuse une URL `http` sans
+    /// `allow_private` ([`PresignedUrl::allowed`]). Ajoute apres
+    /// `StartBackup`, en dernier (v9).
+    BackupPartUrls {
+        run_id: Uuid,
+        first_part: u16,
+        urls: Vec<PresignedUrl>,
+    },
+    /// Restauration de l'objet de `spec` vers `spec.target` ; reponse
+    /// `AgentToControl::RestoreFinished`. Ajoute apres `BackupPartUrls`, en
+    /// dernier (v9).
+    StartRestore(RestoreSpec),
+    /// Annule le travail `run_id` (sauvegarde ou restauration) ; sans
+    /// travail de cet identifiant : ignore. Ajoute apres `StartRestore`, en
+    /// dernier (v9).
+    CancelRun {
+        run_id: Uuid,
+    },
+    /// Nouvelle URL de lecture de l'objet du travail `run_id`, en reponse a
+    /// `AgentToControl::RestoreUrlWanted`. Ajoute apres `CancelRun`, en
+    /// dernier (v9).
+    RestoreUrl {
+        run_id: Uuid,
+        url: PresignedUrl,
+    },
 }
 
 /// Agent -> plan de controle.
@@ -1795,5 +2191,40 @@ pub enum AgentToControl {
         database_id: DatabaseId,
         ok: bool,
         message: Option<String>,
+    },
+    /// Demande les URL des parties `first_part..first_part + count` du
+    /// travail `run_id` (`MAX_PART_URLS` au plus), redemandees si elles
+    /// n'arrivent pas. Ajoute apres `DatabaseOpResult`, en dernier (v9).
+    BackupPartsWanted {
+        run_id: Uuid,
+        first_part: u16,
+        count: u8,
+    },
+    /// Avancement du travail `run_id` : octets traites dans la phase.
+    /// Ajoute apres `BackupPartsWanted`, en dernier (v9).
+    RunProgress {
+        run_id: Uuid,
+        phase: RunPhase,
+        bytes: u64,
+    },
+    /// Issue de `ControlToAgent::StartBackup` du meme `run_id`. Ajoute apres
+    /// `RunProgress`, en dernier (v9).
+    BackupFinished {
+        run_id: Uuid,
+        outcome: BackupOutcome,
+    },
+    /// Issue de `ControlToAgent::StartRestore` du meme `run_id` : etat de la
+    /// cible, et message de `backup_messages` en cas d'echec. Ajoute apres
+    /// `BackupFinished`, en dernier (v9).
+    RestoreFinished {
+        run_id: Uuid,
+        applied: Applied,
+        message: Option<String>,
+    },
+    /// Demande une nouvelle URL de lecture (passe d'application, ou URL
+    /// expiree) ; reponse `ControlToAgent::RestoreUrl`. Ajoute apres
+    /// `RestoreFinished`, en dernier (v9).
+    RestoreUrlWanted {
+        run_id: Uuid,
     },
 }

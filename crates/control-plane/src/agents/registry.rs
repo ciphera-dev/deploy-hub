@@ -414,6 +414,29 @@ mod tests {
         })
     }
 
+    /// Ordres de sauvegarde (v9) : jamais mis en file pour un agent qui a
+    /// negocie 8 (`min_version`), acceptes en 9.
+    #[test]
+    fn backup_orders_are_not_sent_to_a_v8_agent() {
+        let registry = AgentRegistry::new();
+        let (old, new) = (
+            ServerId(uuid::Uuid::new_v4()),
+            ServerId(uuid::Uuid::new_v4()),
+        );
+        let _old_rx = registry.attach_channel_as(old, 8, None);
+        let mut new_rx = registry.attach_channel_as(new, 9, None);
+        let order = || proto::ControlToAgent::CancelRun {
+            run_id: uuid::Uuid::new_v4(),
+        };
+        assert_eq!(proto::min_version(&order()), 9);
+        assert_eq!(registry.send(old, order()), Err(SendError::Unsupported));
+        assert_eq!(registry.send(new, order()), Ok(()));
+        assert!(matches!(
+            new_rx.try_recv(),
+            Ok(proto::ControlToAgent::CancelRun { .. })
+        ));
+    }
+
     #[test]
     fn oversized_line_truncated_on_receive() {
         let registry = AgentRegistry::new();

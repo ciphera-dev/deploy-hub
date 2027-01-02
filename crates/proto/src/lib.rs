@@ -1,6 +1,7 @@
 //! Protocole entre le plan de controle et les agents, transporte par QUIC +
 //! mTLS. L'agent local passe aussi par ce protocole, comme s'il etait distant.
 
+pub mod backup_messages;
 pub mod codec;
 pub mod database_messages;
 pub mod messages;
@@ -30,7 +31,11 @@ pub use messages::*;
 /// `RemoveDatabase`, `DatabaseOp` ; `AgentToControl::DatabaseStatus`,
 /// `DatabaseRemoved`, `DatabaseOpResult`) et `DeploySpec::database_networks`
 /// (reseaux des bases liees ; omis de la trame quand il est vide). La v8 est
-/// publiee avec Ciphera v0.1.5 : tout nouveau message passe en v9.
+/// publiee avec Ciphera v0.1.5. 9 : sauvegardes et restaurations
+/// (`ControlToAgent::StartBackup`, `BackupPartUrls`, `StartRestore`,
+/// `CancelRun`, `RestoreUrl` ; `AgentToControl::BackupPartsWanted`,
+/// `RunProgress`, `BackupFinished`, `RestoreFinished`, `RestoreUrlWanted`),
+/// URL presignees (`PresignedUrl`) et messages fixes (`backup_messages`).
 ///
 /// Regle : la version change avec chaque version publiee de Ciphera dont les
 /// messages different ; les nouveautes sont ajoutees en fin d'enum. Depuis
@@ -49,7 +54,7 @@ pub use messages::*;
 /// ferme le lien d'un agent v7 avec `VERSION_MISMATCH`, erreur fatale pour
 /// l'agent, qui s'arrete (relance par systemd, refusee de nouveau tant que
 /// le plan de controle n'est pas mis a jour).
-pub const PROTO_VERSION: u16 = 8;
+pub const PROTO_VERSION: u16 = 9;
 
 /// Plus ancienne version du protocole encore parlee.
 pub const MIN_PROTO_VERSION: u16 = 6;
