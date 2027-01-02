@@ -68,8 +68,11 @@ fn node_client() -> reqwest::Client {
 }
 
 /// URL en clair, comme l'agent la lit (reseau prive admis).
-fn text(url: &PresignedUrl) -> &str {
-    url.checked(true).expect("URL presignee admise").as_str()
+fn text(url: &PresignedUrl) -> String {
+    url.checked(true)
+        .expect("URL presignee admise")
+        .as_str()
+        .to_owned()
 }
 
 /// Envoie `bytes` en parties de 5 Mio (minimum de S3 sauf la derniere) par
