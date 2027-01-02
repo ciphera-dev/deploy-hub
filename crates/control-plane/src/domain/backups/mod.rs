@@ -9,6 +9,7 @@
 //! dans un journal, une erreur, un `Debug` ou un audit.
 
 pub mod keys;
+pub mod s3;
 pub mod store;
 
 use std::fmt;

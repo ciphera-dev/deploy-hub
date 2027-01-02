@@ -1,0 +1,1644 @@
+//! Client S3 du plan de controle (D1 et D2 de la tranche 4).
+//!
+//! Le plan de controle signe lui-meme ses requetes S3 en SigV4 (`rusty-s3`,
+//! sans entree-sortie) et ne donne aux noeuds que des URL presignees, pour un
+//! objet precis et une duree courte : un noeud ne voit jamais les cles S3.
+//!
+//! Chaque requete du plan de controle :
+//! - revalide l'endpoint enregistre avec le reglage de l'instance ;
+//! - lit l'hote de l'URL signee (`Url::host`) : une IP litterale est jugee
+//!   telle quelle, un nom est resolu, et **une seule** adresse refusee par
+//!   `shared::backups::ip_allowed` suffit a refuser la requete ;
+//! - n'admet `http` que vers des adresses privees ;
+//! - epingle les adresses verifiees (`resolve_to_addrs`) : le DNS ne change
+//!   pas entre le controle et la connexion ;
+//! - ne suit aucune redirection, n'utilise aucun proxy (`no_proxy`), et
+//!   s'arrete apres 30 s ;
+//! - lit la reponse sur 64 Kio au plus (1 Mio pour un listage) et ne la
+//!   journalise jamais.
+//!
+//! Aucune erreur ne porte de texte venu du serveur ou de `reqwest` : le
+//! `Display` d'une `reqwest::Error` contient l'URL, donc la signature.
+
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use jiff::Timestamp;
+use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, ETAG, HeaderMap, HeaderValue};
+use reqwest::{Method, StatusCode};
+use rusty_s3::actions::{
+    AbortMultipartUpload, CompleteMultipartUpload, CompleteMultipartUploadResponse,
+    CreateMultipartUpload, DeleteObject, DeleteObjects, DeleteObjectsResponse, GetObject,
+    HeadObject, ListObjectsV2, ObjectIdentifier, PutObject, UploadPart,
+};
+use rusty_s3::{S3Action, UrlStyle};
+use shared::backups::{self, Endpoint, EndpointError};
+use shared::net;
+use url::{Host, Url};
+use zeroize::Zeroizing;
+
+use super::{BackupError, Credentials};
+use crate::domain::domains::dns::DnsResolver;
+
+/// Delai d'une requete du plan de controle.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Delai d'etablissement de la connexion.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Duree de validite de la signature d'une requete du plan de controle
+/// (envoyee aussitot ; AWS conseille au moins 60 s).
+const CONTROL_URL_TTL: Duration = Duration::from_secs(60);
+/// Corps de reponse lu au plus (D14).
+pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+/// Corps d'une reponse `ListObjectsV2` ou `DeleteObjects` lu au plus (D14).
+pub const MAX_LIST_BYTES: usize = 1024 * 1024;
+/// Cles demandees au plus par listage (plafond de S3).
+const LIST_MAX_KEYS: u32 = 1000;
+/// Identifiant d'envoi multipart admis au plus.
+const MAX_UPLOAD_ID_LEN: usize = 1024;
+/// ETag admis au plus (`proto::MAX_ETAG_LEN`).
+const MAX_ETAG_LEN: usize = 128;
+/// Cle d'objet admise au plus (limite de S3).
+const MAX_KEY_LEN: usize = 1024;
+
+/// Codes d'erreur S3 qui disent que les cles sont refusees.
+const DENIED_CODES: [&str; 8] = [
+    "AccessDenied",
+    "InvalidAccessKeyId",
+    "SignatureDoesNotMatch",
+    "AllAccessDisabled",
+    "AccountProblem",
+    "InvalidToken",
+    "ExpiredToken",
+    "InvalidSecurity",
+];
+
+/// Bucket d'une destination, avec ses cles en clair. `Debug` masque.
+pub struct Bucket {
+    pub endpoint: Endpoint,
+    pub region: String,
+    pub name: String,
+    /// Prefixe des cles, deja valide (`shared::backups::valid_prefix`).
+    pub prefix: String,
+    pub path_style: bool,
+    pub credentials: Credentials,
+}
+
+impl fmt::Debug for Bucket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Bucket")
+            .field("endpoint", &self.endpoint.to_url())
+            .field("region", &self.region)
+            .field("name", &self.name)
+            .field("prefix", &self.prefix)
+            .field("path_style", &self.path_style)
+            .field("credentials", &"<masque>")
+            .finish()
+    }
+}
+
+/// Echec d'une requete S3. Messages fixes : jamais la reponse du serveur.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum S3Error {
+    /// Connexion impossible, delai depasse, resolution en echec, ou erreur
+    /// passagere du serveur (5xx, 408, 429).
+    Unreachable,
+    /// Cles refusees (401, 403, ou code d'erreur d'authentification).
+    Denied,
+    /// Bucket introuvable (`NoSuchBucket`).
+    NoSuchBucket,
+    /// Endpoint ou adresse refuses par la garde (D2).
+    Refused(EndpointError),
+    /// Reponse inattendue, redirection, corps trop long ou illisible, ou
+    /// parametre invalide.
+    Invalid,
+}
+
+impl fmt::Display for S3Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            S3Error::Unreachable => "destination injoignable",
+            S3Error::Denied => "acces refuse par la destination",
+            S3Error::NoSuchBucket => "bucket introuvable",
+            S3Error::Refused(_) => "adresse de la destination refusee",
+            S3Error::Invalid => "reponse inattendue de la destination",
+        })
+    }
+}
+
+impl std::error::Error for S3Error {}
+
+impl From<S3Error> for BackupError {
+    fn from(e: S3Error) -> Self {
+        match e {
+            S3Error::Unreachable | S3Error::Invalid => BackupError::DestinationUnreachable,
+            S3Error::Denied => BackupError::DestinationDenied,
+            S3Error::NoSuchBucket => BackupError::NoSuchBucket,
+            S3Error::Refused(e) => BackupError::InvalidDestination(e),
+        }
+    }
+}
+
+/// URL presignee pour un noeud : la signature est dans la requete, c'est
+/// donc un secret. `Debug` reduit au schema et a l'hote. B08 la convertit en
+/// `proto::PresignedUrl`.
+pub struct SignedUrl(Zeroizing<String>);
+
+impl SignedUrl {
+    /// L'URL en clair : a passer au noeud, jamais a un journal.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_inner(self) -> Zeroizing<String> {
+        self.0
+    }
+}
+
+impl fmt::Debug for SignedUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match Url::parse(&self.0) {
+            Ok(url) => write!(
+                f,
+                "SignedUrl({}://{}/…)",
+                url.scheme(),
+                url.host_str().unwrap_or("")
+            ),
+            Err(_) => f.write_str("SignedUrl(<invalide>)"),
+        }
+    }
+}
+
+/// Client S3 du plan de controle.
+#[derive(Clone)]
+pub struct S3 {
+    /// `CIPHERA_BACKUP_ALLOW_PRIVATE_ENDPOINTS=1` : adresses privees et
+    /// `http` admis (MinIO du reseau local).
+    allow_private: bool,
+    dns: Arc<dyn DnsResolver>,
+    /// TLS du fournisseur commun, racines webpki-roots ; `None` si la
+    /// configuration est impossible (toute requete est alors refusee).
+    tls: Option<rustls::ClientConfig>,
+    timeout: Duration,
+    /// Tests seulement : admet le bouclage (faux S3 sur 127.0.0.1).
+    #[cfg(test)]
+    allow_loopback: bool,
+}
+
+impl fmt::Debug for S3 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3")
+            .field("allow_private", &self.allow_private)
+            .finish_non_exhaustive()
+    }
+}
+
+impl S3 {
+    pub fn new(allow_private: bool, dns: Arc<dyn DnsResolver>) -> Self {
+        S3 {
+            allow_private,
+            dns,
+            tls: tls_config(),
+            timeout: REQUEST_TIMEOUT,
+            #[cfg(test)]
+            allow_loopback: false,
+        }
+    }
+
+    /// Tests : admet le bouclage (faux S3 sur 127.0.0.1) et les adresses
+    /// privees, comme `Mailer::allowing_private`.
+    #[cfg(test)]
+    fn allowing_loopback(mut self) -> Self {
+        self.allow_loopback = true;
+        self.allow_private = true;
+        self
+    }
+
+    /// Tests : delai d'une requete.
+    #[cfg(test)]
+    fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Verifie une destination : `PUT`, `HEAD` puis `DELETE` de
+    /// `<prefix>ciphera/.test-<16 hex>`. L'objet est supprime meme si le
+    /// `HEAD` echoue.
+    pub async fn test(&self, b: &Bucket) -> Result<(), S3Error> {
+        let bucket = self.bucket(b)?;
+        let creds = credentials(b);
+        let probe = format!("{}ciphera/.test-{}", b.prefix, probe_suffix()?);
+        let url = PutObject::new(&bucket, Some(&creds), &probe).sign(CONTROL_URL_TTL);
+        let put = self
+            .send(
+                &bucket,
+                Method::PUT,
+                url,
+                HeaderMap::new(),
+                Some(b"ciphera".to_vec()),
+                MAX_RESPONSE_BYTES,
+            )
+            .await?;
+        if !put.status.is_success() {
+            return Err(refusal(put.status, &put.body));
+        }
+        let head = self.head_in(&bucket, &creds, &probe).await;
+        let deleted = self.delete_in(&bucket, &creds, &probe).await;
+        head?.ok_or(S3Error::Invalid)?;
+        deleted
+    }
+
+    /// Ouvre un envoi multipart ; rend son identifiant (secret : il permet
+    /// d'ajouter des parties avec une URL presignee).
+    pub async fn create_multipart(
+        &self,
+        b: &Bucket,
+        key: &str,
+    ) -> Result<Zeroizing<String>, S3Error> {
+        let bucket = self.bucket(b)?;
+        check_key(key)?;
+        let creds = credentials(b);
+        let url = CreateMultipartUpload::new(&bucket, Some(&creds), key).sign(CONTROL_URL_TTL);
+        let answer = self
+            .send(
+                &bucket,
+                Method::POST,
+                url,
+                HeaderMap::new(),
+                None,
+                MAX_RESPONSE_BYTES,
+            )
+            .await?;
+        if !answer.status.is_success() {
+            return Err(refusal(answer.status, &answer.body));
+        }
+        let text = std::str::from_utf8(&answer.body).map_err(|_| S3Error::Invalid)?;
+        let created = CreateMultipartUpload::parse_response(text)
+            .map_err(|_| refusal(answer.status, &answer.body))?;
+        let id = created.upload_id();
+        if !valid_upload_id(id) {
+            return Err(S3Error::Invalid);
+        }
+        Ok(Zeroizing::new(id.to_owned()))
+    }
+
+    /// URL d'envoi d'une partie (1 a `MAX_PARTS`), valable
+    /// `PART_URL_TTL_SECS`.
+    pub fn presign_part(
+        &self,
+        b: &Bucket,
+        key: &str,
+        upload_id: &str,
+        part: u16,
+    ) -> Result<SignedUrl, S3Error> {
+        let bucket = self.bucket(b)?;
+        check_key(key)?;
+        if !(1..=backups::MAX_PARTS).contains(&part) || !valid_upload_id(upload_id) {
+            return Err(S3Error::Invalid);
+        }
+        let creds = credentials(b);
+        let url = UploadPart::new(&bucket, Some(&creds), key, part, upload_id)
+            .sign(Duration::from_secs(backups::PART_URL_TTL_SECS.into()));
+        Ok(SignedUrl(Zeroizing::new(url.into())))
+    }
+
+    /// Clot un envoi multipart. `parts` : `(numero, etag)`, numerotees de 1
+    /// a n sans trou (deja verifiees sur le fil par `proto`, revues ici).
+    pub async fn complete_multipart(
+        &self,
+        b: &Bucket,
+        key: &str,
+        upload_id: &str,
+        parts: &[(u16, &str)],
+    ) -> Result<(), S3Error> {
+        let bucket = self.bucket(b)?;
+        check_key(key)?;
+        let numbered = parts
+            .iter()
+            .enumerate()
+            .all(|(i, (n, etag))| usize::from(*n) == i + 1 && valid_etag(etag));
+        if parts.is_empty()
+            || parts.len() > usize::from(backups::MAX_PARTS)
+            || !numbered
+            || !valid_upload_id(upload_id)
+        {
+            return Err(S3Error::Invalid);
+        }
+        let creds = credentials(b);
+        let action = CompleteMultipartUpload::new(
+            &bucket,
+            Some(&creds),
+            key,
+            upload_id,
+            parts.iter().map(|(_, etag)| *etag),
+        );
+        // `body` consomme l'action : signer d'abord.
+        let url = action.sign(CONTROL_URL_TTL);
+        let body = action.body().map_err(|_| S3Error::Invalid)?;
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/xml"));
+        let answer = self
+            .send(
+                &bucket,
+                Method::POST,
+                url,
+                headers,
+                Some(body.into_bytes()),
+                MAX_RESPONSE_BYTES,
+            )
+            .await?;
+        // AWS peut repondre 200 avec une erreur dans le corps.
+        if !answer.status.is_success() || error_code(&answer.body).is_some() {
+            return Err(refusal(answer.status, &answer.body));
+        }
+        let text = std::str::from_utf8(&answer.body).map_err(|_| S3Error::Invalid)?;
+        CompleteMultipartUploadResponse::parse(text).map_err(|_| S3Error::Invalid)?;
+        Ok(())
+    }
+
+    /// Abandonne un envoi multipart ; un envoi deja clos ou abandonne (404)
+    /// n'est pas une erreur.
+    pub async fn abort_multipart(
+        &self,
+        b: &Bucket,
+        key: &str,
+        upload_id: &str,
+    ) -> Result<(), S3Error> {
+        let bucket = self.bucket(b)?;
+        check_key(key)?;
+        if !valid_upload_id(upload_id) {
+            return Err(S3Error::Invalid);
+        }
+        let creds = credentials(b);
+        let url =
+            AbortMultipartUpload::new(&bucket, Some(&creds), key, upload_id).sign(CONTROL_URL_TTL);
+        let answer = self
+            .send(
+                &bucket,
+                Method::DELETE,
+                url,
+                HeaderMap::new(),
+                None,
+                MAX_RESPONSE_BYTES,
+            )
+            .await?;
+        gone_or_ok(&answer)
+    }
+
+    /// Taille et ETag d'un objet ; `None` s'il n'existe pas (404). Une reponse
+    /// a `HEAD` n'a pas de corps : un bucket absent donne aussi `None`.
+    pub async fn head(&self, b: &Bucket, key: &str) -> Result<Option<(u64, String)>, S3Error> {
+        let bucket = self.bucket(b)?;
+        check_key(key)?;
+        self.head_in(&bucket, &credentials(b), key).await
+    }
+
+    /// URL de lecture, valable `GET_URL_TTL_SECS`. L'agent y ajoute
+    /// `If-Match: <etag>` (en-tete non signe).
+    pub fn presign_get(&self, b: &Bucket, key: &str) -> Result<SignedUrl, S3Error> {
+        self.presign_get_at(
+            b,
+            key,
+            Duration::from_secs(backups::GET_URL_TTL_SECS.into()),
+            &Timestamp::now(),
+        )
+    }
+
+    /// URL de lecture signee a `now` (vecteur de test d'AWS).
+    fn presign_get_at(
+        &self,
+        b: &Bucket,
+        key: &str,
+        ttl: Duration,
+        now: &Timestamp,
+    ) -> Result<SignedUrl, S3Error> {
+        let bucket = self.bucket(b)?;
+        check_key(key)?;
+        let creds = credentials(b);
+        let url = GetObject::new(&bucket, Some(&creds), key).sign_with_time(ttl, now);
+        Ok(SignedUrl(Zeroizing::new(url.into())))
+    }
+
+    /// Supprime un objet ; un objet absent (404) n'est pas une erreur.
+    pub async fn delete(&self, b: &Bucket, key: &str) -> Result<(), S3Error> {
+        let bucket = self.bucket(b)?;
+        check_key(key)?;
+        self.delete_in(&bucket, &credentials(b), key).await
+    }
+
+    /// Supprime au plus `max` objets dont la cle commence par `prefix`
+    /// (`ListObjectsV2` puis `DeleteObjects`). `prefix` doit commencer par
+    /// `<prefixe du bucket>ciphera/` : jamais tout le bucket. Rend le nombre
+    /// d'objets supprimes.
+    pub async fn delete_prefix(&self, b: &Bucket, prefix: &str, max: u32) -> Result<u32, S3Error> {
+        let bucket = self.bucket(b)?;
+        check_key(prefix)?;
+        if !prefix.starts_with(&format!("{}ciphera/", b.prefix)) {
+            return Err(S3Error::Invalid);
+        }
+        let creds = credentials(b);
+        let mut deleted = 0u32;
+        let mut token: Option<String> = None;
+        while deleted < max {
+            let want = (max - deleted).min(LIST_MAX_KEYS);
+            let mut list = ListObjectsV2::new(&bucket, Some(&creds));
+            list.with_prefix(prefix);
+            list.with_max_keys(want as usize);
+            if let Some(token) = &token {
+                list.with_continuation_token(token.as_str());
+            }
+            let url = list.sign(CONTROL_URL_TTL);
+            let answer = self
+                .send(
+                    &bucket,
+                    Method::GET,
+                    url,
+                    HeaderMap::new(),
+                    None,
+                    MAX_LIST_BYTES,
+                )
+                .await?;
+            if !answer.status.is_success() {
+                return Err(refusal(answer.status, &answer.body));
+            }
+            let text = std::str::from_utf8(&answer.body).map_err(|_| S3Error::Invalid)?;
+            let listed = ListObjectsV2::parse_response(text)
+                .map_err(|_| refusal(answer.status, &answer.body))?;
+            let objects: Vec<ObjectIdentifier> = listed
+                .contents
+                .into_iter()
+                .take(want as usize)
+                .map(|c| ObjectIdentifier::new(c.key))
+                .collect();
+            // Un serveur qui rendrait d'autres cles ne fait rien supprimer.
+            if objects.iter().any(|o| !o.key.starts_with(prefix)) {
+                return Err(S3Error::Invalid);
+            }
+            if objects.is_empty() {
+                break;
+            }
+            let mut action = DeleteObjects::new(&bucket, Some(&creds), objects.iter());
+            action.set_quiet(true);
+            let url = action.sign(CONTROL_URL_TTL);
+            let (body, md5) = action.body_with_md5().map_err(|_| S3Error::Invalid)?;
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/xml"));
+            headers.insert(
+                "content-md5",
+                HeaderValue::from_str(&md5).map_err(|_| S3Error::Invalid)?,
+            );
+            let answer = self
+                .send(
+                    &bucket,
+                    Method::POST,
+                    url,
+                    headers,
+                    Some(body.into_bytes()),
+                    MAX_LIST_BYTES,
+                )
+                .await?;
+            if !answer.status.is_success() {
+                return Err(refusal(answer.status, &answer.body));
+            }
+            let text = std::str::from_utf8(&answer.body).map_err(|_| S3Error::Invalid)?;
+            let result = DeleteObjectsResponse::parse(text)
+                .map_err(|_| refusal(answer.status, &answer.body))?;
+            if let Some(first) = result.errors.first() {
+                return Err(if DENIED_CODES.contains(&first.code.as_str()) {
+                    S3Error::Denied
+                } else {
+                    S3Error::Invalid
+                });
+            }
+            deleted += u32::try_from(objects.len()).map_err(|_| S3Error::Invalid)?;
+            match listed.next_continuation_token {
+                Some(next) => token = Some(next),
+                None => break,
+            }
+        }
+        Ok(deleted)
+    }
+
+    async fn head_in(
+        &self,
+        bucket: &rusty_s3::Bucket,
+        creds: &rusty_s3::Credentials,
+        key: &str,
+    ) -> Result<Option<(u64, String)>, S3Error> {
+        let url = HeadObject::new(bucket, Some(creds), key).sign(CONTROL_URL_TTL);
+        let answer = self
+            .send(
+                bucket,
+                Method::HEAD,
+                url,
+                HeaderMap::new(),
+                None,
+                MAX_RESPONSE_BYTES,
+            )
+            .await?;
+        if answer.status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !answer.status.is_success() {
+            return Err(refusal(answer.status, &answer.body));
+        }
+        let size = answer
+            .headers
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .ok_or(S3Error::Invalid)?;
+        let etag = answer
+            .headers
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .filter(|e| valid_etag(e))
+            .ok_or(S3Error::Invalid)?;
+        Ok(Some((size, etag.to_owned())))
+    }
+
+    async fn delete_in(
+        &self,
+        bucket: &rusty_s3::Bucket,
+        creds: &rusty_s3::Credentials,
+        key: &str,
+    ) -> Result<(), S3Error> {
+        let url = DeleteObject::new(bucket, Some(creds), key).sign(CONTROL_URL_TTL);
+        let answer = self
+            .send(
+                bucket,
+                Method::DELETE,
+                url,
+                HeaderMap::new(),
+                None,
+                MAX_RESPONSE_BYTES,
+            )
+            .await?;
+        gone_or_ok(&answer)
+    }
+
+    /// Bucket `rusty-s3` d'une destination. L'endpoint enregistre est
+    /// revalide avec le reglage de l'instance (il a pu changer depuis).
+    fn bucket(&self, b: &Bucket) -> Result<rusty_s3::Bucket, S3Error> {
+        let endpoint = backups::parse_endpoint(&b.endpoint.to_url(), self.allow_private)
+            .map_err(S3Error::Refused)?;
+        if !backups::valid_bucket(&b.name)
+            || !backups::valid_region(&b.region)
+            || !backups::valid_prefix(&b.prefix)
+        {
+            return Err(S3Error::Invalid);
+        }
+        // Une IP litterale n'a pas de sous-domaine : style de chemin.
+        let literal = endpoint.host.parse::<IpAddr>().is_ok();
+        let style = if b.path_style || literal {
+            UrlStyle::Path
+        } else {
+            UrlStyle::VirtualHost
+        };
+        let base = Url::parse(&endpoint.to_url()).map_err(|_| S3Error::Invalid)?;
+        rusty_s3::Bucket::new(base, style, b.name.clone(), b.region.clone())
+            .map_err(|_| S3Error::Invalid)
+    }
+
+    /// Envoie une requete signee et lit sa reponse sur `cap` octets au plus
+    /// (64 Kio pour le corps d'une erreur, lu pour son code seulement).
+    async fn send(
+        &self,
+        bucket: &rusty_s3::Bucket,
+        method: Method,
+        url: Url,
+        headers: HeaderMap,
+        body: Option<Vec<u8>>,
+        cap: usize,
+    ) -> Result<Answer, S3Error> {
+        // L'URL signee vise l'hote du bucket, rien d'autre.
+        let base = bucket.base_url();
+        if url.scheme() != base.scheme()
+            || url.host_str() != base.host_str()
+            || url.port_or_known_default() != base.port_or_known_default()
+        {
+            return Err(S3Error::Invalid);
+        }
+        let client = self.client_for(&url).await?;
+        let mut request = client.request(method, url).headers(headers);
+        if let Some(body) = body {
+            request = request.body(body);
+        }
+        let response = request.send().await.map_err(transport)?;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = if status.is_success() {
+            read_capped(response, cap).await?
+        } else {
+            read_capped(response, MAX_RESPONSE_BYTES)
+                .await
+                .unwrap_or_default()
+        };
+        Ok(Answer {
+            status,
+            headers,
+            body,
+        })
+    }
+
+    /// Client `reqwest` pour cette URL : hote lu par `Url::host`, IP
+    /// litterale jugee telle quelle, nom resolu (une seule adresse refusee
+    /// suffit), adresses epinglees, ni redirection ni proxy.
+    async fn client_for(&self, url: &Url) -> Result<reqwest::Client, S3Error> {
+        let https = match url.scheme() {
+            "https" => true,
+            "http" => false,
+            _ => return Err(S3Error::Invalid),
+        };
+        if !https && !self.allow_private {
+            return Err(S3Error::Refused(EndpointError::Scheme));
+        }
+        let port = url.port_or_known_default().ok_or(S3Error::Invalid)?;
+        let (name, addresses) = match url.host().ok_or(S3Error::Invalid)? {
+            Host::Ipv4(ip) => (None, vec![IpAddr::V4(ip)]),
+            Host::Ipv6(ip) => (None, vec![IpAddr::V6(ip)]),
+            Host::Domain(name) => {
+                let found = self
+                    .dns
+                    .resolve(name)
+                    .await
+                    .map_err(|_| S3Error::Unreachable)?;
+                (Some(name.to_owned()), found)
+            }
+        };
+        if addresses.is_empty() {
+            return Err(S3Error::Unreachable);
+        }
+        for ip in &addresses {
+            self.check_address(*ip, https)?;
+        }
+        let tls = self.tls.clone().ok_or(S3Error::Invalid)?;
+        let mut builder = reqwest::Client::builder()
+            .tls_backend_preconfigured(tls)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .https_only(https)
+            .connect_timeout(CONNECT_TIMEOUT.min(self.timeout))
+            .timeout(self.timeout)
+            .user_agent("ciphera");
+        if let Some(name) = &name {
+            let pinned: Vec<SocketAddr> = addresses
+                .iter()
+                .map(|ip| SocketAddr::new(*ip, port))
+                .collect();
+            builder = builder.resolve_to_addrs(name, &pinned);
+        }
+        builder.build().map_err(|_| S3Error::Invalid)
+    }
+
+    /// Garde d'une adresse (D2) : `ip_allowed`, et `http` seulement vers une
+    /// adresse privee.
+    fn check_address(&self, ip: IpAddr, https: bool) -> Result<(), S3Error> {
+        #[cfg(test)]
+        let loopback = self.allow_loopback && ip.to_canonical().is_loopback();
+        #[cfg(not(test))]
+        let loopback = false;
+        if !loopback && !backups::ip_allowed(ip, self.allow_private) {
+            return Err(S3Error::Refused(EndpointError::Private));
+        }
+        if !https && !net::is_private_ip(ip) {
+            return Err(S3Error::Refused(EndpointError::Scheme));
+        }
+        Ok(())
+    }
+}
+
+/// Reponse lue d'une requete du plan de controle.
+struct Answer {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Zeroizing<Vec<u8>>,
+}
+
+/// Cles `rusty-s3` (la cle secrete y est gardee en `Zeroizing`).
+fn credentials(b: &Bucket) -> rusty_s3::Credentials {
+    rusty_s3::Credentials::new(
+        b.credentials.access_key.as_str(),
+        b.credentials.secret_key.as_str(),
+    )
+}
+
+/// Erreur de transport : jamais formatee (son `Display` porte l'URL signee).
+fn transport(e: reqwest::Error) -> S3Error {
+    let e = e.without_url();
+    if e.is_builder() {
+        S3Error::Invalid
+    } else {
+        S3Error::Unreachable
+    }
+}
+
+/// Corps lu sur `cap` octets au plus ; au-dela, `Invalid`.
+async fn read_capped(
+    mut response: reqwest::Response,
+    cap: usize,
+) -> Result<Zeroizing<Vec<u8>>, S3Error> {
+    if response.content_length().is_some_and(|n| n > cap as u64) {
+        return Err(S3Error::Invalid);
+    }
+    let mut body = Zeroizing::new(Vec::new());
+    while let Some(chunk) = response.chunk().await.map_err(transport)? {
+        if body.len() + chunk.len() > cap {
+            return Err(S3Error::Invalid);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// 2xx, ou 404 sur un objet ou un envoi deja absent.
+fn gone_or_ok(answer: &Answer) -> Result<(), S3Error> {
+    let gone =
+        answer.status == StatusCode::NOT_FOUND && error_code(&answer.body) != Some("NoSuchBucket");
+    if answer.status.is_success() || gone {
+        Ok(())
+    } else {
+        Err(refusal(answer.status, &answer.body))
+    }
+}
+
+/// Cause d'un refus, d'apres le code d'erreur S3 puis le statut. Le corps
+/// n'est lu que pour son code, jamais rendu.
+fn refusal(status: StatusCode, body: &[u8]) -> S3Error {
+    match error_code(body) {
+        Some("NoSuchBucket") => return S3Error::NoSuchBucket,
+        Some(code) if DENIED_CODES.contains(&code) => return S3Error::Denied,
+        Some("InternalError" | "ServiceUnavailable" | "SlowDown" | "RequestTimeout") => {
+            return S3Error::Unreachable;
+        }
+        _ => {}
+    }
+    match status.as_u16() {
+        401 | 403 => S3Error::Denied,
+        408 | 429 | 500..=599 => S3Error::Unreachable,
+        _ => S3Error::Invalid,
+    }
+}
+
+/// `<Code>…</Code>` d'un corps d'erreur S3, s'il a une forme de code.
+fn error_code(body: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(body).ok()?;
+    let start = text.find("<Code>")? + "<Code>".len();
+    let len = text[start..].find("</Code>")?;
+    let code = &text[start..start + len];
+    (!code.is_empty() && code.len() <= 64 && code.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then_some(code)
+}
+
+fn valid_etag(etag: &str) -> bool {
+    (1..=MAX_ETAG_LEN).contains(&etag.len()) && etag.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn valid_upload_id(id: &str) -> bool {
+    (1..=MAX_UPLOAD_ID_LEN).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// Cle d'objet (ou prefixe) : 1 a 1024 octets, sans caractere de controle.
+fn check_key(key: &str) -> Result<(), S3Error> {
+    if (1..=MAX_KEY_LEN).contains(&key.len()) && !key.chars().any(char::is_control) {
+        Ok(())
+    } else {
+        Err(S3Error::Invalid)
+    }
+}
+
+/// 16 hexadecimaux tires au hasard (nom de l'objet de test).
+fn probe_suffix() -> Result<String, S3Error> {
+    let mut bytes = [0u8; 8];
+    aws_lc_rs::rand::fill(&mut bytes).map_err(|_| S3Error::Invalid)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// TLS des destinations : fournisseur commun (`shared::tls::provider`),
+/// racines webpki-roots.
+fn tls_config() -> Option<rustls::ClientConfig> {
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    Some(
+        rustls::ClientConfig::builder_with_provider(Arc::new(shared::tls::provider()))
+            .with_safe_default_protocol_versions()
+            .ok()?
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, VecDeque};
+    use std::future::Future;
+    use std::io;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::Router;
+    use axum::body::Bytes;
+    use axum::extract::Request;
+    use axum::http::{HeaderName, Uri};
+    use axum::response::{IntoResponse, Response};
+    use tracing_subscriber::fmt::MakeWriter;
+
+    use super::*;
+
+    // --- outillage ----------------------------------------------------------
+
+    /// Resolveur de test : adresses fixes.
+    struct Fixed(Vec<IpAddr>);
+
+    impl DnsResolver for Fixed {
+        fn resolve<'a>(
+            &'a self,
+            _host: &'a str,
+        ) -> Pin<Box<dyn Future<Output = io::Result<Vec<IpAddr>>> + Send + 'a>> {
+            let out = self.0.clone();
+            Box::pin(async move { Ok(out) })
+        }
+    }
+
+    fn ips(list: &[&str]) -> Arc<Fixed> {
+        Arc::new(Fixed(list.iter().map(|ip| ip.parse().unwrap()).collect()))
+    }
+
+    fn random_hex(n: usize) -> String {
+        let mut bytes = vec![0u8; n];
+        aws_lc_rs::rand::fill(&mut bytes).unwrap();
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Cles tirees au hasard (aucun secret litteral).
+    fn random_credentials() -> Credentials {
+        Credentials {
+            access_key: Zeroizing::new(random_hex(10).to_uppercase()),
+            secret_key: Zeroizing::new(random_hex(20)),
+        }
+    }
+
+    fn bucket(endpoint: &str, path_style: bool) -> Bucket {
+        Bucket {
+            endpoint: backups::parse_endpoint(endpoint, true).unwrap(),
+            region: "us-east-1".into(),
+            name: "ciphera-it".into(),
+            prefix: "org-a/".into(),
+            path_style,
+            credentials: random_credentials(),
+        }
+    }
+
+    /// Requete recue par le faux S3.
+    #[derive(Clone, Debug)]
+    struct Seen {
+        method: Method,
+        path: String,
+        query: BTreeMap<String, String>,
+        headers: HeaderMap,
+        body: Vec<u8>,
+    }
+
+    /// Reponse programmee du faux S3.
+    #[derive(Clone)]
+    struct Reply {
+        status: u16,
+        headers: Vec<(&'static str, String)>,
+        body: Vec<u8>,
+    }
+
+    fn reply(status: u16) -> Reply {
+        Reply {
+            status,
+            headers: vec![],
+            body: vec![],
+        }
+    }
+
+    impl Reply {
+        fn header(mut self, name: &'static str, value: impl Into<String>) -> Reply {
+            self.headers.push((name, value.into()));
+            self
+        }
+        fn body(mut self, body: impl Into<Vec<u8>>) -> Reply {
+            self.body = body.into();
+            self
+        }
+    }
+
+    /// Faux S3 sur 127.0.0.1 : note chaque requete et rend les reponses
+    /// programmees dans l'ordre (200 vide ensuite).
+    #[derive(Clone, Default)]
+    struct Fake {
+        seen: Arc<Mutex<Vec<Seen>>>,
+        replies: Arc<Mutex<VecDeque<Reply>>>,
+    }
+
+    impl Fake {
+        async fn start(replies: Vec<Reply>) -> (Fake, u16) {
+            let fake = Fake {
+                seen: Arc::default(),
+                replies: Arc::new(Mutex::new(replies.into())),
+            };
+            let state = fake.clone();
+            let app = Router::new().fallback(move |req: Request| {
+                let state = state.clone();
+                async move { state.handle(req).await }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            (fake, port)
+        }
+
+        async fn handle(&self, req: Request) -> Response {
+            let (parts, body) = req.into_parts();
+            let body: Bytes = axum::body::to_bytes(body, 8 * 1024 * 1024)
+                .await
+                .unwrap_or_default();
+            self.seen.lock().unwrap().push(Seen {
+                method: parts.method.clone(),
+                path: parts.uri.path().to_owned(),
+                query: query_of(&parts.uri),
+                headers: parts.headers.clone(),
+                body: body.to_vec(),
+            });
+            let next = self.replies.lock().unwrap().pop_front();
+            let r = next.unwrap_or_else(|| reply(200));
+            let mut res = (StatusCode::from_u16(r.status).unwrap(), r.body).into_response();
+            for (name, value) in r.headers {
+                res.headers_mut().insert(
+                    HeaderName::from_static(name),
+                    HeaderValue::from_str(&value).unwrap(),
+                );
+            }
+            res
+        }
+
+        fn seen(&self) -> Vec<Seen> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    fn query_of(uri: &Uri) -> BTreeMap<String, String> {
+        let url = Url::parse(&format!("http://x{uri}")).unwrap();
+        url.query_pairs().into_owned().collect()
+    }
+
+    fn query_of_url(url: &str) -> BTreeMap<String, String> {
+        Url::parse(url)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect()
+    }
+
+    /// Client de test sur le faux S3 : le nom `s3.test` resolu sur la
+    /// boucle locale.
+    fn loopback() -> S3 {
+        S3::new(true, ips(&["127.0.0.1"])).allowing_loopback()
+    }
+
+    fn fake_bucket(port: u16) -> Bucket {
+        bucket(&format!("http://s3.test:{port}"), true)
+    }
+
+    /// Journaux captures pendant un test (tous niveaux, y compris ceux de
+    /// reqwest et de hyper).
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Logs {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for Logs {
+        type Writer = Logs;
+        fn make_writer(&'a self) -> Logs {
+            self.clone()
+        }
+    }
+
+    impl Logs {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    fn capture() -> (Logs, tracing::subscriber::DefaultGuard) {
+        let logs = Logs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(logs.clone())
+            .finish();
+        (logs, tracing::subscriber::set_default(subscriber))
+    }
+
+    const NS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
+
+    fn error_xml(code: &str, message: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{code}</Code>\
+             <Message>{message}</Message></Error>"
+        )
+    }
+
+    // --- signature ----------------------------------------------------------
+
+    /// Exemple d'URL presignee de la documentation S3 (« Authenticating
+    /// Requests: Using Query Parameters »). Les cles d'exemple d'AWS sont
+    /// assemblees a l'execution.
+    #[test]
+    fn sigv4_matches_aws_test_vector() {
+        let b = Bucket {
+            endpoint: backups::parse_endpoint("https://s3.amazonaws.com", false).unwrap(),
+            region: "us-east-1".into(),
+            name: "examplebucket".into(),
+            prefix: String::new(),
+            path_style: false,
+            credentials: Credentials {
+                access_key: Zeroizing::new(["AKIA", "IOSFODNN7", "EXAMPLE"].concat()),
+                secret_key: Zeroizing::new(
+                    ["wJalrXUtnFEMI", "/K7MDENG/", "bPxRfiCY", "EXAMPLEKEY"].concat(),
+                ),
+            },
+        };
+        let s3 = S3::new(false, ips(&["93.184.216.34"]));
+        let at: Timestamp = "2013-05-24T00:00:00Z".parse().unwrap();
+        let url = s3
+            .presign_get_at(&b, "test.txt", Duration::from_secs(86400), &at)
+            .unwrap();
+        let parsed = Url::parse(url.expose()).unwrap();
+        assert_eq!(parsed.scheme(), "https");
+        assert_eq!(parsed.host_str(), Some("examplebucket.s3.amazonaws.com"));
+        assert_eq!(parsed.path(), "/test.txt");
+        let q = query_of_url(url.expose());
+        let credential = [
+            "AKIA",
+            "IOSFODNN7",
+            "EXAMPLE",
+            "/20130524/us-east-1/s3/aws4_request",
+        ]
+        .concat();
+        let expected: BTreeMap<String, String> = [
+            ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
+            ("X-Amz-Credential", credential.as_str()),
+            ("X-Amz-Date", "20130524T000000Z"),
+            ("X-Amz-Expires", "86400"),
+            ("X-Amz-SignedHeaders", "host"),
+            (
+                "X-Amz-Signature",
+                "aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404",
+            ),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        assert_eq!(q, expected);
+    }
+
+    #[test]
+    fn presigned_part_url_expires_in_15_min_and_targets_one_part() {
+        let s3 = S3::new(false, ips(&["93.184.216.34"]));
+        let b = bucket("https://s3.example.com", true);
+        let url = s3.presign_part(&b, "org-a/ciphera/k", "up-1", 3).unwrap();
+        let q = query_of_url(url.expose());
+        assert_eq!(q["X-Amz-Expires"], "900");
+        assert_eq!(q["partNumber"], "3");
+        assert_eq!(q["uploadId"], "up-1");
+        assert!(q.contains_key("X-Amz-Signature"));
+        let parsed = Url::parse(url.expose()).unwrap();
+        assert_eq!(parsed.path(), "/ciphera-it/org-a/ciphera/k");
+        // Numero hors de 1..=MAX_PARTS, identifiant vide : refuses.
+        assert_eq!(
+            s3.presign_part(&b, "org-a/ciphera/k", "up-1", 0)
+                .unwrap_err(),
+            S3Error::Invalid
+        );
+        assert_eq!(
+            s3.presign_part(&b, "org-a/ciphera/k", "up-1", backups::MAX_PARTS + 1)
+                .unwrap_err(),
+            S3Error::Invalid
+        );
+        assert_eq!(
+            s3.presign_part(&b, "org-a/ciphera/k", "", 1).unwrap_err(),
+            S3Error::Invalid
+        );
+        // Lecture : 60 min.
+        let get = s3.presign_get(&b, "org-a/ciphera/k").unwrap();
+        assert_eq!(query_of_url(get.expose())["X-Amz-Expires"], "3600");
+        // Debug reduit au schema et a l'hote.
+        let shown = format!("{url:?} {get:?}");
+        assert!(!shown.contains("X-Amz"), "{shown}");
+        assert!(shown.contains("s3.example.com"), "{shown}");
+    }
+
+    #[test]
+    fn path_style_and_virtual_host_urls() {
+        let s3 = S3::new(false, ips(&["93.184.216.34"]));
+        let url = |b: &Bucket| {
+            let u = Url::parse(s3.presign_get(b, "org-a/ciphera/k").unwrap().expose()).unwrap();
+            format!("{}://{}{}", u.scheme(), u.host_str().unwrap(), u.path())
+        };
+        assert_eq!(
+            url(&bucket("https://s3.example.com", true)),
+            "https://s3.example.com/ciphera-it/org-a/ciphera/k"
+        );
+        assert_eq!(
+            url(&bucket("https://s3.example.com", false)),
+            "https://ciphera-it.s3.example.com/org-a/ciphera/k"
+        );
+        // Chemin de l'endpoint garde (prereglage Supabase).
+        assert_eq!(
+            url(&bucket(
+                "https://abcdefghijklmnopqrst.supabase.co/storage/v1/s3",
+                true
+            )),
+            "https://abcdefghijklmnopqrst.supabase.co/storage/v1/s3/ciphera-it/org-a/ciphera/k"
+        );
+        // Une IP litterale n'a pas de sous-domaine : style de chemin force.
+        assert_eq!(
+            url(&bucket("https://[2001:db8::1]:9000", false)),
+            "https://[2001:db8::1]/ciphera-it/org-a/ciphera/k"
+        );
+    }
+
+    // --- requetes -----------------------------------------------------------
+
+    #[tokio::test]
+    async fn test_puts_heads_and_deletes_a_probe() {
+        let (fake, port) = Fake::start(vec![
+            reply(200).header("etag", "\"abc\""),
+            reply(200)
+                .header("etag", "\"abc\"")
+                .header("content-length", "7"),
+            reply(204),
+        ])
+        .await;
+        let b = fake_bucket(port);
+        loopback().test(&b).await.unwrap();
+        let seen = fake.seen();
+        let methods: Vec<&Method> = seen.iter().map(|s| &s.method).collect();
+        assert_eq!(methods, [&Method::PUT, &Method::HEAD, &Method::DELETE]);
+        let path = &seen[0].path;
+        let hex = path
+            .strip_prefix("/ciphera-it/org-a/ciphera/.test-")
+            .expect(path);
+        assert_eq!(hex.len(), 16);
+        assert!(hex.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert!(seen.iter().all(|s| &s.path == path));
+        assert!(seen.iter().all(|s| s.query.contains_key("X-Amz-Signature")));
+        assert!(!seen[0].body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn probe_is_deleted_even_when_head_fails() {
+        let (fake, port) = Fake::start(vec![reply(200), reply(500), reply(204)]).await;
+        let e = loopback().test(&fake_bucket(port)).await.unwrap_err();
+        assert_eq!(e, S3Error::Unreachable);
+        assert_eq!(fake.seen().last().unwrap().method, Method::DELETE);
+    }
+
+    #[tokio::test]
+    async fn multipart_round_trip_with_the_fake() {
+        let created = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><InitiateMultipartUploadResult xmlns=\"{NS}\">\
+             <Bucket>ciphera-it</Bucket><Key>org-a/ciphera/k</Key><UploadId>up-42</UploadId>\
+             </InitiateMultipartUploadResult>"
+        );
+        let completed = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CompleteMultipartUploadResult xmlns=\"{NS}\">\
+             <Location>x</Location><Bucket>ciphera-it</Bucket><Key>org-a/ciphera/k</Key>\
+             <ETag>\"e-2\"</ETag></CompleteMultipartUploadResult>"
+        );
+        let (fake, port) = Fake::start(vec![
+            reply(200).body(created),
+            reply(200).body(completed),
+            reply(204),
+            reply(404),
+        ])
+        .await;
+        let s3 = loopback();
+        let b = fake_bucket(port);
+        let id = s3.create_multipart(&b, "org-a/ciphera/k").await.unwrap();
+        assert_eq!(id.as_str(), "up-42");
+        s3.complete_multipart(&b, "org-a/ciphera/k", &id, &[(1, "\"a\""), (2, "\"b\"")])
+            .await
+            .unwrap();
+        s3.abort_multipart(&b, "org-a/ciphera/k", &id)
+            .await
+            .unwrap();
+        // Envoi deja abandonne : 404, pas une erreur.
+        s3.abort_multipart(&b, "org-a/ciphera/k", &id)
+            .await
+            .unwrap();
+        let seen = fake.seen();
+        assert_eq!(seen[0].method, Method::POST);
+        assert!(seen[0].query.contains_key("uploads"));
+        assert_eq!(seen[1].method, Method::POST);
+        assert_eq!(seen[1].query["uploadId"], "up-42");
+        let body = String::from_utf8(seen[1].body.clone()).unwrap();
+        assert!(body.contains("<PartNumber>1</PartNumber>"), "{body}");
+        assert!(body.contains("<PartNumber>2</PartNumber>"), "{body}");
+        assert_eq!(seen[2].method, Method::DELETE);
+        assert_eq!(seen[2].query["uploadId"], "up-42");
+    }
+
+    #[tokio::test]
+    async fn complete_refuses_bad_parts_and_200_errors() {
+        let (fake, port) = Fake::start(vec![
+            // AWS peut repondre 200 avec une erreur dans le corps.
+            reply(200).body(error_xml("InternalError", "x")),
+        ])
+        .await;
+        let s3 = loopback();
+        let b = fake_bucket(port);
+        for parts in [
+            &[][..],
+            &[(2, "\"a\"")][..],
+            &[(1, "\"a\""), (3, "\"b\"")][..],
+            &[(1, "\"a\""), (1, "\"b\"")][..],
+            &[(1, "")][..],
+        ] {
+            assert_eq!(
+                s3.complete_multipart(&b, "org-a/ciphera/k", "up", parts)
+                    .await
+                    .unwrap_err(),
+                S3Error::Invalid
+            );
+        }
+        assert!(fake.seen().is_empty(), "parties refusees avant tout appel");
+        assert!(
+            s3.complete_multipart(&b, "org-a/ciphera/k", "up", &[(1, "\"a\"")])
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn head_reads_size_and_etag_and_missing_is_none() {
+        let (_fake, port) = Fake::start(vec![
+            reply(200)
+                .header("etag", "\"d41d8cd9-3\"")
+                .header("content-length", "12345"),
+            reply(404),
+            reply(204),
+            reply(404),
+        ])
+        .await;
+        let s3 = loopback();
+        let b = fake_bucket(port);
+        assert_eq!(
+            s3.head(&b, "org-a/ciphera/k").await.unwrap(),
+            Some((12345, "\"d41d8cd9-3\"".to_owned()))
+        );
+        assert_eq!(s3.head(&b, "org-a/ciphera/k").await.unwrap(), None);
+        s3.delete(&b, "org-a/ciphera/k").await.unwrap();
+        s3.delete(&b, "org-a/ciphera/k").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn redirect_is_not_followed() {
+        let (fake, port) = Fake::start(vec![reply(307).header("location", "/elsewhere")]).await;
+        let e = loopback()
+            .head(&fake_bucket(port), "org-a/ciphera/k")
+            .await
+            .unwrap_err();
+        assert_eq!(e, S3Error::Invalid);
+        let seen = fake.seen();
+        assert_eq!(
+            seen.len(),
+            1,
+            "la cible de la redirection n'est pas appelee"
+        );
+        assert!(seen.iter().all(|s| s.path != "/elsewhere"));
+    }
+
+    #[tokio::test]
+    async fn private_resolution_is_refused() {
+        let (fake, port) = Fake::start(vec![]).await;
+        let endpoint = format!("https://s3.test:{port}");
+        // Bouclage : jamais, meme avec les adresses privees admises.
+        for allow_private in [false, true] {
+            let s3 = S3::new(allow_private, ips(&["127.0.0.1"]));
+            let e = s3.head(&bucket(&endpoint, true), "k").await.unwrap_err();
+            assert_eq!(e, S3Error::Refused(EndpointError::Private));
+        }
+        // Privee : seulement avec le reglage.
+        let s3 = S3::new(false, ips(&["10.0.0.5"]));
+        let e = s3.head(&bucket(&endpoint, true), "k").await.unwrap_err();
+        assert_eq!(e, S3Error::Refused(EndpointError::Private));
+        // Resolution vide : injoignable.
+        let s3 = S3::new(false, ips(&[]));
+        let e = s3.head(&bucket(&endpoint, true), "k").await.unwrap_err();
+        assert_eq!(e, S3Error::Unreachable);
+        assert!(fake.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mixed_public_and_loopback_resolution_is_refused() {
+        let (fake, port) = Fake::start(vec![]).await;
+        let endpoint = format!("https://s3.test:{port}");
+        for (allow_private, list) in [
+            (true, &["93.184.216.34", "127.0.0.1"][..]),
+            (true, &["93.184.216.34", "::ffff:127.0.0.1"][..]),
+            (true, &["93.184.216.34", "169.254.169.254"][..]),
+            (false, &["93.184.216.34", "10.0.0.5"][..]),
+            (true, &["93.184.216.34", "2002:7f00:1::"][..]),
+        ] {
+            let s3 = S3::new(allow_private, ips(list));
+            let e = s3.head(&bucket(&endpoint, true), "k").await.unwrap_err();
+            assert_eq!(e, S3Error::Refused(EndpointError::Private), "{list:?}");
+        }
+        assert!(fake.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn http_endpoint_must_resolve_to_private_addresses() {
+        // `http` : refuse sans le reglage, et vers une adresse publique.
+        let b = bucket("http://s3.test:9000", true);
+        let s3 = S3::new(false, ips(&["10.0.0.5"]));
+        assert_eq!(
+            s3.head(&b, "k").await.unwrap_err(),
+            S3Error::Refused(EndpointError::Scheme)
+        );
+        let s3 = S3::new(true, ips(&["10.0.0.5", "93.184.216.34"]));
+        assert_eq!(
+            s3.head(&b, "k").await.unwrap_err(),
+            S3Error::Refused(EndpointError::Scheme)
+        );
+        // Endpoint enregistre sous un autre reglage : revalide.
+        let s3 = S3::new(false, ips(&["93.184.216.34"]));
+        assert!(matches!(
+            s3.presign_get(&b, "k").unwrap_err(),
+            S3Error::Refused(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn error_body_never_reaches_logs_or_errors() {
+        let marker = format!("marqueur-{}", random_hex(8));
+        let (_fake, port) = Fake::start(vec![
+            reply(500).body(error_xml("InternalError", &marker)),
+            reply(403).body(error_xml("AccessDenied", &marker)),
+            reply(400).body(error_xml(&marker, &marker)),
+        ])
+        .await;
+        let (logs, _guard) = capture();
+        let s3 = loopback();
+        let b = fake_bucket(port);
+        let mut shown = String::new();
+        for _ in 0..3 {
+            let e = s3
+                .create_multipart(&b, "org-a/ciphera/k")
+                .await
+                .unwrap_err();
+            shown.push_str(&format!("{e} {e:?} "));
+        }
+        assert!(!shown.contains(&marker), "{shown}");
+        assert!(!logs.text().contains(&marker));
+    }
+
+    #[tokio::test]
+    async fn denied_and_missing_bucket_are_distinguished() {
+        let (_fake, port) = Fake::start(vec![
+            reply(403),
+            reply(404).body(error_xml("NoSuchBucket", "x")),
+            reply(400).body(error_xml("InvalidAccessKeyId", "x")),
+            reply(400).body(error_xml("SignatureDoesNotMatch", "x")),
+            reply(503),
+            reply(400),
+        ])
+        .await;
+        let s3 = loopback();
+        let b = fake_bucket(port);
+        let mut got = vec![];
+        for _ in 0..6 {
+            got.push(
+                s3.create_multipart(&b, "org-a/ciphera/k")
+                    .await
+                    .unwrap_err(),
+            );
+        }
+        assert_eq!(
+            got,
+            [
+                S3Error::Denied,
+                S3Error::NoSuchBucket,
+                S3Error::Denied,
+                S3Error::Denied,
+                S3Error::Unreachable,
+                S3Error::Invalid,
+            ]
+        );
+    }
+
+    fn list_xml(keys: &[String], truncated: bool) -> String {
+        let contents: String = keys
+            .iter()
+            .map(|k| format!("<Contents><Key>{k}</Key><Size>1</Size></Contents>"))
+            .collect();
+        let token = if truncated {
+            "<NextContinuationToken>tok</NextContinuationToken>"
+        } else {
+            ""
+        };
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"{NS}\">\
+             <Name>ciphera-it</Name><KeyCount>{}</KeyCount><IsTruncated>{truncated}</IsTruncated>\
+             {token}{contents}</ListBucketResult>",
+            keys.len()
+        )
+    }
+
+    fn deleted_xml() -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult xmlns=\"{NS}\"></DeleteResult>"
+        )
+    }
+
+    #[tokio::test]
+    async fn delete_prefix_is_bounded() {
+        let keys: Vec<String> = (0..7).map(|i| format!("org-a/ciphera/s/{i}")).collect();
+        let (fake, port) = Fake::start(vec![
+            reply(200).body(list_xml(&keys, true)),
+            reply(200).body(deleted_xml()),
+        ])
+        .await;
+        let s3 = loopback();
+        let b = fake_bucket(port);
+        assert_eq!(
+            s3.delete_prefix(&b, "org-a/ciphera/s/", 5).await.unwrap(),
+            5
+        );
+        let seen = fake.seen();
+        assert_eq!(seen.len(), 2, "un listage, une suppression, pas plus");
+        assert_eq!(seen[0].method, Method::GET);
+        assert_eq!(seen[0].query["max-keys"], "5");
+        assert_eq!(seen[0].query["prefix"], "org-a/ciphera/s/");
+        assert_eq!(seen[1].method, Method::POST);
+        assert!(seen[1].query.contains_key("delete"));
+        assert!(seen[1].headers.contains_key("content-md5"));
+        let body = String::from_utf8(seen[1].body.clone()).unwrap();
+        assert_eq!(body.matches("<Key>").count(), 5, "{body}");
+
+        // Rien a faire, ou prefixe hors de `<prefixe>ciphera/` : aucun appel.
+        assert_eq!(
+            s3.delete_prefix(&b, "org-a/ciphera/s/", 0).await.unwrap(),
+            0
+        );
+        for bad in ["", "org-a/", "org-b/ciphera/", "ciphera/"] {
+            assert_eq!(
+                s3.delete_prefix(&b, bad, 10).await.unwrap_err(),
+                S3Error::Invalid,
+                "{bad}"
+            );
+        }
+        assert_eq!(fake.seen().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn listed_key_outside_the_prefix_is_invalid() {
+        let keys = vec!["org-a/ciphera/s/1".to_owned(), "org-a/autre".to_owned()];
+        let (fake, port) = Fake::start(vec![reply(200).body(list_xml(&keys, false))]).await;
+        let e = loopback()
+            .delete_prefix(&fake_bucket(port), "org-a/ciphera/s/", 10)
+            .await
+            .unwrap_err();
+        assert_eq!(e, S3Error::Invalid);
+        assert_eq!(fake.seen().len(), 1, "aucune suppression");
+    }
+
+    #[tokio::test]
+    async fn list_body_over_1_mib_is_invalid() {
+        let big = vec![b' '; MAX_LIST_BYTES + 1];
+        let (fake, port) = Fake::start(vec![reply(200).body(big)]).await;
+        let e = loopback()
+            .delete_prefix(&fake_bucket(port), "org-a/ciphera/", 10)
+            .await
+            .unwrap_err();
+        assert_eq!(e, S3Error::Invalid);
+        assert_eq!(fake.seen().len(), 1);
+        // Une reponse ordinaire est bornee a 64 Kio.
+        let created = vec![b' '; MAX_RESPONSE_BYTES + 1];
+        let (_fake, port) = Fake::start(vec![reply(200).body(created)]).await;
+        let e = loopback()
+            .create_multipart(&fake_bucket(port), "org-a/ciphera/k")
+            .await
+            .unwrap_err();
+        assert_eq!(e, S3Error::Invalid);
+    }
+
+    #[tokio::test]
+    async fn reqwest_errors_never_carry_the_signature() {
+        // Serveur qui accepte et ne repond jamais : delai depasse.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = vec![];
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let (logs, _guard) = capture();
+        let s3 = loopback().with_timeout(Duration::from_millis(300));
+        let b = fake_bucket(port);
+        let e = s3.head(&b, "org-a/ciphera/k").await.unwrap_err();
+        assert_eq!(e, S3Error::Unreachable);
+        let shown = format!("{e} {e:?} {}", logs.text());
+        for secret in [
+            "X-Amz-Signature",
+            "X-Amz-Credential",
+            b.credentials.access_key.as_str(),
+        ] {
+            assert!(!shown.contains(secret), "{secret} dans {shown}");
+        }
+    }
+
+    /// Variable qui lance le corps du test dans un processus enfant (le
+    /// proxy de l'environnement y est pose avant tout fil).
+    const PROXY_CHILD: &str = "CIPHERA_TEST_S3_PROXY_CHILD";
+
+    #[test]
+    fn proxy_environment_is_ignored() {
+        if std::env::var_os(PROXY_CHILD).is_some() {
+            return proxy_child();
+        }
+        // Faux proxy : compte les connexions et les ferme.
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted = hits.clone();
+        std::thread::spawn(move || {
+            for socket in proxy.incoming() {
+                counted.fetch_add(1, Ordering::SeqCst);
+                drop(socket);
+            }
+        });
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "domain::backups::s3::tests::proxy_environment_is_ignored",
+                "--exact",
+                "--test-threads=1",
+            ])
+            .env(PROXY_CHILD, "1")
+            .env("HTTP_PROXY", &proxy_url)
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("ALL_PROXY", &proxy_url)
+            .env("http_proxy", &proxy_url)
+            .env("https_proxy", &proxy_url)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        // Une seule connexion : celle du client temoin, sans `no_proxy`.
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    fn proxy_child() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (fake, port) = Fake::start(vec![
+                reply(200)
+                    .header("etag", "\"a\"")
+                    .header("content-length", "1"),
+            ])
+            .await;
+            // Temoin : un client ordinaire passe bien par le proxy.
+            let witness = reqwest::Client::builder()
+                .tls_backend_preconfigured(tls_config().unwrap())
+                .resolve("s3.test", SocketAddr::from(([127, 0, 0, 1], port)))
+                .build()
+                .unwrap();
+            assert!(
+                witness
+                    .get(format!("http://s3.test:{port}/"))
+                    .send()
+                    .await
+                    .is_err()
+            );
+            let got = loopback()
+                .head(&fake_bucket(port), "org-a/ciphera/k")
+                .await
+                .unwrap();
+            assert_eq!(got, Some((1, "\"a\"".to_owned())));
+            assert_eq!(fake.seen().len(), 1);
+        });
+    }
+}
