@@ -29,8 +29,8 @@ pub use messages::*;
 /// noeud), bases de donnees managees (`ControlToAgent::EnsureDatabase`,
 /// `RemoveDatabase`, `DatabaseOp` ; `AgentToControl::DatabaseStatus`,
 /// `DatabaseRemoved`, `DatabaseOpResult`) et `DeploySpec::database_networks`
-/// (reseaux des bases liees ; omis de la trame quand il est vide) ; la v8
-/// n'est pas encore publiee, d'ou ces ajouts sans nouvelle version.
+/// (reseaux des bases liees ; omis de la trame quand il est vide). La v8 est
+/// publiee avec Ciphera v0.1.5 : tout nouveau message passe en v9.
 ///
 /// Regle : la version change avec chaque version publiee de Ciphera dont les
 /// messages different ; les nouveautes sont ajoutees en fin d'enum. Depuis
