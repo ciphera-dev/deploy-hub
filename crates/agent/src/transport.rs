@@ -186,7 +186,13 @@ pub struct Agent {
     version: AtomicU16,
     /// Role annonce dans `NodeInfo`.
     role: NodeRole,
+    /// Appele a la fin de chaque session etablie (lien coupe, renouvellement,
+    /// arret) : les travaux lies a la session (sauvegardes) sont annules.
+    session_end: Option<SessionEnd>,
 }
+
+/// Rappel de fin de session (voir [`Agent::with_session_end`]).
+pub type SessionEnd = Arc<dyn Fn() + Send + Sync>;
 
 impl Agent {
     /// Version du protocole negociee a la derniere connexion etablie, ou
@@ -213,6 +219,7 @@ impl Agent {
             retry: DEFAULT_RETRY,
             version: AtomicU16::new(0),
             role: cfg.role,
+            session_end: None,
         })
     }
 
@@ -220,6 +227,14 @@ impl Agent {
     /// connexion, puis chaque nouvelle mesure tant que le lien tient.
     pub fn with_metrics(mut self, latest: Latest) -> Self {
         self.metrics = Some(latest);
+        self
+    }
+
+    /// Appelle `end` a la fin de chaque session etablie : le plan de
+    /// controle clot a la reconnexion les travaux de l'ancienne session, et
+    /// l'agent ne doit pas les poursuivre (ni rester `BUSY`).
+    pub fn with_session_end(mut self, end: SessionEnd) -> Self {
+        self.session_end = Some(end);
         self
     }
 
@@ -237,10 +252,11 @@ impl Agent {
         let mut pending = None;
         loop {
             let mut established = false;
-            match self
+            let result = self
                 .session(&inbox, &mut outbox, &mut pending, &mut established)
-                .await
-            {
+                .await;
+            session_ended(established, self.session_end.as_ref());
+            match result {
                 Ok(()) => return Ok(()),
                 Err(e) if e.is_fatal() => return Err(e),
                 Err(e) => tracing::warn!("lien avec le plan de controle : {e}"),
@@ -529,6 +545,14 @@ fn peer_leaf(conn: &Connection) -> Option<Vec<u8>> {
 
 /// Prochaine mesure (en attente indefinie sans metriques). Annulable sans
 /// perte : `watch::Receiver::changed` l'est.
+/// Fin d'une session : le rappel n'est appele que si la session a ete
+/// etablie (une connexion refusee n'a lance aucun travail).
+fn session_ended(established: bool, end: Option<&SessionEnd>) {
+    if established && let Some(end) = end {
+        end();
+    }
+}
+
 async fn next_metrics(rx: &mut Option<watch::Receiver<Option<NodeMetrics>>>) -> NodeMetrics {
     let Some(rx) = rx else {
         return std::future::pending().await;
@@ -614,6 +638,21 @@ mod tests {
         assert!(!sends_node_info(Some(6)));
         assert!(sends_node_info(Some(7)));
         assert!(sends_node_info(Some(PROTO_VERSION)));
+    }
+
+    #[test]
+    fn session_end_called_only_after_an_established_session() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let end: SessionEnd = Arc::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+        session_ended(false, Some(&end));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        session_ended(true, Some(&end));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        session_ended(true, None);
     }
 
     #[test]

@@ -379,9 +379,34 @@ async fn oversized_zstd_window_is_refused() {
         .unwrap();
     assert_eq!(m, manifest());
     assert_eq!(data, b"charge");
-    // Fenetre annoncee de 1 Gio : refusee avant toute allocation.
-    let big = encrypt(&zstd_frame(30, &content), &identity);
-    let got = pipeline::verify(body(&big, 4096), &identity, big.len() as u64, sha(&big)).await;
+    // Fenetres de 16 Mio (juste au-dessus), 128 Mio (maximum du format
+    // zstd standard) et 1 Gio : refusees avant toute allocation.
+    for window_log in [24, 27, 30] {
+        let big = encrypt(&zstd_frame(window_log, &content), &identity);
+        let got = pipeline::verify(body(&big, 4096), &identity, big.len() as u64, sha(&big)).await;
+        assert_eq!(got, Err(msg::INTEGRITY_FAILED), "fenetre 2^{window_log}");
+    }
+}
+
+#[tokio::test]
+async fn oversized_age_header_is_refused() {
+    let identity = age::x25519::Identity::generate();
+    // En-tete sans fin : des lignes de destinataire inconnues, bien
+    // formees, au-dela de la borne.
+    let mut object = b"age-encryption.org/v1\n".to_vec();
+    while object.len() <= pipeline::MAX_HEADER_LEN + 4096 {
+        object.extend_from_slice(b"-> grease\n\n");
+    }
+    // Puis le flux se bloque : sans limite, age attendrait la suite de
+    // l'en-tete sans fin (objet annonce de 1 Gio).
+    use futures_util::StreamExt;
+    let stalled = body(&object, 4096).chain(futures_util::stream::pending());
+    let got = tokio::time::timeout(
+        Duration::from_secs(10),
+        pipeline::verify(stalled, &identity, 1 << 30, sha(&object)),
+    )
+    .await
+    .expect("refus sans attendre la suite");
     assert_eq!(got, Err(msg::INTEGRITY_FAILED));
 }
 
@@ -483,6 +508,57 @@ async fn second_job_is_busy() {
         finished(&mut out).await,
         AgentToControl::BackupFinished { run_id, .. } if run_id == first.run_id
     ));
+}
+
+#[tokio::test]
+async fn session_end_frees_the_slot() {
+    let backups = Backups::new(Arc::new(StuckSources));
+    let (outbox, mut out) = mpsc::channel(16);
+    let first = backup_spec();
+    backups.start_backup(first.clone(), outbox.clone());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Lien coupe : le transport appelle `cancel_current`.
+    backups.cancel_current();
+    // Emplacement libre tout de suite : l'ordre suivant n'a pas BUSY.
+    let next = backup_spec();
+    backups.start_backup(next.clone(), outbox.clone());
+    assert_eq!(
+        finished(&mut out).await,
+        AgentToControl::BackupFinished {
+            run_id: first.run_id,
+            outcome: BackupOutcome::Failed {
+                message: msg::CANCELLED.to_string()
+            },
+        }
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(out.try_recv().is_err(), "pas de BUSY");
+    backups.cancel(next.run_id);
+    assert!(matches!(
+        finished(&mut out).await,
+        AgentToControl::BackupFinished { run_id, .. } if run_id == next.run_id
+    ));
+    // Sans travail en cours : sans effet.
+    backups.cancel_current();
+}
+
+#[tokio::test]
+async fn duplicate_order_is_ignored_without_reply() {
+    let backups = Backups::new(Arc::new(StuckSources));
+    let (outbox, mut out) = mpsc::channel(16);
+    let spec = backup_spec();
+    backups.start_backup(spec.clone(), outbox.clone());
+    // Ordre renvoye (reconnexion) : ni BUSY ni second travail.
+    backups.start_backup(spec.clone(), outbox.clone());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(out.try_recv().is_err(), "pas de reponse au doublon");
+    backups.cancel(spec.run_id);
+    assert!(matches!(
+        finished(&mut out).await,
+        AgentToControl::BackupFinished { run_id, .. } if run_id == spec.run_id
+    ));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(out.try_recv().is_err(), "un seul rapport");
 }
 
 #[tokio::test]

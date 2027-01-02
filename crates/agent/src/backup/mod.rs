@@ -141,6 +141,16 @@ pub fn refusal(order: &ControlToAgent) -> Option<AgentToControl> {
     }
 }
 
+/// Resultat de [`Backups::claim`].
+enum Claim {
+    Started(watch::Receiver<bool>),
+    /// Un autre travail tourne : reponse `BUSY`.
+    Busy,
+    /// Ce travail tourne deja (ordre renvoye) : ignore sans reponse, son
+    /// rapport viendra a la fin.
+    Duplicate,
+}
+
 /// Travail en cours.
 struct Running {
     run_id: Uuid,
@@ -173,16 +183,20 @@ impl<X: Sources> Backups<X> {
         self
     }
 
-    /// Inscrit un travail. Rend `None` si un autre tourne deja.
+    /// Inscrit un travail.
     fn claim(
         &self,
         run_id: Uuid,
         part_urls: Option<mpsc::Sender<PartUrls>>,
         restore_urls: Option<mpsc::Sender<PresignedUrl>>,
-    ) -> Option<watch::Receiver<bool>> {
+    ) -> Claim {
         let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
-        if current.is_some() {
-            return None;
+        if let Some(running) = current.as_ref() {
+            return if running.run_id == run_id {
+                Claim::Duplicate
+            } else {
+                Claim::Busy
+            };
         }
         let (cancel, cancelled) = watch::channel(false);
         *current = Some(Running {
@@ -191,7 +205,24 @@ impl<X: Sources> Backups<X> {
             part_urls,
             restore_urls,
         });
-        Some(cancelled)
+        Claim::Started(cancelled)
+    }
+
+    /// Fin de la session avec le plan de controle : le travail en cours est
+    /// annule (son rapport porte `CANCELLED` et part a la session suivante)
+    /// et son emplacement est libere tout de suite, pour que le premier
+    /// ordre de la nouvelle session ne recoive pas `BUSY`.
+    pub fn cancel_current(&self) {
+        let running = self
+            .current
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(running) = running {
+            tracing::info!("travail {} annule : fin de session", running.run_id);
+            // La valeur reste lisible apres la liberation de l'emetteur.
+            let _ = running.cancel.send(true);
+        }
     }
 
     /// Lance une sauvegarde. Si un travail tourne deja, repond aussitot
@@ -199,19 +230,26 @@ impl<X: Sources> Backups<X> {
     pub fn start_backup(&self, spec: BackupSpec, outbox: mpsc::Sender<AgentToControl>) {
         let run_id = spec.run_id;
         let (urls_tx, urls_rx) = mpsc::channel(8);
-        let Some(cancelled) = self.claim(run_id, Some(urls_tx), None) else {
-            tracing::info!("sauvegarde {run_id} refusee : un travail est en cours");
-            tokio::spawn(async move {
-                let _ = outbox
-                    .send(AgentToControl::BackupFinished {
-                        run_id,
-                        outcome: BackupOutcome::Failed {
-                            message: msg::BUSY.to_string(),
-                        },
-                    })
-                    .await;
-            });
-            return;
+        let cancelled = match self.claim(run_id, Some(urls_tx), None) {
+            Claim::Started(cancelled) => cancelled,
+            Claim::Duplicate => {
+                tracing::info!("sauvegarde {run_id} : ordre en double ignore");
+                return;
+            }
+            Claim::Busy => {
+                tracing::info!("sauvegarde {run_id} refusee : un travail est en cours");
+                tokio::spawn(async move {
+                    let _ = outbox
+                        .send(AgentToControl::BackupFinished {
+                            run_id,
+                            outcome: BackupOutcome::Failed {
+                                message: msg::BUSY.to_string(),
+                            },
+                        })
+                        .await;
+                });
+                return;
+            }
         };
         let sources = self.sources.clone();
         let current = self.current.clone();
@@ -284,18 +322,25 @@ impl<X: Sources> Backups<X> {
     pub fn start_restore(&self, spec: RestoreSpec, outbox: mpsc::Sender<AgentToControl>) {
         let run_id = spec.run_id;
         let (url_tx, url_rx) = mpsc::channel(4);
-        let Some(cancelled) = self.claim(run_id, None, Some(url_tx)) else {
-            tracing::info!("restauration {run_id} refusee : un travail est en cours");
-            tokio::spawn(async move {
-                let _ = outbox
-                    .send(AgentToControl::RestoreFinished {
-                        run_id,
-                        applied: Applied::NotStarted,
-                        message: Some(msg::BUSY.to_string()),
-                    })
-                    .await;
-            });
-            return;
+        let cancelled = match self.claim(run_id, None, Some(url_tx)) {
+            Claim::Started(cancelled) => cancelled,
+            Claim::Duplicate => {
+                tracing::info!("restauration {run_id} : ordre en double ignore");
+                return;
+            }
+            Claim::Busy => {
+                tracing::info!("restauration {run_id} refusee : un travail est en cours");
+                tokio::spawn(async move {
+                    let _ = outbox
+                        .send(AgentToControl::RestoreFinished {
+                            run_id,
+                            applied: Applied::NotStarted,
+                            message: Some(msg::BUSY.to_string()),
+                        })
+                        .await;
+                });
+                return;
+            }
         };
         let sources = self.sources.clone();
         let current = self.current.clone();
@@ -783,6 +828,126 @@ mod tests {
         );
         assert!(seen[0].target.starts_with(&format!("/{}?", path(&first))));
         assert!(seen[1].target.starts_with(&format!("/{}?", path(&second))));
+    }
+
+    /// Cible qui lit quelques octets, signale le debut de l'application,
+    /// puis attend sans fin.
+    #[derive(Default)]
+    struct Stalls(tokio::sync::Notify);
+
+    impl Sources for Stalls {
+        async fn open(&self, _: &BackupSpec) -> Result<(ManifestSource, SourceRead), &'static str> {
+            Err(msg::UNKNOWN_SOURCE)
+        }
+
+        async fn apply(
+            &self,
+            _: &RestoreSpec,
+            _: &Manifest,
+            mut data: SourceRead,
+        ) -> Result<(), Applied> {
+            let mut some = [0u8; 16];
+            data.read_exact(&mut some)
+                .await
+                .map_err(|_| Applied::Partial)?;
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    /// Cible qui lit 16 octets puis rend `Ok` sans aller au bout.
+    struct StopsEarly;
+
+    impl Sources for StopsEarly {
+        async fn open(&self, _: &BackupSpec) -> Result<(ManifestSource, SourceRead), &'static str> {
+            Err(msg::UNKNOWN_SOURCE)
+        }
+
+        async fn apply(
+            &self,
+            _: &RestoreSpec,
+            _: &Manifest,
+            mut data: SourceRead,
+        ) -> Result<(), Applied> {
+            let mut some = [0u8; 16];
+            data.read_exact(&mut some)
+                .await
+                .map_err(|_| Applied::Partial)?;
+            Ok(())
+        }
+    }
+
+    /// Lance une restauration d'un objet valide vers `sources` et repond a
+    /// la demande d'URL de la passe 2. Rend les travaux, le canal des
+    /// rapports et le `run_id`.
+    async fn restore_into<X: Sources + Send + Sync + 'static>(
+        sources: Arc<X>,
+    ) -> (Arc<Backups<X>>, mpsc::Receiver<AgentToControl>, Uuid) {
+        let identity = age::x25519::Identity::generate();
+        let payload: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let object = sealed_object(&identity, &payload).await;
+        let served = object.clone();
+        let (addr, _) = fake_server(move |_, _| Reply::status(200).body(served.clone())).await;
+        let spec = restore_spec(addr, &identity, &object);
+        let run_id = spec.run_id;
+        let backups = Arc::new(Backups::new(sources).with_uploader(Uploader::allowing_loopback));
+        let (outbox, mut out) = mpsc::channel(16);
+        backups.start_restore(spec, outbox);
+        loop {
+            match out.recv().await.unwrap() {
+                AgentToControl::RestoreUrlWanted { .. } => {
+                    backups.restore_url(run_id, url(addr, "/objet-2", &marker()));
+                    break;
+                }
+                AgentToControl::RunProgress { .. } => {}
+                other => panic!("message inattendu : {other:?}"),
+            }
+        }
+        (backups, out, run_id)
+    }
+
+    async fn restore_report(out: &mut mpsc::Receiver<AgentToControl>) -> AgentToControl {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), out.recv())
+                .await
+                .expect("rapport attendu")
+                .unwrap()
+            {
+                AgentToControl::RunProgress { .. } => {}
+                other => return other,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_during_apply_is_partial() {
+        let target = Arc::new(Stalls::default());
+        let (backups, mut out, run_id) = restore_into(target.clone()).await;
+        tokio::time::timeout(Duration::from_secs(10), target.0.notified())
+            .await
+            .expect("application commencee");
+        backups.cancel(run_id);
+        assert_eq!(
+            restore_report(&mut out).await,
+            AgentToControl::RestoreFinished {
+                run_id,
+                applied: Applied::Partial,
+                message: Some(msg::CANCELLED.to_string()),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_stopping_early_is_partial_and_unverified() {
+        let (_backups, mut out, run_id) = restore_into(Arc::new(StopsEarly)).await;
+        assert_eq!(
+            restore_report(&mut out).await,
+            AgentToControl::RestoreFinished {
+                run_id,
+                applied: Applied::Partial,
+                message: Some(msg::INTEGRITY_FAILED.to_string()),
+            }
+        );
     }
 
     #[tokio::test]

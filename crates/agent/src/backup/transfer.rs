@@ -62,6 +62,23 @@ fn valid_etag(etag: &str) -> bool {
     (1..=MAX_ETAG_LEN).contains(&etag.len()) && etag.bytes().all(|b| b.is_ascii_graphic())
 }
 
+/// Versions TLS vers les stockages : 1.3 et 1.2 (des stockages compatibles
+/// S3 ne parlent encore que TLS 1.2).
+const STORAGE_TLS_VERSIONS: &[&rustls::SupportedProtocolVersion] =
+    &[&rustls::version::TLS13, &rustls::version::TLS12];
+
+/// TLS vers les stockages : fournisseur commun (`shared::tls`), racines
+/// `webpki-roots`, versions `STORAGE_TLS_VERSIONS`.
+fn storage_tls() -> Result<rustls::ClientConfig, rustls::Error> {
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    Ok(
+        rustls::ClientConfig::builder_with_provider(Arc::new(shared::tls::provider()))
+            .with_protocol_versions(STORAGE_TLS_VERSIONS)?
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    )
+}
+
 /// Echec de l'envoi d'une partie.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PutError {
@@ -180,13 +197,7 @@ impl Uploader {
         if !addresses_admitted(&ips, https, |ip| self.admitted(ip)) {
             return Err(msg::ENDPOINT_REFUSED);
         }
-        let roots =
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(shared::tls::provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|_| unreachable)?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let tls = storage_tls().map_err(|_| unreachable)?;
         let mut builder = reqwest::Client::builder()
             .tls_backend_preconfigured(tls)
             .no_proxy()
@@ -832,73 +843,117 @@ pub(crate) mod tests {
         assert!(other_seen.lock().unwrap().is_empty());
     }
 
-    #[tokio::test]
-    async fn proxy_environment_is_ignored() {
-        // Faux proxy : compte ses connexions.
-        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy_addr = proxy.local_addr().unwrap();
-        let hits = Arc::new(Mutex::new(0usize));
+    #[test]
+    fn storage_tls_offers_tls_1_2_and_1_3() {
+        let versions: Vec<_> = STORAGE_TLS_VERSIONS.iter().map(|v| v.version).collect();
+        assert_eq!(
+            versions,
+            [
+                rustls::ProtocolVersion::TLSv1_3,
+                rustls::ProtocolVersion::TLSv1_2
+            ]
+        );
+        // Le fournisseur commun accepte les deux.
+        storage_tls().unwrap();
+    }
+
+    /// Variable qui marque le processus enfant du test du proxy.
+    const PROXY_CHILD: &str = "CIPHERA_TEST_PROXY_CHILD";
+
+    /// Lance ce test seul dans un processus enfant, les variables de proxy
+    /// posees par le parent : l'environnement des autres tests n'est pas
+    /// touche (pas de `set_var`). Le faux proxy tourne dans le parent et
+    /// compte ses connexions.
+    #[test]
+    fn proxy_environment_is_ignored() {
+        if std::env::var_os(PROXY_CHILD).is_some() {
+            proxy_child();
+            return;
+        }
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = hits.clone();
-        tokio::spawn(async move {
-            while let Ok((sock, _)) = proxy.accept().await {
-                *counter.lock().unwrap() += 1;
+        std::thread::spawn(move || {
+            for sock in proxy.incoming() {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 drop(sock);
             }
         });
-        let (addr, seen) = fake_server(|_, _| Reply::status(200).header("ETag", "\"ok\"")).await;
-        let proxy_url = format!("http://{proxy_addr}");
-        // SAFETY : variables lues par reqwest a la construction d'un client ;
-        // les autres tests de ce binaire construisent leurs clients avec
-        // `no_proxy` ou n'en construisent pas.
-        unsafe {
-            for name in [
-                "HTTP_PROXY",
-                "HTTPS_PROXY",
-                "ALL_PROXY",
-                "http_proxy",
-                "https_proxy",
-            ] {
-                std::env::set_var(name, &proxy_url);
-            }
-            std::env::remove_var("NO_PROXY");
-            std::env::remove_var("no_proxy");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "backup::transfer::tests::proxy_environment_is_ignored",
+                "--test-threads=1",
+            ])
+            .env(PROXY_CHILD, "1")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy");
+        for name in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            child.env(name, &proxy_url);
         }
-        let r = Uploader::allowing_loopback(true)
-            .put_part(&url(addr, "/o", &marker()), Bytes::from_static(b"x"))
-            .await;
-        // Temoin : un client sans `no_proxy` passe bien par le faux proxy.
-        let control = reqwest::Client::builder()
-            .tls_backend_preconfigured(
-                rustls::ClientConfig::builder_with_provider(Arc::new(shared::tls::provider()))
-                    .with_safe_default_protocol_versions()
-                    .unwrap()
-                    .with_root_certificates(rustls::RootCertStore::empty())
-                    .with_no_client_auth(),
-            )
-            .build()
-            .unwrap()
-            .get(format!("http://{addr}/temoin"))
-            .send()
-            .await;
-        unsafe {
-            for name in [
-                "HTTP_PROXY",
-                "HTTPS_PROXY",
-                "ALL_PROXY",
-                "http_proxy",
-                "https_proxy",
-            ] {
-                std::env::remove_var(name);
-            }
+        let out = child.output().unwrap();
+        assert!(
+            out.status.success(),
+            "enfant en echec : {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        // Le temoin de l'enfant est passe par le proxy, et lui seul.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while hits.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(r.as_deref(), Ok("\"ok\""));
-        assert!(control.is_err());
+        std::thread::sleep(Duration::from_millis(200));
         assert_eq!(
-            *hits.lock().unwrap(),
+            hits.load(std::sync::atomic::Ordering::SeqCst),
             1,
             "seul le temoin passe par le proxy"
         );
-        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// Corps du test du proxy, dans l'enfant.
+    fn proxy_child() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (addr, seen) =
+                    fake_server(|_, _| Reply::status(200).header("ETag", "\"ok\"")).await;
+                let r = Uploader::allowing_loopback(true)
+                    .put_part(&url(addr, "/o", &marker()), Bytes::from_static(b"x"))
+                    .await;
+                assert_eq!(r.as_deref(), Ok("\"ok\""));
+                // Temoin : un client sans `no_proxy` passe bien par le faux
+                // proxy (qui coupe la connexion).
+                let control = reqwest::Client::builder()
+                    .tls_backend_preconfigured(
+                        rustls::ClientConfig::builder_with_provider(Arc::new(
+                            shared::tls::provider(),
+                        ))
+                        .with_safe_default_protocol_versions()
+                        .unwrap()
+                        .with_root_certificates(rustls::RootCertStore::empty())
+                        .with_no_client_auth(),
+                    )
+                    .build()
+                    .unwrap()
+                    .get(format!("http://{addr}/temoin"))
+                    .send()
+                    .await;
+                assert!(control.is_err());
+                assert_eq!(seen.lock().unwrap().len(), 1);
+            });
     }
 
     #[tokio::test]

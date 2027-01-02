@@ -228,7 +228,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     )));
     let (metrics_slot, latest_metrics) = metrics::slot();
     let state_fn = reconcile::state_fn(docker.clone(), db.clone(), deployer.ops().clone());
-    let agent = Agent::new(&cfg, &identity, state_fn.clone())?.with_metrics(latest_metrics);
+    // Fin d'une session : le travail de sauvegarde en cours est annule et
+    // son emplacement libere (le plan de controle le clot a la reconnexion).
+    let session_backups = backups.clone();
+    let agent = Agent::new(&cfg, &identity, state_fn.clone())?
+        .with_metrics(latest_metrics)
+        .with_session_end(Arc::new(move || session_backups.cancel_current()));
     let (inbox_tx, mut inbox_rx) = mpsc::channel(64);
     // File des messages de l'agent (DeployProgress, LogLine) ; les metriques
     // passent par leur emplacement.

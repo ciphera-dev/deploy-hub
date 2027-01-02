@@ -292,13 +292,28 @@ struct CipherIn {
     sha256: [u8; 32],
     /// `Some` une fois la fin atteinte : resultat de la verification.
     end: Option<Result<(), &'static str>>,
+    /// Octets encore permis a l'en-tete age, tant qu'il n'est pas lu
+    /// (`None` ensuite). age fait grandir son tampon d'en-tete sans limite.
+    header_left: Option<usize>,
 }
+
+/// Octets du chiffre permis avant la fin de l'en-tete age (environ
+/// 150 octets par destinataire X25519, plus la lecture anticipee du
+/// `BufReader`, 8 Kio). Au-dela : `INTEGRITY_FAILED`.
+pub const MAX_HEADER_LEN: usize = 16 * 1024;
 
 impl CipherIn {
     fn read_into(&mut self, out: &mut [u8]) -> io::Result<usize> {
         loop {
             if !self.current.is_empty() {
-                let n = out.len().min(self.current.len());
+                let mut n = out.len().min(self.current.len());
+                if let Some(left) = &mut self.header_left {
+                    if *left == 0 {
+                        return Err(fixed_error(msg::INTEGRITY_FAILED));
+                    }
+                    n = n.min(*left);
+                    *left -= n;
+                }
                 out[..n].copy_from_slice(&self.current.split_to(n));
                 return Ok(n);
             }
@@ -349,6 +364,16 @@ impl CipherIn {
 /// a la fin.
 #[derive(Clone)]
 struct SharedIn(Arc<Mutex<CipherIn>>);
+
+impl SharedIn {
+    /// En-tete age lu : la suite n'est plus limitee.
+    fn header_read(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .header_left = None;
+    }
+}
 
 impl Read for SharedIn {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
@@ -408,7 +433,11 @@ fn decrypt_worker(
     out: mpsc::Sender<Plain>,
 ) {
     let opened = (|| {
-        let decryptor = age::Decryptor::new(input.clone()).map_err(|e| decrypt_error(&e))?;
+        // Lecture tamponnee : sans elle, age lit l'en-tete octet par octet et
+        // le reanalyse en entier a chaque fois (cout quadratique).
+        let decryptor = age::Decryptor::new_buffered(io::BufReader::new(input.clone()))
+            .map_err(|e| decrypt_error(&e))?;
+        input.header_read();
         if decryptor.is_scrypt() {
             return Err(msg::WRONG_KEY);
         }
@@ -554,6 +583,7 @@ where
         size,
         sha256,
         end: None,
+        header_left: Some(MAX_HEADER_LEN),
     })));
     let identity = identity.clone();
     tokio::task::spawn_blocking(move || decrypt_worker(input, identity, manifest_tx, plain_tx));

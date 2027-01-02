@@ -170,17 +170,54 @@ async fn memory_is_bounded() {
     assert!(peak < 96 * MIB, "pic de {} Mio", peak / MIB);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn no_file_written_on_the_node() {
-    let _serial = SERIAL.lock().await;
-    // Dossier d'etat simule (vide) et dossier du crate : inchanges.
-    let state = std::env::temp_dir().join(format!("ciphera-b05-{}", uuid::Uuid::new_v4().simple()));
-    std::fs::create_dir_all(&state).unwrap();
+/// Variable qui marque le processus enfant du test du disque.
+const DISK_CHILD: &str = "CIPHERA_TEST_DISK_CHILD";
+
+/// La sauvegarde tourne dans un processus enfant dont le dossier courant et
+/// les dossiers temporaires (`TMPDIR`, `TEMP`, `TMP`) pointent vers un
+/// dossier neuf : il doit rester vide. Le dossier du crate aussi doit rester
+/// inchange.
+#[test]
+fn no_file_written_on_the_node() {
+    if std::env::var_os(DISK_CHILD).is_some() {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                // Verifie que l'enfant voit bien le dossier prepare.
+                assert_eq!(
+                    std::env::temp_dir().canonicalize().unwrap(),
+                    std::env::current_dir().unwrap().canonicalize().unwrap()
+                );
+                seal(100 * MIB as u64).await;
+            });
+        return;
+    }
+    let _serial = SERIAL.blocking_lock();
+    let scratch =
+        std::env::temp_dir().join(format!("ciphera-b05-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&scratch).unwrap();
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let before = (snapshot(&state), snapshot(crate_dir));
-    seal(100 * MIB as u64).await;
-    let after = (snapshot(&state), snapshot(crate_dir));
-    std::fs::remove_dir_all(&state).unwrap();
-    assert!(after.0.is_empty());
+    let before = snapshot(crate_dir);
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "no_file_written_on_the_node", "--test-threads=1"])
+        .env(DISK_CHILD, "1")
+        .env("TMPDIR", &scratch)
+        .env("TEMP", &scratch)
+        .env("TMP", &scratch)
+        .current_dir(&scratch)
+        .output()
+        .unwrap();
+    let written = snapshot(&scratch);
+    let after = snapshot(crate_dir);
+    std::fs::remove_dir_all(&scratch).unwrap();
+    assert!(
+        out.status.success(),
+        "enfant en echec : {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(written.is_empty(), "fichiers ecrits : {written:?}");
     assert_eq!(before, after);
 }
