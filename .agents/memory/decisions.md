@@ -1769,3 +1769,14 @@ Session v02t4-B01 — claude — choix de l'implémentation de B01 :
 - **`parse_endpoint`** ne résout pas le nom : l'appelant (B04) résout et passe chaque adresse à `ip_allowed`. Refusés en plus : `localhost` et `*.localhost` (toujours), dernière étiquette numérique (formes abrégées comme `127.1`), `%`, `\`, `?`, `#`, `@`, segments `.`, `..` et vides.
 - **`version_at_least`** suit seulement l'ordre de `Engine::versions` : une version sortie du catalogue est refusée (à revoir si une version est retirée alors que des sauvegardes en dépendent).
 - Feature `backups = ["databases", "dep:serde_json"]`, activée par `proto`, l'agent et le plan de contrôle. Aucune nouvelle crate (`serde_json` était déjà une dépendance facultative de `shared`).
+
+### B01, corrections après revue (2027-01-02)
+
+Session v02t4-B01 — claude :
+- **Features** : `backups` (énumérations, constantes, validations, sans `serde_json`) est activée par `proto` ; `backups-manifest = ["backups", "dep:serde_json"]` (manifeste `cphb1`, sous-module `shared::backups::manifest`) est activée par l'agent et le plan de contrôle. Le fuzz du protocole (`crates/proto/fuzz/Cargo.lock`, `--locked`) ne tire donc pas `serde_json`.
+- **Hôtes numériques WHATWG** : un nom dont la dernière étiquette est décimale ou `0x[0-9a-f]*` (casse ignorée, `0x` seul compris) est refusé, car `url` et reqwest la liraient comme une IPv4 sans passer par le résolveur (`0x7f000001`, `0xa9fea9fe`…).
+- **Préfixes de transition IPv6** : refusés **en bloc** par `ip_allowed`, même avec `allow_private` : NAT64 local `64:ff9b:1::/48`, 6to4 `2002::/16`, Teredo `2001::/32`, SIIT `::ffff:0:0/96`. On ne décode pas l'IPv4 : aucun fournisseur S3 ne sert par ces préfixes, et décoder ajouterait des cas à tenir. La table du SMTP (`net::is_private_ip`) est inchangée.
+- **`http`** n'est admis (avec `allow_private`) que vers une IP littérale privée ; une IP publique donne `Scheme`. Pour B04 et B05 : un endpoint `http` nommé ne doit avoir que des adresses résolues **privées**.
+- **Manifeste** : noms de volumes en double refusés ; version de moteur `^\d+(\.\d+)*$`.
+- **Buckets** : forme IPv4 à zéros en tête refusée (quatre nombres), préfixes `xn--` et `sthree-` et suffixes `-s3alias`, `--ol-s3`, `.mrap`, `--x-s3` et `--table-s3` refusés (réservés par AWS).
+- **Image auxiliaire** : busybox 1.36.1 est gardée, parce que c'est le tag `stable` de Docker Hub, donc la branche stable de BusyBox ; 1.37 et 1.38 sont des branches de développement. D'après l'arbitrage B07 (a), ce conteneur sera **démarré** pour la restauration seulement, avec l'argv fixe `find <racine> -mindepth 1 -delete`, sans réseau, avec `cap_drop: ALL` et le volume pour seul montage. Pour une sauvegarde, il n'est jamais démarré.
